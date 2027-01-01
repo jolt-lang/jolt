@@ -489,8 +489,24 @@
 ;; rather than failing to boot.
 (define jolt-boot-thread-id (get-thread-id))
 (define jolt-c-exit
+  ;; Plain (active) call: jolt_exe_end keeps this thread out of the collection
+  ;; it requests to stop the others; losing exit threads deactivate themselves
+  ;; before parking.
   (or (jolt-foreign-proc-safe "jolt_exe_end" '(int) 'void)
       (jolt-foreign-proc-safe "_exit" '(int) 'void)))
+;; Cache the kernel entry teardown needs once, while Scheme is live: teardown
+;; itself makes no Scheme API call. Called by jolt-install-exit-handler!, which
+;; both CLI entry points and built apps run on their main thread at startup.
+(define (jolt-cache-kernel-entries!)
+  (let ((set (jolt-foreign-proc-safe "jolt_exe_set_kernel_entries" '(uptr uptr) 'void)))
+    (when set
+      (set (if (guard (e (#t #f)) (sa-foreign-entry? "(cs)hurry_threads"))
+               (sa-foreign-entry-address "(cs)hurry_threads")
+               0)
+           (if (guard (e (#t #f)) (sa-foreign-entry? "(cs)jolt_disable_interrupts"))
+               (sa-foreign-entry-address "(cs)jolt_disable_interrupts")
+               0))))
+  jolt-nil)
 (define jolt-exit-shutdown-runner (box #f))
 (define (jolt-exit-process code)
   (if (or (eqv? (get-thread-id) jolt-boot-thread-id) (not jolt-c-exit))
@@ -2366,9 +2382,16 @@
 ;; Call it directly when its code object identifies the top handler. Never
 ;; look past a host handler, and use raise as usual if the code is unknown.
 (define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
-(define (jolt-guard-handler k old-w)
-  (lambda (c) (sa-unwind-to! old-w) (k (make-jolt-caught c))))
-(define jolt-guard-code (sa-procedure-code (jolt-guard-handler void '())))
+;; The handler stack is put back here and not only by the winder's exit: an error
+;; thrown at a collection (the stack limit's) can land after the unwind took the
+;; winder off and before its exit ran, and the rethrow would find this handler
+;; again, for ever.
+(define (jolt-guard-handler k old-w old-hs)
+  (lambda (c)
+    (sa-unwind-to! old-w)
+    (sa-handler-stack-set! old-hs)
+    (k (make-jolt-caught c))))
+(define jolt-guard-code (sa-procedure-code (jolt-guard-handler void '() '())))
 (define (jolt-raise-thrown v)
   (if (jolt-nil? v)
       ;; athrow of null raises the NullPointerException it is
@@ -2555,8 +2578,8 @@
 (define (jolt-host-call method target . args)
   (cond
     ((and (string=? method "isDirectory") (string? target)) (if (file-directory? target) #t #f))
-    ;; in the OS's order, as java.io/nio list (Chez's directory-list is it reversed)
-    ((and (string=? method "listFiles") (string? target)) (list->cseq (reverse (directory-list target))))
+    ;; in the OS's order, as java.io/nio list (io.ss os-directory-list)
+    ((and (string=? method "listFiles") (string? target)) (list->cseq (os-directory-list target)))
     (else (record-method-dispatch target method (apply jolt-vector args)))))
 
 ;; --- var cells: late-bound global roots (Clojure vars) -----------------------
@@ -2846,9 +2869,12 @@
 ;; never reaches that point, so core's own double definitions stay marked
 ;; while core compiles, which is what the mint's inline pass needs.
 (define var-redefined-set (make-hashtable string-hash string=?))
+;; The type checker asks for every call of a library fn, so a program that redefines
+;; nothing gets its answer without the lock or the key.
 (define (var-redefined? ns name)
-  (jolt-with-mutex var-table-mu
-    (hashtable-contains? var-redefined-set (string-append ns "/" name))))
+  (and (fx> (hashtable-size var-redefined-set) 0)
+       (jolt-with-mutex var-table-mu
+         (hashtable-contains? var-redefined-set (string-append ns "/" name)))))
 (define (var-redefined-clear!)
   (jolt-with-mutex var-table-mu (hashtable-clear! var-redefined-set)))
 ;; --- one object per literal site, however many copies of it run ------------------
@@ -4312,7 +4338,7 @@
 (define (jolt-guard-enter! k)
   (let* ((old-hs (sa-handler-stack))
          (old-w (sa-winders))
-         (new-hs (cons (jolt-guard-handler k old-w) old-hs))
+         (new-hs (cons (jolt-guard-handler k old-w old-hs) old-hs))
          (lv (virtual-register 7)))
     (set-virtual-register! 7 (fx+ lv 1))
     (sa-handler-stack-set! new-hs)
@@ -4599,18 +4625,19 @@
 ;; branch answers: nth is a call, and Clojure evaluates every argument of one,
 ;; so its side effect or throw is never skipped by an in-range index (#1767).
 ;; A literal index reads through pvec-nth-const/i (collections.ss), any other
-;; through pvec-nth-in-range.
-(define-syntax jolt-nth/i
+;; through pvec-nth-in-range. The macros keep the call's position, so an index out
+;; of range is reported at the nth and not at its fn's first line.
+(sa-define-sourced-syntax jolt-nth/i
   (lambda (x)
     (syntax-case x ()
       ((_ c0 k0 d0 ...)
        (with-syntax ((read (if (fixnum? (syntax->datum #'k0)) #'pvec-nth-const/i #'pvec-nth-in-range)))
          #'(jolt-nth/i-body read c0 k0 d0 ...))))))
-(define-syntax jolt-nth/i-body
+(sa-define-sourced-syntax jolt-nth/i-body
   (syntax-rules ()
     ((_ read c0 k0 d0) (let* ((c c0) (k k0) (d d0)) (jolt-nth/i-read read c k d)))
     ((_ read c0 k0) (let* ((c c0) (k k0)) (jolt-nth/i-read read c k)))))
-(define-syntax jolt-nth/i-read
+(sa-define-sourced-syntax jolt-nth/i-read
   (syntax-rules ()
     ((_ read c k d ...)
      (if (and (pvec? c) (fixnum? k) (fx>=? k 0) (fx<? k (pvec-cnt c)))
@@ -4622,7 +4649,7 @@
 ;; that has already refused it: a fn of 136 such reads took twice as long to
 ;; compile (malli.impl.util/-every-pred, 432 ms against 217). Its operands are
 ;; names, already evaluated.
-(define-syntax jolt-nth-rest/i
+(sa-define-sourced-syntax jolt-nth-rest/i
   (syntax-rules ()
     ((_ c k d ...)
      (if (and (string? c) (fixnum? k) (fx>=? k 0) (fx<? k (string-length c)))
@@ -4638,13 +4665,13 @@
 ;; pair? test for this. A default is an argument, so it is evaluated (after the
 ;; receiver) before the test, hit or not: (:k rec (swap! a inc)) runs the swap!
 ;; on every call, as the procedure path and the JVM do.
-(define-syntax jolt-kw-get-site/i
+(sa-define-sourced-syntax jolt-kw-get-site/i
   (syntax-rules ()
     ((_ m0 k site0)
      (let* ((m m0) (site site0)) (jolt-kw-get-site/hit m k site)))
     ((_ m0 k site0 d0)
      (let* ((m m0) (site site0) (d d0)) (jolt-kw-get-site/hit m k site d)))))
-(define-syntax jolt-kw-get-site/hit
+(sa-define-sourced-syntax jolt-kw-get-site/hit
   (syntax-rules ()
     ((_ m k site d ...)
      (let ((c (vector-ref site 1)))
@@ -4665,7 +4692,7 @@
     (vector (stable "" (string #\a)) (stable 1 -7) (stable 1.5 -2.0) (stable #\a #\b)
             (stable #t #f) (stable (keyword #f "a") (keyword "x" "b")) (instance-kind-key jolt-nil)
             (stable (jolt-symbol #f "a") (jolt-symbol "x" "b")))))
-(define-syntax instance-fast-kind
+(sa-define-sourced-syntax instance-fast-kind
   (syntax-rules ()
     ((_ x0)
      (let ((x x0))
@@ -4690,7 +4717,7 @@
              ;; so (instance? Serializable bytes) hits here as a String does
              ((jolt-array? x) (let ((k (jolt-array-kind x))) (and (symbol? k) k)))
              (else #f))))))
-(define-syntax jolt-instance-site/i
+(sa-define-sourced-syntax jolt-instance-site/i
   (syntax-rules ()
     ((_ site0 t0 val0)
      (let* ((site site0) (t t0) (val val0) (st (vector-ref site 0)))
@@ -4708,7 +4735,7 @@
 ;; token boundary as (.indexOf "\":;'@^`~()[]{}\\" (int c)), and the scan of the
 ;; literal was most of that. Anything else is str-index-of-any, which owns the
 ;; rest (a string needle, a wide code point, a non-literal target).
-(define-syntax str-index-of-any/i
+(sa-define-sourced-syntax str-index-of-any/i
   (lambda (x)
     (syntax-case x ()
       ((k t0 a0)
@@ -4753,18 +4780,18 @@
 ;; (zero? x), (pos? x), (neg? x) on Chez: a fixnum answers inline, anything else
 ;; takes the procedure, which owns the coercion and the error (calls.clj
 ;; native-op). As calls they cost ~10 ns for a fixnum compare.
-(define-syntax jolt-zero?/i
+(sa-define-sourced-syntax jolt-zero?/i
   (syntax-rules () ((_ e) (let ((x e)) (if (fixnum? x) (fx=? x 0) (jolt-zero? x))))))
-(define-syntax jolt-pos?/i
+(sa-define-sourced-syntax jolt-pos?/i
   (syntax-rules () ((_ e) (let ((x e)) (if (fixnum? x) (fx>? x 0) (jolt-pos? x))))))
-(define-syntax jolt-neg?/i
+(sa-define-sourced-syntax jolt-neg?/i
   (syntax-rules () ((_ e) (let ((x e)) (if (fixnum? x) (fx<? x 0) (jolt-neg? x))))))
 ;; java.lang.Character's predicates on a char, open-coded for ASCII on Chez
 ;; (calls.clj emit-host-static-call); any other argument -- a wider char, an int
 ;; code point -- takes the static site, FALLBACK, as before. Java's rules in
 ;; ASCII: whitespace is 9-13, 28-31 (the separators) and space; digits 0-9;
 ;; letters A-Z a-z.
-(define-syntax jolt-char-pred/i
+(sa-define-sourced-syntax jolt-char-pred/i
   (lambda (x)
     (syntax-case x ()
       ((_ kind c0 fallback)
@@ -4789,7 +4816,7 @@
 ;; cached place read unchecked (records-dispatch.ss jrec-field-site-ref, which
 ;; fills the site and answers every other receiver). As a call, each read paid
 ;; the call and the checked per-arity accessor behind it: ~13 ns for a load.
-(define-syntax jrec-field-site-ref/i
+(sa-define-sourced-syntax jrec-field-site-ref/i
   (syntax-rules ()
     ((_ site0 o0 name)
      (let ((site site0) (o o0))

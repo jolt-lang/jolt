@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`jolt build --jit` links the native-region compiler into the binary**, so a
+  built program can make regions as it runs: `jolt.native/native-fn` and the
+  variants of a `:specialize` region work there as they do under `jolt run`.
+  Regions the build sees are still compiled by the C compiler. Also
+  `:jolt/build {:jit true}`. Such a binary keeps jolt's compiler: it is about 12 MB
+  larger and takes up to twice as long to start (207 ms against 96), and neither
+  `--closed-world` nor whole-program inference applies to it. Works with
+  `--library`, and with `--target`, where the target's C compiler compiles MIR.
+- **A program with native regions builds without a C compiler.** The build warns
+  and links MIR in, which compiles the regions when the program starts; they run
+  slower than a C compiler's, 1.1 to 3 times in most loops and 14 in one a C
+  compiler vectorizes. `--no-jit` makes it an error, as it was. A region that
+  calls a C function through a `:header` still needs the C compiler.
 - **`jolt.gpu` buffers have shapes, and kernels take matrices.**
   `(gpu/buffer :float [[1 2] [3 4]])` is a 2x2 matrix, and a kernel parameter
   `^floats [a n k]` names its extents, so the body says `(aget a i p)` instead of
@@ -44,6 +57,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a kernel. A Vulkan device needs `storageBuffer8BitAccess` for kernels with one, and
   runs the others without it. `bench/gpu_json.clj` uses all three to find the
   structural characters of a JSON text and how deep each is.
+- **`jolt.gpu.backprop`: hand-written backward kernels.** jolt has no autograd and
+  `jolt.gpu` was forward-only, so gradients are written by hand, op by op. This adds
+  the backward half of the primitives a gradient is built from: `rmsnorm-forward!` and
+  `rmsnorm-backward!`, `matmul-grad-a!` and `matmul-grad-b!`, `sq-loss-grad!`, and
+  `sgd-step!`, in the `!` / pure duality `jolt.gpu.matrix` uses. The gpu gate runs
+  `test/chez/gpu-backprop-test.clj`, which checks the CPU half against finite
+  differences and the GPU half against the CPU model.
 - **A release carries `jolt-api.edn`**, a manifest of its public Clojure vars and the
   Java classes and members it answers, merged over every release target and compared
   with JDK 21. A Java method is listed by signature or by arity, as missing, or as
@@ -56,18 +76,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `checkedNavigableSet`, `checkedMap`, `checkedSortedMap` and `checkedNavigableMap`.
   An element, key or value of the wrong class is refused with a ClassCastException
   before anything is written, through sub-views, iterators and map entries too.
+- **`java.util.concurrent.ConcurrentHashMap/newKeySet`**, with or without a capacity.
+  A key view of a `ConcurrentHashMap` also answers `getMap`, and one with a mapped
+  value takes `addAll`. An entry view takes `add` and `addAll`.
 - The rest of `java.util.Collections`: `addAll`, `binarySearch`, `copy`, `disjoint`,
   `fill`, `indexOfSubList`, `lastIndexOfSubList`, `replaceAll`, `rotate`, `shuffle`,
   `swap`, `singleton`, `singletonMap`, `asLifoQueue`, `newSequencedSetFromMap`, the empty
   sorted and navigable collections, `emptyListIterator`, `emptyEnumeration`, and
   `EMPTY_LIST`, `EMPTY_SET` and `EMPTY_MAP`.
+- **`PipedReader` and `PipedWriter`**, the character pipe between two threads or
+  fibers. A write waits while the pipe holds its size (1024 characters unless given)
+  and a read while it is empty. `slurp`, `spit`, `io/reader`, `io/writer`, `io/copy`,
+  `read` through a `PushbackReader` and `*out*` take them.
+- **`datafy` of a core.async channel or buffer**, as core.async 1.9 has it: a channel
+  answers its pending puts and takes, whether it is closed, and its buffer's type,
+  count and capacity. It returned the channel. `ping` and `datafy` of a
+  `clojure.core.async.flow` graph so show how full each channel is. Code that took a
+  channel out of a datafied flow now finds it under `:clojure.datafy/obj` in the map's
+  metadata. A buffer's `class` is the reference's too, such as
+  `clojure.core.async.impl.buffers.FixedBuffer`.
 
 ### Changed
 
+- **More calls that can only throw are compile errors.** The compiler rejected
+  `(inc "a")` and `(count 5)`; it now knows what about 200 fns of `clojure.core`,
+  `clojure.string` and `clojure.set` take, so it rejects `(assoc "s" :k 1)`,
+  `(swap! {} assoc :k 1)`, `(name 5)` and `(subs (map inc s) 1)` too. It also follows
+  nil, booleans, characters, sequences, sets and what a map holds under each key, and
+  what a type test leaves for either arm: `(if (number? x) 0 (inc x))` is an error. A
+  call is rejected only when no run of it can return. One inside a `try` that catches,
+  or in a fn literal handed to a call, is a warning of `jolt build`, and so is one in a
+  fn literal inside a vector, map or set handed to a call, which was an error. A fn
+  the program has replaced by then, with `alter-var-root` say, is not checked.
+  `JOLT_CHECK=0` turns the check off.
+- **`jolt build` rejects calls of a program's own fns that can only throw.** It has every
+  definition, so these are compile errors now: a wrong number of arguments to a fn, a
+  constructor or a protocol method; an argument the fn passes on to a call that cannot
+  take it; a use of an answer that cannot be right, `(inc (label x))` where `label`
+  returns a string; and a protocol method called on a type that does not implement it.
+  The message says why: "`app/half` requires a number (line 4 passes it to `/`), but
+  argument 1 ("x") is a string". Only definitions count, never what other callers pass.
+  They are warnings with `--no-direct-link` and in a program that runs code the build
+  cannot see, as `load-string` does, because that code can define a fn again.
+- **A local fn called with a wrong number of arguments is a compile error** everywhere,
+  `jolt run` and the REPL included: `(let [f (fn [a] a)] (f 1 2))`.
+- **More tests type the code under them.** `(instance? String x)`, `(= x "a")`, `case`,
+  `condp`, `cond->` and a test a `let` names, `(let [s? (string? x)] (if s? ..))`, say as
+  much of `x` as `(if (string? x) ..)` does, and of another local bound to the same value.
+  An optimized build reads a record's fields under `(instance? Point p)` without a check,
+  and arithmetic under `(instance? Double x)` runs on floats.
+- **A local is typed by the calls that took it.** Once `(inc x)` has returned `x` is a
+  number, so `(do (println (inc x)) (count x))` is an error, and its message names the
+  line of the call that settled it.
+- **Code that never returns no longer hides a type.** The value of `(if ok 1.5 (throw e))`
+  is a float, as is that of a `case` with no default whose arms are floats and of a `try`
+  whose handler throws, so an optimized build runs what uses it on floats, and
+  `(count (if ok (inc x) (throw e)))` is an error. The variables of a loop keep the types
+  they settle at.
 - **`gpu/read` and `gpu/read-into!` are up to 22x faster on Vulkan** where the
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
   memory the CPU caches. Kernels run at the same speed.
+
+- **Making a java.time value is 5 to 8 times faster.** A million
+  `LocalDate/ofEpochDay` take 34 ms instead of 290, `LocalTime/ofNanoOfDay` 31 instead
+  of 198 and `Instant/ofEpochMilli` 29 instead of 152 on an M1 Pro. Each value was a
+  hashtable keyed by strings, and is now a record of its fields.
+
+- `JOLT_MIR_LIB` is gone. A released jolt has MIR linked in, and a source checkout
+  loads the library `make mirlib` builds.
 
 - Throwing an exception and catching it in a caller takes about half the time it
   did. So do `clojure.string/replace` and `split` on a run of a character class, by a
@@ -88,6 +165,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PersistentArrayMap/createWithCheck` 7 on a 40-key map.
 - `jolt script` reads a deftype's fields and calls protocol methods through the same
   site caches as `jolt run`. Parsers run 18 to 30% faster there.
+- `jolt.ffi/read-bytes` reads a short string 25 to 55% faster: 9 bytes take 75 ns
+  instead of 134. Its docstring now says that bytes which aren't valid UTF-8 come
+  back as U+FFFD, as they always have, where it promised latin1.
+- Checking that bytes are plain UTF-8, which `String.` and every reader do before
+  decoding, takes about a quarter of the time on ASCII.
 - Loading a namespace that is not in the AOT cache is faster: malli by 8%,
   instaparse by 2%. Code compiled as it loads takes one inlining pass rather than
   two, which made no difference to how fast it runs
@@ -97,6 +179,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`with-redefs`, `alter-var-root` and `intern` reach every call in a built binary.** The
+  code around a call kept what it knew of the first definition: `(nil? (f x))` stayed false
+  of a fn replaced by one that answers nil, and a value read as a float was memory that held
+  something else, which could crash the process. A small fn copied into its callers, a
+  record's `->Name`, a protocol method and core fns such as `slurp`, `vec` and `string?`
+  were not replaced at all. The build now looks for the vars a program gives another value
+  and makes a plain call of each; the calls of all others are compiled as before.
+- `(defn ->Name ..)` after a `defrecord` or `deftype` of that name is what a built binary
+  calls. It still called the type's own constructor.
+- **A stack trace names the line of the call that threw.** Where a call's arguments were
+  on lines of their own the frame had the last argument's line, and for `nth`, a host
+  method, a static or a constructor call often the line of the `defn`. A `jolt run`
+  after a `jolt build` of the same source had no lines at all.
+- A program that calls a protocol method with no arguments builds, and the call throws an
+  ArityException. The build stopped with `invalid syntax (let* ((_r$294) ..`.
+- **`map?` and `coll?` were true of a deftype with a method named `without`, `cons` or
+  `first`**, whatever protocol or interface it belonged to. They ask what the type
+  implements, as `associative?` and `find` do now.
+- `conj!`, `assoc!`, `dissoc!`, `disj!`, `pop!` and `persistent!` take a deftype or a
+  `reify` that implements the transient interface they cast to. They took any deftype
+  with a method of the right name, a persistent map's `assoc` included, and no `reify`.
+- `into-array` and `make-array` take a class for the element type and throw a
+  ClassCastException for anything else: `(into-array "int" [1])` made an `int[]` and
+  `(into-array :a [1])` an `Object[]`. The name of a deftype or a defrecord makes an
+  array of that type, which refuses other values.
+- **Making native regions as a program runs no longer grows by 0.9 MB a region.**
+  What compiling one used is freed; its code stays, as a function's does (about
+  70 KB). `native-fn` answers the same fn for a region it has already made.
+- **A `:specialize` region no longer adds 11 MB to a binary** that has no JIT to
+  compile its variants.
+- **A `--library` finds the C linked into it** when the host opens it
+  `RTLD_LOCAL`, as Linux does by default: a call to a `:static` native library or
+  a native region raised there.
+- **`jolt build --target` links native regions in.** It compiled them for the target
+  and left them out, so the program raised at the first call of one.
+- **On an Apple silicon Mac, the x86-64 jolt could die in a native region** ("illegal
+  instruction"): Rosetta does not run one of the NOPs that MIR aligns loops with.
+- **On an Apple silicon Mac, the x86-64 jolt could die with a bus error** when one
+  thread made a native region while another ran one.
+- `JOLT_CC` may name a compiler with flags, such as `cc -DJN_NO_CPU_CLONES`, for a
+  program with native regions too, which said it needed a C compiler. It may also be a
+  path with a space in it, such as `C:/Program Files/LLVM/bin/clang.exe`.
+- `jolt build --library` without a C compiler says so before it compiles anything.
+- **A built binary could crash, or answer wrong, when a `jolt.host/load-time-value`
+  called one of the program's functions.** The build did not see the call, so it took
+  the function's arguments to be what its other callers pass. `--closed-world` left out
+  a function that only such an expression called.
+- `jolt.host/load-time-value` is evaluated once. In a loop that builds a string, and in a
+  function that takes a `^Record`, a built binary evaluated it twice; with
+  `JOLT_TRACE=0` a hot method evaluated its own again, which also changed the class of a
+  `reify` made in one.
+- A binary whose only `eval` was in the `load-time-value` of a function nothing calls was
+  built without a compiler, and raised as it started.
+- `jolt completions` offers all of `jolt build`'s flags. `--closed-world`, `--signable`,
+  `--include`, `--no-trace` and the `--profile-` ones were missing.
+- **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
+  `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
+  nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`
+  and `Arrays/asList` refuse a bulk change only when there is something to change.
+- **Clojure's collections had no `containsAll` or `listIterator`.** Sorted sets and
+  queues take `stream`, `(.reversed ())` is `()`, and a queue no longer answers
+  `getFirst`, `getLast` and `reversed`, which are a `List`'s.
+- **`retainAll` of nil on a view of a `ConcurrentHashMap` or `Properties` removed
+  everything.** It throws, as `containsAll`, `removeAll` and `addAll` of nil do now, and
+  as `contains`, `remove` and `contains?` of a nil key do.
+- A `StackOverflowError` thrown while a `try` was being unwound no longer hangs the
+  program. Depending on when a collection came, the `try`'s rethrow could return to itself
+  for ever.
+- **A collection could fault on a fiber that had parked** ("invalid memory
+  reference" from `jolt-stack-check!`), which ended the `go` block and left whatever
+  waited for it hanging. A loop that calls `Thread/sleep` in many `go` blocks hit it
+  within seconds.
+- `alts!!` and `alts!` with `:priority true` could take from a later port although an
+  earlier one was filled first, when both were filled while it was looking.
+  `core.async.flow` reads its channels that way.
 - **A namespace that waits on a channel while it loads can be required from a `go`
   block when it is in the compile cache.** The first run worked and later ones
   failed with "error reading from ...", since v0.8.36.
@@ -106,6 +263,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `io/copy` and `Files/copy` with a stream that waits on a channel failed with "not
   permitted on closed port". Reading zip entries, starting processes with redirects and
   file attributes had the same fault.
+- **Text from C keeps a leading byte order mark.** `jolt.ffi/read-bytes`,
+  `ptr->string`, a `:string` result and a callback's `:string` argument dropped it.
+  They now decode as `(String. bytes)` does, which also gives the JVM's number of
+  U+FFFDs for invalid bytes. `slurp` and `io/reader` on a resource embedded in a
+  built binary, `%EF%BB%BF` in a `jar:` URL, `Files/readSymbolicLink`,
+  `getCanonicalPath` and the names a directory listing answers had the same fault, so a
+  listed file whose name starts with one could not be opened.
+- On a system without `posix_spawn`, a child process with inherited output could print
+  U+FFFD in place of a character that arrived in two reads.
+- **`jolt repl` has its line editor in a jolt built with `make`, and on Android.** The
+  Chez those builds use was configured without curses, so the REPL took its plain
+  reader at every terminal and arrow keys printed `^[[A`. On Linux this needs the
+  ncurses headers. The next `make` rebuilds that Chez, once.
 - An indexed `nth` in a loop, or on a vector destructured by position, compiled its
   inline vector read twice, the second time where it could never succeed. Code with
   many such reads compiles faster (`malli.impl.util/-every-pred`: about half the time).
@@ -114,6 +284,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RandomAccess` is refused through an unmodifiable or synchronized view too. An index
   past the int range is ArithmeticException for every `java.util.List` and a `Matcher`,
   and `(nth array-list i)` no longer copies the list to read one element.
+- A binary built by an installed `jolt` finds the shared libraries of `:jolt/native`
+  from any directory. A path in the project, or in a relative `:local/root`
+  dependency, was looked for in the directory the binary was started from.
+- A `lazy-seq` read again after its body threw sees the captured locals the JVM would.
+  `(lazy-seq (list z (f y)))` whose `(f y)` threw kept `z` for the second read, and
+  `(lazy-seq (list (f y) z))` had lost it, since v0.8.36. A `loop` used as a value and
+  a `try` that is not the last thing evaluated let go of theirs as they start.
+- A `lazy-seq` whose body answers something that is not a seq, `(lazy-seq 1)`, runs the
+  body once. Each read ran it again, with its captured locals gone.
+- `(locking nil ...)` and `(monitor-enter nil)` throw NullPointerException. The body ran.
 - `count` of a `subList` whose list has since changed is a
   ConcurrentModificationException, as `.size` is.
 - `get` and `contains?` on a string or an array take a ratio, a `BigDecimal` or a
@@ -167,6 +347,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A stack trace has a frame for a fn made outside any def, and the line of a
   constructor call. A top-level `(fn [] (throw (Exception. "x")))` had no frame, and
   one inside a `defn` had line -1.
+- A stack trace has a frame for a fn bound with `def`, as in `(def f (fn [] ...))`,
+  in a run and a `--dev` build too, and an `nth` out of range is reported at its own
+  line instead of its fn's first.
 - A deftype that declares `toString`, `hashCode` or `equals` only with other
   arguments than `java.lang.Object`'s keeps Object's own. `str`, `hash` and `=` threw
   ArityException.
@@ -197,6 +380,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a runtime method alone (`toInstant`, `toLocalDate`, `toChronoUnit`, `startInstant`,
   `totalCpuDuration`), and one that names the class in a namespace only
   `requiring-resolve` reaches.
+- A fiber reading a child process's pipe parks in a built binary, as under `jolt run`. It
+  held its carrier thread there unless the program used `jolt.socket`, so enough readers
+  at once stalled every other fiber. `jolt build` now carries `jolt.io-poller` in a
+  program that starts processes and runs fibers, `core.async` and virtual threads included.
 - `(read)` from standard input takes a form of several lines. One that a line of
   input ended inside of failed with `EOF while reading`.
 - Wrong arguments are refused as the JVM refuses them:
@@ -342,6 +529,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a pipe that is not connected is the JVM's `Pipe not connected`, where a read waited for
   ever, connecting an end twice is `Already connected`, and `available` of a closed one
   is 0. `flush` and `close` after a write the closed reader refused no longer throw it again.
+- A thread or fiber waiting to read a `PipedInputStream` can be interrupted: the read
+  throws InterruptedIOException. It waited on until the writer wrote or closed. A pipe
+  whose other end's thread ended without closing says so, `Write end dead`,
+  `Read end dead` or `Pipe broken`, where a read waited for ever. A `PipedInputStream`
+  closed before it is connected stays closed.
+- `io/copy` from a Reader, and `InputStream.transferTo`, move the text or bytes as they
+  arrive. Both read the source to its end first, so a copy between two live pipes
+  delivered nothing until the first was closed.
+- `spit` to an open stream or writer closes it when the write fails, and encodes under
+  `:encoding`. Closing a buffered stream or writer whose flush fails closes the one it
+  wraps, and `io/reader` over a Reader closes that Reader.
+- `BufferedWriter` honours its size argument and refuses one that is not positive, every
+  Reader has `transferTo`, and `io/output-stream` refuses a `StringWriter`.
+- A Reader proxy that answers a surrogate pair as two chars can be read through a
+  `BufferedReader`, `slurp` and `io/copy`. It threw a ClassCastException.
+- A `FileOutputStream`, and what `Files/newOutputStream` opens, writes each call to the
+  file, as the JVM's does. The bytes sat in a buffer, so a program that exited without a
+  close lost them and another process did not see them. A write of one byte is now a
+  system call, about 2us where it was 0.06us; wrap the stream in a
+  `BufferedOutputStream`, or open it with `io/output-stream`, to write in small pieces.
+- `io/output-stream` over an OutputStream answers a `BufferedOutputStream` over it. It
+  answered the stream itself. `io/copy` of text flushes the OutputStream it wrote to.
+- A write to a closed `BufferedOutputStream` is silent until a flush, where it was an
+  IOException, and a closed `FileOutputStream` says `Stream Closed`.
+- When both the flush and the close of a `BufferedOutputStream` or `DataOutputStream`
+  fail, the flush's error is attached to the close's as suppressed.
+- `(.write w nil)` on a Writer and `(.read r nil)` on a Reader are compile errors when
+  the class is known. They were a NullPointerException when they ran.
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 - `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a
@@ -383,6 +598,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ArrayList.clone()` and `toArray(IntFunction)` work.** The clone has storage of
   its own, and every `java.util` collection takes a function that makes the array,
   `(.toArray (java.util.HashSet. xs) #(make-array String %))`.
+- `take` and `drop` with a `Float` NaN count take none, and with a `BigDecimal` between
+  0 and 1 take one, as the JVM does.
+- A `proxy` of `BigInteger` or `BigDecimal` keeps its exact value beside a `BigInt` or a
+  `BigDecimal` and through `bigdec`, `bigint`, `biginteger` and `rationalize`. It went
+  through a double.
+- A `reify` or `proxy` of `Map.Entry` is an entry to `key`, `val`, `nth`, `count`,
+  destructuring, `conj` onto a map and `map-entry?`, and the entry sets of the `java.util`
+  maps find and remove one.
+- `nth` of a `RandomAccess` that is no `List` is a ClassCastException, and of a `proxy` of
+  `LinkedList` and `RandomAccess` calls its `get`.
+- `.merge` on a `java.util` map with a nil value or function, and `putAll` of nil into a
+  `singletonMap`, are a NullPointerException. A `Hashtable` takes the nil value, as the
+  JDK's does.
+- `extend` with a nil method no longer makes `.toString` and other `Object` methods of the
+  type raise. Calling the protocol method still does.
+- An anonymous JDK class has the simple name `""` and no canonical name.
+- The reader refuses metadata before a `BigDecimal`, a regex or an `#inst`, and judges the
+  metadata before it reads the target. What a data reader makes takes the metadata, over
+  its own, and so do a var, an atom, a queue and a namespace. `clojure.edn` dropped it.
+- `*print-length*`, `*print-level*`, `*print-meta*`, `*data-readers*` and the other vars
+  `clojure.main` binds can be `set!` in a script, `-e`, a `-main` or a task, and in a
+  built binary's `-main`. It was "Can't change/establish root binding". A loaded file's
+  `set!` of `*data-readers*` or `*read-eval*` ends with the file, and `alter-var-root` of
+  one of these vars no longer reaches the code running under its binding.
+- `*data-readers*` can replace `#inst` and `#uuid`, and `load-string`, `load-file`,
+  `require` and a build use what a program bound or altered it to. They knew only the
+  readers of a `data_readers` file.
+- A `BigDecimal`, a regex or a tagged value in a syntax-quote read with `read-string` is
+  its value. It was the reader's own map.
+- Reading `*in*` character by character, by array, by line and by form agrees with the JVM
+  about whose turn it is to pass over the `\n` of a `\r\n`. A `.readLine` of a
+  `LineNumberingPushbackReader` followed by a bulk read does too.
+- A form longer than 4 KB that ends on the line where the next one starts is evaluated at
+  once at a terminal or a pipe, not when more input arrives.
+- `Files/probeContentType` finds `.mime.types` in the working directory when `user.home`
+  is empty, as the JVM does.
+- **A record's or deftype's class can be nested in a quoted form.** A macro that
+  put one in a quoted list, vector, map or set failed to compile with
+  `emit-quoted: unsupported quoted form`, though `String` there worked. So
+  `(s/def ::r #(instance? R %))` with a record `R` failed to load, because
+  clojure.spec keeps each spec's form with its classes resolved.
+- **`jolt build` overflowed the stack on an embedded binary file of a few MB** on a
+  machine with little memory, GitHub's runners among them (#2574).
+- **`extend` with a protocol method named `toString`, `equals` or `hashCode` replaced the
+  type's own.** `.toString`, `str`, `=` and `hash` keep to the class, as on the JVM, and
+  `count`, `seq`, `nth` and `get` of a record no longer ask a protocol that has methods by
+  those names.
+- **A map, a string or an array passed for a Java `Collection` or `Map` is a
+  `ClassCastException`.** `addAll`, `removeAll`, `retainAll`, `containsAll`, `putAll` and
+  the `Collections` statics took them for collections. `String/join` refuses an element
+  that is no `CharSequence`.
+- **`java.io` refuses what the JVM refuses.** A `Writer` took a character, a double or a
+  keyword for `write`, and any value for `append`; a `StringWriter` took a `byte[]`. A bad range, a nil array, a closed
+  stream and a stream over nil raise what each JDK class raises, and a write to a process
+  that has gone is an `IOException` that says so.
+- A `BufferedOutputStream` hands on its bytes in the JDK's pieces. `io/input-stream` wraps
+  a stream that is not buffered, and `io/reader` of a `char[]` is a `BufferedReader`.
+  `InputStream/nullInputStream` and `OutputStream/nullOutputStream` are there.
+- `Channels/newOutputStream` writes to any `WritableByteChannel`, until it has taken
+  everything.
+- A `LineNumberingPushbackReader` counts lines as the JVM's does when a form read or a bulk
+  read ends at the end of the input, and refuses an `unread` its buffer has no room for.
+- A `case` branch that is only a local gives up its value in a `^:once` function when the
+  result is unused.
 
 ## [0.8.37] - 2026-12-25
 

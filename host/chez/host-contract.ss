@@ -118,7 +118,8 @@
 ;; re-evaluates through the jolt-class-for interner, the same value the class
 ;; symbol itself compiles to.
 (define (hc-class-value? x) (jclass? x))
-(define (hc-class-value-name x) (jclass-name x))
+;; a deftype's class token (deftype-ctor-tag) answers too
+(define (hc-class-value-name x) (if (jclass? x) (jclass-name x) (deftype-ctor-tag x)))
 
 ;; A compile-time read of a dynamic var the host owns: its cell is found once,
 ;; on the first read, and each read after is the one compiled code does on a
@@ -1481,6 +1482,15 @@
                                 (and (pmap? p)
                                      (jolt-truthy? (jolt-get p hc-kw-extend-via-metadata jolt-nil)))))))))
         #t jolt-nil)))
+;; Is the var the factory a deftype or defrecord made, so that a call of it makes one?
+;; Any later def of the name, (defn ->P ..), is a fn like another.
+(define (hc-type-factory? ctx ns-name nm)
+  (let ((c (var-cell-lookup ns-name nm)))
+    (if (or (not c) (not (var-cell-defined? c))
+            (let ((shape (hashtable-ref chez-record-shapes-tbl (string-append ns-name "/" nm) #f)))
+              (or (not shape)
+                  (eq? (var-cell-root c) (hashtable-ref class-ctors-tbl (vector-ref shape 2) #f)))))
+        #t jolt-nil)))
 ;; Is the var dynamic NOW? A direct-linked def can be made dynamic after it ran
 ;; (.setDynamic), and a form compiled after that must read it through the var
 ;; so a binding reaches it -- the JVM asks the Var the same question when it
@@ -1544,8 +1554,28 @@
                    (jolt-var "clojure.core" "*print-level*") jolt-nil
                    (jolt-var "clojure.core" "*print-meta*") #f)
     (lambda () (jolt-pr-str node))))
+;; Does the var hold something other than its first definition gave it? Another def leaves
+;; a mark (rt.ss var-redefined?). Another root, as from alter-var-root, counts for a seed
+;; var, and only until its own fn is back, as with-redefs puts it.
 (define (hc-var-redefined? ctx ns-name nm)
-  (if (var-redefined? ns-name nm) #t jolt-nil))
+  (if (or (var-redefined? ns-name nm) (seed-fn-replaced? ns-name nm)) #t jolt-nil))
+;; seed var -> the fn it booted with, kept from the first time its root is written again
+(define seed-fn-roots (make-eq-hashtable))
+(define seed-fn-roots-mu (make-mutex))
+(define seed-fn-roots-any? #f)
+(define (seed-fn-root-written! c)
+  (let ((root (var-cell-root c)))
+    (when (and (procedure? root) (hc-seed-ns? (var-cell-ns c)))
+      (jolt-with-mutex seed-fn-roots-mu
+        (unless (hashtable-contains? seed-fn-roots c)
+          (hashtable-set! seed-fn-roots c root)
+          (memory-order-release)
+          (set! seed-fn-roots-any? #t))))))
+(define (seed-fn-replaced? ns-name nm)
+  (and seed-fn-roots-any?
+       (let* ((c (var-cell-lookup ns-name nm))
+              (own (and c (jolt-with-mutex seed-fn-roots-mu (hashtable-ref seed-fn-roots c #f)))))
+         (and own (not (eq? own (var-cell-root c)))))))
 (define (hc-stash-inline! ctx ns-name nm m)
   (let ((fqn (string-append ns-name "/" nm)))
     (jolt-with-mutex inline-stash-mu
@@ -1582,7 +1612,7 @@
              (hashtable-delete! inline-stash-live c)
              (hashtable-delete! inline-stash-table
                                 (string-append (var-cell-ns c) "/" (var-cell-name c))))))))
-(set-var-root-write-hook! inline-stash-root-written!)
+(set-var-root-write-hook! (lambda (c) (inline-stash-root-written! c) (seed-fn-root-written! c)))
 ;; A var made dynamic (.setDynamic) or given ^:redef meta after its body was
 ;; stashed opts out the same way a def written ^:dynamic does: neither writes the
 ;; root, so the stash outlives it, and a caller compiled afterwards must go
@@ -1655,7 +1685,6 @@
 ;; a var that is dynamic, whose root is no longer a procedure, or whose meta no
 ;; longer names the protocol: a plain def over the method drops :protocol, and
 ;; on the JVM a call compiled after it is a plain call.
-(define hc-kw-extend-via-metadata (keyword #f "extend-via-metadata"))
 (define (hc-protocol-call-key ctx ns-name nm nargs)
   (let* ((e (jolt-with-mutex rec-tbl-mu
               (hashtable-ref chez-protocol-methods-tbl (string-append ns-name "/" nm) #f)))
@@ -1841,6 +1870,7 @@
   (def-var! "jolt.host" "site-const-salt" hc-site-const-salt)
   (def-var! "jolt.host" "dl-mark" hc-dl-mark)
   (def-var! "jolt.host" "protocol-method-var?" hc-protocol-method-var?)
+  (def-var! "jolt.host" "type-factory?" hc-type-factory?)
   (def-var! "jolt.host" "var-linked?" hc-var-linked?)
   (def-var! "jolt.host" "var-root-callable?" hc-var-root-callable?)
   (def-var! "jolt.host" "inline-ir" hc-inline-ir)

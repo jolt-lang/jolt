@@ -24,6 +24,55 @@
 ;; converters.ss) and jolt-java-hashcode (natives-misc.ss). Loads before
 ;; host-static-classes.ss, which registers into it.
 
+;; ---- a collection argument ----------------------------------------------------
+;; java.util's bulk methods (addAll, containsAll, removeAll, retainAll, putAll)
+;; read the collection they are given before anything else, so a null one is a
+;; NullPointerException even on an empty receiver. jolt-seq of nil is empty, which
+;; made (.retainAll s nil) clear s, and it reads a map, a string and an array, which
+;; are no Collection: a method that takes a collection reads it through
+;; jutil-arg-elems, or checks it with jutil-need-coll when it only asks it
+;; questions, and one that takes a Map reads its entries through
+;; jutil-map-arg-elems. jutil-elems->arg makes such an argument of a list of
+;; elements (list->cseq of none is nil).
+(define (jutil-need-arg x) (when (jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil)))
+(define (jutil-need-instance x cls)
+  (jutil-need-arg x)
+  (jolt-checkcast cls x))
+(define (jutil-need-coll c)
+  (unless (or (pvec? c) (cseq? c)) (jutil-need-instance c "java.util.Collection")))
+(define (jutil-arg-elems c) (jutil-need-coll c) (seq->list (jolt-seq c)))
+(define (jutil-map-arg-elems m)
+  (unless (pmap? m) (jutil-need-instance m "java.util.Map"))
+  (seq->list (jolt-seq m)))
+;; Collection.contains on any argument collection, as the JDK calls it: through
+;; the argument's own contains, so a TreeSet's comparator or a HashSet's hash
+;; decides.
+(define (cd-has? c x)
+  (cond ((pset? c) (jolt-contains? c x))
+        ((jhost? c) (jolt-truthy? (record-method-dispatch c "contains" (list->cseq (list x)))))
+        (else (and (exists (lambda (e) (objects-equals? x e)) (seq->list (jolt-seq c))) #t))))
+;; What a call by name of a bulk method checks of its last argument before the
+;; method runs, so one that refuses every change still refuses a map as an
+;; argument first. A null one is the method's own to refuse.
+(define (jutil-check-bulk-arg! name args)
+  (when (pair? args)
+    (let ((c (list-ref args (fx- (length args) 1))))
+      (unless (jolt-nil? c)
+        (cond ((member name '("addAll" "containsAll" "removeAll" "retainAll")) (jutil-need-coll c))
+              ((string=? name "putAll") (jutil-need-instance c "java.util.Map")))))))
+;; the method NAME of a collection that refuses to change
+(define (jutil-refusal name)
+  (lambda (self . args)
+    (jutil-check-bulk-arg! name args)
+    (throw-jvm 'UnsupportedOperationException jolt-nil)))
+;; a Collection's addAll, where a List has addAll(int, Collection) as well
+(define jutil-refuse-add-all
+  (let ((refuse (jutil-refusal "addAll"))) (lambda (self c) (refuse self c))))
+(define (jutil-elems->arg xs) (if (null? xs) jolt-empty-list (list->cseq xs)))
+;; AbstractCollection.addAll on a view whose add refuses: false for no elements
+(define (jutil-view-add-all self c)
+  (and (pair? (jutil-arg-elems c)) (throw-jvm 'UnsupportedOperationException jolt-nil)))
+
 ;; ---- the registry -------------------------------------------------------------
 ;; tag -> #(kind elems). kind is one of
 ;;   map     java.util.Map; elems answers map entries
@@ -62,7 +111,18 @@
 ;; the collection kind, or #f — never entry
 (define (jutil-coll-kind x)
   (let ((k (jutil-any-kind x))) (and k (not (eq? k 'entry)) k)))
+;; a java.util.Collection, as the collection constructors take one
+(define ctor-collection-sym (jolt-symbol #f "java.util.Collection"))
+(define (ctor-collection? x)
+  (or (pvec? x) (cseq? x) (jolt-lazyseq? x) (pset? x)
+      (let ((k (jutil-coll-kind x)))
+        (if k
+            (not (eq? k 'map))
+            (jolt-truthy? (instance-check ctor-collection-sym x))))))
 (define (jutil-coll-elems x) ((vector-ref (jutil-tag-entry x) 1) x))
+;; Map.merge refuses a nil value and a nil function before it looks at the map
+(define (check-merge-args! v f)
+  (when (or (jolt-nil? v) (jolt-nil? f)) (throw-jvm 'NullPointerException jolt-nil)))
 ;; a shim the JVM compares by contents (everything but a bare Collection)
 (define (jutil-equiv-coll? x)
   (let ((k (jutil-coll-kind x))) (and k (not (eq? k 'coll)))))
@@ -476,10 +536,24 @@
           (cons "equals" (lambda (self o) (jutil-entry-java-equals? self o)))
           (cons "hashCode" (lambda (self) (jutil-entry-hash self))))))
 (define (jutil-entry? x) (eq? (jutil-any-kind x) 'entry))
+;; A deftype, reify or proxy that is a java.util.Map$Entry; anything else is no
+;; instance without the walk.
+(define (jutil-entry-instance? x)
+  (and (or (jrec? x) (jreify? x)) (rd-instance-of? "java.util.Map$Entry" x)))
+(define (jutil-entry-ref x i)
+  (let ((e (jutil-tag-entry x)))
+    (if e
+        (let ((kv ((vector-ref e 1) x))) (if (eqv? i 0) (car kv) (cdr kv)))
+        (record-method-dispatch x (if (eqv? i 0) "getKey" "getValue") jolt-nil))))
 (define (jutil-entry-kv x)
   (let ((e (jutil-tag-entry x)))
-    (and e (eq? (vector-ref e 0) 'entry) ((vector-ref e 1) x))))
+    (cond (e (and (eq? (vector-ref e 0) 'entry) ((vector-ref e 1) x)))
+          ((jutil-entry-instance? x)
+           (let ((k (jutil-entry-ref x 0))) (cons k (jutil-entry-ref x 1))))
+          (else #f))))
 (set! jolt-host-entry jutil-entry-kv)
+(set! jolt-host-entry? (lambda (x) (or (jutil-entry? x) (jutil-entry-instance? x))))
+(set! jolt-host-entry-ref jutil-entry-ref)
 (define (jutil-entry-string-of x)
   (let ((kv (jutil-entry-kv x)))
     (string-append (jutil-elem-string x (car kv)) "=" (jutil-elem-string x (cdr kv)))))
@@ -489,10 +563,7 @@
 ;; Map.Entry.equals: any Map.Entry (a persistent map entry included) whose key
 ;; and value are Objects.equals to this one's
 (define (jutil-entry-java-equals? a b)
-  (let ((ka (jutil-entry-kv a))
-        (kb (cond ((jutil-entry-kv b))
-                  ((jolt-map-entry? b) (cons (jolt-nth b 0) (jolt-nth b 1)))
-                  (else #f))))
+  (let ((ka (jutil-entry-kv a)) (kb (map-entry-kv b)))
     (and ka kb (objects-equals? (car ka) (car kb)) (objects-equals? (cdr ka) (cdr kb)) #t)))
 (define (jutil-entry-hash x)
   (let ((kv (jutil-entry-kv x)))
@@ -500,7 +571,7 @@
 (register-count-arm! jutil-entry? (lambda (x) 2))
 ;; map-entry? is (instance? java.util.Map$Entry x) on the JVM
 (def-var! "clojure.core" "map-entry?"
-  (lambda (x) (or (jolt-map-entry? x) (jutil-entry? x))))
+  (lambda (x) (or (jolt-map-entry? x) (jolt-host-entry? x))))
 
 ;; ---- host Comparator objects -------------------------------------------------------
 ;; The comparator seam (natives-seq.ss jolt-comparator-fn) asks whether a value

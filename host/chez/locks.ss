@@ -975,7 +975,9 @@
 (define (jolt-interrupt-take! b) (and (unbox b) (begin (set-box! b #f) #t)))
 
 (define (jolt-interrupted-throw! who)
-  (jolt-throw (jolt-host-throwable "java.lang.InterruptedException" who)))
+  (if (procedure? who)
+      (who)
+      (jolt-throw (jolt-host-throwable "java.lang.InterruptedException" who))))
 
 ;; For a POLLED wait that has no condition variable to register (the subprocess
 ;; reap loop): same flag, same clear, same throw, checked once per round.
@@ -985,7 +987,9 @@
 
 ;; `who` is the InterruptedException's message. The JVM's is null for most of these
 ;; and "sleep interrupted" for Thread.sleep; jolt names the op instead, which is
-;; strictly more information and is what its other host throwables do.
+;; strictly more information and is what its other host throwables do. A wait whose
+;; interrupt is another exception (a pipe's InterruptedIOException) passes a
+;; procedure that raises it.
 (define (jolt-cv-wait-interruptibly who mu cv deadline decide)
   (jolt-cv-wait/ibox mu cv deadline decide (current-interrupt-box) who))
 

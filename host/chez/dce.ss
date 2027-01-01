@@ -17,11 +17,11 @@
 ;; refs are reachability roots. #f = a prunable def emitted only if fqn is reached.
 ;; fqn: "ns/name" of a prunable def, else #f. refs: "ns/name" strings it references.
 ;; str: the Scheme source to emit.
-;; INIT-RUNS?: the def's init executes code at load (anything but a fn literal
-;; or a constant) -- see dce-def-init-runs?. Optional, #f when not given: keep
-;; records are roots anyway and prelude records are never rooted by it.
-(define (dce-rec keep? fqn refs str . init-runs)
-  (vector keep? fqn refs str (and (pair? init-runs) (car init-runs) #t) #f #f))
+;; LOAD-REFS: what of the def runs at load -- see dce-def-load-refs. Optional, #f
+;; when not given: keep records are roots anyway and prelude records are never
+;; rooted by it.
+(define (dce-rec keep? fqn refs str . load-refs)
+  (vector keep? fqn refs str (and (pair? load-refs) (car load-refs)) #f #f))
 ;; A kept app form of namespace NS: only the diagnostics read NS, so a refusal
 ;; names where the form is rather than "<form>".
 (define (dce-rec-kept-in refs str ns)
@@ -46,12 +46,12 @@
   (if (null? sites)
       r
       (vector (dce-rec-keep? r) (dce-rec-fqn r) (dce-rec-refs r) (dce-rec-str r)
-              (dce-rec-init-runs? r) (dce-rec-gate-ns r) (dce-rec-origin-ns r) sites)))
+              (dce-rec-load-refs r) (dce-rec-gate-ns r) (dce-rec-origin-ns r) sites)))
 ;; REF as a diagnostic about R shows it, with its position when that is known.
 (define (dce-rec-show-ref r ref)
   (let ((site (and (fx> (vector-length r) 7) (assoc ref (vector-ref r 7)))))
     (if site (string-append ref " (" (cdr site) ")") ref)))
-(define (dce-rec-init-runs? r) (vector-ref r 4))
+(define (dce-rec-load-refs r) (vector-ref r 4))
 (define (dce-rec-keep? r) (vector-ref r 0))
 (define (dce-rec-fqn r)   (vector-ref r 1))
 (define (dce-rec-refs r)  (vector-ref r 2))
@@ -232,7 +232,8 @@
 ;; and what it creates and may call later, are scanned. A defn whose BODY
 ;; evals is not one -- nothing runs until it is called, and the graph answers
 ;; whether it is. Evaluated metadata (^{:v (f)}) runs with the def, fn literal or
-;; not; a fn in it (deftest's :test) only binds.
+;; not; a fn in it (deftest's :test) only binds. The load-time values in a fn are
+;; dce-def-load-refs' to count.
 (define dce-kw-init  (keyword #f "init"))
 (define dce-kw-fn    (keyword #f "fn"))
 (define dce-kw-const (keyword #f "const"))
@@ -258,6 +259,19 @@
           ((memq op dce-literal-ops)
            (dce-reduce-children (lambda (acc c) (or acc (dce-runs-code? c))) #f node))
           (else #t))))
+
+;; What of the def (or macro expander) NODE runs at load: #t when its init or
+;; metadata does; for one that only binds, the refs of the load-time values in its
+;; fns, which run although nothing has called the fn; #f when there are none.
+(define dce-kw-load-time-value (keyword #f "load-time-value"))
+(define (dce-load-time-refs acc node)
+  (if (eq? (jolt-get node dce-kw-op) dce-kw-load-time-value)
+      (dce-collect-refs acc node)
+      (dce-reduce-children dce-load-time-refs acc node)))
+(define (dce-def-load-refs node)
+  (or (dce-def-init-runs? node)
+      (let ((refs (dce-load-time-refs '() node)))
+        (and (pair? refs) refs))))
 
 ;; --- reference sets that gate the analysis ----------------------------------
 ;; A reference whose presence in reachable code forces keep-everything (the static
@@ -348,6 +362,8 @@
   '("clojure.core/identity" "clojure.core/isa?" "clojure.core/line-seq"
     "clojure.core/make-hierarchy" "clojure.core/read" "clojure.core/read-string"
     "clojure.core/read+string" "clojure.core/realized?" "clojure.core/reset!"
+    ;; the reader's metadata on a reference (reader.ss rdr-attach-meta)
+    "clojure.core/reset-meta!"
     ;; post-prelude's read-line wrapper routes a host reader in *in* to its own
     ;; readLine and closes over the overlay version for the reify reader
     "clojure.core/read-line"
@@ -964,7 +980,7 @@
 (define (dce-wp-node-records nodes)
   (map (lambda (n)
          (let ((fqn (dce-def-fqn n)))
-           (dce-rec (not fqn) fqn (dce-collect-refs '() n) "" (dce-def-init-runs? n))))
+           (dce-rec (not fqn) fqn (dce-collect-refs '() n) "" (dce-def-load-refs n))))
        nodes))
 (define (dce-wp-reachable-nodes nodes ns-records core-records entry-main allow)
   (let* ((records (dce-wp-node-records nodes))
@@ -1093,13 +1109,21 @@
     (for-each (lambda (e) (for-each (lambda (k) (hashtable-set! ht k #t)) (cdr e)))
               dce-runtime-gated-roots)
     ht))
+;; The KEYS, "ns/name", that one of MATCHERS matches.
+(define (dce-matched matchers keys)
+  (filter (lambda (k)
+            (let* ((ns (dce-fqn-ns k))
+                   (name (substring k (+ (string-length ns) 1) (string-length k))))
+              (exists (lambda (m) (m ns name)) matchers)))
+          keys))
 ;; What the calls by name the program can run mean for inference: (values OPEN
 ;; ESCAPES). OPEN is (def . fqn) for the first call that can reach any fn, or #f;
-;; ESCAPES the defs of NODES called where the fixpoint cannot see it: by a literal
-;; name, by a runtime shim, or, ENTRY-MAIN, by the launcher with the argv. A def only a literal name reaches runs as well, so
-;; its own calls count, to a fixpoint; a def nothing reaches counts for nothing. A
-;; prelude def is opaque here: one that runs code (clojure.main/repl) is open, and
-;; those that only look a name up (clojure.repl/dir-fn) call nothing they find.
+;; ESCAPES the vars reached where the fixpoint cannot see it: by a literal name, a
+;; library's too, and the defs of NODES called by a runtime shim or, ENTRY-MAIN, by the
+;; launcher with the argv. A def only a literal name reaches runs as well, so its own
+;; calls count, to a fixpoint; a def nothing reaches counts for nothing. A prelude def is
+;; opaque here: one that runs code (clojure.main/repl) is open, and those that only look
+;; a name up (clojure.repl/dir-fn) call nothing they find.
 (define (dce-wp-by-name nodes ns-records core-records entry-main)
   (let* ((records (dce-wp-node-records nodes))
          (all (append core-records ns-records records))
@@ -1123,22 +1147,31 @@
                                    '())
                            (loop (cdr ns) (cdr rs) (cdr v)))))
                     (else (loop (cdr ns) (cdr rs) matchers)))))))
+    (define (matched-vars matchers)
+      (append (filter (lambda (k) (or (equal? k entry-main)
+                                      (hashtable-ref dce-shim-called k #f)))
+                      keys)
+              (dce-matched matchers keys)
+              (dce-matched-others matchers keys)))
+    (define (all-matchers)
+      (cdr (fold-left dce-wp-sites (cons #f '()) nodes)))
     (let loop ((named '()))
       (let*-values (((runs kept) (dce-live-sets (cons (dce-rec #t #f named "") all) entry-main))
                     ((open matchers) (scan runs)))
         (if open
-            (values open '())
-            (let ((now (filter (lambda (k)
-                                 (let* ((ns (dce-fqn-ns k))
-                                        (name (substring k (+ (string-length ns) 1) (string-length k))))
-                                   (exists (lambda (m) (m ns name)) matchers)))
-                               keys)))
+            (values open (matched-vars (all-matchers)))
+            (let ((now (dce-matched matchers keys)))
               (if (= (length now) (length named))
-                  (values #f (append (filter (lambda (k) (or (equal? k entry-main)
-                                                             (hashtable-ref dce-shim-called k #f)))
-                                             keys)
-                                     now))
+                  (values #f (matched-vars matchers))
                   (loop now))))))))
+;; The vars that MATCHERS match and are not among KEYS.
+(define (dce-matched-others matchers keys)
+  (if (null? matchers)
+      '()
+      (let ((ours (make-hashtable string-hash string=?)))
+        (for-each (lambda (k) (hashtable-set! ours k #t)) keys)
+        (dce-matched matchers (filter (lambda (k) (not (hashtable-ref ours k #f)))
+                                      (vector->list (car (var-table-entries))))))))
 (define (dce-wp-opens? fqn) (eq? (dce-wp-by-name-kind fqn) 'open))
 
 ;; Did WP-NODES, a filtered input, hold every app def the emitted program can
@@ -1181,9 +1214,18 @@
 ;; compiler.
 (define (dce-app-init-roots records)
   (filter (lambda (x) x)
-          (map (lambda (r) (and (dce-rec-init-runs? r) (dce-rec-fqn r))) records)))
+          (map (lambda (r) (and (dce-rec-load-refs r) (dce-rec-fqn r))) records)))
+;; The load-time values of the defs that otherwise only bind, as kept forms of
+;; their own: in a build that prunes nothing they run whoever calls the def, and
+;; the rest of its body does not.
+(define (dce-load-time-records records)
+  (fold-right (lambda (r acc)
+                (let ((refs (dce-rec-load-refs r)))
+                  (if (pair? refs) (cons (dce-rec #t (dce-rec-fqn r) refs "") acc) acc)))
+              '() records))
 (define (dce-needs-compiler? core-records app-records entry-main allow)
-  (let ((all (append core-records app-records)))
+  (let ((all (append core-records (dce-load-time-records app-records) app-records))
+        (inits (dce-app-init-roots (filter (lambda (r) (eq? #t (dce-rec-load-refs r))) app-records))))
     (let-values (((edges roots spliced gated) (dce-build-graph all entry-main)))
       ;; Nothing is pruned in this build, so every app def whose init RUNS at
       ;; load is a root, not only what -main reaches: an unreferenced
@@ -1191,7 +1233,7 @@
       ;; and rooted at -main alone the binary booted from petite and died in
       ;; that def's init. A defn only binds (dce-def-init-runs?), so a library
       ;; that DEFINES an eval-calling fn nobody reaches drops it still.
-      (let ((reached (dce-reach edges (append (dce-app-init-roots app-records) roots) gated)))
+      (let ((reached (dce-reach edges (append inits roots) gated)))
         (let-values (((bail why hint needs-compiler compile-why) (dce-bail-scan all reached allow)))
           (or bail needs-compiler))))))
 

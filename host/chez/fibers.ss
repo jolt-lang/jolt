@@ -128,8 +128,13 @@
 ;; read (R0(c)), so a swap between two parties with identical slices — the
 ;; common case — costs a few reads and zero writes.
 (define-record-type jolt-dslice
-  (fields (mutable stack) (mutable ns) (mutable txn))
-  (nongenerative jolt-dslice-v1))
+  (fields (mutable stack) (mutable ns) (mutable txn) (mutable throw))
+  (nongenerative jolt-dslice-v2))
+;; Slot 3: the carrier's throw continuation/site record (rt.ss
+;; jolt-vreg-throw-state). It is per-carrier state mutated by throws and
+;; clears, so it must ride the slice like the parameters do: a fiber that
+;; parks inside a catch keeps its own state while another fiber runs.
+(define jolt-vreg-throw-state 3)
 
 ;; The virtual-register slot holding the current fiber record (0 = not on a
 ;; fiber — a fresh thread starts every slot at fixnum 0, NOT #f). Allocated
@@ -467,7 +472,7 @@
         (do ((i 0 (fx+ i 1))) ((fx=? i n))
           (vector-set! v i
             (make-jolt-carrier (make-mutex) (make-condition) #f #f #f
-                               (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 #f 0 0 #f)))
+                               (make-jolt-dslice #f #f #f 0) #f #f 0 0 0 0 #f 0 0 #f)))
         (set! jolt-fiber-carriers v)))
     (jolt-unlock! jolt-fiber-rr-mu)))
 
@@ -565,7 +570,8 @@
   (let ((s (jolt-carrier-sched-slice c)))
     (jolt-dslice-stack-set! s (jolt-slice-stack-param))
     (jolt-dslice-ns-set! s (jolt-slice-ns-param))
-    (jolt-dslice-txn-set! s (jolt-slice-txn-param))))
+    (jolt-dslice-txn-set! s (jolt-slice-txn-param))
+    (jolt-dslice-throw-set! s (virtual-register jolt-vreg-throw-state))))
 
 ;; Save the CURRENT carrier values into fiber f's slice record. Runs in f's own
 ;; dynamic context, BEFORE the switch invokes the scheduler continuation — the
@@ -575,7 +581,8 @@
   (let ((s (jolt-fiber-slice f)))
     (jolt-dslice-stack-set! s (jolt-slice-stack-param))
     (jolt-dslice-ns-set! s (jolt-slice-ns-param))
-    (jolt-dslice-txn-set! s (jolt-slice-txn-param))))
+    (jolt-dslice-txn-set! s (jolt-slice-txn-param))
+    (jolt-dslice-throw-set! s (virtual-register jolt-vreg-throw-state))))
 
 ;; Restore the carrier to slice s's values. Writes are diffed with eq?: a
 ;; thread-parameter WRITE is ~33 ns vs ~2 ns to read (R0(c)), so a swap between
@@ -589,7 +596,10 @@
     (let ((v (jolt-dslice-ns s)))
       (unless (eq? v (jolt-slice-ns-param)) (jolt-slice-ns-param v)))
     (let ((v (jolt-dslice-txn s)))
-      (unless (eq? v (jolt-slice-txn-param)) (jolt-slice-txn-param v)))))
+      (unless (eq? v (jolt-slice-txn-param)) (jolt-slice-txn-param v)))
+    (let ((v (jolt-dslice-throw s)))
+      (unless (eq? v (virtual-register jolt-vreg-throw-state))
+        (set-virtual-register! jolt-vreg-throw-state v)))))
 
 (define (jolt-current-fiber)
   (let ((r (virtual-register jolt-vreg-current-fiber)))
@@ -744,7 +754,8 @@
             'ready thunk #f #f #f #f
             (make-jolt-dslice (jolt-slice-stack-param)
                               (jolt-slice-ns-param)
-                              #f)
+                              #f
+                              0)
             c #f '() 0 #f #f 0 #f ibox #f #f #f #f)))
     (when ibox (jolt-fiber-own-ibox! f ibox))
     (when before-run (before-run f))
@@ -1945,7 +1956,7 @@
     (do ((i 0 (fx+ i 1))) ((fx=? i n))
       (vector-set! v i
         (make-jolt-carrier (make-mutex) (make-condition) #f #f #f
-                           (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 p 0 0 #f)))
+                           (make-jolt-dslice #f #f #f 0) #f #f 0 0 0 0 p 0 0 #f)))
     (jolt-pool-carriers-set! p v)
     (do ((i 0 (fx+ i 1))) ((fx=? i n))
       (let ((c (vector-ref v i)))

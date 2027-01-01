@@ -397,7 +397,9 @@
 ;; its constants. The def pools above cannot carry it: they are an optimization,
 ;; skipped when var-cache? is off, and a def nested in a fn opens its pool when
 ;; that fn RUNS. This scope is opened once per top-level form (emit-top-form) and
-;; by nothing below it, so a site anywhere inside binds into it.
+;; by nothing below it, so a site anywhere inside binds into it. The atom holds the
+;; scope's :binds, in order, and under :sites the name each load-time-value site
+;; already has in it.
 (def ^:dynamic *load-time-pool* nil)
 
 (defn hoist-load-time
@@ -407,9 +409,22 @@
   [expr]
   (if-let [pool *load-time-pool*]
     (let [nm (fresh-label "_ltv$")]
-      (swap! pool conj (str "(" nm " " expr ")"))
+      (swap! pool update :binds conj (str "(" nm " " expr ")"))
       nm)
     expr))
+
+(defn hoist-load-time-site
+  "hoist-load-time for load-time-value SITE, whose expression EMIT-THUNK emits.
+  A pass can leave several copies of the code around a site, such as the two arms
+  of a ^Record test: the first one emitted binds the value and the others read it,
+  so it is evaluated once however often it is copied."
+  [site emit-thunk]
+  (if-let [pool *load-time-pool*]
+    (or (get (:sites @pool) site)
+        (let [nm (hoist-load-time (emit-thunk))]
+          (swap! pool update :sites assoc site nm)
+          nm))
+    (emit-thunk)))
 
 ;; The emitted text for source line L (session *unit-line-base*): the offset
 ;; from the unit's base, flagged, where its reader runs while the unit loads;
@@ -470,9 +485,11 @@
        (if (:file pos) (chez-str-lit (:file pos)) "jolt-nil") " "
        (if-let [l (:line pos)] (line-text l) 0) ")")))
 (defn trace-source-reg [node]
-  (let [init (:init node) pos (:pos node)]
-    (if (and (or (trace-frames?) (source-reg?)) (= :fn (:op init)) (:name init) pos)
-      (let [nm (munge-name (:name init))]
+  (let [init (:init node) pos (:pos node)
+        ;; an anonymous init is bound under its var's name (lambda.clj fn-frame-info)
+        nm (or (:name init) (when *qualifying-ns* (:name node)))]
+    (if (and (or (trace-frames?) (source-reg?)) (= :fn (:op init)) nm pos)
+      (let [nm (munge-name nm)]
         (source-reg-text (if *qualifying-ns* (str (munge-name *qualifying-ns*) "/" nm) nm) node))
       "")))
 
@@ -495,10 +512,11 @@
   [emit-thunk]
   (if *load-time-pool*
     (emit-thunk)
-    (let [pool (atom [])
-          s (binding [*load-time-pool* pool] (emit-thunk))]
-      (if (seq @pool)
-        (str "(let* (" (str/join " " @pool) ") " s ")")
+    (let [pool (atom {:binds [] :sites {}})
+          s (binding [*load-time-pool* pool] (emit-thunk))
+          binds (:binds @pool)]
+      (if (seq binds)
+        (str "(let* (" (str/join " " binds) ") " s ")")
         s))))
 
 (defn hoist-var-cell [ns nm]

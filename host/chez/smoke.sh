@@ -421,15 +421,15 @@ check_trace "$trace_prog" 'outer'
 trace_src_prog='(do (require (quote [jolt.fs :as fs])) (def r (str (fs/create-temp-dir))) (spit (str r "/tracesrc.clj") "(ns tracesrc)\n(declare mx)\n(defn deepest [x] (+ x mx))\n(defn middle [x] (inc (deepest x)))\n(defn outer [x] (inc (middle x)))\n") (jolt.host/set-source-roots! (vec (distinct (concat [r] (jolt.host/source-roots))))) (require (quote tracesrc)) (tracesrc/outer 1))'
 check_trace_src "$trace_src_prog" 'tracesrc/middle \(.*tracesrc\.clj:4\)' 'tracesrc/outer \(.*tracesrc\.clj:5\)'
 
-# The trace fixtures below throw through (+ x (identity :boom)): a literal
-# operand would be a compile-time :analyze/type-error, and these test the trace
-# a RUNTIME throw leaves.
+# The trace fixtures below throw through (+ x @(atom :boom)): an operand the
+# compiler can type would be a compile-time :analyze/type-error, and these test
+# the trace a RUNTIME throw leaves.
 # Two namespaces defining the same short fn name used to key the source registry
 # to 'ambiguous, so the colliding frame printed a bare name instead of a location.
 # Every project hit this on -main, since jolt.main has one too. Each def now
 # registers under a per-var key, so collideb/middle resolves to its OWN file:line
 # and never to collidea/middle.
-collide_prog='(do (require (quote [jolt.fs :as fs])) (def r (str (fs/create-temp-dir))) (spit (str r "/collidea.clj") "(ns collidea)\n(defn middle [x] (inc x))\n") (spit (str r "/collideb.clj") "(ns collideb)\n(defn deepest [x] (+ x (identity :boom)))\n(defn middle [x] (inc (deepest x)))\n(defn outer [x] (inc (middle x)))\n") (jolt.host/set-source-roots! (vec (distinct (concat [r] (jolt.host/source-roots))))) (require (quote collidea)) (require (quote collideb)) (collideb/outer 1))'
+collide_prog='(do (require (quote [jolt.fs :as fs])) (def r (str (fs/create-temp-dir))) (spit (str r "/collidea.clj") "(ns collidea)\n(defn middle [x] (inc x))\n") (spit (str r "/collideb.clj") "(ns collideb)\n(defn deepest [x] (+ x @(atom :boom)))\n(defn middle [x] (inc (deepest x)))\n(defn outer [x] (inc (middle x)))\n") (jolt.host/set-source-roots! (vec (distinct (concat [r] (jolt.host/source-roots))))) (require (quote collidea)) (require (quote collideb)) (collideb/outer 1))'
 check_trace_src "$collide_prog" 'collideb/middle \(.*collideb\.clj:3\)' 'collideb/outer \(.*collideb\.clj:4\)'
 # The same collision with the tail-frame history on. (Whether the TCO-erased
 # `deepest` shows depends on ring-vs-continuation, which the ring tests below
@@ -441,7 +441,7 @@ check_trace_on "$collide_prog" 'collideb/middle'
 # than a guessed location. Both fns wrap their call in (inc ...) so the frames
 # survive TCO. The ns differs by host (user under bin/jolt, jolt.main under a
 # built binary), so match the frame SHAPE: a bare line with no " (file:line)".
-ambig_prog='(do (defn amb [x] (inc (+ x (identity :boom)))) (defn wrap [x] (inc (amb x))) (def k (str (ns-name *ns*) "/amb")) (jolt.host/register-source! k "ns1" "amb" "a.clj" 10) (jolt.host/register-source! k "ns2" "amb" "b.clj" 20) (inc (wrap 1)))'
+ambig_prog='(do (defn amb [x] (inc (+ x @(atom :boom)))) (defn wrap [x] (inc (amb x))) (def k (str (ns-name *ns*) "/amb")) (jolt.host/register-source! k "ns1" "amb" "a.clj" 10) (jolt.host/register-source! k "ns2" "amb" "b.clj" 20) (inc (wrap 1)))'
 ambig_err="$($jolt -e "$ambig_prog" 2>&1 >/dev/null)"
 if printf '%s' "$ambig_err" | grep -Eq '^    [A-Za-z0-9._-]+/amb$' && ! printf '%s' "$ambig_err" | grep -q 'a[.]clj' && ! printf '%s' "$ambig_err" | grep -q 'b[.]clj'; then
   pass=$((pass + 1))
@@ -458,16 +458,16 @@ check_trace_on '(defn deepest [x] (+ x 1)) (defn middle [x] (deepest x)) (defn o
 # A tail loop (a<->b) under a NON-tail caller: the loop is confined to one rib's
 # bounded inner ring, so the caller context (`driver`, `top`) is NOT flushed out —
 # the point of the ring of rings.
-check_trace_on '(declare b) (defn a [n] (if (zero? n) (+ (identity :x) 1) (b (dec n)))) (defn b [n] (a n)) (defn driver [] (inc (a 6))) (defn top [] (inc (driver))) (top)' \
+check_trace_on '(declare b) (defn a [n] (if (zero? n) (+ @(atom :x) 1) (b (dec n)))) (defn b [n] (a n)) (defn driver [] (inc (a 6))) (defn top [] (inc (driver))) (top)' \
   'driver' 'top'
 # A ^long/^double return hint wraps the body in a coercion, so the hinted fn's call
 # is NOT a tail call — its own frame is still live and must appear (not be elided).
-check_trace_on '(defn g [n] (+ (identity :x) n)) (defn ^long f [n] (g n)) (f 3)' 'f' 'g'
+check_trace_on '(defn g [n] (+ @(atom :x) n)) (defn ^long f [n] (g n)) (f 3)' 'f' 'g'
 # History is per top-level form: a later form's error trace shows its own frames
 # (h2/u2), not frames from an earlier, already-returned form (h1/u1).
-check_trace_on '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ (identity :x) x)) (defn u2 [] (inc (h2 5))) (u2)' \
+check_trace_on '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ @(atom :x) x)) (defn u2 [] (inc (h2 5))) (u2)' \
   'h2' 'u2'
-err_stale="$(JOLT_TRACE=1 $jolt -e '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ (identity :x) x)) (defn u2 [] (inc (h2 5))) (u2)' 2>&1 >/dev/null)"
+err_stale="$(JOLT_TRACE=1 $jolt -e '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ @(atom :x) x)) (defn u2 [] (inc (h2 5))) (u2)' 2>&1 >/dev/null)"
 if printf '%s' "$err_stale" | grep -q 'h1'; then
   echo "  FAIL (trace-on): stale frame h1 from an earlier form leaked into the trace"
   fails=$((fails + 1))
@@ -527,6 +527,10 @@ printf '{jx/up jx.rdrs/up}\n' > "$jx/src/data_readers.jolt"
 printf '(ns jx.rd (:require [jx.rdrs]))\n(defn -main [& _] (println #jx/up "shout"))\n' > "$jx/src/jx/rd.clj"
 jx_check "data_readers.jolt registers a tag" "SHOUT" \
          "$(JOLT_PWD="$jx" $jolt run -m jx.rd 2>&1 | tail -1)"
+# a data_readers file with every entry commented out
+printf '{\n ;jx/up jx.rdrs/up\n}\n' > "$jx/src/data_readers.jolt"
+jx_check "an empty data_readers map loads" "loaded 7" \
+         "$(JOLT_PWD="$jx" $jolt run -m jx.ld 2>&1 | tail -1)"
 # A RELATIVE file: URL resolves against the project directory, like the JVM
 # resolving one against user.dir. Only visible with JOLT_PWD set: the launcher
 # cd's to the jolt root, so a bare relative path here used to read from THERE and
@@ -1362,6 +1366,17 @@ if printf '%s' "$df_out" | grep -q 'DATAFY OK'; then
 else
   echo "  FAIL: clojure.datafy"
   printf '%s' "$df_out" | grep 'datafy FAIL' | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# datafy on core.async channels and buffers. Unchanged on reference Clojure with
+# core.async 1.9.865 on the classpath.
+da_out="$($jolt run test/chez/datafy-async-test.clj 2>/dev/null)"
+if printf '%s' "$da_out" | grep -q 'DATAFY-ASYNC OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: clojure.datafy on core.async"
+  printf '%s' "$da_out" | grep 'datafy-async FAIL' | sed 's/^/    /'
   fails=$((fails + 1))
 fi
 
@@ -2846,6 +2861,10 @@ check '(let [f (java.io.File/createTempFile "lfw" ".clj") p (.getAbsolutePath f)
 check '(do (require (quote clojure.main)) (let [e (try (load-string "nil\n(/ 1 0)") (catch Exception e e))] [(str (class (clojure.main/root-cause e))) (subs (clojure.main/err->msg e) 0 36)]))' '["class clojure.lang.Compiler$CompilerException" "Execution error (ArithmeticException"]'
 check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "load-file" "file" "(ns nrx.a)\n(defn f [] (/ 1 0))\n(f)" "file-path" "/tmp/nrx/a.clj" "file-name" "a.clj" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Execution error (ArithmeticException) at nrx.a/f (a.clj:2).\nDivide by zero\n"} {"ex" "class clojure.lang.Compiler$CompilerException", "root-ex" "class clojure.lang.Compiler$CompilerException", "status" ["eval-error"]} {"status" ["done"]}]'
 check '(do (require (quote jolt.nrepl)) (let [stop (with-out-str (def st (jolt.nrepl/start 0 nil {:port-file nil}))) port (:port (meta st)) s (java.net.Socket. "127.0.0.1" (int port)) out (.getOutputStream s) in (.getInputStream s) code "(zqx-undefined 1)" msg (str "d4:code" (count code) ":" code "2:op4:evale") buf (byte-array 4096)] (.write out (.getBytes msg "ISO-8859-1")) (Thread/sleep 500) (let [n (.read in buf) r (String. buf 0 (max 0 n) "ISO-8859-1")] (.close s) (st) [(boolean (re-find #"Syntax error compiling at \(REPL:1:1\)\.\nUnable to resolve symbol: zqx-undefined in this context\n" r)) (boolean (re-find #"2:ex45:class clojure\.lang\.Compiler\$CompilerException" r)) (boolean (re-find #"5:value" r))])))' '[true true false]'
+# load-string reads with the *data-readers* it is bound to, and what a reader makes
+# takes the metadata before the tag, or refuses it (JVM). Not a corpus row: that
+# harness runs without the loader, which applies the readers.
+check '(binding [*data-readers* {(quote my/v) (fn [x] [x]) (quote my/m) (fn [x] (with-meta [x] {:own 1})) (quote my/i) inc}] (mapv (fn [s] (try (load-string s) (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) (ex-message e)))))) ["(meta ^:a #my/v 1)" "(meta (quote ^:a #my/m 1))" "^:a #my/i 1" "^:a #inst \"2020\"" "(meta (quote ^{:b #my/v 2} [1]))"]))' '[{:a true} {:own 1, :a true} "Metadata can only be applied to IMetas" "Metadata can only be applied to IMetas" {:b [2]}]'
 # A diagnostic in text evaluated under a source path shows that text in its
 # snippet, not what the file on disk holds (an editor's unsaved buffer).
 check_loc '(let [f (java.io.File/createTempFile "esnip" ".clj")] (spit f "(ns es)\n\n(defn old-content [] 1)\n") (jolt.host/eval-string "(ns es)\n\n(defn h [] (zqx-snip 1))" (.getPath f)))' ' 3 | (defn h \[\] (zqx-snip 1))'
@@ -2922,6 +2941,28 @@ check '(do (require (quote jolt.ffi)) (try (jolt.ffi/load-library {:no-such-os "
 # root binding" here. Each of the three flags, and the write must be visible to
 # a later form in the same -e.
 check '(do (set! *warn-on-reflection* true) *warn-on-reflection*)' 'true'
+# ...as are the rest of clojure.main/with-bindings, in a script and on stdin too;
+# *read-eval* is a load's, so a script has it and -e does not
+entry_dir="$(mktemp -d)"
+cat > "$entry_dir/entry.clj" <<'CLJ'
+(defmacro ok [v x] `(try (set! ~v ~x) true (catch IllegalStateException _# false)))
+(println (ok *print-length* 3) (ok *print-level* 9) (ok *print-meta* false) (ok *print-namespace-maps* true)
+         (ok *math-context* nil) (ok *data-readers* {'e/t (fn [x] [:e x])}) (ok *default-data-reader-fn* nil)
+         (ok *compile-path* "classes") (ok *flush-on-newline* true) (ok *read-eval* true)
+         (range 9))
+(println #e/t 5)
+CLJ
+entry_want="$(printf 'true true true true true true true true false true (0 1 2 ...)\n[:e 5]')"
+for how in file stdin; do
+  if [ "$how" = file ]; then got="$($jolt run "$entry_dir/entry.clj" 2>&1)"; else got="$($jolt - < "$entry_dir/entry.clj" 2>&1)"; fi
+  if [ "$got" = "$entry_want" ]; then pass=$((pass + 1)); else
+    echo "  FAIL: the vars a script may set! ($how)"; echo "    want \`$entry_want\` got \`$got\`"; fails=$((fails + 1)); fi
+done
+rm -rf "$entry_dir"
+check '(do (set! *print-length* 3) [(try (set! *read-eval* false) (catch IllegalStateException _ :no)) (count (get (read-string "{:a [1 2 3 4]}") :a))])' '[:no 4]'
+check "(load-string \"(set! *data-readers* {'e/t (fn [x] [:e x])}) #e/t 5\")" '[:e 5]'
+check "(set! *data-readers* {'e/t (fn [x] [:e x])}) #e/t 5" '[:e 5]'
+check '(do (load-string "(set! *data-readers* {}) (set! *read-eval* false)") *read-eval*)' 'true'
 check '(do (set! *unchecked-math* true) *unchecked-math*)' 'true'
 check '(do (set! *assert* false) *assert*)' 'false'
 # ...and load-string scopes its own set! the way a file load does. This listed
@@ -2955,6 +2996,17 @@ inh_dir="$(mktemp -d)"
 printf '(println [*unchecked-math* *warn-on-reflection* *assert*])\n' > "$inh_dir/finner.clj"
 check "(do (set! *unchecked-math* true) (set! *warn-on-reflection* true) (set! *assert* false) (load-file \"$inh_dir/finner.clj\"))" '[true true false]'
 check "(load-file \"$inh_dir/finner.clj\")" '[false false true]'
+# ...and it reads its tags with the *data-readers* bound around the load, which no
+# cached artifact may answer for: a second load under other readers reads again
+printf '#my/tag 5\n' > "$inh_dir/ftag.clj"
+check "(mapv (fn [k] (binding [*data-readers* {'my/tag (fn [x] [k x])}] (load-file \"$inh_dir/ftag.clj\"))) [:a :b])" '[[:a 5] [:b 5]]'
+mkdir -p "$inh_dir/src/rtag"; printf '(ns rtag.core)\n(def v #my/tag 5)\n' > "$inh_dir/src/rtag/core.clj"
+printf '{:paths ["src"]}\n' > "$inh_dir/deps.edn"
+for k in :a :b; do
+  printf "(set! *data-readers* (assoc *data-readers* 'my/tag (fn [x] [%s x])))\n(require 'rtag.core)\n(println @(resolve 'rtag.core/v))\n" "$k" > "$inh_dir/m.clj"
+  got="$(cd "$inh_dir" && JOLT_PWD="$inh_dir" "$nr_jolt" run m.clj 2>&1)"
+  if [ "$got" != "[$k 5]" ]; then echo "  FAIL: require under a program's *data-readers* — want \`[$k 5]\`, got \`$got\`"; fails=$((fails+1)); fi
+done
 rm -rf "$inh_dir"
 
 # ...and -m/run -m carry the same frame: -main is code running AFTER the

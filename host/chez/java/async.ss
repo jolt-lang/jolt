@@ -33,6 +33,12 @@
 (define (jolt-async-buffer n)          (make-async-buffer n 'fixed))
 (define (jolt-async-dropping-buffer n) (make-async-buffer n 'dropping))
 (define (jolt-async-sliding-buffer n)  (make-async-buffer n 'sliding))
+;; the simple class name upstream's buffer of KIND has, #f for no buffer
+(define (ac-buffer-type kind)
+  (case kind
+    ((fixed) "FixedBuffer") ((dropping) "DroppingBuffer")
+    ((sliding) "SlidingBuffer") ((promise) "PromiseBuffer")
+    (else #f)))
 (define (jolt-async-unblocking-buffer? b)
   (if (and (async-buffer? b) (memq (async-buffer-kind b) '(dropping sliding promise))) #t #f))
 
@@ -465,6 +471,13 @@
 (define (ac-length-upto es n)
   (let loop ((es es) (k 0))
     (if (or (null? es) (fx>=? k n)) k (loop (cdr es) (fx+ k 1)))))
+;; The puts (PUTS?) or takes pending on CH, dead registrations left out. mu held.
+(define (ac-pending-count ch puts?)
+  (if puts?
+      (fx+ (ac-blocked-puts ch)
+           (length (filter (lambda (hp) (ac-reg-live? (car hp))) (async-chan-alt-putters ch))))
+      (fx+ (ac-blocked-takes ch)
+           (length (filter ac-reg-live? (async-chan-alt-takers ch))))))
 ;; #t when one more pending put (PUTS?) or take would pass the limit
 (define (ac-pending-full? ch puts?)
   (let ((room (fx- ac-max-pending (if puts? (ac-blocked-puts ch) (ac-blocked-takes ch))))
@@ -1486,6 +1499,48 @@
           (else #f)))
       (let ((r (ac-poll! port)))
         (and (not (eq? r ac-poll-empty)) (jolt-vector r port)))))
+;; The same for port K > 0 of an alts with :priority. The pass leaves nothing on
+;; a port it found empty, so an earlier port filled since must be looked at again
+;; before this one is taken from, or a value that came second wins. The look is
+;; made holding this port's mutex: whoever filled the earlier port and then this
+;; one let go of it after both, so the first fill is visible here. When an earlier
+;; port may be ready the answer is #f, and the registering pass decides: it keeps
+;; a claim on each port it has passed. The earlier ports' mutexes are not taken
+;; (never two channel mutexes at once), which is why the look only has to be right
+;; when it says no.
+(define (ac-alts-now/after ports k)
+  (let* ((port (pvec-nth-d ports k jolt-nil))
+         (put? (pvec? port))
+         (ch (if put? (pvec-nth-d port 0 jolt-nil) port))
+         (v (and put? (pvec-nth-d port 1 jolt-nil))))
+    (when put? (async-check-put! v))
+    (ac-locked ch
+      (and (ac-alts-maybe-ready? port)
+           (let loop ((j 0))
+             (or (fx=? j k)
+                 (and (not (ac-alts-maybe-ready? (pvec-nth-d ports j jolt-nil)))
+                      (loop (fx+ j 1)))))
+           (if put?
+               (case (ac-try-give!/locked ch v)
+                 ((ok) (jolt-vector #t ch))
+                 ((closed) (jolt-vector #f ch))
+                 (else #f))
+               (let ((r (ac-poll!/locked ch)))
+                 (and (not (eq? r ac-poll-empty)) (jolt-vector r ch))))))))
+;; #f only when an op on PORT could not complete now. It reads one field at a
+;; time, with or without the channel's mutex, so it may say #t for a port that
+;; is not ready (a taker already spoken for, a dead registration).
+(define (ac-alts-maybe-ready? port)
+  (if (pvec? port)
+      (let ((ch (pvec-nth-d port 0 jolt-nil)))
+        (or (async-chan-closed? ch)
+            (pair? (async-chan-alt-takers ch))
+            (fx>? (async-chan-takew ch) 0)
+            (and (or (async-chan-xrf ch) (not (eq? (async-chan-kind ch) 'unbuffered)))
+                 (ac-put-room?/locked ch))))
+      (or (pair? (async-chan-alt-putters port))
+          (not (ac-qempty? port))
+          (async-chan-closed? port))))
 ;; A thread's handler for alts with :default, kept between calls: such an alts
 ;; leaves no registration behind (it unregisters before it answers), so the
 ;; next one on the thread can reuse it rather than pay for a fresh handler's
@@ -1524,14 +1579,17 @@
   (let* ((intr? (ac-opt opts 0))
          (default? (ac-opt opts 1))
          (n (pvec-count ports))
-         (idx-of (ac-alts-order n priority?)))
+         (idx-of (ac-alts-order n priority?))
+         (ordered? (jolt-truthy? priority?)))
     ;; FAST PASS: one non-blocking attempt per op, no handler. Consumption here IS
     ;; the alts result, so consuming directly is correct on this pass only.
     (let fast-loop ((k 0))
       (cond
         ;; with :default, the one pass is the registering one, as upstream's
         ((and (fx<? k n) (not default?))
-         (or (ac-alts-now (pvec-nth-d ports (idx-of k) jolt-nil))
+         (or (if (and ordered? (fx>? k 0))
+                 (ac-alts-now/after ports k)
+                 (ac-alts-now (pvec-nth-d ports (idx-of k) jolt-nil)))
              (fast-loop (fx+ k 1))))
         (else
           ;; No fast hit — one shared handler across all ports. Per op, under the
@@ -1678,6 +1736,25 @@
       (jolt-invoke (var-deref "clojure.core.async.impl.protocols" "close!") ch))))
 (cca-def! "__chan-close!" jolt-async-close!)
 (cca-def! "__chan-closed?" (lambda (ch) (async-chan-closed? ch)))
+;; What datafy reports (impl/protocols.clj), read together under the channel's
+;; mutex: [puts takes closed? buffer-type count capacity], buffer-type nil for an
+;; unbuffered channel.
+(cca-def! "__chan-state"
+  (lambda (ch)
+    (ac-locked ch
+      (let ((type (ac-buffer-type (async-chan-kind ch))))
+        (jolt-vector (ac-pending-count ch #t) (ac-pending-count ch #f)
+                     (and (async-chan-closed? ch) #t)
+                     (if type (jolt-symbol #f type) jolt-nil)
+                     ;; closing an undelivered promise buffer delivers nil to it
+                     (if (and (eq? (async-chan-kind ch) 'promise) (async-chan-closed? ch))
+                         1
+                         (ac-qlen ch))
+                     (async-chan-cap ch))))))
+(cca-def! "__buffer-state"
+  (lambda (b)
+    (jolt-vector (jolt-symbol #f (ac-buffer-type (async-buffer-kind b)))
+                 (jolt-count b) (async-buffer-n b))))
 (cca-def! "<!" jolt-async-take)   (cca-def! "<!!" jolt-async-take!!)
 (cca-def! ">!" jolt-async-give)   (cca-def! ">!!" jolt-async-give!!)
 (cca-def! "timeout" jolt-async-timeout)
@@ -1753,6 +1830,12 @@
 (register-str-render! async-chan?
   (lambda (x) (string-append "clojure.core.async.impl.channels.ManyToManyChannel@"
                              (jolt-identity-hex x))))
+;; A buffer names itself the same way.
+(define (ac-buffer-class b)
+  (string-append "clojure.core.async.impl.buffers." (ac-buffer-type (async-buffer-kind b))))
+(register-class-arm! async-buffer? ac-buffer-class)
+(register-str-render! async-buffer?
+  (lambda (b) (string-append (ac-buffer-class b) "@" (jolt-identity-hex b))))
 
 ;; Protocol dispatch on a channel (impl.protocols ReadPort/WritePort/Channel are
 ;; extended to ManyToManyChannel) reads value-host-tags, whose generic chain only

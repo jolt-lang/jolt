@@ -9,7 +9,8 @@
             [jolt.op-registry :as op-registry]
             [jolt.passes.facts :as facts]
             [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
-            [jolt.passes.transducers :as transducers]))
+            [jolt.passes.transducers :as transducers]
+            [jolt.passes.types.records :refer [factory-shape]]))
 
 ;; ---------------------------------------------------------------------------
 ;; Shared state on the current compilation unit: the fixpoint `dirty` flag the
@@ -699,12 +700,13 @@
   "node is an :invoke whose children are already inlined. If its :fn is a var
   with a stashed, in-budget, arity-matching inline body, return the spliced
   let; else node. In the open world (jolt.host/guarded-inline?) the splice is
-  guarded, and only a stash that carries a token can take one."
+  guarded, and only a stash that carries a token can take one. A var the program
+  holds (:held) is called: a copy would outlive the fn it was taken from."
   [node ctx]
   (let [f (get node :fn)
         ;; the stash first: most call sites have none, and it is one table
         ;; read where the protocol question takes a lock
-        stash (when (and (= :var (get f :op)) (not (get node :no-inline)))
+        stash (when (and (= :var (get f :op)) (not (get f :held)) (not (get node :no-inline)))
                 (let [st (inline-ir ctx (get f :ns) (get f :name))]
                   ;; a protocol method's var holds defprotocol's generic
                   ;; dispatcher, a plain one-arity fn; the back end calls it
@@ -825,7 +827,7 @@
   (let [op (get f :op)]
     (cond
       (kw-callee? f) true
-      (= op :var) (and (= "clojure.core" (get f :ns)) (contains? pure-fns (get f :name)))
+      (= op :var) (contains? pure-fns (ir/core-callee f))
       (= op :host) (contains? pure-fns (get f :name))
       :else false)))
 
@@ -868,7 +870,7 @@
   (let [op (get f :op)]
     (cond
       (kw-callee? f) true
-      (= op :var) (and (= "clojure.core" (get f :ns)) (contains? total-fns (get f :name)))
+      (= op :var) (contains? total-fns (ir/core-callee f))
       (= op :host) (contains? total-fns (get f :name))
       :else false)))
 
@@ -1066,10 +1068,7 @@
   (if (= :invoke (get node :op))
     (let [f (get node :fn)]
       (if (= :var (get f :op))
-        (let [rs (get (rec-shapes) (str (get f :ns) "/" (get f :name)))]
-          (if (and rs (= (count (get rs :fields)) (count (get node :args))))
-            rs
-            nil))
+        (factory-shape (rec-shapes) f (count (get node :args)))
         nil))
     nil))
 
@@ -1450,21 +1449,31 @@
           pk (protocol-call-key ctx (get f :ns) (get f :name) (count (get node :args)))]
       (when (and (some? pk) (not (nth pk 2 nil))) pk))))
 
+(defn- holds-load-time-value? [node]
+  (or (= :load-time-value (get node :op))
+      (reduce-ir-children (fn [found c] (or found (holds-load-time-value? c))) false node)))
+
 (defn number-psites
   "Number the protocol call sites of each top-level fn literal in node, in walk
   order, as :psite \"0\", \"1\", .... A def's own fn init is skipped: nothing
-  can replace the procedure its define names. The numbering is a function of
-  the IR alone, so the specializer's recompile of the same source numbers the
-  same sites the same way."
+  can replace the procedure its define names. So is a literal with a load-time
+  value in it, which the specializer's recompile, having only the source, would
+  evaluate a second time; and what the value's own expression calls runs once.
+  The numbering is a function of the IR alone, so the specializer's recompile of
+  the same source numbers the same sites the same way."
   [node ctx]
   (letfn [(inner [n c]
             (let [n (map-ir-children (fn [x] (inner x c)) n)]
               (if (psite-key n ctx)
                 (let [i @c] (swap! c inc) (assoc n :psite (str i)))
                 n)))
+          (literal [n]
+            (let [c (atom 0) numbered (inner n c)]
+              (if (and (pos? @c) (holds-load-time-value? n)) n numbered)))
           (top [n]
             (cond
-              (= :fn (get n :op)) (inner n (atom 0))
+              (= :fn (get n :op)) (literal n)
+              (= :load-time-value (get n :op)) n
               (and (= :def (get n :op)) (= :fn (get (get n :init) :op))) n
               :else (map-ir-children top n)))]
     (top node)))

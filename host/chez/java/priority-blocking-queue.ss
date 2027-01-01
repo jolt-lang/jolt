@@ -116,7 +116,7 @@
                                       (fxior spl-SIZED spl-SUBSIZED spl-NONNULL) jolt-nil)))
       (cons "toString" (lambda (self) (host-elems-tostring self (pbq-snapshot self))))
       (cons "addAll" (lambda (self c)
-                       (when (jolt-nil? c) (jx-npe))
+                       (jutil-need-coll c)
                        (when (eq? c self) (throw-jvm 'IllegalArgumentException jolt-nil))
                        (fold-left (lambda (ch x) (pbq-offer! self x)) #f (jxc-elems c))))
       (cons "forEach" (lambda (self f)

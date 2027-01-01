@@ -184,7 +184,7 @@
     (cons "putLast" (lambda (self k v) (lh-put-end! (c self) (owner self) k v rev?)))
     (cons "putAll" (lambda (self src)
                      (for-each (lambda (e) (lh-put! (c self) (owner self) (jolt-nth e 0) (jolt-nth e 1)))
-                               (seq->list (jolt-seq src)))
+                               (jutil-map-arg-elems src))
                      jolt-nil))
     (cons "remove" (case-lambda
                      ((self k) (let ((n (lh-node (c self) k)))
@@ -223,6 +223,7 @@
                               (n (vector-set! n 1 v) (lh-touch! (c self) n) v)
                               (else (lh-insert! (c self) (owner self) k v #f) v)))))
     (cons "merge" (lambda (self k v f)
+                    (check-merge-args! v f)
                     (let ((n (lh-node (c self) k)))
                       (if (or (not n) (jolt-nil? (n-val n)))
                           (if n
@@ -296,9 +297,10 @@
   (let ((c (lhv-chain v)) (t (jhost-tag v)))
     (cond ((string=? t "lhm-keyset") (lh-node c x))
           ((string=? t "lhm-values") (find (lambda (n) (jolt=2 x (n-val n))) (lhv-nodes v)))
-          (else (and (or (jolt-map-entry? x) (jutil-entry? x))
-                     (let ((n (lh-node c (jolt-nth x 0))))
-                       (and n (jolt=2 (n-val n) (jolt-nth x 1)) n)))))))
+          (else (let ((kv (map-entry-kv x)))
+                  (and kv
+                       (let ((n (lh-node c (car kv))))
+                         (and n (jolt=2 (n-val n) (cdr kv)) n))))))))
 (define lh-iterator-classes
   '(("lhm-keyset" . "java.util.LinkedHashMap$LinkedKeyIterator")
     ("lhm-values" . "java.util.LinkedHashMap$LinkedValueIterator")
@@ -395,16 +397,16 @@
                                           (and n (begin (lh-remove-node! (lhs-chain-of self) n) #t)))))
         (cons "contains" (lambda (self x) (and (lh-node (lhs-chain-of self) x) #t)))
         (cons "containsAll" (lambda (self c) (for-all (lambda (x) (and (lh-node (lhs-chain-of self) x) #t))
-                                                      (seq->list (jolt-seq c)))))
+                                                      (jutil-arg-elems c))))
         (cons "addAll" (lambda (self c) (fold-left (lambda (ch x) (or (lhs-add! (lhs-chain-of self) x) ch))
-                                                   #f (seq->list (jolt-seq c)))))
+                                                   #f (jutil-arg-elems c))))
         (cons "removeAll" (lambda (self c)
                             (fold-left (lambda (ch x)
                                          (let ((n (lh-node (lhs-chain-of self) x)))
                                            (if n (begin (lh-remove-node! (lhs-chain-of self) n) #t) ch)))
-                                       #f (seq->list (jolt-seq c)))))
+                                       #f (jutil-arg-elems c))))
         (cons "retainAll" (lambda (self c)
-                            (let ((keep (seq->list (jolt-seq c))))
+                            (let ((keep (jutil-arg-elems c)))
                               (fold-left (lambda (ch n)
                                            (if (exists (lambda (k) (jolt=2 k (n-key n))) keep)
                                                ch
@@ -479,7 +481,8 @@
 ;; chunk by chunk, as RT.seq walks the fail-fast iterator (jutil-ff-seq)
 (register-seq-arm! lh-kind (lambda (x) (jutil-ff-seq x (lh-seq-elems x))))
 (register-count-arm! lh-kind (lambda (x) (lh-size (lh-chain-of x))))
-(register-contains-arm! lh-kind
+;; contains? takes a Map or a Set, which values() is not
+(register-contains-arm! (lambda (x) (and (lh-kind x) (not (string=? (jhost-tag x) "lhm-values"))))
   (lambda (x k) (if (eq? (lh-kind x) 'view)
                     (and (lhv-node-of x k) #t)
                     (and (lh-node (lh-chain-of x) k) #t))))

@@ -242,6 +242,8 @@
              (.-state b) true)))
 
 (defn- check-shape [dims]
+  (when (empty? dims)
+    (throw (IllegalArgumentException. "jolt.gpu: shape needs at least one extent")))
   (doseq [d dims]
     (when-not (and (integer? d) (<= 0 d Integer/MAX_VALUE))
       (throw (IllegalArgumentException. (str "jolt.gpu: an extent is 0 to Integer/MAX_VALUE, got " (pr-str d))))))
@@ -357,7 +359,7 @@
                    :else (recur (inc v)))))))
      0 d)))
 
-(defn- overlap?
+(defn __overlap?
   "Whether two buffers have an element in common."
   [^Buffer a ^Buffer b]
   (let [at (fn [^Buffer x] (:ptr (.-alloc x)))
@@ -757,7 +759,7 @@
   [kernel args]
   (let [extents (mapv #(eval-extent % args) (:extents kernel))]
     (doseq [w (:writes kernel) j (range (count args))]
-      (when (and (not= w j) (buffer? (nth args j)) (overlap? (nth args w) (nth args j)))
+      (when (and (not= w j) (buffer? (nth args j)) (__overlap? (nth args w) (nth args j)))
         (throw (IllegalArgumentException.
                 (str "jolt.gpu: this kernel writes " (nth (:names kernel) w) ", so it cannot "
                      (if (some #(.-view? ^Buffer (nth args %)) [w j]) "share memory with " "be the same buffer as ")
@@ -936,8 +938,10 @@
 ;; the most chunks: one iteration goes through their partial results alone
 (def ^:private scan-chunks 2048)
 
-(defn- chunk-width [n] (max 64 (quot (+ n scan-chunks -1) scan-chunks)))
+(defn- chunk-width [n]
+  (max 64 (quot (+ n scan-chunks -1) scan-chunks)))
 (defn- chunk-count [n w] (quot (+ n w -1) w))
+(defn- chunk-plan [n] (let [w (chunk-width n)] [w (chunk-count n w)]))
 
 (defn- in-rows
   "The m * w elements of flat buffer b from element `from`, as m rows of w: a view."
@@ -1079,7 +1083,8 @@
              &form)
             ;; what a refusal calls it
             [:names 3] "out")}]
-      `(__scan! '~kernels ~init ~(plain params) ~(if (symbol? out) (with-meta out nil) out)))))
+      `(__scan! '~kernels ~init ~(plain params)
+                ~(if (instance? clojure.lang.IObj out) (vary-meta out dissoc :tag) out)))))
 
 (defn associates?
   "Whether f answers the same however three of xs are grouped, tried on every three:
@@ -1090,18 +1095,23 @@
 
 (defmacro ^:private pack!
   "Set each cell of out to what is found there: cell k is number k - starts[c] of
-  row c of found, c being the last chunk that starts at or before k. Every index
-  is checked, so starts and found that disagree raise."
-  [starts found out tag]
-  (let [[s f o m w total k c lo hi mid] (map gensym '[starts found out m w total k chunk lo hi mid])]
-    `(let [~s ~starts ~f ~found ~o ~out]
-       (kernel [~(hinted [s m] 'longs) ~(hinted [f m w] 'ints) ~(hinted [o total] tag)] [~k ~total]
+  row c of found, c being the last chunk that starts at or before k. found is
+  the 1-D n-cell buffer the chunk rows were written to, row c beginning at c*w
+  (only the last row can be short), so the gather computes that offset and
+  bounds-checks the flat index. Every index is checked, so starts and found that
+  disagree raise."
+  [starts width found out tag]
+  (let [[s w f o m n total k c lo hi mid at] (map gensym '[starts w found out m n total k chunk lo hi mid at])]
+    `(let [~s ~starts ~w ~width ~f ~found ~o ~out]
+       (kernel [~(hinted [s m] 'longs) ~(bounded w 1) ~(hinted [f n] 'ints) ~(hinted [o total] tag)]
+               [~k ~total]
          (let [~c (loop [~lo 0 ~hi ~m]
                     (if (< (inc ~lo) ~hi)
                       (let [~mid (quot (+ ~lo ~hi) 2)]
                         (if (<= (aget ~s ~mid) ~k) (recur ~mid ~hi) (recur ~lo ~mid)))
-                      ~lo))]
-           (aset ~o ~k (aget ~f ~c (- ~k (aget ~s ~c)))))))))
+                      ~lo))
+               ~at (+ (* ~c ~w) (- ~k (aget ~s ~c)))]
+           (aset ~o ~k (aget ~f ~at)))))))
 
 (defn __keep-indices!
   "Run keep-indices!'s kernels (what the macro calls): each chunk's indexes into
@@ -1112,18 +1122,29 @@
       (let [out (output! "keep-indices!" [:int :long] out)]
         (if (zero? n)
           0
-          (let [w (chunk-width n) chunks (chunk-count n w)
+          (let [[w chunks] (chunk-plan n)
+                full (quot n w)
+                rem (- n (* full w))
                 counts (temp! (buffer :long chunks))
-                found (temp! (allocate :int [chunks w]))]
-            (dispatch! find-kept (bind-args find-kept 0 (into [n counts found] args) temp!))
+                ;; found is n cells; the full rows are a [full w] view and the
+                ;; last, when short, a [1 rem] view from full*w, so no view
+                ;; advertises more cells than the buffer holds.
+                found-root (temp! (allocate :int [n]))]
+            (when (pos? full)
+              (dispatch! find-kept (bind-args find-kept 0
+                                 (into [n 0 (rows counts 0 full) (in-rows found-root 0 full w)] args) temp!)))
+            (when (pos? rem)
+              (dispatch! find-kept (bind-args find-kept 0
+                                 (into [n (* full w) (rows counts full chunks) (in-rows found-root (* full w) 1 rem)] args)
+                                 temp!)))
             ;; the read runs what an enclosing batch collected, find-kept included
             (let [starts (vec (reductions + 0 (read counts))) total (peek starts)]
               (room! "keep-indices!" total out)
               (when (pos? total)
                 (let [starts (temp! (buffer :long (pop starts))) out (rows out 0 total)]
                   (if (= :int (.-kind ^Buffer out))
-                    (pack! starts found out ints)
-                    (pack! starts found out longs))))
+                    (pack! starts w found-root out ints)
+                    (pack! starts w found-root out longs))))
               total)))))))
 
 (defmacro keep-indices!
@@ -1136,14 +1157,14 @@
   [params ranges test out]
   (binding [ast/*line* (:line (meta &form))]
     (let [[_ sig] (read-only "keep-indices!" params ranges test #{:bool} "test must be true or false" &form)
-          [n counts found m w c end k] (map gensym '[n counts found m w chunk end k])
+          [n start counts found m w c end k] (map gensym '[n start counts found m w chunk end k])
           i (first ranges)
           find-kept (compile-kernel
-                     (into [(bounded n 1) (hinted [counts m] 'longs) (hinted [found m w] 'ints)] params)
+                     (into [(bounded n 1) (bounded start 0) (hinted [counts m] 'longs) (hinted [found m w] 'ints)] params)
                      [c m]
                      [`(aset ~counts ~c
-                             (let [~end (* (inc ~c) ~w)]
-                               (loop [~i (* ~c ~w) ~k 0]
+                             (let [~end (+ ~start (* (inc ~c) ~w))]
+                               (loop [~i (+ ~start (* ~c ~w)) ~k 0]
                                  (if (and (< ~i ~n) (< ~i ~end))
                                    (recur (inc ~i) (if ~test (do (aset ~found ~c ~k ~i) (inc ~k)) ~k))
                                    ~k))))]

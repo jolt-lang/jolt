@@ -32,9 +32,9 @@ open-bytevector-input-port
 open-string-input-port
 jolt-register-eval-marker-table!
 #
-# compile-eval.ss's data-reader pass: the loader's flag is read under a guard
-# (#f when unbound) and the apply step runs only when it was set.
-data-readers-active
+# compile-eval.ss's data-reader pass: the loader's test is called under a guard
+# (#f when unbound) and the apply step runs only when it passed.
+ldr-data-readers?
 ldr-apply-readers
 #
 # The accessors behind the value predicates rt-core.ss answers #f for: an

@@ -501,11 +501,15 @@
   (unless pr-meta-cell (set! pr-meta-cell (jolt-var "clojure.core" "*print-meta*")))
   (and (jolt-truthy? (jolt-var-get pr-meta-cell))
        (jolt-pr-readable?)))
+;; asked first: most of what a collection holds takes no metadata, and *print-meta*
+;; is a bound var in every program (dyn-binding.ss jolt-with-entry-vars)
+(define (pr-metaless? x)
+  (or (fixnum? x) (string? x) (keyword? x) (flonum? x) (boolean? x) (char? x) (jolt-nil? x)))
 ;; The streaming printer's: print-meta writes metadata under *print-dup* too. A
 ;; print under *print-dup* only ever streams (io-streams.ss), so the string
 ;; renderer above keeps the one test.
-(define (pr-stream-meta?)
-  (or (pr-dup-mode?) (pr-print-meta?)))
+(define (pr-stream-meta? x)
+  (and (not (pr-metaless? x)) (or (pr-dup-mode?) (pr-print-meta?))))
 ;; print-meta's text for m: a lone truthy :tag prints as the tag (^String x),
 ;; anything else as the map
 (define pr-tag-kw (keyword #f "tag"))
@@ -527,7 +531,7 @@
 
 ;; ^meta only on the built-in path, as pr-to! above
 (define (jolt-pr-readable x)
-  (cond ((pr-print-meta?)
+  (cond ((and (not (pr-metaless? x)) (pr-print-meta?))
          (let ((m (pr-user-meta x)))
            (if (jolt-nil? m)
                (jolt-pr-readable-dispatch x)
@@ -544,7 +548,7 @@
 ;; borrows one for its own type -- (defmethod print-method IPersistentMap ...)
 ;; calling the saved original -- does not come back to itself.
 (define (pr-builtin-to! p x)
-  (if (pr-stream-meta?)
+  (if (pr-stream-meta? x)
       (let ((m (pr-user-meta x)))
         (unless (jolt-nil? m) (pr-meta-to! p m))
         (pr-own-to! p x))
@@ -567,7 +571,7 @@
   (if (pr-shape-native? shape x)
       (pr-builtin-to! p x)
       (begin
-        (when (pr-stream-meta?)
+        (when (pr-stream-meta? x)
           (let ((m (pr-user-meta x)))
             (unless (jolt-nil? m) (pr-meta-to! p m))))
         (if (jolt-print-hash?)

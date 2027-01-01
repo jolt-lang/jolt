@@ -28,12 +28,11 @@
   be positive definite. Rounding can hide that a matrix is singular: then the answer
   is large and meaningless, and det is close to 0.0 and not 0.0 itself."
   (:require [jolt.gpu :as gpu]
-            [jolt.gpu.matrix :as m]))
+            [jolt.gpu.matrix :as m]
+            [jolt.gpu.operand :as operand :refer [close! on-gpu? shown]]))
 
 ;; how many columns the CPU factors at a time
 (def ^:private block 32)
-
-(defn- close! [b] (.close ^java.io.Closeable b))
 
 ;; perm: row i of l u is row (perm i) of the matrix. sign: 1.0, or -1.0 when that
 ;; took an odd number of exchanges
@@ -47,15 +46,7 @@
 
 ;; --- arguments ---------------------------------------------------------------------
 
-(defn- shape-of [x]
-  (cond (gpu/buffer? x) (gpu/shape x)
-        (sequential? x) (let [ds (distinct (map shape-of x))]
-                          (when (next ds)
-                            (throw (IllegalArgumentException. "jolt.gpu.linalg: the rows of a matrix must have the same length")))
-                          (into [(count x)] (first ds)))
-        :else []))
-
-(defn- shown [ds] (if (seq ds) (apply str (interpose "x" ds)) "a number"))
+(defn- shape-of [x] (operand/dims "jolt.gpu.linalg" x))
 
 (defn- square! [what a]
   (let [[n k & more :as ds] (shape-of a)]
@@ -80,8 +71,10 @@
 
 (defn- ->nested
   "The elements of xs as nested vectors of shape ds."
-  [xs [_ m]]
-  (if m (mapv vec (partition m xs)) (vec xs)))
+  [xs [n m]]
+  (cond (nil? m) (vec xs)
+        (zero? m) (vec (repeat n []))
+        :else (mapv vec (partition m xs))))
 
 (defn- lu!
   "Factor the n x w matrix a in place, exchanging rows for the largest pivot.
@@ -290,8 +283,6 @@
   [b n m f]
   (let [x (on-buffer b m/copy)]
     (try (f (as-matrix x n m)) x (catch Throwable t (close! x) (throw t)))))
-
-(defn- on-gpu? [& xs] (some gpu/buffer? xs))
 
 ;; --- the functions --------------------------------------------------------------------------
 

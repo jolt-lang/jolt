@@ -818,6 +818,12 @@
 (define (sys-arraycopy src src-pos dst dst-pos len)
   (let* ((sp (arraycopy-int src-pos)) (dp (arraycopy-int dst-pos)) (n (arraycopy-int len)))
     (sys-arraycopy-ints src sp dst dp n)))
+;; an arraycopy out of SRC into a place that has the room, as a buffered stream makes
+(define (arraycopy-source-check! src sp n)
+  (cond ((jolt-nil? src) (throw-jvm 'NullPointerException jolt-nil))
+        ((negative? sp) (arraycopy-out-of-bounds "source index" sp src))
+        ((negative? n) (arraycopy-range-throw "length " (number->string n) " is negative"))
+        ((> (+ sp n) (ja-len src)) (arraycopy-out-of-bounds "last source index" (+ sp n) src))))
 (define (sys-arraycopy-ints src sp dst dp n)
   (when (or (jolt-nil? src) (jolt-nil? dst))
     (throw-jvm 'NullPointerException "arraycopy source or destination is nil"))
@@ -1707,9 +1713,18 @@
   (case-lambda
     ((x) (string-value-of-chars x))
     ((x offset count) (string-value-of x offset count))))
+;; String.join takes CharSequences, so a number, keyword or character among the
+;; elements is the JDK's ClassCastException. nil is "null".
+(define (string-join-element x)
+  (cond ((string? x) x)
+        ((or (jolt-nil? x) (rd-instance-of? "java.lang.CharSequence" x)) (java-string-of x))
+        (else (throw-jvm 'ClassCastException
+                         (string-append "class " (jolt-class-name x)
+                                        " cannot be cast to class java.lang.CharSequence")))))
 (register-class-statics! "String"
   (list (cons "CASE_INSENSITIVE_ORDER" string-ci-comparator)
         (cons "valueOf" string-value-of)
+        (cons "valueOf(Object)" java-string-of)
         (cons "valueOf([C)" string-value-of-chars)
         (cons "copyValueOf" string-copy-value-of)
         ;; String.join(delim, elems) — elems as a collection or spread as varargs,
@@ -1720,7 +1735,7 @@
                                              (not (string? (car parts))))
                                         (or (iterable->list (car parts)) (seq->list (jolt-seq (car parts))))
                                         parts)))
-                         (str-join-strs (map java-string-of items)
+                         (str-join-strs (map string-join-element items)
                                         (jolt-str-piece delim)))))
         ;; String.format([Locale] fmt, Object...): jvm-format-string below
         ;; a nil first argument is the format, not a Locale, unless a format
@@ -2064,7 +2079,7 @@
   (let loop ((i 0) (acc '()))
     (let ((b (sa-foreign-ref 'unsigned-8 addr i)))
       (if (fx=? b 0)
-          (utf8->string (u8-list->bytevector (reverse acc)))
+          (utf8-bytes->string (u8-list->bytevector (reverse acc)))
           (loop (fx+ i 1) (cons b acc))))))
 ;; getpwuid answers in libc's static buffer, which another thread's getpw* call
 ;; (or this one's, twice at once) overwrites, so it is asked once, under a lock,

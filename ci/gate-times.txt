@@ -21,6 +21,8 @@ nativesan 200
 fiberspoll 179
 closedstdout 160
 nativebuild 157
+nativejitbuild 150
+nativecrossbuild 150
 zlibregistersmoke 157
 lazyshims 141
 embeddedresources 134
@@ -259,3 +261,7 @@ instancemiss 1
 dirtycard 0
 hostdce 0
 inspectorsexpr 0
+chezpatches 0
+# Gates that had no line, from run 53076958831 (2026-12-31, ubuntu-latest).
+typefuzz 47
+callcheck 2

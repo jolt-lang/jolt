@@ -1690,6 +1690,8 @@
 (define %monitor-tbl (make-weak-eq-hashtable))
 (define %monitor-mu (make-mutex))
 (define (object-monitor obj)
+  (when (jolt-nil? obj)
+    (throw-jvm 'NullPointerException "Cannot enter synchronized block because the value is null"))
   (jolt-with-mutex %monitor-mu
     (or (hashtable-ref %monitor-tbl obj #f)
         (let ((m (make-mutex)))

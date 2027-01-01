@@ -196,6 +196,46 @@ done
 if [ "$("$tcapp/bin")" != built ]; then
   echo "  FAIL: the warning-only app's binary"; exit 1
 fi
+# The check goes by the program's own definitions too, in whichever namespace they are. A
+# call one of them rules out fails the build, unless that can change as the program runs:
+# its calls go through vars, or it runs code the build does not see. Then it warns.
+cat > "$tcapp/src/tc/lib.clj" <<'TCLIB'
+(ns tc.lib)
+(defprotocol Shape (area [s]))
+(defrecord Sq [^double w] Shape (area [_] (* w w)))
+(defn half [x] (/ x 2))
+TCLIB
+cat > "$tcapp/src/tc/core.clj" <<'TCOWN'
+(ns tc.core (:require [tc.lib :as lib]))
+(defn arg [] (lib/half "4"))
+(defn arity [] (lib/half 4 2))
+(defn field [] (lib/->Sq :wide))
+(defn method [] (lib/area 4))
+(defn -main [& code] (println (lib/half 4) (lib/area (lib/->Sq 3))))
+TCOWN
+if tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" 2>&1)"; then
+  echo "  FAIL: jolt build accepted a call its own definitions rule out"; exit 1
+fi
+case "$tcout" in
+  *'analyze/type-error'*'`tc.lib/half` requires a number (tc/lib.clj:4 passes it to `/`), but argument 1 ("4") is a string'*core.clj:2:14*) ;;
+  *) echo "  FAIL: a call its own definitions rule out failed the build with the wrong report:"; echo "$tcout"; exit 1 ;;
+esac
+for tcopen in --no-direct-link ""; do
+  if [ -z "$tcopen" ]; then
+    sed 's/(println/(run! load-string code) (println/' "$tcapp/src/tc/core.clj" > "$tcapp/open.clj"
+    mv "$tcapp/open.clj" "$tcapp/src/tc/core.clj"
+  fi
+  if ! tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" $tcopen 2>&1)"; then
+    echo "  FAIL: a program whose definitions can change did not build ($tcopen)"; echo "$tcout"; exit 1
+  fi
+  tcn="$(printf '%s\n' "$tcout" | grep -c 'core.clj:[2-5]:[0-9]*: warning: .*so this call always throws')"
+  if [ "$tcn" != 4 ]; then
+    echo "  FAIL: it was given $tcn warnings, not 4 ($tcopen)"; echo "$tcout"; exit 1
+  fi
+  if [ "$("$tcapp/bin")" != "2 9.0" ]; then
+    echo "  FAIL: its binary ($tcopen)"; exit 1
+  fi
+done
 rm -rf "$tcapp"
 
 # The cross-ns app.core -> app.util/shout reference is direct-linked in the plain
@@ -355,15 +395,15 @@ fi
 # the binding split and never rejoin. The first three lines print the compiled
 # read and the var-cell read of the SAME var; before the fix the left half stayed
 # nil/:original in a built binary while the right half moved, and only in a built
-# binary. fn-direct pins the other half of the closed world, unchanged: an
-# inlined direct CALL keeps the body it was compiled with, and ^:redef opts out.
+# binary. fn-direct is the call: the program holds root-fn's var, so its calls read it
+# rather than a body copied in at compile time.
 got_vr="$(cd / && "$out" --varroot 2>&1)"
 # grep per line, not one equality: -main prints its unconditional output around
 # these, exactly as the --redef check above works around.
 for line in 'same-ns: :set / :set' \
             'cross-ns: :set / :set' \
             'fn-value: :patched / :patched' \
-            'fn-direct: :original' \
+            'fn-direct: :patched' \
             'with-redefs: :bound' \
             'after-redefs: :set'; do
   if ! printf '%s\n' "$got_vr" | grep -qxF "$line"; then
@@ -963,6 +1003,54 @@ else
 fi
 rm -rf "$nm_root"
 
+# Built with JOLT_PWD unset, the binary finds the shared libraries it loads from
+# any directory: the project's own, an optional one, and that of a relative
+# :local/root dependency.
+echo "build smoke: relative :jolt/native paths, started elsewhere"
+rn_root="$(mktemp -d)"
+mkdir -p "$rn_root/app/src/rn" "$rn_root/app/native" "$rn_root/dep/src/rndep" "$rn_root/dep/native"
+case "$(uname -s)" in Darwin) rn_ext=dylib; rn_flag=-dynamiclib ;; *) rn_ext=so; rn_flag="-shared -fPIC" ;; esac
+for rn_lib in app/native/rnown app/native/rnopt dep/native/rndep; do
+  rn_name="${rn_lib##*/}"
+  echo "int ${rn_name}_answer(void) { return 7; }" > "$rn_root/$rn_name.c"
+  # shellcheck disable=SC2086
+  cc $rn_flag -o "$rn_root/${rn_lib%/*}/lib$rn_name.$rn_ext" "$rn_root/$rn_name.c" || {
+    echo "  FAIL: could not compile $rn_name"; exit 1; }
+done
+cat > "$rn_root/app/deps.edn" <<EOF
+{:paths ["src"] :deps {local/rndep {:local/root "../dep"}}
+ :jolt/native [{:name "rnown" :darwin ["native/librnown.dylib"] :linux ["native/librnown.so"]}
+               {:name "rnopt" :optional true :darwin ["native/librnopt.dylib"] :linux ["native/librnopt.so"]}]}
+EOF
+cat > "$rn_root/dep/deps.edn" <<EOF
+{:paths ["src"] :jolt/native [{:name "rndep" :darwin ["native/librndep.dylib"] :linux ["native/librndep.so"]}]}
+EOF
+cat > "$rn_root/dep/src/rndep/core.clj" <<EOF
+(ns rndep.core (:require [jolt.ffi :as ffi]))
+(ffi/defcfn answer "rndep_answer" [] :int)
+EOF
+cat > "$rn_root/app/src/rn/main.clj" <<EOF
+(ns rn.main (:require [jolt.ffi :as ffi] [rndep.core :as dep]))
+(ffi/defcfn own "rnown_answer" [] :int)
+(ffi/defcfn opt "rnopt_answer" [] :int)
+(defn -main [& _] (println (own) (opt) (dep/answer)))
+EOF
+if ! (cd "$rn_root/app" && env -u JOLT_PWD "$joltabs" build -m rn.main -o rn-bin --dev >"$rn_root/build.log" 2>&1); then
+  echo "  FAIL: jolt build exited non-zero"; cat "$rn_root/build.log"; exit 1
+fi
+rn_got="$(cd / && "$rn_root/app/rn-bin" 2>&1)"
+if [ "$rn_got" != "7 7 7" ]; then
+  echo "  FAIL: want '7 7 7' from /"; echo "--- got ----"; echo "$rn_got"; exit 1
+fi
+# Moved to another place with its libraries, it finds them when started from there.
+mkdir "$rn_root/moved"
+mv "$rn_root/app" "$rn_root/dep" "$rn_root/moved/"
+rn_got="$(cd "$rn_root/moved/app" && ./rn-bin 2>&1)"
+if [ "$rn_got" != "7 7 7" ]; then
+  echo "  FAIL: want '7 7 7' from the moved directory"; echo "--- got ----"; echo "$rn_got"; exit 1
+fi
+rm -rf "$rn_root"
+
 # Portable embed: remove the build-time source tree and run from / — the
 # embedded resource must still resolve (contents baked as literals, not
 # read-file-string at startup).
@@ -1058,6 +1146,26 @@ if ! printf '%s' "$boom_err" | tr '\n' '|' \
   echo "--- got ----"; echo "$boom_err"
   exit 1
 fi
+
+# A program that replaces its own defs, with with-redefs or alter-var-root, answers as it
+# does under `jolt run`: no call keeps the type, the copied body or the constructor of
+# the first definition.
+echo "build smoke: with-redefs in a release build"
+redefs_app="$root/test/chez/redefs-app"
+for redefs in "core" "core --no-direct-link" "by-value"; do
+  set -- $redefs
+  redefs_out="$(dirname "$out")/redefs-bin-$1${2:-}"
+  if ! JOLT_PWD="$redefs_app" "$jolt" build -m "app.$1" -o "$redefs_out" ${2:-} >/dev/null 2>&1; then
+    echo "  FAIL: redefs-app build of $redefs exited non-zero"; exit 1
+  fi
+  redefs_want="$(cat "$redefs_app/$1.txt")"
+  redefs_got="$(cd "$redefs_app" && "$redefs_out" 2>&1)"
+  if [ "$redefs_got" != "$redefs_want" ]; then
+    echo "  FAIL: a build of $redefs does not follow a redefinition"
+    echo "--- want ---"; echo "$redefs_want"; echo "--- got ----"; echo "$redefs_got"
+    exit 1
+  fi
+done
 
 # A pure-fn fold must not discard a throwing op. scalar-replace folds
 # (:a {:a 1 :b (/ 1 0)}) -> 1 under --opt --direct-link, dropping the sibling;
@@ -1835,6 +1943,42 @@ if [ "$got_rmp" != "reached: 2020-03-05T00:00:00Z true" ]; then
   echo "  FAIL: a provider missing from the binary — want 'reached: 2020-03-05T00:00:00Z true', got \`$got_rmp\`"; exit 1
 fi
 
+# A program with fibers and child processes carries jolt.io-poller, though only the
+# runtime asks for it, so a fiber reading a pipe parks. On one carrier, the reader
+# of cat can only finish if the fiber that writes to cat gets to run. A program
+# with only one of the two leaves the poller out.
+echo "build smoke: a fiber reading a child process parks in the binary"
+fio_app="$(mktemp -d)/fio-app"
+mkdir -p "$fio_app/src/fio"
+echo '{:paths ["src"]}' > "$fio_app/deps.edn"
+cat > "$fio_app/src/fio/core.clj" <<'FIO_EOF'
+(ns fio.core (:require [jolt.fibers :as f] [clojure.java.io :as io]))
+(defn -main [& _]
+  (f/set-carrier-count! 1)
+  (let [p (.start (ProcessBuilder. ["cat"])) got (promise)]
+    (f/spawn #(deliver got (with-open [r (io/reader (.getInputStream p))] (.readLine r))))
+    (f/spawn #(with-open [w (io/writer (.getOutputStream p))] (.write w "parked\n")))
+    (println (deref got 10000 "pinned"))
+    (.destroy p)
+    (System/exit 0)))
+FIO_EOF
+cat > "$fio_app/src/fio/plain.clj" <<'FIO_EOF'
+(ns fio.plain)
+(defn -main [& _]
+  (println (.waitFor (.start (ProcessBuilder. ["true"]))) (some? (find-ns 'jolt.io-poller))))
+FIO_EOF
+fio_out="$(dirname "$out")/fio-bin"
+for fio in core plain; do
+  if ! JOLT_PWD="$fio_app" "$jolt" build -m "fio.$fio" -o "$fio_out-$fio" >"$fio_out.log" 2>&1; then
+    echo "  FAIL: fiber process app ($fio) build exited non-zero"; tail -5 "$fio_out.log"; exit 1
+  fi
+done
+got_fio="$(cd / && "$fio_out-core" 2>&1) $(cd / && "$fio_out-plain" 2>&1)"
+rm -rf "$(dirname "$fio_app")"
+if [ "$got_fio" != "parked 0 false" ]; then
+  echo "  FAIL: jolt.io-poller in the binary — want 'parked 0 false', got \`$got_fio\`"; exit 1
+fi
+
 # A live VALUE a macro put in its expansion has to reach the BINARY. jolt rebuilds
 # one as code rather than stashing it in a process-local table (jolt-l7tq), and
 # only a built binary proves that: a table would satisfy every in-process check
@@ -2243,14 +2387,15 @@ fi
 
 # --- the compiler verdict, per program shape ---------------------------------
 # Every build (not only --tree-shake) drops the compiler when nothing reaches
-# it. Four shapes pin the edges of "reaches": an eval in a def -main never
+# it. Five shapes pin the edges of "reaches": an eval in a def -main never
 # references (its init still RUNS at start, so the verdict roots every def, not
-# only -main's reach); a bare :& FFI binding, which compiles a foreign-procedure
+# only -main's reach); one in the load-time value of a fn nothing calls, which runs
+# at start too; a bare :& FFI binding, which compiles a foreign-procedure
 # per tail shape at the call and petite cannot; jolt.scheme/proc, a top-level
 # lookup that needs no compiler and so must answer from the runtime half; and
 # jolt.scheme/eval-string, which does compile. Each is its own entry namespace
 # of one fixture, so no shape masks another.
-echo "build smoke: compiler verdict (unreached eval def, bare :& ffi, jolt.scheme)"
+echo "build smoke: compiler verdict (unreached eval def, load-time value, bare :& ffi, jolt.scheme)"
 verdictapp="$root/test/chez/verdict-app"
 verdict_case() { # name entry-ns want-output keep|drop
   vout="$(dirname "$out")/verdict-$1"
@@ -2267,6 +2412,7 @@ verdict_case() { # name entry-ns want-output keep|drop
   fi
 }
 verdict_case evaldef verdict.evaldef "VERDICT-EVALDEF ok" keep
+verdict_case loadtime verdict.loadtime "VERDICT-LOADTIME ok" keep
 verdict_case varargs verdict.varargs "VERDICT-VARARGS ok" keep
 verdict_case sproc   verdict.sproc   "VERDICT-SPROC 42"   drop
 verdict_case seval   verdict.seval   "VERDICT-SEVAL 42"   keep
@@ -2575,4 +2721,4 @@ if [ "$got_ls" != "1" ]; then
 fi
 rm -rf "$ls_d"
 
-echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + member-claim-provider + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent + lazy-shim-deps)"
+echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + relative-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + member-claim-provider + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent + lazy-shim-deps)"

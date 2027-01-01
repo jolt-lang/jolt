@@ -856,22 +856,43 @@
       (pmap-fold-fwd new (lambda (k v acc) (jolt-assoc1 acc k v)) old)
       new))
 
-;; ^meta target: the ^ at I, the metadata form read through J and the target
-;; through K. MetaReader judges the first before it reads the second.
-(define (rdr-meta-form s i pos mform j target k)
-  (let ((meta (if (or (keyword? mform) (symbol-t? mform)) (rdr-meta-map mform)
-                  (rdr-at s i j (lambda () (rdr-meta-map mform))))))
-    (when (rdr-self-eval-literal? target)
-      (rdr-stop-at! s k 'token)
-      (rdr-raise s i "java.lang.IllegalArgumentException" (keyword "read" "invalid-metadata")
-                 "Metadata can only be applied to IMetas"))
-    (rdr-attach-meta target (rdr-caret-meta pos target meta))))
+;; Read and validate the metadata form right after reading it, before the
+;; target form is read: MetaReader judges the first before reading the second.
+(define (rdr-meta-read s i mform j)
+  (if (or (keyword? mform) (symbol-t? mform))
+      (rdr-meta-map mform)
+      (rdr-at s i j (lambda () (rdr-meta-map mform)))))
+;; Whether a target takes metadata: MetaReader asks instanceof IMeta, so a var or an
+;; atom does. A BigDecimal and a regex are tagged forms here, not yet their values; any
+;; other tag's value is judged when its reader has made it (rdr-form->data).
+(define (rdr-meta-attachable? x)
+  (cond
+    ((rdr-tagged-form? x)
+     (let ((tag (jolt-get x rdr-kw-tag)))
+       (not (or (eq? tag (keyword #f "bigdec")) (eq? tag (keyword #f "regex"))))))
+    ((or (symbol-t? x) (cseq? x) (pmap? x) (pset? x) (empty-list-t? x)) #t)
+    ((pvec? x) (not (jolt-map-entry? x)))
+    (else (jolt-truthy? (instance-check "clojure.lang.IMeta" x)))))
+;; ^meta target: the ^ at I, the validated metadata map, and the target read
+;; through K.
+(define (rdr-meta-form s i pos meta target k)
+  (unless (rdr-meta-attachable? target)
+    (rdr-stop-at! s k 'token)
+    (rdr-raise s i "java.lang.IllegalArgumentException" (keyword "read" "invalid-metadata")
+               "Metadata can only be applied to IMetas"))
+  (rdr-attach-meta target (rdr-caret-meta pos target meta)))
 (define (rdr-attach-meta target meta)
   (cond
     ((symbol-t? target)
      ;; symbol-t-with-meta (values.ss): carries the khash over, since ns/name are
      ;; unchanged and only the metadata differs.
      (symbol-t-with-meta target (rdr-merge-meta (symbol-t-meta target) meta)))
+    ;; a var or an atom (#=, a tag's reader) is an IReference: its metadata is
+    ;; replaced. That takes its monitor, so like the #= or the tag's reader that made
+    ;; it the call can park, and goes through the var as theirs do.
+    ((or (var-cell? target) (jolt-builtin-ireference? target))
+     (jolt-invoke (var-deref "clojure.core" "reset-meta!") target meta)
+     target)
     ;; Lists/vectors/maps/sets attach metadata to the value itself, as Clojure's
     ;; reader does. Reading DATA (read-string, edn) then preserves it. A list form
     ;; is code: ^Type (expr) is a compile-time hint on the FORM, read off the form
@@ -1155,7 +1176,7 @@
   (and (or (rdr-stamps-pos?) (and (rdr-numbering) (not (rdr-suppress-pos))))
        (let-values (((line col) (rdr-form-line-col s i))) (cons line col))))
 (define (rdr-caret-meta pos target meta)
-  (if (and pos (cseq? target) (pmap? meta))
+  (if (and pos (pmap? meta) (or (cseq? target) (empty-list-t? target) (jolt-lazyseq? target)))
       (jolt-assoc (jolt-assoc meta rdr-kw-line (jolt-get meta rdr-kw-line (car pos)))
                   rdr-kw-column (jolt-get meta rdr-kw-column (cdr pos)))
       meta))
@@ -1897,16 +1918,19 @@
       ((char=? c #\')                    ; #'x var-quote -> (var x)
        (rdr-wrap s (+ i 1) end (jolt-symbol #f "var")))
       ((char=? c #\^)                    ; #^meta — deprecated metadata syntax = ^meta
-       (let ((pos (rdr-caret-pos s i)))
+       (let ((start (fx- i 1))
+             (pos (rdr-caret-pos s i)))
          (let-values (((mform j) (rdr-read-form s (+ i 1) end)))
-           (let-values (((target k) (rdr-read-form s j end)))
-             (when (rdr-eof? target) (rdr-missing-form s j k))
-             (values (rdr-meta-form s i pos mform j target k) k)))))
+           (when (rdr-eof? mform) (rdr-missing-form s start j))
+           (let ((meta (rdr-meta-read s start mform j)))
+             (let-values (((target k) (rdr-read-form s j end)))
+               (when (rdr-eof? target) (rdr-missing-form s j k))
+               (values (rdr-meta-form s start pos meta target k) k))))))
       ((char=? c #\#)                    ; ## symbolic value: ##Inf / ##-Inf / ##NaN
        ;; the reference reads a whole FORM here, so what follows ## may be any
        ;; form, and only a symbol can name a symbolic value
        (let-values (((o j) (rdr-read-form s (+ i 1) end)))
-         (when (rdr-eof? o) (rdr-missing-form s j j))
+         (when (rdr-eof? o) (rdr-missing-form s (- i 1) j))
          (let ((name (and (symbol-t? o) (not (symbol-t-ns o)) (symbol-t-name o))))
            (values (cond ((equal? name "Inf") +inf.0)
                          ((equal? name "-Inf") -inf.0)
@@ -2110,9 +2134,11 @@
             ((char=? c #\^)
              (let ((pos (rdr-caret-pos s i)))
                (let-values (((mform j) (rdr-read-form s (+ i 1) end)))
-                 (let-values (((target k) (rdr-read-form s j end)))
-                   (when (rdr-eof? target) (rdr-missing-form s i k))
-                   (values (rdr-meta-form s i pos mform j target k) k)))))
+                 (when (rdr-eof? mform) (rdr-missing-form s i j))
+                 (let ((meta (rdr-meta-read s i mform j)))
+                   (let-values (((target k) (rdr-read-form s j end)))
+                     (when (rdr-eof? target) (rdr-missing-form s i k))
+                     (values (rdr-meta-form s i pos meta target k) k))))))
             (else
              (let-values (((tok j) (rdr-read-token-lead s i end)))
                (values (rdr-token->value tok s i) j))))))))
@@ -2268,24 +2294,22 @@
           (let ((nm (keyword-t-name tag)))
             (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\#))))
      (jolt-tagged-literal (rdr-tag->symbol tag) inner))
+    ((eq? tag (keyword #f "regex")) (jolt-re-pattern inner))
+    ;; the M-literal form: construct the BigDecimal from its numeric text
+    ((eq? tag (keyword #f "bigdec")) (jolt-bigdec-from-string inner))
+    ;; *data-readers* comes first, for #inst and #uuid too
+    ((rdr-data-reader-fn tag) => (lambda (fn) (jolt-invoke fn inner)))
     ((eq? tag (keyword #f "#inst"))
      (when (string? inner) (rdr-validate-inst! inner))
      (jolt-inst-from-string inner))
     ((eq? tag (keyword #f "#uuid"))
      (jolt-uuid-from-string inner))
-    ((eq? tag (keyword #f "regex")) (jolt-re-pattern inner))
-    ;; the M-literal form: construct the BigDecimal from its numeric text
-    ((eq? tag (keyword #f "bigdec")) (jolt-bigdec-from-string inner))
-    (else (let ((fn (rdr-data-reader-fn tag)))
-            (if fn (jolt-invoke fn inner)
-                (let ((dfn (rdr-default-data-reader-fn)))
-                  (if dfn (jolt-invoke dfn (rdr-tag->symbol tag) inner)
-                      ;; no reader for the tag: a proper tagged-literal value, like
-                      ;; Clojure's *default-data-reader-fn* (tagged-literal), so
-                      ;; tagged-literal? / :tag / :form / printing all work — not the
-                      ;; internal reader form. clojure.edn reads raw forms via
-                      ;; __read-form-raw, so its :readers/:default path is unaffected.
-                      (jolt-tagged-literal (rdr-tag->symbol tag) inner))))))))
+    ((rdr-default-data-reader-fn) => (lambda (dfn) (jolt-invoke dfn (rdr-tag->symbol tag) inner)))
+    ;; no reader for the tag: a proper tagged-literal value, like Clojure's
+    ;; *default-data-reader-fn* (tagged-literal), so tagged-literal? / :tag / :form /
+    ;; printing all work — not the internal reader form. clojure.edn reads raw forms
+    ;; via __read-form-raw, so its :readers/:default path is unaffected.
+    (else (jolt-tagged-literal (rdr-tag->symbol tag) inner))))
 
 ;; --- syntax-quote lowering for the data path ---------------------------------
 ;; Expands `(syntax-quote FORM)` to the JVM-compatible seq/concat/list form at
@@ -2452,7 +2476,7 @@
 ;; What syntaxQuote passes through bare: keywords, numbers, characters and
 ;; strings. nil, true and false are quoted, as LispReader quotes them.
 (define (rdr-sq-literal? x)
-  (or (number? x) (string? x) (keyword? x) (char? x)))
+  (or (jolt-number? x) (string? x) (keyword? x) (char? x)))
 
 ;; data path: resolve against the current ns, via the shared resolver.
 (define (rdr-sq-symbol sym gsmap)
@@ -2462,8 +2486,9 @@
 ;; template, exactly as the compile path's hc-sq-lower does (see there for why a
 ;; position or an ~unquote gets none): `(^:once fn* []) keeps the ^:once, as on
 ;; the JVM.
-(define (rdr-sq-lower form gsmap)
-  (let* ((out (rdr-sq-lower-bare form gsmap))
+(define (rdr-sq-lower form0 gsmap)
+  (let* ((form (if (rdr-tagged-form? form0) (rdr-form->data form0) form0))   ; 1.5M, #tag: its value
+         (out (rdr-sq-lower-bare form gsmap))
          (m (if (and (or (symbol-t? form) (cseq? form) (pvec? form) (pmap? form))
                      (not (rdr-sq-head-is? form "unquote")))
                 (jolt-meta form) jolt-nil))
@@ -2630,7 +2655,17 @@
 ;; itself changed (a set-form in the metadata of an otherwise-unchanged value).
 (define (rdr-form->data x)
   (let ((v (rdr-form->data* x)) (m (if (rdr-meta-carrier? x) (jolt-meta x) jolt-nil)))
-    (if (jolt-nil? m) v (jolt-with-meta v (rdr-form->data m)))))
+    (cond ((jolt-nil? m) v)
+          ((rdr-tagged-form? x) (rdr-meta-onto v (rdr-form->data m)))
+          ((not (rdr-meta-attachable? v)) (rdr-not-imeta-throw))
+          (else (jolt-with-meta v (rdr-form->data m))))))
+;; ^M #tag form: M goes on V, what the tag's reader made, over any of V's own
+(define (rdr-meta-onto v m)
+  (if (rdr-meta-attachable? v) (rdr-attach-meta v m) (rdr-not-imeta-throw)))
+(def-var! "clojure.core" "__meta-onto" rdr-meta-onto)
+(define (rdr-not-imeta-throw)
+  (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
+                                   "Metadata can only be applied to IMetas")))
 
 ;; --- the two host seams -----------------------------------------------------
 ;; a top-level read: a stray close delimiter is unmatched (read-seq consumes the
@@ -3063,48 +3098,58 @@
                 (else #f))))))
   (let try ((s s) (depth 0) (mode 'code) (from i))
     (or (parse s #f)
-        (let-values (((depth mode) (arriving-scan s from depth mode)))
+        (let-values (((depth mode closed?) (arriving-scan s from depth mode)))
           (let gather ((lines (list s)) (len (string-length s)) (depth depth) (mode mode))
             (let ((line (jolt-invoke next-line!)))
               (if (jolt-nil? line)
                   (parse (apply string-append (reverse lines)) #t)
-                  (let-values (((d m) (arriving-scan line 0 depth mode)))
+                  (let-values (((d m closed?) (arriving-scan line 0 depth mode)))
                     (let ((lines (cons line lines)) (len (fx+ len (string-length line))))
-                      (if (or (and (fx<=? d 0) (eq? m 'code))
+                      (if (or closed?
+                              (and (fx<=? d 0) (eq? m 'code))
                               (fx<? (fx- len i) arriving-small)
                               (fx>? (fx- len i) (fx* 2 (fx- (string-length s) i))))
                           (try (apply string-append (reverse lines)) d m len)
                           (gather lines len d m)))))))))))
 ;; How deep in brackets S leaves off, from index K on, and in what: code, a comment, a
 ;; string, or just past the backslash of a character (escape) or in a string.
+;; CLOSED? says depth crossed <= 0 in code mode at some point in this scan: a
+;; form may have closed mid-line even though a later form reopened brackets.
 (define (arriving-scan s k depth mode)
   (let ((end (string-length s)))
-    (let loop ((k k) (depth depth) (mode mode))
+    (let loop ((k k) (depth depth) (mode mode) (closed? #f))
       (if (fx>=? k end)
-          (values depth mode)
+          (values depth mode closed?)
           (let ((c (string-ref s k)))
             (case mode
               ((code)
                (case c
-                 ((#\( #\[ #\{) (loop (fx+ k 1) (fx+ depth 1) 'code))
-                 ((#\) #\] #\}) (loop (fx+ k 1) (fx- depth 1) 'code))
-                 ((#\;) (loop (fx+ k 1) depth 'comment))
+                 ((#\( #\[ #\{) (loop (fx+ k 1) (fx+ depth 1) 'code closed?))
+                 ((#\) #\] #\})
+                  (let ((d (fx- depth 1)))
+                    (loop (fx+ k 1) d 'code (or closed? (fx<=? d 0)))))
+                 ((#\;) (loop (fx+ k 1) depth 'comment closed?))
                  ((#\#)      ; #! starts a comment too, but not inside a token
                   (loop (fx+ k 1) depth
                         (if (and (fx<? (fx+ k 1) end) (char=? (string-ref s (fx+ k 1)) #\!)
                                  (or (fx=? k 0) (rdr-terminator? (string-ref s (fx- k 1)))))
                             'comment
-                            'code)))
-                 ((#\") (loop (fx+ k 1) depth 'string))
-                 ((#\\) (loop (fx+ k 1) depth 'escape))
-                 (else (loop (fx+ k 1) depth 'code))))
-              ((escape) (loop (fx+ k 1) depth 'code))
-              ((string-escape) (loop (fx+ k 1) depth 'string))
+                            'code)
+                        closed?))
+                 ((#\") (loop (fx+ k 1) depth 'string closed?))
+                 ((#\\) (loop (fx+ k 1) depth 'escape closed?))
+                 (else (loop (fx+ k 1) depth 'code closed?))))
+              ((escape) (loop (fx+ k 1) depth 'code closed?))
+              ((string-escape) (loop (fx+ k 1) depth 'string closed?))
               ((string)
                (loop (fx+ k 1) depth
-                     (case c ((#\") 'code) ((#\\) 'string-escape) (else 'string))))
+                     (case c ((#\") 'code) ((#\\) 'string-escape) (else 'string))
+                     (or closed?
+                         (and (char=? c #\") (fx<=? depth 0)))))
               (else
-               (loop (fx+ k 1) depth (if (memv c '(#\newline #\return)) 'code 'comment)))))))))
+               (loop (fx+ k 1) depth
+                     (if (memv c '(#\newline #\return)) 'code 'comment)
+                     closed?))))))))
 (def-var! "clojure.core" "__parse-next-arriving" jolt-parse-next-arriving)
 ;; Raise end of input for a reader whose buffer is s: the reference's
 ;; ReaderException, standing past the whole input.
@@ -3114,6 +3159,10 @@
 (def-var! "clojure.core" "__numbering-advance!" jolt-numbering-advance!)
 (def-var! "clojure.core" "__parse-next-numbered" jolt-parse-next-numbered)
 (def-var! "clojure.core" "__read-eof" jolt-read-eof)
+;; Did the read of S from I through K stop at a token's end, on a \r it looked at?
+(def-var! "clojure.core" "__read-ahead-cr?"
+  (lambda (s i k)
+    (and (fx<? k (string-length s)) (char=? (string-ref s k) #\return) (rdr-token-end? s i k))))
 ;; Text as a java.io.LineNumberReader hands it over, each \r and \r\n a \n: the
 ;; string itself when it has no \r.
 (define (fold-line-endings s)

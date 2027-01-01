@@ -21,6 +21,10 @@
 ;; load rt.ss themselves) never share a top level, and two identical
 ;; definitions replace nothing, so neither counts.
 ;;
+;; And a name ONE file defines twice, identical or not: records-dispatch.ss's
+;; test for a persistent list was replaced by a wider one 570 lines below it, so
+;; a PersistentQueue answered List's getFirst and reversed.
+;;
 ;; Modes:
 ;;   (default)  gate — exit 1 on any collision
 ;;   --list     print the record names it collected, exit 0
@@ -112,7 +116,8 @@
                        (hashtable-update! define-forms n
                          (lambda (l) (cons (cons path d) l)) '())))))))))))))
 
-;; (name file-a file-b) for each name two runtime files define differently
+;; (name file-a file-b) for each name two runtime files define differently, or
+;; one file defines twice
 (define (duplicate-defines)
   (let ((out '()))
     (vector-for-each
@@ -121,10 +126,10 @@
           (when (pair? l)
             (for-each
               (lambda (o)
-                (unless (or (string=? (car o) (caar l))
-                            (and (hashtable-ref drivers (car o) #f)
-                                 (hashtable-ref drivers (caar l) #f))
-                            (equal? (cdr o) (cdar l)))
+                (unless (and (not (string=? (car o) (caar l)))
+                             (or (and (hashtable-ref drivers (car o) #f)
+                                      (hashtable-ref drivers (caar l) #f))
+                                 (equal? (cdr o) (cdar l))))
                   (set! out (cons (list n (car o) (caar l)) out))))
               (cdr l))
             (loop (cdr l)))))
@@ -148,10 +153,12 @@
                   (car p) (cdr p) (hashtable-ref generated (car p) #f)))
         hits)
       (for-each
-        (lambda (d) (printf "  FAIL: ~a is defined in both ~a and ~a\n" (car d) (cadr d) (caddr d)))
+        (lambda (d) (if (string=? (cadr d) (caddr d))
+                        (printf "  FAIL: ~a is defined twice in ~a\n" (car d) (cadr d))
+                        (printf "  FAIL: ~a is defined in both ~a and ~a\n" (car d) (cadr d) (caddr d))))
         dups)
       (if (and (null? hits) (null? dups))
-          (begin (printf "OK: no top-level define shadows a record's name (~a names) or another file's define\n"
+          (begin (printf "OK: no top-level define shadows a record's name (~a names) or another define\n"
                          (hashtable-size generated))
                  (exit 0))
           (exit 1))))

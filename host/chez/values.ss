@@ -1058,7 +1058,11 @@
 ;; (hasheq-rejects?, collections.ss). A collection's cached hash was made by hashing
 ;; its elements, so the flag is down before any cache it matters to is filled.
 (define hasheq-agrees? #t)
-(define (hasheq-may-disagree!) (when hasheq-agrees? (set! hasheq-agrees? #f)))
+(define (hasheq-may-disagree!)
+  (when hasheq-agrees?
+    (set! hasheq-agrees? #f)
+    ;; neither this store nor that of a cached hash, a fixnum, has a fence of its own
+    (memory-order-release)))
 ;; what the arm walks of jolt-hash and jolt-hasheq are about to hash
 (define (note-hashed! x)
   (unless (or (number? x) (jolt-symbol? x) (jolt-sequential? x) (jolt-coll? x) (jrec? x))

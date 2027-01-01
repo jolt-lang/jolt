@@ -7,58 +7,6 @@
   (:require [jolt.ir :refer [map-ir-children]]
             [jolt.op-registry :as op-registry]))
 
-;; Case-based narrowing (Baker, "The Nimble Type Inferencer", §4.1): a type test
-;; on a local proves that local's type in the branch the test guards, so a fn
-;; that dispatches by hand, (if (double? x) (* x x) ...), gets a specialized arm.
-;; Each predicate here answers true for exactly one lattice type: double? is
-;; flonum? on the host, string?/keyword?/number? are the scalar tags' own tests.
-;; float? is absent (it also accepts a jfloat, which is not a flonum), and so are
-;; int?/integer?, which accept bignums a :long op would overflow on.
-(def type-test-preds {"double?" :double "string?" :str "keyword?" :kw "number?" :num})
-
-(defn boolean-let
-  "An `and`/`or` the macro expanded, as [kind temp a b], or nil: (let* [g a] (if g
-  b g)) is (and a b), and (let* [g a] (if g g b)) is (or a b)."
-  [node]
-  (let [bs (get node :bindings) body (get node :body)]
-    (when (and (= :let (get node :op)) (= 1 (count bs)) (= :if (get body :op)))
-      (let [g (nth (nth bs 0) 0) a (nth (nth bs 0) 1)
-            g? (fn [n] (and (= :local (get n :op)) (= g (get n :name))))]
-        (when (g? (get body :test))
-          (cond (g? (get body :else)) [:and g a (get body :then)]
-                (g? (get body :then)) [:or g a (get body :else)]
-                :else nil))))))
-
-(defn- core-pred
-  "The name of the one-argument clojure.core fn TEST calls, or nil."
-  [test]
-  (let [f (get test :fn)]
-    (when (and (= :invoke (get test :op)) (= :var (get f :op)) (= "clojure.core" (get f :ns))
-               (= 1 (count (get test :args))))
-      (get f :name))))
-
-(defn test-facts
-  "What TEST coming out TRUTHY? (true or false) says of the locals it type-tests,
-  as [[local pred-name held?] ...] in the order the tests ran. `not` flips, and a
-  true `and` or a false `or` says what each of its parts does. The second part is
-  in the scope of the macro's temp, so a test of that name there is of the temp,
-  not of a local of the same name outside."
-  [test truthy?]
-  (let [pred (core-pred test) arg (when pred (nth (get test :args) 0))]
-    (cond
-      (and (contains? type-test-preds pred) (= :local (get arg :op)))
-      [[(get arg :name) pred truthy?]]
-
-      (= pred "not") (test-facts arg (not truthy?))
-
-      :else
-      (let [bl (when-not pred (boolean-let test))]
-        (if (and bl (= truthy? (= :and (nth bl 0))))
-          (reduce (fn [acc f] (if (= (nth bl 1) (nth f 0)) acc (conj acc f)))
-                  (test-facts (nth bl 2) truthy?)
-                  (test-facts (nth bl 3) truthy?))
-          [])))))
-
 ;; Folding computes with THE ACTUAL jolt fns, so a folded result matches what
 ;; the unfolded code would produce at runtime by construction. Conservative:
 ;; numbers only, the op table only names pure numeric fns, and any throw

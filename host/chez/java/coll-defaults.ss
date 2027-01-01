@@ -20,13 +20,6 @@
 (define (cd-truthy? x) (jolt-truthy? x))
 (define (cd-size self) (jnum->exact (cd-call self "size")))
 (define (cd-elems c) (seq->list (jolt-seq c)))
-;; Collection.contains on any argument collection, as the JDK calls it: through
-;; the argument's own contains, so a TreeSet's comparator or a HashSet's hash
-;; decides.
-(define (cd-has? c x)
-  (cond ((pset? c) (jolt-contains? c x))
-        ((jhost? c) (cd-truthy? (cd-call c "contains" x)))
-        (else (and (exists (lambda (e) (objects-equals? x e)) (cd-elems c)) #t))))
 ;; a walk through ITERATOR, removing what DROP? picks; #t when anything went
 (define (cd-iter-remove! self drop?)
   (let ((it (cd-call self "iterator")))
@@ -49,6 +42,26 @@
 ;; toArray(), toArray(T[]) and Collection.toArray(IntFunction)
 (define cd-to-array jcoll-to-array)
 
+;; AbstractCollection.remove(Object): the first element equal to X, through the
+;; iterator, so a collection whose iterator refuses has nothing refused for an
+;; element it does not hold.
+(define (cd-remove self x)
+  (let ((it (cd-call self "iterator")))
+    (let loop ()
+      (cond ((not (cd-truthy? (cd-call it "hasNext"))) #f)
+            ((objects-equals? x (cd-call it "next")) (cd-call it "remove") #t)
+            (else (loop))))))
+
+;; AbstractCollection.removeAll walks the receiver; AbstractSet's, of a larger
+;; receiver, removes each element C gives (so a Hashtable's key set refuses a nil
+;; in it, and a TreeSet compares with its own order).
+(define (cd-remove-all! self c)
+  (jutil-need-coll c)
+  (let ((xs (and (rd-instance-of? "java.util.Set" self) (jutil-arg-elems c))))
+    (if (and xs (fx>? (cd-size self) (length xs)))
+        (fold-left (lambda (gone? x) (or (cd-truthy? (cd-call self "remove" x)) gone?)) #f xs)
+        (cd-iter-remove! self (lambda (x) (cd-has? c x))))))
+
 ;; ---- AbstractCollection -------------------------------------------------------------
 (define cd-collection-defaults
   (list
@@ -56,16 +69,17 @@
     ;; AbstractCollection.add: a collection that defines no add refuses one
     (list "add" 1 (lambda (self x) (throw-jvm 'UnsupportedOperationException jolt-nil)))
     (list "contains" 1 (lambda (self x) (and (exists (lambda (e) (objects-equals? x e)) (cd-elems self)) #t)))
-    (list "containsAll" 1 (lambda (self c) (for-all (lambda (x) (cd-truthy? (cd-call self "contains" x))) (cd-elems c))))
+    (list "containsAll" 1 (lambda (self c) (for-all (lambda (x) (cd-truthy? (cd-call self "contains" x))) (jutil-arg-elems c))))
     (list "addAll" 1 (lambda (self c)
-                       (fold-left (lambda (ch x) (or (cd-truthy? (cd-call self "add" x)) ch)) #f (cd-elems c))))
-    (list "removeAll" 1 (lambda (self c) (cd-iter-remove! self (lambda (x) (cd-has? c x)))))
-    (list "retainAll" 1 (lambda (self c) (cd-iter-remove! self (lambda (x) (not (cd-has? c x))))))
-    (list "removeIf" 1 (lambda (self p) (cd-iter-remove! self (lambda (x) (cd-truthy? (jolt-fi-call p "test" x))))))
+                       (fold-left (lambda (ch x) (or (cd-truthy? (cd-call self "add" x)) ch)) #f (jutil-arg-elems c))))
+    (list "remove" 1 cd-remove)
+    (list "removeAll" 1 cd-remove-all!)
+    (list "retainAll" 1 (lambda (self c) (jutil-need-coll c) (cd-iter-remove! self (lambda (x) (not (cd-has? c x))))))
+    (list "removeIf" 1 (lambda (self p) (jutil-need-arg p) (cd-iter-remove! self (lambda (x) (cd-truthy? (jolt-fi-call p "test" x))))))
     (list "clear" 0 (lambda (self) (cd-iter-remove! self (lambda (x) #t)) jolt-nil))
     (list "toArray" 0 (lambda (self) (cd-to-array (cd-elems self) '())))
     (list "toArray" 1 (lambda (self a) (cd-to-array (cd-elems self) (list a))))
-    (list "forEach" 1 (lambda (self f) (for-each (lambda (x) (jolt-fi-call f "accept" x)) (cd-elems self)) jolt-nil))))
+    (list "forEach" 1 (lambda (self f) (jutil-need-arg f) (for-each (lambda (x) (jolt-fi-call f "accept" x)) (cd-elems self)) jolt-nil))))
 
 ;; ---- AbstractList -------------------------------------------------------------------
 (define (cd-index-of self x)
@@ -107,10 +121,14 @@
     (list "getLast" 0 cd-last)
     (list "addFirst" 1 (lambda (self x) (cd-call self "add" (->num 0) x) jolt-nil))
     (list "addLast" 1 (lambda (self x) (cd-call self "add" (->num (cd-size self)) x) jolt-nil))
-    (list "removeFirst" 0 (lambda (self) (cd-first self) (cd-call self "remove" (->num 0))))
-    (list "removeLast" 0 (lambda (self) (cd-last self) (cd-call self "remove" (->num (fx- (cd-size self) 1)))))
+    (list "removeFirst" 0 (lambda (self) (cd-first self) (jolt-list-remove-index self (->num 0))))
+    (list "removeLast" 0 (lambda (self) (cd-last self) (jolt-list-remove-index self (->num (fx- (cd-size self) 1)))))
     (list "addAll" 2 (lambda (self i c)
-                       (let loop ((xs (cd-elems c)) (k (jnum->exact i)))
+                       (let ((i (jnum->exact i)) (n (cd-size self)))
+                         (unless (and (fx>=? i 0) (fx<=? i n))
+                           (throw-jvm 'IndexOutOfBoundsException
+                                      (string-append "Index: " (number->string i) ", Size: " (number->string n)))))
+                       (let loop ((xs (jutil-arg-elems c)) (k (jnum->exact i)))
                          (if (null? xs)
                              (pair? (cd-elems c))
                              (begin (cd-call self "add" (->num k) (car xs)) (loop (cdr xs) (fx+ k 1)))))))))
@@ -159,7 +177,7 @@
     (cons "remove" (lambda (self)
                      (cdi-need-last self)
                      (cdi-check! self)
-                     (cd-call (cdi-list self) "remove" (->num (cdi-last self)))
+                     (jolt-list-remove-index (cdi-list self) (->num (cdi-last self)))
                      (when (fx<? (cdi-last self) (cdi-cursor self)) (cdi-cursor! self (fx- (cdi-cursor self) 1)))
                      (cdi-last! self -1)
                      (cdi-resync! self)
@@ -188,10 +206,16 @@
             (register-host-methods! (car p) cd-list-iterator-methods))
           '(("cd-arraylist-listitr" . "java.util.ArrayList$ListItr")
             ("cd-vector-listitr" . "java.util.Vector$ListItr")
-            ("cd-abstractlist-listitr" . "java.util.AbstractList$ListItr")))
+            ("cd-abstractlist-listitr" . "java.util.AbstractList$ListItr")
+            ("cd-vec-listitr" . "clojure.lang.APersistentVector$1")))
+(let ((refuse (lambda _ (throw-jvm 'UnsupportedOperationException jolt-nil))))
+  (register-host-methods! "cd-vec-listitr"
+    (append (list (cons "set" (lambda (self x) (refuse))) (cons "add" (lambda (self x) (refuse)))
+                  (cons "remove" (lambda (self) (refuse))))
+            (remp (lambda (m) (member (car m) '("set" "add" "remove"))) cd-list-iterator-methods))))
 (jch-register-supers! "java.util.ListIterator" '("java.util.Iterator"))
 (register-seq-arm-last! (lambda (x) (and (jhost? x) (member (jhost-tag x) '("cd-arraylist-listitr" "cd-vector-listitr"
-                                                                       "cd-abstractlist-listitr")) #t))
+                                                                       "cd-abstractlist-listitr" "cd-vec-listitr")) #t))
   (lambda (it)
     (let ((lst (cdi-list it)))
       (let loop ((i (fx- (cd-size lst) 1)) (acc '()))
@@ -248,13 +272,24 @@
   (unless (and (fx>=? i 0) (fx<=? i (cds-n s)))
     (throw-jvm 'IndexOutOfBoundsException
                (string-append "Index: " (number->string i) ", Size: " (number->string (cds-n s)))))
-  (let ((xs (cd-elems c)))
+  (let ((xs (jutil-arg-elems c)))
     (cds-check! s)
     (and (pair? xs)
          (begin
            (cd-call (cds-parent s) "addAll" (->num (fx+ (cds-off s) i)) (list->cseq xs))
            (cds-moved! s (length xs))
            #t))))
+(define (cds-remove-index self i)
+  (let ((i (if (fixnum? i) i (jnum->exact i))))
+    (cd-index-check! i (cds-n self))
+    (cds-check! self)
+    (let ((old (jolt-list-remove-index (cds-parent self) (->num (fx+ (cds-off self) i)))))
+      (cds-moved! self -1) old)))
+(define (cds-remove-object self x)
+  (let ((i (begin (cds-check! self) (cd-index-of self x))))
+    (if (fx<? i 0) #f
+        (begin (jolt-list-remove-index (cds-parent self) (->num (fx+ (cds-off self) i)))
+               (cds-moved! self -1) #t))))
 (define (cds-range-remover lst)
   (let ((r (and (jhost? lst) (assoc (jhost-tag lst) cds-range-removers)))) (and r (cdr r))))
 (define cd-sublist-methods
@@ -278,17 +313,7 @@
                      (cd-call (cds-parent self) "add" (->num (fx+ (cds-off self) i)) x)
                      (cds-moved! self 1)
                      jolt-nil))))
-    (cons "remove" (lambda (self x)
-                     ;; remove(int) by position (the index is checked before the
-                     ;; count, as SubList checks it); remove(Object) is the first equal
-                     (if (and (fixnum? x) (not (jfloat? x)))
-                         (let ((i x)) (cd-index-check! i (cds-n self)) (cds-check! self)
-                           (let ((old (cd-call (cds-parent self) "remove" (->num (fx+ (cds-off self) i)))))
-                             (cds-moved! self -1) old))
-                         (let ((i (begin (cds-check! self) (cd-index-of self x))))
-                           (if (fx<? i 0) #f
-                               (begin (cd-call (cds-parent self) "remove" (->num (fx+ (cds-off self) i)))
-                                      (cds-moved! self -1) #t))))))
+    (cons "remove" cds-remove-object)
     (cons "addAll" (case-lambda ((self c) (cds-add-all! self (cds-n self) c))
                                 ((self i c) (cds-add-all! self (jnum->exact i) c))))
     (cons "clear" (lambda (self)
@@ -298,7 +323,7 @@
                             ((cds-range-remover (cds-parent self))
                              => (lambda (remove!) (remove! (cds-parent self) (cds-off self) n)))
                             (else (do ((k 0 (fx+ k 1))) ((fx=? k n))
-                                    (cd-call (cds-parent self) "remove" (->num (cds-off self))))))
+                                    (jolt-list-remove-index (cds-parent self) (->num (cds-off self))))))
                       (cds-moved! self (fx- 0 n)))
                     jolt-nil))
     ;; made without a check: the window inside reports a change on first use
@@ -310,6 +335,7 @@
 (for-each (lambda (p)
             (hashtable-set! jhost-tag->fqn (car p) (cadr p))
             (register-host-methods! (car p) cd-sublist-methods)
+            (register-list-removers! (car p) cds-remove-object cds-remove-index)
             (register-jutil-coll! (car p) (caddr p) cds-elems))
           '(("cd-arraylist-sublist" "java.util.ArrayList$SubList" ralist)
             ("cd-ra-sublist" "java.util.AbstractList$RandomAccessSubList" ralist)
@@ -343,7 +369,7 @@
     (list "isEmpty" 0 (lambda (self) (fx=? 0 (cd-size self))))
     (list "containsValue" 1 (lambda (self x) (and (exists (lambda (e) (objects-equals? x (cd-ev e))) (cd-map-entries self)) #t)))
     (list "getOrDefault" 2 (lambda (self k d) (let ((v (cd-map-ref self k))) (if (eq? v cd-absent) d v))))
-    (list "putAll" 1 (lambda (self m) (for-each (lambda (e) (cd-call self "put" (cd-ek e) (cd-ev e))) (cd-elems m)) jolt-nil))
+    (list "putAll" 1 (lambda (self m) (for-each (lambda (e) (cd-call self "put" (cd-ek e) (cd-ev e))) (jutil-map-arg-elems m)) jolt-nil))
     (list "putIfAbsent" 2 (lambda (self k v)
                             (let ((old (cd-call self "get" k)))
                               (if (jolt-nil? old) (cd-call self "put" k v) old))))
@@ -379,8 +405,7 @@
                                 ((cd-truthy? (cd-call self "containsKey" k)) (cd-call self "remove" k) jolt-nil)
                                 (else jolt-nil)))))
     (list "merge" 3 (lambda (self k v f)
-                      (cd-non-nil! f)
-                      (cd-non-nil! v)
+                      (check-merge-args! v f)
                       (let* ((old (cd-call self "get" k))
                              (nv (if (jolt-nil? old) v (jolt-fi-call f "apply" old v))))
                         (if (jolt-nil? nv)
@@ -499,4 +524,15 @@
     (cond ((null? ds) #f)
           ((and (string=? (caar ds) name) (fx=? (cadar ds) argc)) (caddar ds))
           (else (loop (cdr ds))))))
-(set-rd-coll-hooks! cd-to-array-into cd-map-default)
+;; List.listIterator over a jolt collection of KIND (dot-coll-kind), by the class
+;; the JVM gives each: a vector's own, over nth, which checks no starting index;
+;; a list's or seq's over an unmodifiable copy; a LazySeq's over an ArrayList of
+;; its elements, so that one takes set, add and remove.
+(define (cd-coll-list-iterator obj kind args)
+  (if (eq? kind 'vec)
+      (begin
+        (when (pair? args) (jutil-need-arg (car args)))
+        (make-jhost "cd-vec-listitr" (vector obj (if (pair? args) (jnum->exact (car args)) 0) -1 #f)))
+      (let ((it (apply cd-call (make-arraylist (seq->list (jolt-seq obj))) "listIterator" args)))
+        (if (eq? kind 'lazy) it (make-jhost "jx-unmod-listiter" (vector it))))))
+(set-rd-coll-hooks! cd-to-array-into cd-map-default cd-coll-list-iterator)

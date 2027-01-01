@@ -159,9 +159,8 @@ check h2 "$(run '(let [w (java.io.StringWriter.)] (binding [*out* w] (.println S
 check k  "$(run '(.write System/out (.getBytes "bytes-out")) (flush)')" "bytes-out"
 check k2 "$(run '(.write System/out (.getBytes "0123456789") 2 3) (flush)')" "234"
 check k3 "$(run '(do (.write System/out 65) (.write System/out 66) (flush))')" "AB"
-# the same three through a StringWriter, so the writer family agrees with the
-# stream family instead of each rendering its own way
-check k4 "$(run '(let [w (java.io.StringWriter.)] (.write w (.getBytes "abc")) (.write w 68) (.write w "0123456789" 2 3) (println (str w)))')" "abcD234"
+# the int and the region through a StringWriter; a Writer has no write(byte[])
+check k4 "$(run '(let [w (java.io.StringWriter.)] (.write w 68) (.write w "0123456789" 2 3) (println (str w) (try (.write w (.getBytes "abc")) (catch IllegalArgumentException _ :refused))))')" "D234 :refused"
 # a char[] is its characters for write AND print (the JVM has an overload for
 # both); a byte[] only for write, since print(Object) is all it can reach.
 check k5 "$(run '(let [w (java.io.StringWriter.)] (.write w (char-array [\x \y])) (.write w (char-array [\z]) 0 1) (println (str w)))')" "xyz"
@@ -228,6 +227,15 @@ check n4 "$(run '(let [l (read-line)] (println (pr-str [(count l) (subs l 200 20
 # it cannot peek at is carried to the next line by the flag rather than coming
 # back as an empty one
 check n5 "$(run '(do (def bs (atom (seq (.getBytes "px\r\ny\n")))) (System/setIn (proxy [java.io.InputStream] [] (read [] (if-let [s @bs] (let [b (first s)] (swap! bs next) (bit-and b 255)) -1)))) (println (pr-str [(read-line) (read-line) (read-line)])))')" "[\"px\" \"y\" nil]"
+
+# whose turn it is to pass over the \n of a \r\n when the reads of *in* are mixed
+# (JVM): a character or line read owes it and the next such read passes over it, a
+# bulk read after an empty line or a form is handed it, one after any other line is not
+n6_bulk='(let [bulk (fn [n] (let [b (char-array n) k (.read *in* b 0 n)] (mapv int (take k b))))]'
+check n6 "$(run "$n6_bulk"' (println (pr-str [(read-line) (bulk 1) (read-line)])))' "$(printf '\r\nbc\n')")" "[\"\" [10] \"bc\"]"
+check n7 "$(run "$n6_bulk"' (println (pr-str [(read) (bulk 1) (read-line)])))' "$(printf 'a\r\nbc\n')")" "[a [10] \"bc\"]"
+check n8 "$(run "$n6_bulk"' (println (pr-str [(read-line) (bulk 1) (read-line)])))' "$(printf 'a\r\nbc\n')")" "[\"a\" [98] \"c\"]"
+check n9 "$(run '(println (pr-str [(read-line) (read-line) (.read *in*) (read) (read-line)]))' "$(printf '\r\n\r\nx y\r\nz')")" "[\"\" \"\" 120 y \"\"]"
 
 # --- (o) a Reader over System/in does not take the stream away ---------------
 # R6RS transcoded-port takes ownership of the port it wraps, so building the

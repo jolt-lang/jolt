@@ -657,6 +657,10 @@
     ("process-builder" "redirectInput" 0 1)
     ("process-builder" "redirectOutput" 0 1)
     ("properties" "getProperty" 1 2)
+    ("piped-reader" "mark" 1)
+    ("piped-reader" "read" 0 1 3)
+    ("piped-writer" "append" 1 3)
+    ("piped-writer" "write" 1 3)
     ("pushback-reader" "read" 0 1 3)
     ("pushback-reader" "unread" 1 3)
     ("random" "nextInt" 0 1 2)
@@ -1733,6 +1737,12 @@
 (register-str-render!
   jhost?
   (lambda (x) (let ((f (host-tostring-of x))) (if f (f x) (host-object-tostring x)))))
+(set! jolt-host-list-get
+  (lambda (d i)
+    (let ((m (and (jhost? d) (host-method-ref (jhost-tag d) "get"))))
+      (if (and m (host-arity-ok? m 1 #t))
+          (m d i)
+          (jolt-nth d i)))))
 
 ;; ---- a method call site on a host object ------------------------------------
 ;; An unhinted (.size q) on a jhost walked every arm ahead of host-type-arm, each
@@ -1821,8 +1831,10 @@
                            (jrec-bare-field obj name))))
                (if k
                    (let* ((i (jrec-field-index obj k))
-                          (f (lambda (o) (jrec-field-ref o i))))
-                     (set-box! site (vector (jrec-desc obj) f arms epoch))
+                          (f (lambda (o) (jrec-field-ref o i)))
+                          (new (vector (jrec-desc obj) f arms epoch)))
+                     (memory-order-release)
+                     (set-box! site new)
                      (f obj))
                    (record-method-dispatch-base obj name (apply jolt-vector argl)))))
             ;; the walk reached the arm that answers a deftype's declared method
@@ -1834,10 +1846,12 @@
                   (jrec-method-arity obj name (fx+ 1 (length argl))))
              => (lambda (f)
                   (if (procedure? f)
-                      (let ((call (if hash?
-                                      (lambda (x) (declared-hash-int (f x)))
-                                      f)))
-                        (set-box! site (vector (jrec-desc obj) call arms epoch))
+                      (let* ((call (if hash?
+                                       (lambda (x) (declared-hash-int (f x)))
+                                       f))
+                             (new (vector (jrec-desc obj) call arms epoch)))
+                        (memory-order-release)
+                        (set-box! site new)
                         (apply call obj argl))
                       (record-method-dispatch obj name (apply jolt-vector argl)))))
             (else
@@ -3132,7 +3146,7 @@
 ;; hit is a slot read and an epoch compare, where the procedure above was three
 ;; calls -- itself, host-static-site-hit, host-static-epoch -- ahead of the
 ;; method, on every Character/isWhitespace a scanner makes per character.
-(define-syntax host-static-proc-site/i
+(sa-define-sourced-syntax host-static-proc-site/i
   (syntax-rules ()
     ((_ site0 class member n)
      (let* ((site site0) (st (vector-ref site 0)))
@@ -3251,9 +3265,12 @@
 (define (host-new-site-miss site class . args)
   (let* ((epoch class-ctor-epoch) (ctor (host-new-ctor class)))
     (if ctor
-        (begin (set-box! site (cons epoch ctor)) (apply ctor args))
+        (let ((new (cons epoch ctor)))
+          (memory-order-release)
+          (set-box! site new)
+          (apply ctor args))
         (apply host-new class args))))
-(define-syntax host-new-site/i
+(sa-define-sourced-syntax host-new-site/i
   (syntax-rules ()
     ((_ site0 class arg ...)
      (let* ((site site0) (c (unbox site)))
@@ -3266,9 +3283,12 @@
 (define (host-new-site-resolve site class)
   (let* ((epoch class-ctor-epoch) (ctor (host-new-ctor class)))
     (if ctor
-        (begin (set-box! site (cons epoch ctor)) ctor)
+        (let ((new (cons epoch ctor)))
+          (memory-order-release)
+          (set-box! site new)
+          ctor)
         (lambda args (apply host-new class args)))))
-(define-syntax host-new-site-ctor/i
+(sa-define-sourced-syntax host-new-site-ctor/i
   (syntax-rules ()
     ((_ site0 class)
      (let* ((site site0) (c (unbox site)))

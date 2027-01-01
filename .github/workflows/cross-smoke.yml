@@ -6,9 +6,10 @@
 #   ta6le (x86_64 Linux) host  ->  tarm64le (aarch64 Linux) target,
 # verified under qemu with a byte-identical-output diff against the native
 # build. It also cross-builds a managed-runtime shared library and calls its
-# export through a target-compiled dlopen driver. A change that bakes host state
-# into the Scheme emission (an absolute path, a compile-time machine-type
-# constant) fails this job.
+# export through a target-compiled dlopen driver, and runs native regions, linked
+# ones and ones made at run time, in a cross-built executable and library. A
+# change that bakes host state into the Scheme emission (an absolute path, a
+# compile-time machine-type constant) fails this job.
 #
 # Manual-dispatch only: it is a guard for cross-compile work, not a per-push
 # gate. ~25 min cold, ~8 min with a warm Chez cache. (jolt-lang/jolt#375)
@@ -40,7 +41,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/chez
-          key: chez-cross-v10.4.1-ta6le-tarm64le-pic-v2-${{ hashFiles('host/chez/chez-patches/*.patch') }}
+          key: chez-cross-v10.4.1-ta6le-tarm64le-pic-v3-${{ hashFiles('host/chez/chez-patches/*.patch') }}
 
       - name: Build Chez host + tarm64le boot files + cross kernel
         if: steps.cache-chez.outputs.cache-hit != 'true'
@@ -121,3 +122,9 @@ jobs:
           # the gzip round trip through the zlib the cross-built library links
           test "$got" = "5 8 1"
           echo "cross-library smoke OK: add(2,3)=5, point_size=8, gzip_ok=1 through dlopen+jolt_lookup"
+
+      - name: Native regions, cross-built with --jit + qemu verification
+        run: |
+          JOLT_BIN=bin/jolt JOLT_REQUIRE_BUILDLIB=1 JOLT_TARGET_CC=aarch64-linux-gnu-gcc \
+            sh host/chez/native-cross-smoke.sh tarm64le /tmp/pack-tarm64le \
+              qemu-aarch64-static -L /usr/aarch64-linux-gnu

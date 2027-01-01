@@ -1,5 +1,5 @@
 (ns input)
 
-(defn f [] (let [g nil] (g 1)))
+(defn f [g] (g 1))
 
-(f)
+(f nil)

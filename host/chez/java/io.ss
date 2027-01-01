@@ -267,7 +267,7 @@
         (let-values (((out extract) (open-bytevector-output-port)))
           (let loop ((i 0))
             (cond ((fx>=? i n)
-                   (utf8->string (extract)))
+                   (utf8-bytes->string (extract)))
                   ((and (char=? (string-ref s i) #\%) (fx<=? (fx+ i 3) n)
                         (string->number (substring s (fx+ i 1) (fx+ i 3)) 16))
                    => (lambda (b) (put-u8 out b) (loop (fx+ i 3))))
@@ -481,11 +481,13 @@
       (and (hashtable-ref embedded-source-index name #f) #t)))
 
 ;; --- with-port: open a port, do work, close on success or throw ----------------
+;; A close that fails (the last flush, on a full disk) is PROC's failure when PROC
+;; returned; when PROC is already leaving another way, that is what the caller sees.
 (define (with-port port proc)
-  (guard (e (#t (guard (_ (#t #f)) (close-port port)) (raise e)))
-    (let ((result (proc port)))
-      (close-port port)
-      result)))
+  (let ((done? #f))
+    (dynamic-wind jolt-finally-in
+                  (lambda () (let ((result (proc port))) (close-port port) (set! done? #t) result))
+                  (lambda () (unless done? (guard (_ (#t #f)) (close-port port)))))))
 
 ;; --- entries of an archive as paths ------------------------------------------
 ;; A namespace source or a resource inside a jar on the roots is spelled as the
@@ -785,7 +787,19 @@
 ;; that needs an order sorts. Chez's directory-list conses each name onto the
 ;; front as it reads, on both (c/io.c S_directory_list, S_find_files), so its
 ;; answer is that order reversed.
-(define (os-directory-list p) (reverse (directory-list p)))
+;; On POSIX the kernel's names are octets and directory-list decodes them with
+;; utf8->string, which drops a leading BOM: the name then opened no file. Asked
+;; for here they decode as every other octet string does. A directory that can't
+;; be read goes through directory-list for its error.
+(define c-directory-list
+  (and (not (eq? (sa-os-family) 'windows))
+       (jolt-foreign-proc-safe "(cs)directory_list" '(string) 'scheme-object)))
+(define (os-directory-list p)
+  (let ((names (and c-directory-list (c-directory-list p))))
+    (if (and names (not (string? names)))
+        (remp (lambda (s) (or (string=? s ".") (string=? s "..")))
+              (fold-left (lambda (acc bv) (cons (utf8-bytes->string bv) acc)) '() names))
+        (reverse (directory-list p)))))
 
 ;; directory children in the OS's order (the __list-dir seed primitive). The children keep
 ;; the FORM OF THE PARENT, like File.listFiles(), which builds each child as
@@ -1015,10 +1029,10 @@
 
 (define (jfile-cstr buf)                        ; buf up to the first NUL, as a string
   (let loop ((i 0))
-    (cond ((>= i (bytevector-length buf)) (utf8->string buf))
+    (cond ((>= i (bytevector-length buf)) (utf8-bytes->string buf))
           ((= 0 (bytevector-u8-ref buf i))
            (let ((bv (make-bytevector i)))
-             (do ((j 0 (+ j 1))) ((= j i) (utf8->string bv))
+             (do ((j 0 (+ j 1))) ((= j i) (utf8-bytes->string bv))
                (bytevector-u8-set! bv j (bytevector-u8-ref buf j)))))
           (else (loop (+ i 1))))))
 
@@ -2899,31 +2913,39 @@
   (rdr-make-origin s i (+ 1 (vector-ref st 3)) (vector-ref st 4) (vector-ref st 5) (vector-ref st 9)))
 
 ;; A form read that ends a token has read the character after it and pushed it
-;; back, as LispReader does. SR, the StringReader the pushback reader ST reads out
-;; of, stands at that character. Only a line ending or the end of input leaves a
-;; trace of it: the line is counted, and the column steps back from its start.
+;; back, as LispReader does: the pushback holds it, so a one-character pushback has
+;; no room for another. SR, the StringReader the pushback reader ST reads out of,
+;; stands at that character. A line ending is counted, and the column steps back
+;; from its start.
 (define (pbr-peek! st sr)
   (let ((s (sr-s sr)) (p (sr-pos sr)))
     (cond
-      ((fx>=? p (string-length s)) (pbr-fold-eof! st))
-      ((memv (string-ref s p) '(#\newline #\return))
-       (let ((als (vector-ref st 6)))
-         (pbr-count! st s p (fx+ p 1))
-         (vector-set! st 6 als)
-         (vector-set! st 4 0)
+      ((fx>=? p (string-length s)) (when (vector-ref st 2) (pbr-fold-eof! st)))
+      (else
+       (let ((c (string-ref s p)) (als (vector-ref st 6)) (col (vector-ref st 4)))
+         (define ends-line? (and (vector-ref st 2) (memv c '(#\newline #\return)) #t))
+         (when (vector-ref st 2)
+           (pbr-count! st s p (fx+ p 1))
+           (vector-set! st 6 als)
+           (vector-set! st 4 (if ends-line? 0 col)))
          (sr-pos! sr (fx+ p 1))
-         (vector-set! st 1 (list (->num 10))))))))
-;; ...and its undoing: a line ending read and pushed back, by a form read or by
-;; the program, goes back into the string, uncounted, for the next form read to
-;; count again. So that read is still an index into the string.
+         (vector-set! st 1 (list (->num (if ends-line? 10 (char->integer c))))))))))
+;; ...and its undoing: the last character read, pushed back by a form read or by
+;; the program, goes back into the string, a line ending uncounted, for the next form
+;; read to count again. So that read is still an index into the string.
 (define (pbr-unpeek! st sr)
   (let ((pushed (vector-ref st 1)) (p (sr-pos sr)))
-    (when (and (vector-ref st 2) (pair? pushed) (null? (cdr pushed)) (eqv? (car pushed) 10)
-               (fx>? p 0) (memv (string-ref (sr-s sr) (fx- p 1)) '(#\newline #\return)))
-      (vector-set! st 1 '())
-      (vector-set! st 3 (- (vector-ref st 3) 1))
-      (vector-set! st 5 #f)
-      (sr-pos! sr (fx- p 1)))))
+    (when (and (pair? pushed) (null? (cdr pushed)) (fx>? p 0))
+      (let* ((c (string-ref (sr-s sr) (fx- p 1)))
+             (ends-line? (and (vector-ref st 2) (memv c '(#\newline #\return)))))
+        (when (and (eqv? (car pushed) (if ends-line? 10 (char->integer c)))
+                   ;; the end of the input has not ended this character's line yet
+                   (or ends-line? (not (vector-ref st 2)) (vector-ref st 9)))
+          (vector-set! st 1 '())
+          (when ends-line?
+            (vector-set! st 3 (- (vector-ref st 3) 1))
+            (vector-set! st 5 #f))
+          (sr-pos! sr (fx- p 1)))))))
 
 (define (drain-reader-by-dispatch r)
   (let loop ((acc '()))
@@ -3022,18 +3044,19 @@
   (when (and (jhost? r) (pushback-reader-tag? (jhost-tag r))) (pbr-start-read! (jhost-state r) edn?))
   (let-values (((sr lnst) (host-reader-string-cursor r)))
     (if sr
-        (let* ((s (sr-s sr)) (i (sr-pos sr)) (end (string-length s)))
+        (let* ((st (and (pushback-reader-tag? (jhost-tag r)) (jhost-state r)))
+               (s (sr-s sr)) (i (sr-pos sr)) (end (string-length s)))
           (define (consume! k peek?)
             (when lnst (pbr-count! lnst s i k))
             (sr-pos! sr k)
-            (when (and lnst peek?) (pbr-peek! lnst sr)))
+            (when (and st peek?) (pbr-peek! st sr)))
           (let ((pr (rdr-read-one s i (and lnst (pbr-numbering-origin lnst s i))
                                   edn? cb eof-error? consume!)))
             (if (not pr)
                 (begin (consume! end #t)
                        (values jolt-nil #f (if (pair? capture) (substring s i end) "")))
                 (let ((j (cdr pr)))
-                  (consume! j (and lnst (rdr-token-end? s i j)))
+                  (consume! j (and st (rdr-token-end? s i j)))
                   (values (car pr) #t (if (pair? capture) (substring s i j) ""))))))
         (if (pushback-over-user-reader? r)
             (host-reader-read-incremental r edn? cb eof-error?)
@@ -3077,7 +3100,7 @@
     (define (consume! j peek?)
       (count-through! j)
       (reader-refill! r (substring s j end))
-      (when (and lnst peek?) (pbr-peek! lnst (vector-ref lnst 0))))
+      (when (and st peek?) (pbr-peek! st (vector-ref st 0))))
     (when snap
       (for-each (lambda (k) (vector-set! lnst k (vector-ref snap k))) '(3 4 6 7 9))
       (vector-set! lnst 5 #f))
@@ -3086,7 +3109,7 @@
       (if (not pr)
           (begin (consume! end #t) (values jolt-nil #f (if capture? s "")))
           (let ((j (cdr pr)))
-            (consume! j (and lnst (rdr-token-end? s 0 j)))
+            (consume! j (and st (rdr-token-end? s 0 j)))
             (values (car pr) #t (if capture? (substring s 0 j) "")))))))
 
 ;; A pushback reader whose wrapped reader is the program's own -- a proxy/reify
@@ -3099,10 +3122,13 @@
 (define (pushback-over-user-reader? r)
   (and (jhost? r) (pushback-reader-tag? (jhost-tag r))
        (let loop ((w (vector-ref (jhost-state r) 0)))
-         ;; a BufferedReader is as interactive as the reader it wraps
+         ;; a BufferedReader is as interactive as the reader it wraps; a
+         ;; PipedReader blocks for more input until its writer closes, so
+         ;; draining it to EOF to parse one form would deadlock an open pipe
          (cond ((not (jhost? w)) #t)
+               ((string=? (jhost-tag w) "piped-reader") #t)
                ((string=? (jhost-tag w) "reader-adapter") (loop (reader-adapter-inner w)))
-               ((string=? (jhost-tag w) "pushback-reader") (loop (vector-ref (jhost-state w) 0)))
+               ((pushback-reader-tag? (jhost-tag w)) (loop (vector-ref (jhost-state w) 0)))
                (else #f)))))
 ;; Reader W with CODES to be read before the rest of it: what W has from an earlier put
 ;; back goes after them. A pushback reader of the program's own is wrapped as any other.
@@ -3462,7 +3488,7 @@
        (jolt-close r)
        text))
     ((jfile? src) (slurp-path (jfile-fs src) (jfile-path src)))
-    ((embedded-res? src) (utf8->string (embedded-res-bytes src)))
+    ((embedded-res? src) (utf8-bytes->string (embedded-res-bytes src)))
     ((reader-jhost? src) (drain-reader src))
     ((reify-method-ref src "-read-line")
      (drain-ireader src))
@@ -3640,7 +3666,7 @@
     ((reader-jhost? x) x)
     ((jfile? x) (io-note-file-read! (jfile-fs x))
                 (host-new "StringReader" (read-file-string (jfile-fs x) (jfile-path x))))
-    ((embedded-res? x) (host-new "StringReader" (utf8->string (embedded-res-bytes x))))
+    ((embedded-res? x) (host-new "StringReader" (utf8-bytes->string (embedded-res-bytes x))))
     ((url-jhost? x) (host-new "StringReader" (url-content x)))
     ((uri-jhost? x) (apply jolt-io-reader (uri->url x) opts))
     ((string? x) (let ((p (project-relative x)))
@@ -4115,10 +4141,6 @@
         n
         (throw-jvm 'IllegalArgumentException jolt-nil))))
 ;; A handle's thread is alive while it runs: it is the caller, the boot thread
-;; (whose end is the process's), or a thread jolt started that has not finished.
-(define (thread-handle-alive? id)
-  (or (eqv? id (get-thread-id)) (eqv? id jolt-boot-thread-id) (jolt-started-thread? id)))
-;; A running thread is alive while it runs: it is the caller, the boot thread
 ;; (whose end is the process's), or a thread jolt started that has not finished.
 (define (thread-handle-alive? id)
   (or (eqv? id (get-thread-id)) (eqv? id jolt-boot-thread-id) (jolt-started-thread? id)))

@@ -58,7 +58,7 @@
     (if identity? '()
         (list (cons "equals" (lambda (self o) (jx-call (sqv-view self) "equals" (list o))))
               (cons "hashCode" (lambda (self) (jx-call (sqv-view self) "hashCode" '())))))
-    (list (cons "add" (lambda (self x) (jx-uoe))) (cons "addAll" (lambda (self c) (jx-uoe)))
+    (list (cons "add" (lambda (self x) (jx-uoe))) (cons "addAll" jutil-refuse-add-all)
           (cons "addFirst" (lambda (self x) (jx-uoe))) (cons "addLast" (lambda (self x) (jx-uoe)))
           (cons "reversed" (lambda (self) (jx-call (jx-call (sqv-map self) "reversed" '()) reversed-method '())))
           (cons "getFirst" (lambda (self) (let ((xs (jxc-elems (sqv-view self)))) (if (null? xs) (throw-jvm 'NoSuchElementException jolt-nil) (car xs)))))
@@ -95,6 +95,13 @@
 ;; List.reversed(): ReverseOrderListView, a live view through the list's own get /
 ;; set / add / remove at mirrored indexes. State #(list). An ArrayList's, an
 ;; unmodifiable list's (jutil-views.ss) and a Vector's all answer through it.
+(define (rev-remove-index self i)
+  (let ((i (if (fixnum? i) i (jnum->exact i))))
+    (cd-index-check! i (rev-n self))
+    (jolt-list-remove-index (rev-list self) (->num (fx- (fx- (rev-n self) 1) i)))))
+(define (rev-remove-object self x)
+  (let ((k (cd-last-index-of (rev-list self) x)))
+    (if (fx<? k 0) #f (begin (jolt-list-remove-index (rev-list self) (->num k)) #t))))
 (jx-class! "jx-reverse-list" "java.util.ReverseOrderListView$Rand" '("java.util.ReverseOrderListView" "java.util.RandomAccess"))
 (jch-register-supers! "java.util.ReverseOrderListView" '("java.util.List"))
 (register-host-methods! "jx-reverse-list"
@@ -106,17 +113,13 @@
         (cons "add" (case-lambda
                       ((self x) (cd-call (rev-list self) "add" (->num 0) x) #t)
                       ((self i x) (cd-call (rev-list self) "add" (->num (fx- (rev-n self) (jnum->exact i))) x) jolt-nil)))
-        (cons "remove" (lambda (self i)
-                         (if (and (fixnum? i))
-                             (begin (cd-index-check! i (rev-n self))
-                                    (cd-call (rev-list self) "remove" (->num (fx- (fx- (rev-n self) 1) i))))
-                             (let ((k (cd-last-index-of (rev-list self) i)))
-                               (if (fx<? k 0) #f (begin (cd-call (rev-list self) "remove" (->num k)) #t))))))
+        (cons "remove" rev-remove-object)
         (cons "iterator" (lambda (self) (make-jutil-iterator "jx-reverse-list-itr" (rev-elems self) (lambda (x) (jx-uoe)))))
         (cons "reversed" (lambda (self) (rev-list self)))))
 (jx-class! "jx-reverse-list-itr" "java.util.ReverseOrderListView$DescendingIterator" '("java.util.Iterator"))
 (register-jutil-iterator! "jx-reverse-list-itr")
 (jx-register! "jx-reverse-list" 'ralist rev-elems rev-n #f #f)
+(register-list-removers! "jx-reverse-list" rev-remove-object rev-remove-index)
 ;; Deque.reversed(): ReverseOrderDequeView, each end swapped for the other.
 (define (rvd-d r) (vector-ref (jhost-state r) 0))
 (define rvd-swaps
@@ -149,6 +152,7 @@
 (for-each (lambda (r)
             (jx-class! (car r) (cadr r) (caddr r))
             (register-host-methods! (car r) (host-method-entries "jx-reverse-list"))
+            (register-list-removers! (car r) rev-remove-object rev-remove-index)
             (jx-register! (car r) (cadddr r) rev-elems rev-n #f #f))
           '(("jx-reverse-linkedlist" "java.util.LinkedList$ReverseOrderLinkedListView" ("java.util.LinkedList") list)
             ("jx-cow-reversed" "java.util.concurrent.CopyOnWriteArrayList$Reversed" ("java.util.List" "java.util.RandomAccess") ralist)))
@@ -257,10 +261,8 @@
                            (hm-keys-ordered-map (hmv-map v) (lambda (k) (hashtable-ref t k jolt-nil))))))
     (else (lambda (v) (let* ((m (hmv-map v)) (g (hmn-track! m)))
                         (hm-keys-ordered-map m (lambda (k) (hm-node* m k g))))))))
-(define (hmv-entry-kv e)
-  (or (jolt-host-entry e) (and (jolt-map-entry? e) (cons (jolt-nth e 0) (jolt-nth e 1)))))
 (define (hmv-has-entry? m e)
-  (let ((kv (hmv-entry-kv e)))
+  (let ((kv (map-entry-kv e)))
     (and kv (hashtable-contains? (hm-tbl m) (car kv)) (hm-veq? m (cdr kv) (hmv-ref m (car kv))) #t)))
 (define (hmv-remove-key! m k) (jx-call m "remove" (list k)))
 ;; HashMap$HashIterator: the key order is the walk, slot 4 the modCount it
@@ -314,12 +316,13 @@
         (cons "clear" (lambda (self) (jx-call (hmv-map self) "clear" '())))
         (cons "iterator" (hmv-iterator kind itr-tag))
         (cons "add" (lambda (self x) (jx-uoe)))
-        (cons "addAll" (lambda (self c) (jx-uoe)))
+        (cons "addAll" jutil-view-add-all)
         (cons "toArray" (jxc-to-array (hmv-elems kind)))
         ;; HashMap's view forEach walks the table and checks for a structural
         ;; change once the walk ends; WeakHashMap's and IdentityHashMap's keep
         ;; Iterable's, over the fail-fast iterator
         (cons "forEach" (lambda (self f)
+                          (jutil-need-arg f)
                           (let ((m (hmv-map self)))
                             (if (eq? (hm-ff-kind m) 'end)
                                 (hm-walk m (lambda (k v) (jolt-fi-call f "accept" (hmv-project kind m k))))
@@ -344,7 +347,7 @@
       (jx-class! (t "-entryset") (string-append owner "$EntrySet") '("java.util.AbstractSet"))
       (register-host-methods! (t "-entryset")
         (hmv-common 'entry (t "-entry-itr") hmv-has-entry?
-                    (lambda (m e) (if (hmv-has-entry? m e) (begin (hmv-remove-key! m (car (hmv-entry-kv e))) #t) #f))))
+                    (lambda (m e) (if (hmv-has-entry? m e) (begin (hmv-remove-key! m (car (map-entry-kv e))) #t) #f))))
       (jx-register! (t "-entryset") 'entries (hmv-elems 'entry) (lambda (v) (hashtable-size (hm-tbl (hmv-map v))))
                     (lambda (v e) (hmv-has-entry? (hmv-map v) e)) #f)
       ;; a view's modCount is its map's
@@ -533,32 +536,63 @@
     (if (jolt-nil? d) (jx-uoe)
         (let ((m (hmv-map self)))
           (jolt-nil? (jx-call m "putIfAbsent" (list k d)))))))
-(define wv-key-has (lambda (m k) (hashtable-contains? (hm-tbl m) k)))
+(define (wv-keyset-add-all self c)
+  (cond ((jolt-nil? (vector-ref (jhost-state self) 1)) (jx-uoe))
+        ((jolt-nil? c) (throw-jvm 'NullPointerException
+                                  "Cannot invoke \"java.util.Collection.iterator()\" because \"c\" is null"))
+        (else (fold-left (lambda (added? k) (or (wv-keyset-add self k) added?)) #f (jutil-arg-elems c)))))
+(define wv-key-has (lambda (m k) (jxc-npe-if-nil! k) (hashtable-contains? (hm-tbl m) k)))
+(define (wv-has-value? m v) (jxc-npe-if-nil! v) (hmv-has-value? m v))
+;; CollectionView's bulk methods: addAll is refused whatever it is given; a null collection is refused before anything is
+;; touched, and a null element is one the view doesn't have. KeySetView's and
+;; EntrySetView's removeAll removes each element C gives, unless C is a set with
+;; more in it than the map; ValuesView's walks the view.
+(define (wv-bulk kind has? remove!)
+  (define (walk self drop?) (cd-iter-remove! self drop?))
+  (list (cons "addAll" jutil-refuse-add-all)
+        (cons "containsAll"
+              (lambda (self c)
+                (let ((m (hmv-map self)))
+                  (for-all (lambda (x) (and (not (jolt-nil? x)) (has? m x) #t)) (jutil-arg-elems c)))))
+        (cons "removeAll"
+              (lambda (self c)
+                (jutil-need-coll c)
+                (let* ((m (hmv-map self)) (n (hashtable-size (hm-tbl m))))
+                  (if (or (eq? kind 'value) (fx=? n 0) (and (apm-instance? "java.util.Set" c) (fx>? (cd-size c) n)))
+                      (walk self (lambda (x) (cd-has? c x)))
+                      (fold-left (lambda (gone? x) (or (remove! m x) gone?)) #f (jxc-elems c))))))
+        (cons "retainAll"
+              (lambda (self c)
+                (jutil-need-coll c)
+                (walk self (lambda (x) (not (cd-has? c x))))))))
 ;; each removal is one call of the map's, so a racing write cannot slip between
 ;; finding the mapping and removing it
-(define wv-key-remove (lambda (m k) (not (jolt-nil? (hmv-remove-key! m k)))))
+(define wv-key-remove (lambda (m k) (jxc-npe-if-nil! k) (not (jolt-nil? (hmv-remove-key! m k)))))
 (define wv-value-remove (lambda (m v) (let loop ((kvs (hm-pairs-ordered m)))
                                         (cond ((null? kvs) #f)
                                               ((and (objects-equals? v (cdar kvs)) (jx-call m "remove" (list (caar kvs) (cdar kvs)))) #t)
                                               (else (loop (cdr kvs)))))))
-(define wv-entry-remove (lambda (m e) (let ((kv (hmv-entry-kv e)))
+(define wv-entry-remove (lambda (m e) (let ((kv (map-entry-kv e)))
                                         (and kv (not (jolt-nil? (car kv))) (jx-call m "remove" (list (car kv) (cdr kv))) #t))))
 (for-each
   (lambda (r)
     (let ((tag (car r)) (cls (cadr r)) (kind (caddr r)) (supers (cadddr r)))
       (jx-class! tag cls supers)
       (register-host-methods! tag
-        (append (wv-common kind (case kind ((key) "jx-chm-key-itr") ((value) "jx-chm-value-itr") (else "jx-chm-entry-itr"))
-                           (case kind ((key) wv-key-has) ((value) hmv-has-value?) (else hmv-has-entry?))
-                           (case kind ((key) wv-key-remove) ((value) wv-value-remove) (else wv-entry-remove)))
-                (if (eq? kind 'key)
-                    (list (cons "add" wv-keyset-add)
-                          (cons "getMappedValue" (lambda (self) (vector-ref (jhost-state self) 1))))
-                    '())))
+        (let ((has? (case kind ((key) wv-key-has) ((value) wv-has-value?) (else hmv-has-entry?)))
+              (remove! (case kind ((key) wv-key-remove) ((value) wv-value-remove) (else wv-entry-remove))))
+          (append (wv-common kind (case kind ((key) "jx-chm-key-itr") ((value) "jx-chm-value-itr") (else "jx-chm-entry-itr"))
+                             has? remove!)
+                  (wv-bulk kind has? remove!)
+                  (if (eq? kind 'key)
+                      (list (cons "add" wv-keyset-add)
+                            (cons "addAll" wv-keyset-add-all)
+                            (cons "getMappedValue" (lambda (self) (vector-ref (jhost-state self) 1))))
+                      '()))))
       (jx-register! tag (case kind ((key) 'set) ((value) 'coll) (else 'entries)) (wv-elems kind)
                     (lambda (v) (hashtable-size (hm-tbl (hmv-map v))))
                     (case kind
-                      ((key) (lambda (v k) (hashtable-contains? (hm-tbl (hmv-map v)) k)))
+                      ((key) (lambda (v k) (wv-key-has (hmv-map v) k)))
                       ((entry) (lambda (v e) (hmv-has-entry? (hmv-map v) e)))
                       (else #f))
                     #f)
@@ -578,6 +612,22 @@
                                    (make-jhost "jx-chm-keyset" (vector self d)))))
         (cons "values" (lambda (self) (make-jhost "jx-chm-values" (vector self))))
         (cons "entrySet" (lambda (self) (make-jhost "jx-chm-entryset" (vector self))))))
+(register-host-methods! "jx-chm-keyset" (list (cons "getMap" hmv-map)))
+;; EntrySetView's add puts the entry in the map, and answers whether its key is new
+(define (wv-entryset-add self e)
+  (jxc-npe-if-nil! e)
+  (let ((kv (jx-entry-kv e)))
+    (jolt-nil? (jx-call (hmv-map self) "put" (list (car kv) (cdr kv))))))
+(register-host-methods! "jx-chm-entryset"
+  (list (cons "add" wv-entryset-add)
+        (cons "addAll" (lambda (self c)
+                         (fold-left (lambda (added? e) (or (wv-entryset-add self e) added?)) #f (jutil-arg-elems c))))))
+;; newKeySet([capacity]): the key view of a map of its own, each key mapped to true
+(define (chm-new-key-set m) (make-jhost "jx-chm-keyset" (vector m #t)))
+(register-class-statics! "java.util.concurrent.ConcurrentHashMap"
+  (list (cons "newKeySet" (case-lambda
+                            (() (chm-new-key-set (make-chm-jhost)))
+                            ((n) (chm-new-key-set (make-chm-jhost (sr-int-arg n))))))))
 ;; a fresh wrapper per call, as Properties' own keySet/values/entrySet make one
 (register-host-methods! "properties"
   (list (cons "keySet" (lambda (self) (make-jhost "jx-props-keyset" (vector self jolt-nil))))
@@ -598,7 +648,7 @@
   (lambda (r)
     (let ((ctor (let ((tag (cadr r)))
                   (case-lambda ((k v) (make-jhost tag (vector k v)))
-                               ((e) (let ((kv (hmv-entry-kv e)))
+                               ((e) (let ((kv (map-entry-kv e)))
                                       (unless kv (throw-jvm 'ClassCastException "not a Map.Entry"))
                                       (make-jhost tag (vector (car kv) (cdr kv)))))))))
       (register-class-ctor! (string-append "java.util." (car r)) ctor)
@@ -667,10 +717,6 @@
                 (list "add" 1 (lambda (self x) (record-method-dispatch self "add" (list->cseq (list (->num (cd-size self)) x))) #t))
                 (list "add" 2 (lambda (self i x) (throw-jvm 'UnsupportedOperationException jolt-nil)))
                 (list "set" 2 (lambda (self i x) (throw-jvm 'UnsupportedOperationException jolt-nil)))
-                (list "remove" 1 (lambda (self x)
-                                   (if (and (fixnum? x) (not (jfloat? x)))
-                                       (throw-jvm 'UnsupportedOperationException jolt-nil)
-                                       (abs-remove-first! self x))))
                 (list "equals" 1 (lambda (self o) (or (eq? self o) (jolt-dot-equals (abs-as-list self) o))))
                 (list "hashCode" 0 (lambda (self) (->num (jolt-java-hashcode (abs-as-list self))))))
           abs-collection-rows))

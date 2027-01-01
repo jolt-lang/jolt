@@ -314,16 +314,15 @@
             (:origins answer))
         (native-read state path mode receiver-path k)))))
 
-(defn- resolved-call? [node ns name n]
-  (let [f (:fn node)]
-    (and (= :invoke (:op node)) (= n (count (:args node)))
-         (= :var (:op f)) (= ns (:ns f)) (= name (:name f))
-         (not (or (:proto node) (:devirt-type node) (:prim-op node)))
-         (not (host/protocol-call-key nil ns name n)))))
+(defn- resolved-call? [node name n]
+  (and (= :invoke (:op node)) (= n (count (:args node)))
+       (= name (ir/core-callee (:fn node)))
+       (not (or (:proto node) (:devirt-type node) (:prim-op node)))
+       (not (host/protocol-call-key nil "clojure.core" name n))))
 
 (defn- core-native-call? [node name n proc]
   (let [{:keys [arity call fixed]} (get ops/op-registry name)]
-    (and (resolved-call? node "clojure.core" name n)
+    (and (resolved-call? node name n)
          (= proc (get fixed n call)) (or (nil? arity) (arity n)))))
 
 (defn- intrinsic-call? [node name n]
@@ -338,7 +337,7 @@
     (cond
       (intrinsic-call? node "assoc" n) :assoc
       (and (>= n 2) (intrinsic-call? node "dissoc" n)) :dissoc
-      (and (>= n 3) (resolved-call? node "clojure.core" "update" n)) :update)))
+      (and (>= n 3) (resolved-call? node "update" n)) :update)))
 
 (defn- edit-key-indices [op n]
   (case op
@@ -532,7 +531,10 @@
             (ir/reduce-ir-children-with-path
               (fn [_ child p] (walk state child p env recur-params)) nil node path)
             (case op
-              (:const :quote :regex :load-time-value) (site :literal path)
+              (:const :quote :regex) (site :literal path)
+              ;; one value, made before this body runs and handed to every
+              ;; evaluation of the site, in any call
+              :load-time-value (do (opaque-children) (site :literal path))
               (:vector :map :set) (walk-collection state node path)
               :if (do (effect! state :read (child :test))
                       (join-origins (child :then) (child :else)))

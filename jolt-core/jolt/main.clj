@@ -195,21 +195,15 @@
       :else                  (recur (next in) (conj acc (first in))))))
 
 (defn- with-entry-bindings
-  "Run F under clojure.main's entry bindings for the vars a source commonly
-  set!s — *warn-on-reflection*, *assert*, *unchecked-math*. clojure.main wraps
-  every entry — repl, -e, -m, -X/-T — in with-bindings, so user code running
-  AFTER the load (a -main, an exec fn, a task body, and anything it evaluates
-  at runtime, a jolt.loader source dep included) has a thread-local slot for a
-  top-level (set! *warn-on-reflection* true). jolt bound them for -e and for a
-  file load, but not around its own entries. Scoped, so a throw pops the frame
-  instead of leaving it standing for the rest of the thread. The -e evaluator
-  keeps the same frame in host/chez/dyn-binding.ss (jolt-with-ns-load-vars) and
-  the built binary's launcher takes it there too; all four agree on the set."
+  "Run F under clojure.main's entry bindings, the vars a source commonly set!s:
+  *warn-on-reflection*, *print-length*, *data-readers* and the rest of
+  clojure.main/with-bindings. clojure.main wraps every entry in it, so user code
+  running AFTER a load (a -main, an exec fn, a task body, and anything it
+  evaluates at runtime, a jolt.loader source dep included) has a thread-local slot
+  for a (set! *warn-on-reflection* true). The -e evaluator and a built binary's
+  launcher take the same frame (host/chez/dyn-binding.ss jolt-with-entry-vars)."
   [f]
-  (binding [*warn-on-reflection* *warn-on-reflection*
-            *assert* *assert*
-            *unchecked-math* *unchecked-math*]
-    (f)))
+  (jolt.host/with-entry-vars f))
 
 (defn- run-ns
   "Require ns-name and invoke its -main with the string app args. A leading
@@ -380,7 +374,7 @@
   (let [f (file-arg path)]
     (when (and named? (not= "-" path))
       (System/setProperty "jolt.file" (.getAbsolutePath (java.io.File. f))))
-    (load-file f))
+    (with-entry-bindings #(load-file f)))
   nil)
 
 ;; Does a bare argv token name a file to run (rather than a deps.edn task)? A "-"
@@ -1173,6 +1167,18 @@
                files)
       :else nil)))
 
+;; --jit (or :jolt/build {:jit true}) links MIR into the binary, so it can make
+;; native regions while it runs; --no-jit ({:jit false}) keeps MIR out even where
+;; there is no C compiler for the regions the build knows. nil is neither: MIR
+;; goes in only for want of a C compiler.
+(defn- build-jit [flag-args build]
+  (let [on? (some #{"--jit"} flag-args)
+        off? (some #{"--no-jit"} flag-args)]
+    (cond (and on? off?) (throw (ex-info "--jit and --no-jit contradict each other" {}))
+          on? true
+          off? false
+          (some? (:jit build)) (boolean (:jit build)))))
+
 (defn- build-options
   "Everything `jolt build` decides from its command line and deps.edn's
   :jolt/build, validated before any native library is built."
@@ -1238,6 +1244,7 @@
      ;; No effect on --library (build-shared is always signable) or on
      ;; a --target build (already forced onto this path).
      :signable? (boolean (some #{"--signable"} flag-args))
+     :jit (build-jit flag-args build)
      ;; tail-frame tracing is baked into a built binary by default; --no-trace
      ;; (or deps.edn :jolt/build {:trace false}, or JOLT_TRACE=0 in the build's
      ;; environment) bakes an untraced one: no entry prologue, no site markers.
@@ -1249,7 +1256,7 @@
     (apply-project! resolved)
     (let [{:keys [entry out mode target target-pack boot-mode allow-dynamic
                   include-names exclude-resources profile direct-link? tree-shake?
-                  library? signable?]
+                  library? signable? jit]
            :as opts} (build-options more resolved)]
       (when (and target (nil? target-pack))
         (throw (ex-info "--target needs a target pack: --target-pack DIR (or $JOLT_TARGET_PACK)"
@@ -1259,8 +1266,8 @@
       (when-not (:trace? opts) (jolt.host/set-trace-off!))
       (let [natives (natives/build-natives resolved opts)]
         (if library?
-          (jolt.host/build-library entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic nil include-names exclude-resources profile)
-          (jolt.host/build-binary entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic signable? include-names exclude-resources profile))))))
+          (jolt.host/build-library entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic nil include-names exclude-resources profile jit)
+          (jolt.host/build-binary entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic signable? include-names exclude-resources profile jit))))))
 
 (defn- nrepl [more]
   ;; resolve the project (deps on the roots, native libs loaded), then start the
@@ -1349,8 +1356,9 @@
      "                         first line is `#!/usr/bin/env jolt` runs as an"
      "                         executable script, with or without an extension"]]
    ["build"
-    ["  build -m NS [-o OUT] [--opt|--dev] [--direct-link] [--closed-world] [--dynamic]"
+    ["  build -m NS [-o OUT] [--opt|--dev] [--no-direct-link] [--closed-world] [--dynamic]"
      "              [--boot fast|small|plain] [--library] [--signable] [--no-trace]"
+     "              [--jit | --no-jit]"
      "              [--include NS] [--target MACHINE --target-pack DIR]"
      "                         compile a standalone binary, or with --library a"
      "                         shared object an embedder dlopens and calls through"
@@ -1370,6 +1378,15 @@
      "                         cannot see (one reached only by a runtime"
      "                         requiring-resolve); repeatable, and"
      "                         :jolt/build {:include [ns …]} does the same"
+     "                         --jit links the native-region compiler (MIR) into"
+     "                         the binary, so it can make jolt.native regions as"
+     "                         it runs; the regions the build sees are still the C"
+     "                         compiler's. That takes jolt's compiler too: about"
+     "                         12 MB, and up to twice the start-up time. Neither"
+     "                         --closed-world nor whole-program inference applies."
+     "                         Without a C compiler MIR compiles the build's"
+     "                         regions as well, when the program starts; --no-jit"
+     "                         makes that build fail instead"
      "              [--profile-gen | --profile-use FILE…]"
      "                         --profile-gen builds a binary that writes its"
      "                         block counts to NAME-PID.jpd (or"

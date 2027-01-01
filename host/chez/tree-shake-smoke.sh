@@ -254,9 +254,12 @@ run_local_case allow-dynamic-eval-app app.core "" "" bail "" \
   "  app.core/compute -> clojure.core/eval"
 
 # Whole-program inference types a shaken program from the code it keeps:
-# wp-dead-app's dead def calls hot with a string, and hot unboxes to fl* only
-# when that call is left out.
+# wp-dead-app's dead def calls hot with a long, and hot unboxes to fl* only
+# when that call is left out, as the default build, which keeps dead, shows.
 run_local_case wp-dead-app app.core "" '"app.core" "dead"'
+if [ -d "$tmp/wp-dead-app-plain.build" ] && grep -q 'fl\*' "$tmp/wp-dead-app-plain.build"/app-[0-9]*.ss; then
+  echo "  - wp-dead-app: FAIL (dead's call did not widen hot in the default build: nothing for the shake to leave out)"; fail=1
+fi
 if [ -d "$tmp/wp-dead-app-shake.build" ] && ! grep -q 'fl\*' "$tmp/wp-dead-app-shake.build"/app-[0-9]*.ss; then
   echo "  - wp-dead-app: FAIL (the dead caller still widened hot: no fl* in the shaken app)"; fail=1
 fi
@@ -357,6 +360,19 @@ JOLT_WP_TRACE=1 run_local_case wp-unseen-values-app app.core "" ""
 if grep -qs 'whole-program inference is off' "$tmp/wp-unseen-values-app-plain-out" "$tmp/wp-unseen-values-app-shake-err"; then
   echo "  - wp-unseen-values-app: FAIL (inference is off, so nothing here is typed)"; fail=1
 fi
+# A load-time value's expression runs as its namespace loads, and calls, builds and
+# finds by name what the code around it does. app.by-name finds a fn by a name no build
+# can read, so nothing there is typed; app.core's are all typed and kept from it.
+run_local_case wp-load-time-app app.by-name "" "" bail
+b="$tmp/wp-load-time-app-shake"
+if [ -x "$b" ] && [ "$("$b" 2>&1 | tr '\n' ' ')" != "9.0 9 " ]; then
+  echo "  - wp-load-time-app: FAIL (app.by-name: want '9.0 9', got '$("$b" 2>&1 | head -5)')"; fail=1
+fi
+rm -f "$b"
+run_local_case wp-load-time-app app.core "" ""
+if grep -qs 'whole-program inference is off' "$tmp/wp-load-time-app-plain-out" "$tmp/wp-load-time-app-shake-err"; then
+  echo "  - wp-load-time-app: FAIL (inference is off, so nothing here is typed)"; fail=1
+fi
 # The launcher hands -main strings, whatever else calls it.
 run_local_case wp-main-args-app app.core "9" ""
 b="$tmp/wp-main-args-app-shake"
@@ -369,6 +385,7 @@ for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-computed-name-app:9.0 9 9 
          "wp-retry-app:threw 3 9.0" \
          "wp-typed-values-app:ok" \
          "wp-unseen-values-app:ok" \
+         "wp-load-time-app:ok" \
          "wp-open-writes-app:3.0 6.0 ClassCastException NullPointerException ClassCastException"; do
   b="$tmp/${c%%:*}-shake"
   if [ -x "$b" ] && [ "$("$b" 2>&1 | tr '\n' ' ' | sed 's/ $//')" != "${c#*:}" ]; then

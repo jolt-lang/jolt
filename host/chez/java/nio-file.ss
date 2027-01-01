@@ -759,24 +759,6 @@
   (let ((port (open-file-output-port fp (file-options no-fail))))
     (put-bytevector port bv) (close-port port)))
 
-;; readAllLines: split content on line terminators, drop a single trailing empty.
-(define (nio-read-lines fp . shown)
-  (let* ((s (utf8->string (apply nio-read-bv fp shown)))
-         (n (string-length s)))
-    (let loop ((i 0) (start 0) (acc '()))
-      (cond
-        ((= i n)
-         (let ((segs (reverse (if (> i start) (cons (substring s start i) acc) acc))))
-           (make-pvec (list->vector
-                       (map (lambda (ln)
-                              (let ((k (string-length ln)))
-                                (if (and (> k 0) (char=? (string-ref ln (- k 1)) #\return))
-                                    (substring ln 0 (- k 1)) ln)))
-                            segs)))))
-        ((char=? (string-ref s i) #\newline)
-         (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
-        (else (loop (+ i 1) start acc))))))
-
 ;; Files.write's Iterable<CharSequence>: each line and the line separator ("\n"
 ;; on every platform, known-divergences.edn), built in one pass.
 (define (nio-lines-text data)
@@ -880,7 +862,6 @@
         (cons "delete"        (lambda (p) (nio-delete1 (nfp p) #f (nio-shown p)) jolt-nil))
         (cons "deleteIfExists"(lambda (p) (nio-delete1 (nfp p) #t (nio-shown p))))
         (cons "readAllBytes"  (lambda (p) (na-bv->bytearray (nio-read-bv (nfp p) (nio-shown p)))))
-        (cons "readAllLines"  (lambda (p . _) (nio-read-lines (nfp p) (nio-shown p))))
         (cons "newInputStream"(lambda (p . opts)
                                 (let ((fp (nfp p)))
                                   ;; a read stream refuses the two write options
@@ -1244,10 +1225,8 @@
     (if i (substring a (+ i 1) (string-length a)) a)))
 (define (nio-split-commas s)
   (let loop ((i 0) (start 0) (acc '()))
-    (cond ((= i (string-length s))
-           (reverse (if (> i start) (cons (substring s start i) acc) acc)))
-          ((char=? (string-ref s i) #\,)
-           (loop (+ i 1) (+ i 1) (if (> i start) (cons (substring s start i) acc) acc)))
+    (cond ((= i (string-length s)) (reverse (cons (substring s start i) acc)))
+          ((char=? (string-ref s i) #\,) (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
           (else (loop (+ i 1) start acc)))))
 (define (nio-str-suffix? s suf)
   (let ((n (string-length s)) (m (string-length suf)))
@@ -1398,8 +1377,8 @@
        (let* ((buf (make-bytevector 4096 0)) (n (c-readlink fp buf 4096)))
          (and (> n 0)
               (let ((bv (make-bytevector n)))
-                (do ((i 0 (+ i 1))) ((= i n) (utf8->string bv))
-                  (bytevector-u8-set! bv i (bytevector-u8-ref buf i))))))))
+                (bytevector-copy! buf 0 bv 0 n)
+                (utf8-bytes->string bv))))))
 ;; A link that was not made raises, named the JDK's way (UnixException
 ;; .translateToIOException): EEXIST is FileAlreadyExists, ENOENT NoSuchFile,
 ;; EACCES AccessDenied, and any other errno a FileSystemException whose reason is
@@ -1616,7 +1595,7 @@
       (vector-ref (nio-native-port fp (if (pair? shown) (car shown) fp)
                                    (nio-channel-syms opts (make-oopt 'write)) 'output)
                   0)
-      (let ((port (apply nio-fs-call fp (lambda () (open-file-output-port fp options)) shown)))
+      (let ((port (apply nio-fs-call fp (lambda () (open-file-output-port fp options (buffer-mode none))) shown)))
         (cond ((nio-opts-have? opts oopt-sym 'sync) (nio-sync-port port fp "SYNC"))
               ((nio-opts-have? opts oopt-sym 'dsync) (nio-sync-port port fp "DSYNC"))
               (else port)))))
@@ -2599,14 +2578,15 @@
 ;;
 ;; POSIX: Chez's own port on the descriptor. A directory opens for reading and
 ;; fails at the first read, as nio-directory-input-port has it; SYNC / DSYNC are
-;; already O_SYNC / O_DSYNC on the descriptor, and an output stream also writes
-;; each call through (nio-sync-port), as it does on the plain open.
+;; already O_SYNC / O_DSYNC on the descriptor, and an output stream also syncs
+;; each call (nio-sync-port), as it does on the plain open. An output stream is
+;; unbuffered, as the JDK's is.
 (define (fc-posix-port fd mode syms fp)
   (let ((port (case mode
                 ((input) (if (file-directory? fp)
                              (begin (fc-posix-close! fd) (nio-directory-input-port))
                              (open-fd-input-port fd)))
-                ((output) (open-fd-output-port fd))
+                ((output) (open-fd-output-port fd (buffer-mode none)))
                 (else (open-fd-input/output-port fd)))))
     (vector (cond ((not (eq? mode 'output)) port)
                   ((memq 'sync syms) (nio-sync-port port fp "SYNC"))
@@ -2621,8 +2601,8 @@
 ;; on a file HANDLE, so they don't wait on anything but the disk. APPEND writes
 ;; at the OVERLAPPED offset 0xFFFFFFFF:0xFFFFFFFF, the end of the file at the
 ;; moment of the write, which is how the JDK's write0 appends. SYNC / DSYNC are
-;; FILE_FLAG_WRITE_THROUGH on the HANDLE, and the output port is unbuffered so
-;; each write reaches it when it is made.
+;; FILE_FLAG_WRITE_THROUGH on the HANDLE. The output port is unbuffered, so each
+;; write reaches it when it is made.
 (define-win32-proc win32-read-file
   "kernel32.dll" "ReadFile" (iptr u8* unsigned-32 u8* u8*) int)
 (define-win32-proc win32-write-file
@@ -2640,7 +2620,6 @@
   (let ((read-file (win32-read-file)) (write-file (win32-write-file))
         (set-eof (win32-set-end-of-file))
         (append? (and (memq 'append syms) #t))
-        (sync? (or (memq 'sync syms) (memq 'dsync syms)))
         (count (make-bytevector 4 0)))
     (unless (and read-file write-file set-eof (win32-set-file-pointer-ex))
       (throw-jvm 'UnsupportedOperationException "a file stream needs ReadFile, WriteFile and SetFilePointerEx"))
@@ -2673,8 +2652,7 @@
          (close (lambda () (fc-win32-close! h)))
          (port (case mode
                  ((input) (make-custom-binary-input-port fp read! get-position set-position! close))
-                 ((output) (parameterize ((custom-port-buffer-size
-                                           (if sync? 1 (custom-port-buffer-size))))
+                 ((output) (parameterize ((custom-port-buffer-size 1))
                              (make-custom-binary-output-port fp write! get-position set-position! close)))
                  (else (make-custom-binary-input/output-port
                         fp read! write! get-position set-position! close)))))
@@ -4151,7 +4129,7 @@
     (if (or (>= i (bytevector-length bv)) (= 0 (bytevector-u8-ref bv i)))
         (let ((out (make-bytevector (- i off))))
           (bytevector-copy! bv off out 0 (- i off))
-          (utf8->string out))
+          (utf8-bytes->string out))
         (loop (+ i 1)))))
 ;; Linux: the /proc/self/mounts row whose mount point is the longest prefix of
 ;; the real path; its device and type are the store's name and type.
@@ -4424,7 +4402,7 @@
   (let loop ((i 0) (start 0) (acc '()))
     (cond ((>= i n) (reverse acc))
           ((= 0 (bytevector-u8-ref buf i))
-           (let ((s (utf8->string (let ((b (make-bytevector (- i start))))
+           (let ((s (utf8-bytes->string (let ((b (make-bytevector (- i start))))
                                     (bytevector-copy! buf start b 0 (- i start)) b))))
              (loop (+ i 1) (+ i 1)
                    (if (and (> (string-length s) 5) (string=? (substring s 0 5) "user."))
@@ -4900,29 +4878,46 @@
 (define win32-TOKEN-ADJUST-PRIVILEGES #x20)
 (define win32-SE-PRIVILEGE-ENABLED 2)
 (define (win32-enable-thread-privilege! name)
-  (let ((tok (make-bytevector 8 0)) (tp (make-bytevector 16 0)) (luid (make-bytevector 8 0)))
-    (when (and (win32-ok? ((win32-open-thread-token) ((win32-get-current-thread))
-                                                     win32-TOKEN-ADJUST-PRIVILEGES 0 tok))
-               (win32-with-wstr name (lambda (w) (win32-ok? ((win32-lookup-privilege-value-w) 0 w luid)))))
-      ;; TOKEN_PRIVILEGES: one LUID_AND_ATTRIBUTES, enabled
-      (bytevector-u32-set! tp 0 1 (endianness little))
-      (bytevector-copy! luid 0 tp 4 8)
-      (bytevector-u32-set! tp 12 win32-SE-PRIVILEGE-ENABLED (endianness little))
-      (let ((h (bytevector-s64-ref tok 0 (endianness little))))
-        ((win32-adjust-token-privileges) h 0 tp 16 0 0)
-        ((win32-close-handle) h)))))
+  (let ((open (win32-open-thread-token))
+        (get-current (win32-get-current-thread))
+        (close (win32-close-handle))
+        (lookup (win32-lookup-privilege-value-w))
+        (adjust (win32-adjust-token-privileges)))
+    (and open get-current close lookup adjust
+         (let ((tok (make-bytevector 8 0)))
+           (and (win32-ok? (open (get-current) win32-TOKEN-ADJUST-PRIVILEGES 0 tok))
+                (let ((h (bytevector-s64-ref tok 0 (endianness little)))
+                      (tp (make-bytevector 16 0))
+                      (luid (make-bytevector 8 0)))
+                  (dynamic-wind
+                    jolt-finally-in
+                    (lambda ()
+                      (and (win32-with-wstr name
+                             (lambda (w) (win32-ok? (lookup 0 w luid))))
+                           (begin
+                             ;; TOKEN_PRIVILEGES: one LUID_AND_ATTRIBUTES, enabled
+                             (bytevector-u32-set! tp 0 1 (endianness little))
+                             (bytevector-copy! luid 0 tp 4 8)
+                             (bytevector-u32-set! tp 12 win32-SE-PRIVILEGE-ENABLED (endianness little))
+                             (adjust h 0 tp 16 0 0)
+                             #t)))
+                    (lambda () (close h)))))))))
 (define (win32-with-privilege name thunk)
   ;; the OS thread's state, not the fiber's: a counted lock keeps the fiber on its
-  ;; carrier, so nothing else there runs with the privilege
-  (let ((impersonating? #f))
+  ;; carrier, so nothing else there runs with the privilege. Setup runs inside
+  ;; the body thunk, so a failure after the lock/impersonation still reaches the
+  ;; after-thunk (a raise in before-thunk would skip it and leak both).
+  (let ((impersonating? #f)
+        (impersonate (win32-impersonate-self))
+        (revert (win32-revert-to-self)))
     (dynamic-wind
+      (lambda () (jolt-locks-enter!))
       (lambda ()
-        (jolt-locks-enter!)
-        (set! impersonating? (and (win32-impersonate-self) (win32-ok? ((win32-impersonate-self) 2))))
-        (when impersonating? (win32-enable-thread-privilege! name)))
-      thunk
+        (set! impersonating? (and impersonate (win32-ok? (impersonate 2))))
+        (when impersonating? (win32-enable-thread-privilege! name))
+        (thunk))
       (lambda ()
-        (when impersonating? ((win32-revert-to-self)))
+        (when (and impersonating? revert) (revert))
         (jolt-locks-exit!)))))
 (define (win32-set-owner! fp shown follow? owner)
   (when (jolt-nil? owner) (throw-jvm 'NullPointerException "'owner' is null"))
@@ -5369,11 +5364,6 @@
                            acc)))
                    '() rows)))
     (else '())))
-(define (nio-split-commas s)
-  (let loop ((i 0) (start 0) (acc '()))
-    (cond ((= i (string-length s)) (reverse (cons (substring s start i) acc)))
-          ((char=? (string-ref s i) #\,) (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
-          (else (loop (+ i 1) start acc)))))
 (define (nio-host-file-stores self)
   (unless (and c-statfs nio-statfs-layout)
     (throw-jvm 'UnsupportedOperationException
@@ -5818,10 +5808,12 @@
 ;; property as it was at startup (-Duser.home); System/setProperty is how a jolt
 ;; program says the same, so a set value counts.
 (define (nio-mime-files)
-  (cons (string-append (sys-get-property "user.home") "/.mime.types")
-        (case (sa-os-family)
-          ((macos windows) '())
-          (else '("/etc/mime.types")))))
+  (let ((home (sys-get-property "user.home")))
+    ;; Path.of("", ".mime.types") is in the working directory
+    (cons (if (and (string? home) (fx>? (string-length home) 0)) (string-append home "/.mime.types") ".mime.types")
+          (case (sa-os-family)
+            ((macos windows) '())
+            (else '("/etc/mime.types"))))))
 
 ;; AbstractFileTypeDetector.parse: type/subtype, lower-cased, each an RFC 2045
 ;; token; anything else is no answer at all (it does not fall through).

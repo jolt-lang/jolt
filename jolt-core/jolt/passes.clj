@@ -1,15 +1,16 @@
 (ns jolt.passes
   "IR optimization passes (nanopass-lite) + the inference/checking
-  driver. Façade over three weakly-coupled namespaces, loaded with the compiler:
+  driver. Façade over weakly-coupled namespaces, loaded with the compiler:
 
     jolt.passes.fold    — const-fold (always-on) + the shared const-shape predicate.
     jolt.passes.inline  — inline + flatten-lets + scalar-replace (direct-link only).
-    jolt.passes.types   — collection-type inference + success-type checking
-                          (RFC 0006) + the inter-procedural driver API.
+    jolt.passes.types   — type inference + success-type checking (RFC 0006).
+    jolt.passes.types.whole — the whole-program driver over that inference.
+    jolt.passes.types.defs  — what a program's definitions say of its calls.
 
   run-passes (below) is the single entry the back end applies to every analyzed
-  form. The host reaches the driver/checker fns (check-form, wp-infer!,
-  take-diags!, …) in jolt.passes.types directly, by var name.
+  form. The host reaches the checker (check-form, check-in-program, …) and the
+  driver (wp-infer!, …) in those three directly, by var name.
 
   Portable Clojure: kernel-tier fns + seed primitives only."
   (:require [jolt.host :refer [inline-enabled? guarded-inline? inference-enabled? record-shapes protocol-methods
@@ -45,6 +46,7 @@
 ;; and the fixpoint traverse.
 (defn- inline-eligible? [ctx node]
   (and (jolt.ir/single-fixed-arity-fn-def? node)
+       (not (:held node))
        (not (jolt.ir/closed-world-opt-out? (:meta node)))
        ;; ...and not a var this program defines more than once. A stash is a
        ;; promise that the body a call site copies is the body that var will
@@ -72,7 +74,8 @@
 ;; Literals whose value has identity: one object per source site on the JVM, so
 ;; every copy of a stashed body must hand back the same one (rt.ss
 ;; jolt-site-const). A constant collection literal is one construction --
-;; its elements are part of it, not sites of their own.
+;; its elements are part of it, not sites of their own. A load-time value is
+;; evaluated once already, and a body that holds one is never copied.
 (defn- site-const? [n]
   (let [op (:op n)]
     (cond (= op :quote) (let [f (:form n)] (not (or (form-char? f) (form-literal? f))))
@@ -80,7 +83,7 @@
           (or (= op :vector) (= op :set) (= op :map)) (jolt.ir/const-coll-node? n)
           :else false)))
 (defn- stamp-site-consts* [n prefix counter]
-  (cond (not (map? n)) n
+  (cond (or (not (map? n)) (= :load-time-value (:op n))) n
         (site-const? n) (assoc n :site-id (str prefix (let [k @counter] (swap! counter inc) k)))
         :else (jolt.ir/map-ir-children (fn [c] (stamp-site-consts* c prefix counter)) n)))
 ;; Stamp each identity-carrying literal in a def that is about to be stashed for
@@ -142,7 +145,7 @@
 ;; loads, which the runtime manifest does well before loader.ss (jolt#879).
 (def ^:private ir-validate? (jolt.host/getenv "JOLT_IR_VALIDATE"))
 ;; JOLT_WP_TRACE=1 also reports each def whose inline fixpoint ran more than one
-;; round (see jolt.passes.types wp-trace?).
+;; round (see jolt.passes.types.whole wp-trace?).
 (def ^:private wp-trace? (jolt.host/getenv "JOLT_WP_TRACE"))
 ;; JOLT_PASS_TRACE=1 accumulates each run-passes phase's wall time and prints a
 ;; window sum every 500 timed phases, so where a build's per-form cost sits can

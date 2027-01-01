@@ -16,7 +16,7 @@
 (define analyze (var-deref "jolt.analyzer" "analyze"))
 (define set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
-(define wp-infer! (var-deref "jolt.passes.types" "wp-infer!"))
+(define wp-infer! (var-deref "jolt.passes.types.whole" "wp-infer!"))
 (define run-passes (var-deref "jolt.passes" "run-passes"))
 (define emit (var-deref "jolt.backend-scheme" "emit"))
 (define U ((var-deref "jolt.passes.types" "new-unit")))
@@ -77,5 +77,72 @@
 (built mxe)
 (gate-check "max preserves exact operand (no double contagion)"
        (jolt-invoke0 (var-deref "user" "mx")) 3)
+
+;; instance? of a record's class proves the record, so its fields read bare, however the
+;; test is put (jolt.passes.outcomes)
+(define (passed src) (run-passes (anode src) (make-analyze-ctx "user") U))
+(define (bare-read? src) (gate-sub? (emit (passed src)) "jrec1-f0"))
+(for-each
+  (lambda (body) (gate-check (string-append "reads bare: " body) (bare-read? (string-append "(fn [x y] " body ")")) #t))
+  '("(if (instance? R x) (:k x) 0)" "(if (instance? user.R x) (:k x) 0)" "(let [r? (instance? R x)] (if r? (:k x) 0))"
+    "(condp instance? x R (:k x) 0)" "(cond (instance? A x) 1 (instance? R x) (:k x) :else 0)"
+    "(let [z x] (if (instance? R z) (:k x) 0))" "(when (and (instance? R x) y) (:k x))"
+    "(if (not (instance? R x)) 0 (:k x))"))
+(for-each
+  (lambda (body) (gate-check (string-append "not proven: " body) (bare-read? (string-append "(fn [x y] " body ")")) #f))
+  '("(if (instance? R x) 0 (:k x))" "(let [r? (instance? R x) x y] (if r? (:k x) 0))" "(if (instance? y x) (:k x) 0)"
+    "(if (or (instance? R x) y) (:k x) 0)" "(if (or (instance? R x) (instance? A x)) (:k x) 0)"
+    "(let [r? (instance? R x)] (lazy-seq (if r? (list (:k x)) nil)))"))
+(built (emit (passed "(def by-class (fn [x] (if (instance? R x) (:k x) :no)))")))
+(define (by-class v) (jolt-invoke (var-deref "user" "by-class") (evals v)))
+(gate-check "the record reads its field" (by-class "(->R 1.5)") 1.5)
+(for-each (lambda (v) (gate-check (string-append v " is no R") (by-class v) (keyword #f "no")))
+  '("nil" "(->A 5)" "{:k 1}" "5"))
+;; ...and folds where the type settles it
+(define (folds-to src) (jolt-get (jolt-get (passed src) (keyword #f "body") jolt-nil) (keyword #f "val") 'no-const))
+(gate-check "a record is of its class" (folds-to "(let [r (->R 1.0)] (instance? R r))") #t)
+(gate-check "...and of no other record's" (folds-to "(let [r (->R 1.0)] (instance? A r))") #f)
+
+;; What a test proves reaches the fl ops too: number? of a flonum or nil leaves the flonum.
+;; Not when the program holds the var of the fn that answered it, or of the test: with-redefs
+;; can give either another fn, so nothing is known of the value.
+(evals "(declare mk)")
+(define claims
+  (map (lambda (s) (list (car s) (anode (cdr s))))
+       '(("mk" . "(def mk (fn [] (->R 1.5)))")
+         ("times" . "(def times (fn [] (* (:k (mk)) 2.0)))")
+         ("less" . "(def less (fn [] (< (:k (mk)) 2.0)))")
+         ("held" . "(def held (fn [] (let [k (:k (mk))] (* k k))))")
+         ("arm" . "(def arm (fn [c] (* (if c (:k (mk)) 1.0) 2.0)))")
+         ("some-k" . "(def some-k (fn [a] (let [y (:k (m a))] (if (number? y) (* y 2.0) :no))))"))))
+(define (emitted name) (emit (run-passes (cadr (assoc name claims)) (make-analyze-ctx "user") U)))
+(define (type-claims!)
+  (wp-infer! U (apply jolt-vector (anode "(defprotocol P (m [x]))") na nb (map cadr claims))))
+(type-claims!)
+(for-each (lambda (name)
+            (let ((e (emitted name)))
+              (gate-check (string-append "takes the flonum as it is: " name)
+                (and (or (gate-sub? e "fl*") (gate-sub? e "fl<")) (not (gate-sub? e "flonum?"))) #t)))
+          '("times" "less" "held" "arm" "some-k"))
+(let ((held ((var-deref "jolt.passes.types.program" "held-vars")
+             (jolt-vector (anode "(with-redefs [mk nil number? nil] nil)")) (jolt-vector) #f))
+      (mark-held (var-deref "jolt.passes.types.program" "mark-held")))
+  (set! claims (map (lambda (c) (list (car c) (mark-held held (cadr c)))) claims)))
+(type-claims!)
+(for-each (lambda (c) (built (emitted (car c)))) claims)
+(gate-check "of fns the program holds"
+            (evals "(= [3.0 true 2.25 3.0 2.0 :no]
+                       [(times) (less) (held) (arm true) (some-k (->A 5)) (some-k (->B 5))])") #t)
+(for-each
+  (lambda (call)
+    (gate-check (string-append "a rebound fn answers no flonum: " call)
+      (evals (string-append "(with-redefs [mk (constantly {:k \"abcdefgh\"})]
+                               (try " call " (catch ClassCastException _ :cast)))"))
+      (keyword #f "cast")))
+  '("(times)" "(less)" "(held)" "(arm true)"))
+(gate-check "nor does a rebound test make one of nil"
+  (evals "(with-redefs [number? (constantly true)] (try (some-k (->B 5)) (catch NullPointerException _ :npe)))")
+  (keyword #f "npe"))
+(gate-check "a rebound fn answers another number" (evals "(with-redefs [mk (constantly {:k 3})] (times))") 6.0)
 
 (gate-summary "narrow")

@@ -267,18 +267,20 @@
 ;; is only for the bare -e subset with no prelude. Turn prelude mode on once, here,
 ;; so every analyze->emit on this spine sees the full core.
 (jolt-ce-configure! "jolt.backend-scheme" "set-prelude-mode!" #t)
-;; Cache resolved var cells per reference site in runtime-compiled code (the big
-;; win for libraries / REPL code). emit-image.ss turns this back off so the seed
-;; mint and AOT build stay byte-deterministic. Guarded: the flag is absent in an
-;; older seed during the first re-mint pass.
-(jolt-ce-configure! "jolt.backend-scheme" "set-var-cache!" #t)
-;; Register each fn def's source, so an uncaught error's backtrace names frames
-;; "ns/name (file:line)" the way an AOT build's does instead of falling back to
-;; bare Chez procedure names. One hashtable insert per def at definition time, no
-;; per-call cost — unlike the tail-frame history (JOLT_TRACE), which pays a push
-;; per call and stays opt-in. emit-image.ss turns this back off for the seed mint,
-;; whose emitted prelude must not carry this machine's absolute paths.
-(jolt-ce-set-source-reg! #t)
+;; How code is compiled as the program runs. emit-image.ss sets the compiler up for the
+;; mint, tracing and the source registration off, so what loads it and then compiles for
+;; the running program calls this again: a build before it loads the app (build.ss), whose
+;; code goes to the cache `jolt run` reads, and the dev image (make-devboot.ss).
+;; - Resolved var cells are cached per reference site (the big win for libraries / REPL
+;;   code).
+;; - Each fn def registers its source, so an uncaught error's backtrace names frames
+;;   "ns/name (file:line)" the way an AOT build's does instead of falling back to bare
+;;   Chez procedure names. One hashtable insert per def at definition time.
+(define (jolt-ce-runtime-settings!)
+  (jolt-ce-configure! "jolt.backend-scheme" "set-var-cache!" #t)
+  (jolt-ce-set-source-reg! #t)
+  (jolt-ce-set-trace-frames! jolt-trace-on?))
+(jolt-ce-runtime-settings!)
 ;; JOLT_TRACE is a falsey value (case-insensitive) — the single predicate both the
 ;; dev-mode enable and the whole-run enable consult, so "off" never accidentally
 ;; means "on". An empty / unset value is NOT falsey here — it carries no signal, so
@@ -479,7 +481,12 @@
 ;;           walk, which sees every app form on every build; at the REPL, in
 ;;           jolt run and in -e they would only be noise, so there they print
 ;;           only when JOLT_CHECK is set
-;;   :lint   advice (a dead type hint) — printed only when JOLT_CHECK is set
+;;   :lint   advice (a dead type hint, a doubtful call a macro made) — printed
+;;           only when JOLT_CHECK is set
+;;
+;; A form checked by itself is held to what it alone proves. `jolt build` has the
+;; whole program, so its emit walk also holds each call of one of the program's
+;; own fns against the definition (jolt-check-program).
 ;;
 ;; JOLT_CHECK=0 (or off/false/no) skips the check entirely: an escape hatch, not
 ;; a mode anyone needs. A failure INSIDE the checker is swallowed — a checker
@@ -492,17 +499,21 @@
 (define jolt-check-form-fn #f)
 (define jolt-check-raise-fn #f)
 (define jolt-check-unit #f)
-(define (jolt-check-form node)
-  ;; jolt.passes.types is in the image's front half (build.ss
-  ;; bld-image-front-keep): every form evaluated is checked
+(define (jolt-check-init!)
   (unless jolt-check-form-fn
-    (set! jolt-check-form-fn (var-deref "jolt.passes.types" "check-form"))
-    (set! jolt-check-raise-fn (var-deref "jolt.passes.types" "raise-check-errors!"))
-    (set! jolt-check-unit ((var-deref "jolt.passes.types" "new-unit"))))
-  ;; non-strict, on a unit of its own: only the core error domains, over what
-  ;; the form itself proves — no var value, return type or caller from anywhere
-  ;; else, which a redefinition could make wrong.
-  (jolt-check-form-fn jolt-check-unit node #f))
+    (let ((f (var-deref "jolt.passes.types" "check-form"))
+          (r (var-deref "jolt.passes.types" "raise-check-errors!"))
+          (u ((var-deref "jolt.passes.types" "new-unit"))))
+      (set! jolt-check-raise-fn r)
+      (set! jolt-check-unit u)
+      (memory-order-release)
+      (set! jolt-check-form-fn f))))
+(define (jolt-check-form node)
+  (jolt-check-init!)
+  ;; on a unit of its own: only what the form itself proves of its calls of core
+  ;; fns — no var value, return type or caller from anywhere else, which a
+  ;; redefinition could make wrong.
+  (jolt-check-form-fn jolt-check-unit node))
 
 ;; "file:line:col" / "line:col" for a diagnostic's :pos map, the top-level form's
 ;; position as a fallback, or #f when neither is known.
@@ -527,6 +538,10 @@
 ;; supplies is not compiled at all, so warnings there would come and go); the
 ;; emit walk (ei-emit-ns-records) checks every app form and prints them, once each.
 (define jolt-check-in-build (make-parameter #f))
+;; What a build checks its forms by once it has them all (bld-program-check): a
+;; procedure from a form's node to its diagnostics. #f where there is no more to go
+;; by than the form.
+(define jolt-check-program (make-parameter #f))
 (define jolt-check-printed (make-hashtable string-hash string=?))
 
 (define (jolt-print-diags! diags warn?)
@@ -546,20 +561,22 @@
                 (display line port)
                 (newline port)))))
         (loop (seq-step s))))))
-(define (jolt-check-run! node warn?)
+(define (jolt-check-run! check node warn?)
   (unless jolt-check-off?
-    (let ((diags (guard (_ (#t #f)) (jolt-check-form node))))
+    (let ((diags (guard (_ (#t #f)) (check node))))
       (when (and diags (not (jolt-nil? (jolt-seq diags))))
         (jolt-print-diags! diags warn?)
+        (jolt-check-init!)
         ;; outside the guard: the verdict is the one thing allowed to fail a compile
         (jolt-check-raise-fn diags)))))
 ;; the runtime compile path: warnings only under JOLT_CHECK, and never in a
 ;; build's load phase (the emit walk reports those)
 (define (jolt-check-node! node)
-  (jolt-check-run! node (and jolt-check-lint? (not (jolt-check-in-build)))))
+  (jolt-check-run! jolt-check-form node (and jolt-check-lint? (not (jolt-check-in-build)))))
 ;; a build's emit walk: every app form, warnings always
 (define (jolt-check-build-node! node)
-  (when (jolt-check-in-build) (jolt-check-run! node #t)))
+  (when (jolt-check-in-build)
+    (jolt-check-run! (or (jolt-check-program) jolt-check-form) node #t)))
 
 ;; Already-read FORM -> Scheme source string (analyze -> emit on Chez).
 ;; `ns` is the compile namespace unqualified symbols resolve against. No require
@@ -1167,7 +1184,7 @@
 ;; eval each in the current ns, returning the last value (nil for blank input).
 ;; Reads RAW forms (like loading a file) so reader literals — #inst/#uuid/#"regex"
 ;; and user #tag readers — stay as forms the analyzer compiles, rather than being
-;; built into opaque values the way read-string does. `data-readers-active` and
+;; built into opaque values the way read-string does. `ldr-data-readers?` and
 ;; `ldr-apply-readers` come from the loader, present in the CLI runtime; guard the
 ;; read so load-string still works in a bootstrap/build context without it.
 ;; Establishes default thread bindings for JVM-compiler vars so vendored code
@@ -1377,7 +1394,8 @@
         ;; a diagnostic's snippet in it reads this text, not the file on disk
         (noted (when (and (pair? source) (string? (car source)))
              (jolt-eval-source-text-set! (car source) s)))
-        (drl (guard (_ (#t #f)) data-readers-active)))
+        ;; asked before each form: one may set! *data-readers* for the next
+        (drl? (guard (_ (#t (lambda () #f))) ldr-data-readers?)))
     ;; Resolved once the vars exist (a bootstrap context may run this first),
     ;; the way ldr-with-file-vars resolves the loader's; until then no frame.
     (unless ls-file-cells
@@ -1425,7 +1443,7 @@
                                   (if (rdr-eof? form)
                                       result
                                       ;; data readers run at the read, outside the wrap
-                                      (let ((form (if drl (ldr-apply-readers form) form)))
+                                      (let ((form (if (drl?) (ldr-apply-readers form) form)))
                                         (let ((run (lambda ()
                                                      (ce-enter-unpositioned! form locate s k end path)
                                                      (jolt-compile-eval-form form (chez-current-ns)))))

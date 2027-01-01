@@ -1762,6 +1762,51 @@
   (check-eq "generic stream close wakes a channel-defined blocked read"
             (deref reading 5000 :hung) -1))
 
+;; -- Channels/newOutputStream over a generic WritableByteChannel --------------
+;; the answers are JDK 21's
+(let [taking (fn [n log]
+               (reify java.nio.channels.WritableByteChannel
+                 (isOpen [_] true)
+                 (close [_] (swap! log conj :close))
+                 (write [_ b]
+                   (let [k (min n (.remaining b))]
+                     (swap! log conj [(.remaining b) k])
+                     (.position b (+ (.position b) k))
+                     (int k)))))
+      out    (fn [c] (java.nio.channels.Channels/newOutputStream
+                       ^java.nio.channels.WritableByteChannel c))
+      thrown (fn [f] (try (f) (catch Exception e [(class e) (.getMessage e)])))]
+  (let [log (atom [])
+        o   (out (taking 2 log))]
+    (.write o (byte-array 5))
+    (.write o (byte-array 0))
+    (check-eq "generic channel output stream closes to nil" (.close o) nil)
+    (check-eq "generic channel output stream writes until all is taken" @log
+              [[5 2] [3 2] [1 1] :close]))
+  (check-eq "generic channel that takes nothing is refused"
+            (thrown #(.write (out (taking 0 (atom []))) 1))
+            [RuntimeException "no bytes written"])
+  (check-eq "generic channel output stream refuses a nil array"
+            (thrown #(.write (out (taking 1 (atom []))) nil 0 1))
+            [NullPointerException "Cannot read the array length because \"bs\" is null"]))
+
+(let [f (java.io.File/createTempFile "chn" ".b")]
+  (try
+    (let [c (java.nio.channels.FileChannel/open
+              (.toPath f) (into-array java.nio.file.OpenOption
+                                      [java.nio.file.StandardOpenOption/WRITE]))
+          o (java.nio.channels.Channels/newOutputStream c)]
+      (.write o 65)
+      (.write o (.getBytes "xyz") 1 2)
+      (.close o)
+      (check-eq "file channel output stream" [(slurp f) (.isOpen c) (.getName (class o))]
+                ["Ayz" false "sun.nio.ch.ChannelOutputStream"])
+      (check-eq "a write after close keeps the channel's exception"
+                (try (.write o 65) :written
+                     (catch java.nio.channels.ClosedChannelException _ :closed))
+                :closed))
+    (finally (.delete f))))
+
 ;; -- unix-domain sockets and NIO socket channels (jolt-lang/jolt#1911) ---------
 ;; UnixDomainSocketAddress and SocketChannel/ServerSocketChannel over AF_UNIX:
 ;; bind in a temp directory, connect, a line each way through Channels' streams,

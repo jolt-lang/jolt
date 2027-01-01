@@ -605,12 +605,13 @@
 ;; compiler knows the local by -- its ^Tag, the class its init constructs or its
 ;; catch names, as written -- else #f.
 (define-record-type od-local
-  (fields name slot (immutable kind od-local-kind-of) tag)
-  (nongenerative jolt-od-local-v2)
+  (fields name slot (immutable kind od-local-kind-of) tag (immutable plain? od-local-plain?))
+  (nongenerative jolt-od-local-v3)
   (protocol (lambda (new)
-              (case-lambda ((name slot) (new name slot #f #f))
-                           ((name slot kind) (new name slot kind #f))
-                           ((name slot kind tag) (new name slot kind tag))))))
+              (case-lambda ((name slot) (new name slot #f #f #t))
+                           ((name slot kind) (new name slot kind #f #t))
+                           ((name slot kind tag) (new name slot kind tag #t))
+                           ((name slot kind tag plain?) (new name slot kind tag plain?))))))
 ;; LOCAL as a parameter of the fn a fallback compiles around its code, with its tag.
 (define (od-local->param l)
   (let ((tag (od-local-tag l)))
@@ -2421,14 +2422,36 @@
                             (let ((f (od-compile init-form cctx e slot max-box #f #f)))
                               (od-cctx-pending-def-set! cctx #f)
                               f)))
-                 (kind (od-init-kind cctx e init-form (pair? loop?))))
+                 (plain? (and (not (od-sym-tag bsym)) (od-plain-ref-or-str? cctx e init-form)))
+                 (tag (or (od-sym-tag bsym) (od-init-tag e init-form)))
+                 (kind (or (od-init-kind cctx e init-form (pair? loop?))
+                           (and (not plain?) (not tag) (not (od-plain-data-init? init-form)) '(typed)))))
             ;; A primitive boolean loop local rejects a boxed recur argument.
             ;; Let the analyzer decide before a fast counter step bypasses it.
             (when (and (pair? loop?) (equal? kind '(boolean)))
               (od-punt! cctx 'prim-hint))
             (vector-set! inits i init-fn)
             (loop (fx+ i 1) (fx+ slot 1)
-                  (cons (make-od-local nm slot kind (or (od-sym-tag bsym) (od-ctor-class-form init-form))) e)))))))
+                  (cons (make-od-local nm slot kind tag plain?) e)))))))
+
+;; A let initializer whose JVM type cannot affect overload selection (plain
+;; collection literals, keywords, quotes and fn literals).
+(define (od-plain-data-init? form)
+  (and (not (od-form-tag form))
+       (or (keyword-t? form) (pvec? form) (hc-map? form) (hc-set? form)
+           (and (cseq? form) (not (empty-list-t? form))
+                (let ((h (seq-first form)))
+                  (and (symbol-t? h) (jolt-nil? (hc-sym-ns h))
+                       (member (symbol-t-name h) '("quote" "fn" "fn*")) #t))))))
+
+;; The class form of a constructor call, or a tagged/aliased local, else #f.
+(define (od-init-tag env form)
+  (or (od-ctor-class-form form)
+      (and (symbol-t? form)
+           (or (od-sym-tag form)
+               (and (jolt-nil? (hc-sym-ns form))
+                    (let ((l (od-env-local env (symbol-t-name form))))
+                      (and l (od-local-tag l))))))))
 
 ;; The class form of a constructor call, (Foo. x) or (new Foo x), else #f.
 (define (od-ctor-class-form form)
@@ -3153,17 +3176,30 @@
   (cond
     ((string? target) "java.lang.String")
     ((symbol-t? target)
-     (let ((t (or (od-sym-tag target)
-                  (let ((l (and (jolt-nil? (hc-sym-ns target)) (od-env-local env (symbol-t-name target)))))
-                    (if l
-                        (od-local-tag l)
-                        (let* ((c (hc-resolve-cell (od-cctx-actx cctx) target)) (m (and c (var-cell-meta c))))
-                          (and (pmap? m)
-                               (let ((vt (jolt-get m od-kw-tag jolt-nil)))
-                                 (and (not (jolt-nil? vt)) vt)))))))))
-       (and t (od-tag->fqn t))))
+     (let ((st (od-sym-tag target)))
+       (if st
+           (od-tag->fqn st)
+           (let ((l (and (jolt-nil? (hc-sym-ns target)) (od-env-local env (symbol-t-name target)))))
+             (if l
+                 (cond ((od-local-tag l) => od-tag->fqn)
+                       ((not (od-local-plain? l)) 'unknown)
+                       (else #f))
+                 (let* ((c (hc-resolve-cell (od-cctx-actx cctx) target)) (m (and c (var-cell-meta c))))
+                   (and (pmap? m)
+                        (let ((vt (jolt-get m od-kw-tag jolt-nil)))
+                          (and (not (jolt-nil? vt)) (od-tag->fqn vt))))))))))
     ((od-ctor-class-form target) => od-tag->fqn)
     (else 'unknown)))
+(define (od-form-tag form)
+  (let ((m (hc-coll-meta form)))
+    (and (pmap? m)
+         (let ((t (jolt-get m od-kw-tag jolt-nil)))
+           (and (not (jolt-nil? t)) t)))))
+(define (od-arglists-tagged? m)
+  (and (pmap? m)
+       (let ((al (jolt-get m od-kw-arglists jolt-nil)))
+         (and (not (jolt-nil? al))
+              (exists (lambda (v) (and (pvec? v) (od-form-tag v))) (seq->list al))))))
 ;; True when FORM is guaranteed to have JVM static type Object or String (never
 ;; nil, primitive, array, or a narrowed tag), so StringBuilder.append(Object/String)
 ;; and String.valueOf(Object/String) cannot be ambiguous or unbox/cast.
@@ -3174,7 +3210,7 @@
      (and (not (od-sym-tag a))
           (if (and (jolt-nil? (hc-sym-ns a)) (od-env-local env (symbol-t-name a)))
               (let ((l (od-env-local env (symbol-t-name a))))
-                (and l (not (od-local-tag l)) (not (od-local-kind-of l))))
+                (and l (od-local-plain? l) (not (od-local-tag l)) (not (od-local-kind-of l))))
               (let ((c (hc-resolve-cell (od-cctx-actx cctx) a)))
                 (and c (var-cell-defined? c) (not (macro-var? c))
                      (not (hc-cell-inline-const? c))
@@ -3182,7 +3218,8 @@
                        (or (not (pmap? m)) (jolt-nil? (jolt-get m od-kw-tag jolt-nil)))))))))
     ((and (cseq? a) (not (empty-list-t? a)))
      (let ((h (seq-first a)))
-       (and (symbol-t? h)
+       (and (not (od-form-tag a))
+            (symbol-t? h)
             (not (od-sym-tag h))
             (not (and (jolt-nil? (hc-sym-ns h)) (od-env-local env (symbol-t-name h))))
             (cond
@@ -3198,7 +3235,8 @@
                       (not (string=? (var-cell-ns c) "clojure.core"))
                       (not (hc-cell-num-ret c))
                       (let ((m (var-cell-meta c)))
-                        (or (not (pmap? m)) (jolt-nil? (jolt-get m od-kw-tag jolt-nil)))))))))))
+                        (and (or (not (pmap? m)) (jolt-nil? (jolt-get m od-kw-tag jolt-nil)))
+                             (not (od-arglists-tagged? m)))))))))))
     (else #f)))
 ;; The one-argument member the compiler emits for a receiver it knows to be a CLS
 ;; (jolt.backend-scheme.interop), as a procedure of receiver and argument, when
@@ -3340,25 +3378,28 @@
            (else (or target sns))))))))
 
 (define (od-compile-host-static-call cls mem arg-forms cctx env next-slot max-box)
-  (let ((c (and (string? cls) (let ((r (resolve-class-hint cls))) (if (string? r) r cls)))))
+  (let* ((c (and (string? cls) (let ((r (resolve-class-hint cls))) (if (string? r) r cls))))
+         (str-value-of-obj? (and (equal? c "java.lang.String")
+                                 (string=? mem "valueOf")
+                                 (fx=? (length arg-forms) 1)
+                                 (od-plain-ref-or-str? cctx env (car arg-forms)))))
     (when (and (od-static-sig? cls mem (length arg-forms))
-               (not (and (equal? c "java.lang.String")
-                         (string=? mem "valueOf")
-                         (fx=? (length arg-forms) 1)
-                         (od-plain-ref-or-str? cctx env (car arg-forms)))))
-      (od-punt! cctx 'resolved-static)))
-  (let* ((avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
-         (n (vector-length avec))
-         (hsite (host-static-site-make)))
-    (od-apply-proc
-      (case n
-        ((0) (lambda () ((host-static-proc-site/i hsite cls mem 0))))
-        ((1) (lambda (v0) ((host-static-proc-site/i hsite cls mem 1) v0)))
-        ((2) (lambda (v0 v1) ((host-static-proc-site/i hsite cls mem 2) v0 v1)))
-        ((3) (lambda (v0 v1 v2) ((host-static-proc-site/i hsite cls mem 3) v0 v1 v2)))
-        ((4) (lambda (v0 v1 v2 v3) ((host-static-proc-site/i hsite cls mem 4) v0 v1 v2 v3)))
-        (else (lambda args (apply (host-static-proc-site/i hsite cls mem n) args))))
-      avec)))
+               (not str-value-of-obj?))
+      (od-punt! cctx 'resolved-static))
+    (let* ((avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
+           (n (vector-length avec)))
+      (if str-value-of-obj?
+          (od-apply-proc java-string-of avec)
+          (let ((hsite (host-static-site-make)))
+            (od-apply-proc
+              (case n
+                ((0) (lambda () ((host-static-proc-site/i hsite cls mem 0))))
+                ((1) (lambda (v0) ((host-static-proc-site/i hsite cls mem 1) v0)))
+                ((2) (lambda (v0 v1) ((host-static-proc-site/i hsite cls mem 2) v0 v1)))
+                ((3) (lambda (v0 v1 v2) ((host-static-proc-site/i hsite cls mem 3) v0 v1 v2)))
+                ((4) (lambda (v0 v1 v2 v3) ((host-static-proc-site/i hsite cls mem 4) v0 v1 v2 v3)))
+                (else (lambda args (apply (host-static-proc-site/i hsite cls mem n) args))))
+              avec))))))
 
 (define (od-resolve-class-target actx target env)
   (and (symbol-t? target)
@@ -4093,7 +4134,7 @@
                   (or (and (string=? hns "jolt.ffi")
                            (member hname '("__cfn" "__cfn-pointer" "__layout" "__ccallable")))
                       (and (string=? hns "jolt.native")
-                           (string=? hname "region"))))
+                           (string=? hname "__region"))))
              (od-punt! cctx 'ffi-or-native))
 
             ;; 5. Bare interop heads

@@ -404,9 +404,17 @@ jobs:
         env:
           JOLT_REQUIRE_LOCKFREE_CHEZ: "1"
         run: make faultcontext
+      - name: The REPL's terminal (termopen)
+        run: make termopen
       # The exit asks Mach whether each thread sleeps (stub/jolt_exe.h).
       - name: How a process ends (exitteardown)
         run: make exitteardown
+      # Apple silicon keeps memory from being writable and executable at once, so the
+      # JIT in a built binary publishes code its own way there.
+      - name: Regions a built program makes as it runs (nativejitbuild)
+        env:
+          JOLT_REQUIRE_BUILDLIB: "1"
+        run: make nativejitbuild
 
   # No AI-assistant attribution in what a push or PR adds: tools/attributioncheck.sh
   # over the pushed range (push) or the PR's commits and its description (PR).

@@ -235,7 +235,6 @@
 ;; What the collection constructors take, by the parameter's type: a Collection,
 ;; a Map, or an int capacity. FIRST is the call the JDK makes on it first, which
 ;; a nil's NullPointerException names; anything else is no overload's argument.
-(define ctor-collection-sym (jolt-symbol #f "java.util.Collection"))
 (define ctor-map-sym (jolt-symbol #f "java.util.Map"))
 (define (ctor-arg-check fqn x sym param first)
   (cond ((jolt-nil? x)
@@ -244,12 +243,6 @@
                                    param "\" is null")))
         ((jolt-truthy? (instance-check sym x)) x)
         (else (throw-no-ctor fqn))))
-(define (ctor-collection? x)
-  (or (pvec? x) (cseq? x) (jolt-lazyseq? x) (pset? x) (al-family? x)
-      (let ((k (jutil-coll-kind x)))
-        (if k
-            (not (eq? k 'map))
-            (jolt-truthy? (instance-check ctor-collection-sym x))))))
 (define (ctor-collection-elems fqn x first)
   (unless (ctor-collection? x) (ctor-arg-check fqn x ctor-collection-sym "c" first))
   (seq->list (jolt-seq x)))
@@ -523,7 +516,7 @@
     (al-cnt! self left)))
 ;; removeAll and retainAll: what C holds goes (DROP-HELD? #t) or stays (#f)
 (define (al-remove-held self c drop-held?)
-  (when (jolt-nil? c) (throw-jvm 'NullPointerException jolt-nil))
+  (jutil-need-coll c)
   (let ((n (al-cnt self)))
     (let loop ((i 0) (dead '()))
       (cond ((fx<? i n)
@@ -553,7 +546,7 @@
   ;; change even when the collection is empty; LinkedList does not.
   (let* ((at-i (= 2 (length a)))
          (i (if at-i (jnum->exact (car a)) (al-cnt self)))
-         (xs (seq->list (jolt-seq (if at-i (cadr a) (car a))))))
+         (xs (jutil-arg-elems (if at-i (cadr a) (car a)))))
     (unless (and (fx>=? i 0) (fx<=? i (al-cnt self)))
       (throw-jvm 'IndexOutOfBoundsException (string-append "Index: " (number->string i) ", Size: " (number->string (al-cnt self)))))
     (when (and (null? xs) (not (al-linked? self))) (al-bump! self))
@@ -575,6 +568,15 @@
     (do ((k (fx+ nh i) (fx+ k 1)) (l xs (cdr l))) ((null? l)) (vector-set! nv k (car l)))
     (unless room? (vector-set! (jhost-state self) 0 nv) (al-head! self 0))
     (al-cnt! self (fx+ n m))))
+(define (al-remove-index self i)
+  (let* ((idx (if (fixnum? i) i (jnum->exact i)))
+         (old (begin (al-check-index! self idx) (al-ref self idx))))
+    (al-remove-at! self idx) old))
+(define (al-remove-object self x)
+  (let loop ((k 0))
+    (cond ((fx=? k (al-cnt self)) #f)
+          ((objects-equals? x (al-ref self k)) (al-remove-at! self k) #t)
+          (else (loop (fx+ k 1))))))
 (define arraylist-methods
   (list
     (cons "forEach" al-for-each)
@@ -600,18 +602,10 @@
                     (al-set! self idx x) old)))
     (cons "size" (lambda (self) (->num (al-cnt self))))
     (cons "isEmpty" (lambda (self) (fx=? 0 (al-cnt self))))
-    ;; remove(int) for an integer, remove(Object) — the first equal element,
-    ;; answering whether there was one — for anything else, the overload
-    ;; Clojure's reflector picks for a long and for any other argument
-    (cons "remove" (lambda (self i)
-                     (if (or (fixnum? i) (and (number? i) (exact? i) (integer? i)))
-                         (let* ((idx (if (fixnum? i) i (jnum->exact i)))
-                                (old (begin (al-check-index! self idx) (al-ref self idx))))
-                           (al-remove-at! self idx) old)
-                         (let loop ((k 0))
-                           (cond ((fx=? k (al-cnt self)) #f)
-                                 ((objects-equals? i (al-ref self k)) (al-remove-at! self k) #t)
-                                 (else (loop (fx+ k 1))))))))
+    ;; Reflective remove(Object): Clojure's Reflector picks remove(Object) over
+    ;; remove(int) even for boxed integers because Object subsumes int. Resolved
+    ;; calls dispatch through jolt-coll-remove-object / jolt-list-remove-index.
+    (cons "remove" al-remove-object)
     (cons "clear" (lambda (self) (al-clear! self) jolt-nil))
     (cons "contains" (lambda (self x) (and (memp (lambda (e) (objects-equals? x e)) (al->list self)) #t)))
     (cons "toArray" (lambda (self . args) (jcoll-to-array (al->list self) args)))
@@ -647,6 +641,8 @@
           (list (cons "clone" (lambda (self) (make-arraylist (al->list self)))))))
 (register-modcount! "arraylist" al-mc)
 (register-modcount! "linkedlist" al-mc)
+(register-list-removers! "arraylist" al-remove-object al-remove-index)
+(register-list-removers! "linkedlist" al-remove-object al-remove-index)
 
 ;; java.util.LinkedList: the ArrayList backing plus the Deque surface. Its
 ;; iterator is a ListItr (cursor < size), and its bulk operations are the
@@ -755,11 +751,6 @@
 ;; print(Object), so it renders as an object, and only write puts its bytes out.
 ;; char-array-arg? is string-builder.ss's, char-array->string natives-array.ss's.
 (define (byte-array-arg? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
-(define (writer-piece x)
-  (cond ((number? x) (unit-piece (jnum->exact x)))
-        ((jsurr? x) x)
-        ((char-array-arg? x) (char-array->string x))
-        (else (render-piece x))))
 ;; What print(x) and println(x) put out: String.valueOf, so a number is its
 ;; digits where write(int)'s is a character.
 (define (print-piece x)
@@ -838,6 +829,7 @@
 ;;   any OutputStream, which make-print-writer wraps in a real one).
 ;; - OutputStreamWriter, FileWriter, *out*: the encoder refuses a negative len
 ;;   with a plain IndexOutOfBounds, and getChars the rest with the String one.
+;; - PipedWriter: java.io.Writer's own, String.getChars for every bad region.
 ;; A region whose end passes the int range raises too; the JDK's BufferedWriter
 ;; overflows there and writes nothing.
 (define (string-write-range sink s off len)
@@ -850,34 +842,81 @@
                  (equal? tag "print-stream")))
         ""
         (begin
-          (jvm-range-check (if (or (equal? tag "writer") (< len 0))
+          (jvm-range-check (if (or (equal? tag "writer") (and (< len 0) (not (equal? tag "piped-writer"))))
                                'IndexOutOfBoundsException
                                'StringIndexOutOfBoundsException)
                            (string-length s) off (+ off len))
           (substring s off (+ off len))))))
-;; What a .write argument puts into a TEXT sink: writer-piece, plus the byte[]
-;; whose CONTENT write is defined to emit — (.write w (.getBytes s)) is how
-;; ported code writes raw output, and it used to put "#object[[B …]" in the
-;; stream. Bytes decode as UTF-8, the encoding jolt renders in; they are sliced
-;; before decoding, since the offsets are byte offsets and cutting the decoded
-;; string would land in the middle of a multi-byte character. A sink with a real
-;; descriptor under it takes the bytes themselves — see pw-write-bytes! below.
+;; What a .write argument puts into a TEXT sink. *out*, which stands for System/out's
+;; stream too, also takes the byte[] a PrintStream does: (.write *out* (.getBytes s))
+;; is how ported code writes raw output. The bytes decode as UTF-8, the encoding jolt
+;; renders in; they are sliced before decoding, since the offsets are byte offsets
+;; and cutting the decoded string would land in the middle of a multi-byte
+;; character. A sink with a real descriptor under it takes the bytes themselves —
+;; see pw-write-bytes! below.
+;; Writer has write(int), write(String), write(char[]) and the two with a region;
+;; anything else has no overload, a char among them. A value a primitive int
+;; parameter takes is an Integer, Long, Short or Byte, not a BigInt.
+(define (writer-int? x)
+  (or (fixnum? x)
+      (and (number? x)
+           (member (jolt-class-name x)
+                   '("java.lang.Long" "java.lang.Integer" "java.lang.Short" "java.lang.Byte"))
+           #t)))
+;; Which of the JDK's writers SINK is, for the calls they answer differently: what
+;; a nil is refused with (or, by a StringWriter, written as), and whether a bad
+;; char[] region says what it was.
+(define (writer-family sink)
+  (let ((tag (jhost-tag sink)))
+    (cond ((string=? tag "writer") 'string)
+          ((string=? tag "piped-writer") 'piped)
+          ((member tag '("print-writer" "print-writer-on")) 'print)
+          ((buffered-char-writer? sink) 'buffered)
+          (else 'encoder))))
+(define (writer-nil sink rest)
+  (let ((family (writer-family sink)))
+    (cond
+      ((null? rest)
+       (case family
+         ((string) "null")
+         ((print) (throw-null-array "buf"))
+         (else (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")))))
+      ((memq family '(string print piped)) (throw-null-array "cbuf"))
+      ((and (eq? family 'buffered) (<= (jnum->exact (cadr rest)) 0)) "")
+      (else (throw-jvm 'NullPointerException
+                       (jolt-null-invoke "String.getChars(int, int, char[], int)"
+                                         (if (eq? family 'buffered) "s" "str")))))))
 (define (writer-piece-range sink x rest)
+  (define (refuse) (no-method-throw "write" sink (fx+ 1 (length rest))))
+  (define (bytes?) (and (byte-array-arg? x) (string=? (jhost-tag sink) "port-writer")))
   (cond
-    ;; Writer.write(String) / write(char[]) of nil reads its length: an NPE
-    ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
-    ((byte-array-arg? x) (utf8-bytes->string (byte-array-range x rest)))
+    ((null? rest)
+     (cond ((string? x) x)
+           ((writer-int? x) (unit-piece (jnum->exact x)))
+           ((char-array-arg? x) (char-array->string x))
+           ((jolt-nil? x) (writer-nil sink rest))
+           ((bytes?) (utf8-bytes->string (byte-array-range x rest)))
+           (else (refuse))))
+    ((not (and (pair? (cdr rest)) (null? (cddr rest)) (writer-int? (car rest)) (writer-int? (cadr rest))))
+     (refuse))
+    ((string? x) (string-write-range sink x (jnum->exact (car rest)) (jnum->exact (cadr rest))))
     ;; a char[] region is (off, len) over the array's own units
-    ((and (pair? rest) (pair? (cdr rest)) (char-array-arg? x))
-     (char-array-chunk x (jnum->exact (car rest)) (jnum->exact (cadr rest))
-                       'IndexOutOfBoundsException))
-    ;; and a String's is over its characters
-    ((and (pair? rest) (pair? (cdr rest)))
-     (let ((s (writer-piece x)))
-       (if (string? s)
-           (string-write-range sink s (jnum->exact (car rest)) (jnum->exact (cadr rest)))
-           s)))
-    (else (writer-piece x))))
+    ((char-array-arg? x)
+     (let ((off (jnum->exact (car rest))) (len (jnum->exact (cadr rest))))
+       (check-from-index-size off len (ja-len x) (eq? (writer-family sink) 'encoder))
+       (char-array-chunk x off len 'IndexOutOfBoundsException)))
+    ((jolt-nil? x) (writer-nil sink rest))
+    ((bytes?) (utf8-bytes->string (byte-array-range x rest)))
+    (else (refuse))))
+;; append(char), append(CharSequence) and append(CharSequence, start, end)
+(define (writer-append-text sink x rest)
+  (define (csq?) (or (string? x) (jolt-nil? x) (rd-instance-of? "java.lang.CharSequence" x)))
+  (if (if (null? rest)
+          (or (string? x) (char? x) (jsurr? x) (csq?))
+          (and (pair? (cdr rest)) (null? (cddr rest))
+               (writer-int? (car rest)) (writer-int? (cadr rest)) (csq?)))
+      (append-text x rest)
+      (no-method-throw "append" sink (fx+ 1 (length rest)))))
 ;; Same accumulator as StringBuilder, and for the same reason: writing to a
 ;; StringWriter a piece at a time — which is what printStackTrace and every
 ;; print-to-a-writer path does — used to copy the whole buffer per write.
@@ -892,7 +931,7 @@
         (make-jhost "writer" st)))))
 (register-host-methods! "writer"
   (list (cons "write" (lambda (self x . rest) (sb-append*! self (writer-piece-range self x rest)) jolt-nil))
-        (cons "append" (lambda (self x . rest) (sb-append*! self (append-text x rest)) self))
+        (cons "append" (lambda (self x . rest) (sb-append*! self (writer-append-text self x rest)) self))
         (cons "flush" (lambda (self) jolt-nil))
         (cons "close" (lambda (self) jolt-nil))
         (cons "getBuffer" (lambda (self) (vector-ref (jhost-state self) 2)))
@@ -977,7 +1016,7 @@
                           (let ((p (port-writer-port self))) (display (sink-text p (writer-piece-range self x rest)) p)))
                         jolt-nil))
         (cons "append" (lambda (self x . rest)
-                         (let ((p (port-writer-port self))) (display (sink-text p (append-text x rest)) p)) self))
+                         (let ((p (port-writer-port self))) (display (sink-text p (writer-append-text self x rest)) p)) self))
         (cons "print" (lambda (self x) (let ((p (port-writer-port self))) (display (sink-text p (print-piece x)) p)) jolt-nil))
         (cons "println" (lambda (self . xs)
                           (let ((p (port-writer-port self)))
@@ -1179,7 +1218,7 @@
   (list (cons "write" (lambda (self x . rest)
                         (pw-guarded self
                           (lambda ()
-                            (if (and (null? rest) (number? x))
+                            (if (and (null? rest) (writer-int? x))
                                 (pw-char! self (jnum->exact x))
                                 (pw-text! self (writer-piece-range self x rest)))))
                         jolt-nil))
@@ -1197,7 +1236,7 @@
                              (cond
                                ((and (null? rest) (char? x)) (pw-char! self (char->integer x)))
                                ((and (null? rest) (jsurr? x)) (pw-char! self (jsurr-unit x)))
-                               (else (pw-text! self (append-text x rest))))))
+                               (else (pw-text! self (writer-append-text self x rest))))))
                          self))
         (cons "printf" (lambda (self a . rest)
                          (jvm-format-pieces a rest
@@ -1248,7 +1287,7 @@
                         (pwo-add! self (sink-text self (writer-piece-range self x rest)))
                         jolt-nil))
         (cons "append" (lambda (self x . rest)
-                         (pwo-add! self (sink-text self (append-text x rest)))
+                         (pwo-add! self (sink-text self (writer-append-text self x rest)))
                          self))
         (cons "flush" pwo-flush!)
         (cons "close" (lambda (self)
@@ -1275,8 +1314,13 @@
 (define (hm-hash k)
   ;; A keyword already holds its signed 32-bit hasheq. Keep the same
   ;; nonnegative hash as the general path (also used for iteration order).
+  ;; fxabs/fxand only when both fit a fixnum: on a 32-bit Chez a 32-bit
+  ;; khash and #x3FFFFFFF are bignums, so use the generic exact-integer ops.
   (if (keyword-t? k)
-      (fxand (fxabs (keyword-t-khash k)) #x3FFFFFFF)
+      (let ((h (keyword-t-khash k)))
+        (if (and (fixnum? h) (fixnum? #x3FFFFFFF))
+            (fxand (fxabs h) #x3FFFFFFF)
+            (bitwise-and (abs h) #x3FFFFFFF)))
       (let ((h (jolt-hash k)))
         (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF))))
 ;; The family's key equality. Chez calls a table's equivalence with the STORED
@@ -1481,7 +1525,7 @@
       (for-each (lambda (e)
                   (hm-note-key! self (jolt-nth e 0))
                   (hashtable-set! (hm-tbl self) (jolt-nth e 0) (jolt-nth e 1)))
-                (seq->list (jolt-seq src)))))
+                (jutil-map-arg-elems src))))
 (register-class-ctor! "HashMap"
   (let ((new (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash hm-key=?) '())))))
     (case-lambda
@@ -1572,6 +1616,7 @@
                   ((not (hashtable-contains? (hm-tbl self) k)) jolt-nil)
                   (else (hashtable-delete! (hm-tbl self) k) (hm-drop-key! self k) jolt-nil)))))
         (cons "merge" (lambda (self k v f)
+          (check-merge-args! v f)
           (let* ((old (hashtable-ref (hm-tbl self) k jolt-nil))
                  (v (if (jolt-nil? old) v (hm-apply-checked self f "apply" old v))))
             (cond ((not (jolt-nil? v)) (hm-note-key! self k) (hashtable-set! (hm-tbl self) k v) v)
@@ -2019,7 +2064,7 @@
                 (with-chm self (chm-await-key! self k) (chm-store! self k v))))
             (if (hm-hashmap? m)
                 (map-flat (lambda (kv) (make-map-entry (car kv) (cdr kv))) (hm-pairs-ordered m))
-                (seq->list (jolt-seq m)))))
+                (jutil-map-arg-elems m))))
 ;; hashmap's methods, refusing a null key or value as ConcurrentHashMap does;
 ;; fixed arities, so a call allocates nothing for the check
 (register-host-methods! "chm"
@@ -2375,17 +2420,17 @@
                                       (if (hashtable-contains? (hm-tbl self) x)
                                           ch
                                           (begin (hm-note-key! self x) (hashtable-set! (hm-tbl self) x #t) #t)))
-                                    #f (seq->list (jolt-seq c)))))
+                                    #f (jutil-arg-elems c))))
         (cons "containsAll" (lambda (self c)
-                              (for-all (lambda (x) (hashtable-contains? (hm-tbl self) x)) (seq->list (jolt-seq c)))))
+                              (for-all (lambda (x) (hashtable-contains? (hm-tbl self) x)) (jutil-arg-elems c))))
         (cons "removeAll" (lambda (self c)
                             (fold-left (lambda (ch x)
                                          (if (hashtable-contains? (hm-tbl self) x)
                                              (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)
                                              ch))
-                                       #f (seq->list (jolt-seq c)))))
+                                       #f (jutil-arg-elems c))))
         (cons "retainAll" (lambda (self c)
-                            (let ((keep (seq->list (jolt-seq c))))
+                            (let ((keep (jutil-arg-elems c)))
                               (fold-left (lambda (ch x)
                                            (if (exists (lambda (k) (objects-equals? k x)) keep)
                                                ch
@@ -2527,9 +2572,6 @@
   (let ((st (jhost-state x))) (and (fx>? (vector-length st) 3) (vector-ref st 3))))
 (define (buffered-string-reader? x)
   (and (jhost? x) (string=? (jhost-tag x) "string-reader") (string-reader-buffered? x)))
-;; live: whether it claims a string-reader depends on the reader, not its tag
-(class-arm-live! buffered-string-reader?)
-(register-class-arm! buffered-string-reader? (lambda (x) "java.io.BufferedReader"))
 ;; Objects.checkFromIndexSize over an array of N elements, before anything is
 ;; read or written. BARE? for the JDK's own checks, which give no message.
 (define (check-from-index-size off len n bare?)
@@ -2679,7 +2721,8 @@
 ;; The counters split the way clojure.lang.LineNumberingPushbackReader's do. LINE
 ;; (0-based, as java.io.LineNumberReader keeps it) is counted BELOW the pushback,
 ;; so a character read twice through an unread counts once; skip-lf? marks the
-;; \n of a \r\n, already counted; line-pending? is JDK 21's end-of-input rule —
+;; \n of a \r\n, already counted, and is 'line when readLine took that line, whose \n
+;; a bulk read then passes over too; line-pending? is JDK 21's end-of-input rule —
 ;; the stream ending after anything but a line terminator ends one more line,
 ;; once. COLUMN (1-based) and at-line-start? are the pushback reader's own, moved
 ;; by every read including one out of the pushback: a newline or the end of input
@@ -2792,8 +2835,9 @@
          (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
     (cond
       ((and (vector-ref st 5) (eqv? n 10))     ; the \n of a \r\n pair, already counted
-       (vector-set! st 5 #f)
-       (if raw? c (pbr-next st #f)))
+       (let ((line? (eq? (vector-ref st 5) 'line)))
+         (vector-set! st 5 #f)
+         (if (and raw? (not line?)) c (pbr-next st raw?))))
       (else
        (vector-set! st 5 (eqv? n 13))
        (cond
@@ -2861,27 +2905,32 @@
                 c))
             ;; a bulk read's: LineNumberingPushbackReader overrides read() alone,
             ;; so it moves no column
-            (define (read1-raw)
-              (let* ((st (jhost-state self)) (pushed (vector-ref st 1)))
-                (cond ((pair? pushed) (vector-set! st 1 (cdr pushed)) (car pushed))
-                      ((vector-ref st 2) (pbr-next st #t))
-                      (else (read-unit (vector-ref st 0))))))
+            (define (read1-raw st)
+              (if (vector-ref st 2) (pbr-next st #t) (read-unit (vector-ref st 0))))
             (pbr-open! (jhost-state self))
             (if (null? rest)
                 (read1)
-                ;; .read(cbuf, off, len) -> one code unit at a time into cbuf, the
-                ;; first blocking and the rest only while the pushback or the
-                ;; wrapped reader has them; count, or -1 at immediate EOF.
+                ;; .read(cbuf, off, len) -> what is pushed back, and then, with room
+                ;; left, one bulk read of the wrapped reader: its first character may
+                ;; block, the rest are only what it has. Count, or -1 at immediate EOF;
+                ;; a wrapped reader found at its end has ended its line, whatever the
+                ;; pushback gave.
                 (let-values (((cbuf off len) (reader-read-buf-args rest)))
-                  (let ((n (reader-fill-available! cbuf off len
-                             (lambda ()
-                               (let ((u (read1-raw)))
-                                 (if (or (jolt-nil? u) (< (jnum->exact u) 0))
-                                     (eof-object)
-                                     (integer->char (jnum->exact u)))))
-                             (lambda () (pbr-ready? self)))))
-                    (when (eqv? n -1) (pbr-end-line! (jhost-state self)))
-                    n))))))
+                  (let ((st (jhost-state self)) (asked? #f))
+                    (reader-fill-available! cbuf off len
+                      (lambda ()
+                        (let ((pushed (vector-ref st 1)))
+                          (if (pair? pushed)
+                              (begin (vector-set! st 1 (cdr pushed))
+                                     (integer->char (jnum->exact (car pushed))))
+                              (let ((u (read1-raw st)))
+                                (if (or (jolt-nil? u) (< (jnum->exact u) 0))
+                                    (begin (unless asked? (pbr-end-line! st)) (eof-object))
+                                    (begin (set! asked? #t)
+                                           (integer->char (jnum->exact u))))))))
+                      (lambda ()
+                        (or (pair? (vector-ref st 1)) (not asked?)
+                            (reader-ready? (vector-ref st 0)))))))))))
         ;; PushbackReader.ready: something pushed back, or the wrapped reader ready
         (cons "ready" pbr-ready?)
         (cons "skip" pbr-skip)
@@ -2946,6 +2995,10 @@
         ;; are both honored rather than re-implemented.
         (cons "readLine"
           (lambda (self)
+            ;; a line that was not empty: LineNumberReader.readLine read the end of it
+            (define (line-done!)
+              (let ((st (jhost-state self)))
+                (when (vector-ref st 5) (vector-set! st 5 'line))))
             (let loop ((acc '()))
               (let* ((u (read-unit self))
                      (n (and (number? u) (jnum->exact u))))
@@ -2953,6 +3006,7 @@
                   ((or (jolt-nil? u) (and n (< n 0)))
                    (if (null? acc) jolt-nil (list->string (reverse acc))))
                   ((eqv? n 10)
+                   (when (pair? acc) (line-done!))
                    (list->string (reverse (if (and (pair? acc) (char=? (car acc) #\return))
                                               (cdr acc) acc))))
                   (else (loop (cons (integer->char n) acc))))))))))
@@ -3089,7 +3143,7 @@
       "UTF-8"))
 ;; Direct UTF-8 decode of bv[off .. off+len) matching Java's UTF-8 decoder:
 ;; whole bytevectors and slices > 16 bytes go straight to utf8-bytes->string
-;; (4-byte-aligned %utf8-java-plain? + Chez's C utf8->string), avoiding both
+;; (%utf8-java-plain? + Chez's C utf8->string), avoiding both
 ;; the byte-at-a-time loop cost at optimize-level 2 and discarding/re-decoding
 ;; an ASCII prefix on non-ASCII buffers. Short proper slices (<= 16 bytes)
 ;; decode directly into out without allocating a temporary slice bytevector,
@@ -4495,6 +4549,7 @@
                            => (lambda (c) (jch-isa? c "java.io.BufferedReader")))
                           ((not (reader-jhost? val)) #f)
                           ((pushback-reader-tag? (jhost-tag val)) #f)
+                          ((string=? (jhost-tag val) "piped-reader") #f)
                           ((string=? (jhost-tag val) "string-reader") (string-reader-buffered? val))
                           (else #t)))
                    (else 'none))))
@@ -4741,7 +4796,9 @@
            '("get" "set" "size" "isEmpty" "contains" "toArray" "iterator"))
       (list (cons "getFirst" al-first) (cons "getLast" al-last))
       (map (lambda (e) (cons (car e) (host-arity-of (cdr e) #t aslist-unsupported)))
-           '(("add" 1 2) ("addAll" 1 2) ("remove" 1) ("clear" 0)
+           ;; addAll and remove are AbstractList's (coll-defaults.ss), which refuse
+           ;; only when there is an element to add or remove
+           '(("add" 1 2) ("clear" 0)
              ("addFirst" 1) ("addLast" 1) ("removeFirst" 0) ("removeLast" 0))))))
 (register-host-methods! "arrays-aslist" arrays-aslist-methods)
 (register-jutil-coll! "arrays-aslist" 'ralist al->list)

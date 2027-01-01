@@ -6,7 +6,8 @@
 ;; element it is given through Class.isInstance first: a ClassCastException, with
 ;; the collection untouched. nil passes, as null does. What the JDK leaves
 ;; unchecked is unchecked here: what is already in the backing collection, a
-;; write made to it directly, and the value Map.merge puts under a new key.
+;; write made to it directly, and the key and value Map.merge is given, though not
+;; what its function returns (JDK 21; a later one checks all three).
 ;;
 ;; Only the methods the JDK's classes define are here. The rest are the interface
 ;; defaults (coll-defaults.ss), which reach the view through these -- addFirst
@@ -31,7 +32,7 @@
   (when (jolt-nil? c)
     (throw-jvm 'NullPointerException
                "Cannot invoke \"java.util.Collection.toArray(Object[])\" because \"coll\" is null"))
-  (make-arraylist (map (lambda (x) (jxk-elem w x)) (jx-seq-list c))))
+  (make-arraylist (map (lambda (x) (jxk-elem w x)) (jutil-arg-elems c))))
 
 (define (jxk-fwd w m . args) (jx-call (jxw-inner w) m args))
 ;; NAMES as methods that only ask the wrapped collection: (name argc ...)
@@ -151,7 +152,7 @@
                        (when (jolt-nil? m)
                          (throw-jvm 'NullPointerException "Cannot invoke \"java.util.Map.entrySet()\" because \"t\" is null"))
                        ;; all of them, then all of them in
-                       (let ((kvs (map (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (jx-seq-list m))))
+                       (let ((kvs (map (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (jutil-map-arg-elems m))))
                          (for-each (lambda (kv) (jxk-pair! self (car kv) (cdr kv))) kvs)
                          (for-each (lambda (kv) (jxk-fwd self "put" (car kv) (cdr kv))) kvs)
                          jolt-nil)))
@@ -169,7 +170,7 @@
                        (lambda (k) (let ((v (jolt-fi-call f "apply" k))) (jxk-pair! self k v) v)))))
       (cons "merge"
             (lambda (self k v f)
-              (cd-non-nil! f)
+              (check-merge-args! v f)
               (jxk-fwd self "merge" k v
                        (lambda (a b) (jxk-value (jxk-vtype self) (jolt-fi-call f "apply" a b)))))))))
 ;; SortedMap's own and SequencedMap's defaults; an entry a default hands out is a
@@ -232,14 +233,15 @@
 ;; a checked map's entry set: its members' setValue is checked, and it takes no
 ;; new ones. State #(entry-set value-type).
 (define (jxk-entryset-elems s) (jxk-entries (jxw-elems s) (jxk-type s)))
-(define (jxk-entry-arg? x) (or (jolt-map-entry? x) (jutil-entry? x)))
+(define (jxk-entry-arg? x)
+  (or (jolt-map-entry? x) (jolt-host-entry? x)))
 (jx-class! "jx-checked-entryset" "java.util.Collections$CheckedMap$CheckedEntrySet" '("java.util.Set"))
 (jx-register! "jx-checked-entryset" 'entries jxk-entryset-elems jxw-count jxw-contains #f)
 (register-host-methods! "jx-checked-entryset"
   (append
     (jxk-forwards '(("size" 0) ("isEmpty" 0) ("clear" 0)))
     (list (cons "add" (lambda (self x) (jx-uoe)))
-          (cons "addAll" (lambda (self c) (jx-uoe)))
+          (cons "addAll" jutil-refuse-add-all)
           (cons "contains" (lambda (self x) (and (jxk-entry-arg? x) (jxk-fwd self "contains" x))))
           (cons "remove" (lambda (self x) (and (jxk-entry-arg? x) (jxk-fwd self "remove" x))))
           (cons "iterator" (lambda (self) (jxk-iter "jx-checked-entry-iter" (jxk-fwd self "iterator") (jxk-type self)))))))
@@ -272,3 +274,8 @@
         (cons "checkedMap" (jxk-map-static "java.util.Map" "jx-checked-map"))
         (cons "checkedSortedMap" (jxk-map-static "java.util.SortedMap" "jx-checked-sortedmap"))
         (cons "checkedNavigableMap" (jxk-map-static "java.util.NavigableMap" "jx-checked-navmap"))))
+(for-each (lambda (t)
+            (register-list-removers! t
+              (lambda (self x) (jolt-coll-remove-object (jxw-inner self) x))
+              (lambda (self i) (jolt-list-remove-index (jxw-inner self) i))))
+          '("jx-checked-list" "jx-checked-ralist"))

@@ -153,6 +153,19 @@
 ;; set has one home.
 (defn closed-world-opt-out? [m] (boolean (or (get m :dynamic) (get m :redef))))
 
+(defn written-at
+  "Where the call NODE is written: its own position, or for one a macro made, that of the
+  form it is made from. nil when neither has one."
+  [node]
+  (or (get node :pos) (let [made (get node :by-macro)] (when (map? made) made))))
+
+(defn core-callee
+  "The name of the clojure.core fn that F, the callee of a call, names, or nil: nil too
+  when the program holds the var (:held), and so may have given it another fn by then."
+  [f]
+  (when (and (= :var (get f :op)) (= "clojure.core" (get f :ns)) (not (get f :held)))
+    (get f :name)))
+
 ;; ---------------------------------------------------------------------------
 ;; IR schema.
 ;;
@@ -203,8 +216,14 @@
 ;; :uuid         :source                          —
 ;; :bigdec       :source                          —
 ;; :the-ns       :name                            —
-;; :load-time-value :expr                          —  (:expr is evaluated once at
-;;                                                     load, outside any pass)
+;; :load-time-value :expr :site                   :expr  (evaluated once, as the
+;;                                                     top-level form around it
+;;                                                     loads: outside the fn, loop
+;;                                                     and try it is written in,
+;;                                                     with none of their locals.
+;;                                                     :site names the occurrence,
+;;                                                     which every copy a pass
+;;                                                     makes of the code shares)
 ;; :inline-guard :fn :ns :name :token             :fn  (a guarded splice's test:
 ;;                                                     the fn read off the var is
 ;;                                                     the root :token stamped)
@@ -228,6 +247,11 @@
 ;;
 ;; Annotation keys — optional, attached to any node by a later pass; a back end or
 ;; pass reads them but a node is valid without them. WHO attaches / reads each:
+;;   :held                   on a :var or a :def, when the program holds the var and so
+;;                           can give it another value as it runs: a call reads it
+;;                           then, and nothing believes or copies its definition
+;;                           (jolt.passes.types.program mark-held, before a build
+;;                           types anything).
 ;;   :hint :shape :nilable   collection-type inference (jolt.passes.types) — the
 ;;                           inferred type / struct shape / nilable flag on a node.
 ;;   :num-kind :num-read     numeric pass (jolt.passes.numeric) — an :invoke's
@@ -273,7 +297,7 @@
 ;;                           became: still a primitive long call to the JVM.
 ;;   :div-prim               per-step flags on a (/ ...) :invoke: a true step has a
 ;;                           primitive double/float operand (jolt-div2-prim).
-;;   :boxed-num :boxed-arith a node of a :double/:float kind whose value the JVM
+;;   :boxed-num :boxed-arith a node of a :double/:float/:long kind whose value the JVM
 ;;   :div-boxed              holds in a box / arithmetic with no primitive operand
 ;;                           / a (/ a b) of two such, which raises on a zero
 ;;                           divisor (jolt.passes.numeric).
@@ -292,7 +316,7 @@
 ;;                           not proven. guard-declared-records (jolt.passes.types)
 ;;                           replaces them with a type test around the body.
 ;;   :rec-guard              on that test's :invoke: [[local ctor-key] ...], what
-;;                           its then-branch proves (if-narrow).
+;;                           its then-branch proves (types/narrow refined).
 ;;   :dead-hints             per-arity params carrying a primitive tag jolt acts
 ;;                           on nowhere. Read ONLY by the JOLT_CHECK lint
 ;;                           (jolt.passes.types report-dead-hints!); nothing in
@@ -313,9 +337,20 @@
 ;;   :no-init                a :def with no initializer (declare).
 ;;   :meta-expr              a :def's evaluated metadata expression.
 ;;   :pos                    reader source position {:line :column :file}.
+;;   :by-macro               on an :if a macro made, and a call it made of a fn it
+;;                           names: the position of the written form they came from,
+;;                           or true (analyzer made-from). Read by the checker.
 ;;   :runtime-ref            internal :host value reference emitted as the named
 ;;                           runtime procedure (the string-loop canonical str).
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).
+;;   :unread                 a :local standing as a statement (analyzer): the
+;;                           reference compiles it to nothing.
+;;   :case-arm               a :throw standing as an arm of a case (analyzer): the
+;;                           reference gives the case the type its other arms share
+;;                           (jolt.passes.numeric).
+;;   :own-fn                 a :loop or :try the reference compiles as a call of a
+;;                           fn of its own (analyzer wraps?), so it takes its
+;;                           ^:once captures as it starts (backend_scheme/once.clj).
 ;;   :dcast                  :double or :long on a :local that reads a
 ;;                           ^double/^long-hinted let/loop binding (analyzer);
 ;;                           the numeric pass casts its arithmetic uses.
@@ -341,7 +376,7 @@
    :ffi-layout [:layout]
    :ffi-fn [:csym :argtypes :rettype] :ffi-callable [:fn :argtypes :rettype]
    :regex [:source] :inst [:source] :uuid [:source] :bigdec [:source]
-   :the-ns [:name] :load-time-value [:expr] :inline-guard [:fn :ns :name :token]
+   :the-ns [:name] :load-time-value [:expr :site] :inline-guard [:fn :ns :name :token]
    :proto-guard [:fn :recv :ns :name :proto :method :desc :k]
    :native-region [:sym :src :kinds :result :mode :args :raise]})
 
@@ -474,6 +509,7 @@
    :do [[:statements :nodes] [:ret :node]]
    :throw [[:expr :node]]
    :coerce [[:expr :node]]
+   :load-time-value [[:expr :node]]
    :set-var [[:val :node]]
    :set-field [[:obj :node] [:val :node]]
    :defmacro [[:fn :node]]

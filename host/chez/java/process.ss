@@ -611,11 +611,10 @@
       (vector-map (lambda (k) (cons k (hashtable-ref h k ""))) (hashtable-keys h)))))
 (define (proc-env-put-all! em m)
   (let ((h (jhost-state em)))
-    (unless (jolt-nil? m)
-      (for-each (lambda (e)
-                  (hashtable-set! h (jolt-str-piece (jolt-nth e 0))
-                                    (jolt-str-piece (jolt-nth e 1))))
-                (seq->list (jolt-seq m))))))
+    (for-each (lambda (e)
+                (hashtable-set! h (jolt-str-piece (jolt-nth e 0))
+                                  (jolt-str-piece (jolt-nth e 1))))
+              (jutil-map-arg-elems m))))
 (register-host-methods! "jolt-env-map"
   (list (cons "clear"  (lambda (self) (hashtable-clear! (jhost-state self)) jolt-nil))
         (cons "putAll" (lambda (self m) (proc-env-put-all! self m) jolt-nil))
@@ -716,22 +715,26 @@
 ;; latch (mutex + condition + done box, like Thread.join in concurrency.ss) so a
 ;; caller can block until the copy is complete — an INHERIT redirect must have
 ;; forwarded all output before the process is reported finished.
-;; Copy one chunk-worth from src to dst, handling either port being binary or
-;; textual: a child pipe is binary (bytes), while jolt's own stdio (INHERIT's
-;; target) is textual, so bytes are transcoded UTF-8 across the boundary. Returns
-;; #f at EOF, #t otherwise.
+;; Copy one chunk-worth from src to dst: bytes to a binary port, or text to either
+;; kind, encoded as UTF-8 for a binary one. Returns #f at EOF, #t otherwise.
 (define (proc-copy-chunk src dst)
   (if (binary-port? src)
       (let ((bv (get-bytevector-some src)))
         (and (not (eof-object? bv))
-             (begin (if (textual-port? dst) (put-string dst (utf8->string bv)) (put-bytevector dst bv))
-                    (flush-output-port dst) #t)))
+             (begin (put-bytevector dst bv) (flush-output-port dst) #t)))
       (let ((s (get-string-some src)))
         (and (not (eof-object? s))
              (begin (if (binary-port? dst) (put-bytevector dst (string->utf8 s)) (put-string dst s))
                     (flush-output-port dst) #t)))))
+;; A child pipe is binary while jolt's own stdio (INHERIT's target) is textual.
+;; That pair decodes through the streaming decoder every Reader uses
+;; (io-streams.ss), which holds back a character the pipe has delivered only part
+;; of; decoding each chunk alone turned one split across two reads into U+FFFDs.
 (define (proc-pump src dst close-dst?)
-  (let ((m (make-mutex)) (c (jolt-make-cv)) (done (box #f)))
+  (let ((m (make-mutex)) (c (jolt-make-cv)) (done (box #f))
+        (src (if (and (binary-port? src) (textual-port? dst))
+                 (open-java-utf8-input-port src "inherit")
+                 src)))
     (fork-thread/daemon #t                 ; jolt's own plumbing, like the JVM's process reaper
       (lambda ()
         (guard (e (#t #f))
@@ -1044,17 +1047,18 @@
         #f #f
         (lambda () (proc-fd-shut! l)))
       l)))
+;; a write to the stdin of a child that has exited, which the JDK closed with it
+(define (proc-shut-write) (io-throw "Stream closed"))
 (define (proc-fd-output-port fd)
   (proc-fd-collect-released!)
   (let* ((l (proc-fd-life-new fd))
          (buf (proc-fd-life-buf l))
-         (scratch (proc-scratch-copier))
-         (shut-write (lambda () (error 'process "write to closed pipe" fd))))
+         (scratch (proc-scratch-copier)))
     (proc-fd-register!
       (make-custom-binary-output-port
         (string-append "process-fd-" (number->string fd))
         (lambda (bv start n)
-          (proc-fd-op l shut-write
+          (proc-fd-op l proc-shut-write
             (lambda ()
               (let ((want (min n proc-fd-buf-size)))
                 (proc-bv->buf! buf bv start want scratch)
@@ -1062,7 +1066,7 @@
                   ;; the read side's twin, and the branch a fiber woken by a shut
                   ;; lands on
                   (if (proc-fd-shut-now? l)
-                      (shut-write)
+                      (proc-shut-write)
                       (let-values (((wrote err) (io-call+errno (proc-c-write fd buf want))))
                         (cond
                           ((>= wrote 0) wrote)
@@ -1074,7 +1078,7 @@
                                  (let ((flags (proc-fcntl-get fd proc-F-GETFL)))
                                    (proc-fcntl-set fd proc-F-SETFL (fxand flags (fxnot proc-O-NONBLOCK))))
                                  (retry))))
-                          (else (error 'process "write to child failed" fd))))))))))
+                          (else (io-throw (or (and c-strerror (c-strerror err)) "write to child failed")))))))))))
         #f #f
         (lambda () (proc-fd-shut! l)))
       l)))
@@ -1128,7 +1132,9 @@
 (define (proc-in-stream port pipe cls)
   (stream-classed! (make-in-stream port) (if pipe cls "java.lang.ProcessBuilder$NullInputStream")))
 (define (proc-out-stream port pipe cls)
-  (stream-classed! (make-out-stream port) (if pipe cls "java.lang.ProcessBuilder$NullOutputStream")))
+  (if pipe
+      (stream-classed! (make-buffered-port-stream port) cls)
+      (stream-classed! (make-out-stream port) "java.lang.ProcessBuilder$NullOutputStream")))
 
 ;; The pipe fds are not close-on-exec: macOS has no pipe2()/O_CLOEXEC (unlike
 ;; Linux), so FD_CLOEXEC can only be applied with a SEPARATE fcntl(F_SETFD)
@@ -2055,19 +2061,18 @@
   (proc-fd-collect-released!)
   (let*-values (((l nwrote) (proc-win-life h))
                 ((buf) (proc-fd-life-buf l))
-                ((scratch) (proc-scratch-copier))
-                ((shut-write) (lambda () (error 'process "write to closed pipe" h))))
+                ((scratch) (proc-scratch-copier)))
     (proc-fd-register!
       (make-custom-binary-output-port
         (string-append "process-handle-" (number->string h))
         (lambda (bv start n)
-          (proc-fd-op l shut-write
+          (proc-fd-op l proc-shut-write
             (lambda ()
               (let ((want (min n proc-fd-buf-size)))
                 (proc-bv->buf! buf bv start want scratch)
                 (let ((ok ((proc-win-write-file) h buf want nwrote 0)))
                   (if (= ok 0)
-                      (error 'process "write to child failed" h)
+                      (io-throw "The pipe is being closed")
                       (sa-foreign-ref 'unsigned-32 nwrote 0)))))))
         #f #f
         (lambda () (proc-fd-shut! l)))
@@ -2989,7 +2994,7 @@
     (if (or (>= i end) (= 0 (bytevector-u8-ref bv i)))
         (let ((out (make-bytevector (- i start))))
           (bytevector-copy! bv start out 0 (- i start))
-          (values (utf8->string out) (+ i 1)))
+          (values (utf8-bytes->string out) (+ i 1)))
         (scan (+ i 1)))))
 
 ;; sysctl on a two- or three-int MIB into BUF -> the byte count, or #f

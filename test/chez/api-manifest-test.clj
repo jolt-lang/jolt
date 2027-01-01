@@ -206,8 +206,6 @@
 (def unanswered
   {"java.io.BufferedInputStream"
    [["skipNBytes" 1]]
-   "java.io.BufferedReader"
-   [["transferTo" 1]]
    "java.io.ByteArrayInputStream"
    [["skipNBytes" 1]]
    "java.io.DataInputStream"
@@ -218,18 +216,14 @@
    [["getFD" 0] ["skipNBytes" 1]]
    "java.io.FileOutputStream"
    [["getFD" 0]]
-   "java.io.FileReader"
-   [["transferTo" 1]]
-   "java.io.InputStreamReader"
-   [["transferTo" 1]]
    "java.io.PrintStream"
    [["charset" 0] ["writeBytes" 1]]
    "java.io.PushbackInputStream"
    [["skipNBytes" 1]]
    "java.io.PushbackReader"
-   [["mark" 1] ["markSupported" 0] ["reset" 0] ["transferTo" 1]]
+   [["mark" 1] ["markSupported" 0] ["reset" 0]]
    "java.io.StringReader"
-   [["markSupported" 0] ["transferTo" 1]]
+   [["markSupported" 0]]
    "java.lang.Boolean"
    [["booleanValue" 0] ["compareTo" 1] ["describeConstable" 0]]
    "java.lang.Byte"
@@ -318,16 +312,23 @@
 
 (def object-methods #{"getClass" "hashCode" "toString" "equals" "wait" "notify" "notifyAll"})
 
-(defn answers?
-  "Whether a value of the class has the method at this arity. Any other failure is the
-  method's own, as every argument is nil."
-  [make method-name arity]
+(defn- takes?
+  "Any failure but a missing method is the method's own."
+  [make method-name args]
   (let [value (make)]
-    (try (clojure.lang.Reflector/invokeInstanceMethod value method-name (object-array arity))
+    (try (clojure.lang.Reflector/invokeInstanceMethod value method-name (object-array args))
          true
          (catch Throwable e
            (not (or (instance? clojure.lang.ArityException e)
                     (re-find #"^No matching (method|field)" (str (ex-message e)))))))))
+
+(defn answers?
+  "Whether a value of the class has the method at this arity. The arguments are nil, or
+  nil and zeros: a nil fits no int parameter of an overloaded method, on the JVM either."
+  [make method-name arity]
+  (or (takes? make method-name (repeat arity nil))
+      (and (> arity 1)
+           (takes? make method-name (cons nil (repeat (dec arity) 0))))))
 
 (defn listed-methods [class-name]
   (set (for [m (:methods (class-entry inv class-name))

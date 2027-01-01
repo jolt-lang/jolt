@@ -707,24 +707,25 @@
          (let* ((linux? (eq? (sa-os-family) 'linux))
                 (width (if linux? 65 256))
                 (off (* n width))
-                (size (* 6 width))
-                (buf (foreign-alloc size)))
-           ;; no time slice may end here: a fiber would leave, and free BUF
+                (size (* 6 width)))
+           ;; no time slice may end between allocating BUF and entering the
+           ;; dynamic-wind that frees it: allocate inside the disabled region
            (with-interrupts-disabled
-             (dynamic-wind
-               (lambda ()
-                 (let loop ((i 0))
-                   (when (fx<? i size)
-                     (foreign-set! 'unsigned-8 buf i 0)
-                     (loop (fx+ i 1)))))
-               (lambda ()
-                 (and (= 0 ((foreign-procedure "uname" (void*) int) buf))
-                      (let loop ((i 0) (acc '()))
-                        (let ((b (foreign-ref 'unsigned-8 buf (fx+ off i))))
-                          (if (or (fx=? b 0) (fx>=? i (fx- width 1)))
-                              (and (pair? acc) (list->string (reverse acc)))
-                              (loop (fx+ i 1) (cons (integer->char b) acc)))))))
-               (lambda () (foreign-free buf))))))))
+             (let ((buf (foreign-alloc size)))
+               (dynamic-wind
+                 (lambda ()
+                   (let loop ((i 0))
+                     (when (fx<? i size)
+                       (foreign-set! 'unsigned-8 buf i 0)
+                       (loop (fx+ i 1)))))
+                 (lambda ()
+                   (and (= 0 ((foreign-procedure "uname" (void*) int) buf))
+                        (let loop ((i 0) (acc '()))
+                          (let ((b (foreign-ref 'unsigned-8 buf (fx+ off i))))
+                            (if (or (fx=? b 0) (fx>=? i (fx- width 1)))
+                                (and (pair? acc) (list->string (reverse acc)))
+                                (loop (fx+ i 1) (cons (integer->char b) acc)))))))
+                 (lambda () (foreign-free buf)))))))))
 (define (sa-uname-machine) (sa-uname-field 4))
 
 ;; (sa-machine-name) -> string | #f
@@ -843,27 +844,28 @@
   (define (windows-block)
     (and (sa-windows-env-entries)
          (let* ((get (car (sa-windows-env-entries)))
-                (free (cdr (sa-windows-env-entries)))
-                (block (get)))
-           (and (not (eqv? block 0))
-                ;; as sa-uname-field: no time slice may end before BLOCK is read
-                (with-interrupts-disabled
-                  (dynamic-wind
-                    (lambda () #f)
-                    (lambda ()
-                      ;; one UTF-16 string per entry, an empty string ends the block
-                      (let loop ((off 0) (acc '()))
-                        (let ((n (let scan ((k 0))
-                                   (if (fx=? 0 (foreign-ref 'unsigned-16 block (fx+ off (fx* 2 k))))
-                                       k
-                                       (scan (fx+ k 1))))))
-                          (if (fx=? n 0)
-                              (reverse acc)
-                              (let ((bv (make-bytevector (fx* 2 n))))
-                                (sa-foreign-bytes-ref! (fx+ block off) bv (fx* 2 n))
-                                (let ((kv (split (utf16->string bv 'little))))
-                                  (loop (fx+ off (fx* 2 (fx+ n 1))) (if kv (cons kv acc) acc))))))))
-                    (lambda () (when free (free block)))))))))
+                (free (cdr (sa-windows-env-entries))))
+           ;; as sa-uname-field: allocate/get inside the disabled region before
+           ;; establishing the dynamic-wind that frees it
+           (with-interrupts-disabled
+             (let ((block (get)))
+               (and (not (eqv? block 0))
+                    (dynamic-wind
+                      (lambda () #f)
+                      (lambda ()
+                        ;; one UTF-16 string per entry, an empty string ends the block
+                        (let loop ((off 0) (acc '()))
+                          (let ((n (let scan ((k 0))
+                                     (if (fx=? 0 (foreign-ref 'unsigned-16 block (fx+ off (fx* 2 k))))
+                                         k
+                                         (scan (fx+ k 1))))))
+                            (if (fx=? n 0)
+                                (reverse acc)
+                                (let ((bv (make-bytevector (fx* 2 n))))
+                                  (sa-foreign-bytes-ref! (fx+ block off) bv (fx* 2 n))
+                                  (let ((kv (split (utf16->string bv 'little))))
+                                    (loop (fx+ off (fx* 2 (fx+ n 1))) (if kv (cons kv acc) acc))))))))
+                      (lambda () (when free (free block))))))))))
   (guard (e (#t '()))
     (if (eq? (sa-os-family) 'windows)
         (or (windows-block) '())
@@ -2236,20 +2238,26 @@
 (define (sa-segment-words k)
   (+ sa-segment-overhead-words
      (max (#%$continuation-stack-length k) (#%$continuation-stack-clength k))))
+;; Whether the walk ends at K. A one-shot continuation that has been used, as the
+;; one a parked fiber left by, has a negative length. A collection copies it
+;; without its link, so what is there can be any old memory.
+(define (sa-stack-end? k)
+  (or (not (#%$continuation? k))
+      (eq? k #%$null-continuation)
+      (fx<? (#%$continuation-stack-length k) 0)))
 (define (sa-current-stack-bytes)
   (let ((top (#%$current-stack-link))
-        (bottom #%$null-continuation)
         (memo (sa-stack-memo)))
     (define (remember! words)
       (sa-stack-memo
-        (and (#%$continuation? top) (not (eq? top bottom))
+        (and (not (sa-stack-end? top))
              (weak-cons top (vector words
                                     (weak-cons (#%$continuation-link top) #f)
                                     (#%$continuation-stack-clength top)
                                     (sa-segment-words top))))))
     (let loop ((k top) (words 0))
       (cond
-        ((or (eq? k bottom) (not (#%$continuation? k)))
+        ((sa-stack-end? k)
          (remember! words)
          (* words sa-ptr-bytes))
         ((and memo

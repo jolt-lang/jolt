@@ -31,6 +31,7 @@
 ;;      cannot COMMIT one either while the first holds its claim.
 ;;   5. Spawn conveys the parent's bindings (and does NOT convey its *txn*).
 ;;   6. The current namespace follows the fiber, not the carrier.
+;;   9. The throw a fiber is handling follows the fiber (vreg 3).
 
 (import (chezscheme))
 (load "host/chez/rt.ss")
@@ -361,6 +362,35 @@
 (ok "8. the hand-rolled push/pop shape still double-applies (teeth)"
     (and (= (+ 1 (cdr (assq 'in bad))) (cdr (assq 'resumed bad)))
          (= 1 (cdr (assq 'after bad)))))
+
+;; --- 9. what a fiber is handling a throw of follows the fiber -----------------
+;; Fiber 1 parks inside a catch and rethrows after it: the frames and the site its
+;; error report names are its own, though fiber 2 threw and caught meanwhile.
+(define throw-log '())
+(define (throw-note!) (set! throw-log (cons (cons (jolt-throw-cont) (jolt-throw-sitep)) throw-log)))
+(jolt-throw-cont 'carrier-cont)
+(jolt-throw-sitep 'carrier-site)
+(define throw-f1
+  (sa-fiber-spawn
+    (lambda ()
+      (throw-note!)                       ; a new fiber handles nothing
+      (jolt-throw-cont 'cont-1)
+      (jolt-throw-sitep 'site-1)
+      (sa-fiber-yield)
+      (throw-note!))))
+(define throw-f2
+  (sa-fiber-spawn
+    (lambda ()
+      (throw-note!)
+      (jolt-throw-cont 'cont-2)
+      (jolt-throw-sitep 'site-2)
+      (jolt-catch-complete!))))
+(sa-fiber-run-all)
+(ok "9. a parked fiber keeps the throw it is handling"
+    (equal? throw-log '((cont-1 . site-1) (#f . #f) (#f . #f))))
+(ok "9. the carrier's own is untouched"
+    (and (eq? (jolt-throw-cont) 'carrier-cont) (eq? (jolt-throw-sitep) 'carrier-site)))
+(jolt-catch-complete!)
 
 (printf "\nfibers-state-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)

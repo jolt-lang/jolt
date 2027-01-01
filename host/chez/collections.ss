@@ -304,7 +304,7 @@
 ;; dense trie descent is inline too (a 1000-element vector is one level below
 ;; the root); only a relaxed (RRB) node makes a call. P and I are each
 ;; evaluated once.
-(define-syntax pvec-nth-in-range
+(sa-define-sourced-syntax pvec-nth-in-range
   (syntax-rules ()
     ((_ p0 i0)
      (let* ((p p0) (i i0) (tail (pvec-tail p)) (tailoff (fx- (pvec-cnt p) (vector-length tail))))
@@ -320,7 +320,7 @@
 ;; vector apart has one of these per name, and the descent, never taken, was most
 ;; of what Chez compiled for it (malli.impl.util/-every-pred). P and I are each
 ;; evaluated once.
-(define-syntax pvec-nth-const/i
+(sa-define-sourced-syntax pvec-nth-const/i
   (syntax-rules ()
     ((_ p0 i0)
      (let* ((p p0) (i i0) (tail (pvec-tail p)) (tailoff (fx- (pvec-cnt p) (vector-length tail))))
@@ -562,8 +562,18 @@
 ;; as (key . value), or #f for anything else. jolt-map-entry? above stays the
 ;; clojure.lang.MapEntry question; this one is what nth, conj onto a map and
 ;; clojure.core/map-entry? also accept, as RT.nth and APersistentMap.cons accept
-;; any Map.Entry. The java layer (java/jutil-colls.ss) set!s it.
+;; any Map.Entry. A deftype, reify or proxy of Map$Entry is one too, and is asked by
+;; its own getKey and getValue, so jolt-host-entry? and jolt-host-entry-ref (0 the key,
+;; 1 the value) are for a caller that wants less than both. The java layer
+;; (java/jutil-colls.ss) set!s the three.
 (define jolt-host-entry (lambda (x) #f))
+(define jolt-host-entry? (lambda (x) #f))
+(define jolt-host-entry-ref (lambda (x i) jolt-nil))
+;; Any Map.Entry, a persistent map's included, as (key . value), or #f.
+(define (map-entry-kv x)
+  (if (jolt-map-entry? x)
+      (cons (pvec-nth-d x 0 jolt-nil) (pvec-nth-d x 1 jolt-nil))
+      (jolt-host-entry x)))
 (define (jolt-subvec-view? x) (and (pvec? x) (eq? (pvec-ent x) (quote subvec))))
 
 ;; ============================================================================
@@ -2613,14 +2623,26 @@
              (string-append who " not supported on this type: "
                             (hsc-simple-name (jolt-class-label coll)))))
 ;; RT.nthFrom reads a RandomAccess List by the list's own get, whatever type it
-;; is: a deftype, a reify or a proxy that says it is one. (jolt's own java.util
-;; Lists never get this far: java/host-static-classes.ss.)
-(define (random-access? coll) (rd-instance-of? "java.util.RandomAccess" coll))
+;; is: a deftype, a reify or a proxy that says it is one (self-random-access?,
+;; records-coll.ss). jolt's own java.util Lists never get this far:
+;; java/host-static-classes.ss.
+;; Installed by java/host-static.ss so collections.ss does not forward-reference
+;; jhost record ops (recordinline) or record-method-dispatch (parkcheck).
+(define jolt-host-list-get (lambda (d i) (jolt-nth d i)))
 ;; A proxy that leaves get to the List it extends is read through its delegate.
 (define (list-get coll i)
   (cond ((iface-method coll "get" #f) => (lambda (m) (jolt-invoke m coll i)))
-        ((reify-delegate coll) => (lambda (d) (jolt-nth d i)))
+        ((reify-delegate coll)
+         => (lambda (d)
+              (cond ((iface-method d "get" #f) => (lambda (m) (jolt-invoke m d i)))
+                    (else (jolt-host-list-get d i)))))
         (else (abstract-method-throw coll "get"))))
+;; RT.nthFrom casts a RandomAccess to List: a RandomAccess that does not also
+;; implement List is a ClassCastException, not an abstract get().
+(define (random-access-list! coll)
+  (if (rd-instance-of? "java.util.List" coll)
+      coll
+      (jolt-checkcast "java.util.List" coll)))
 (define (list-size coll)
   (cond ((iface-method coll "size" #f) => (lambda (m) (jnum->exact (jolt-invoke m coll))))
         (else (jolt-count coll))))
@@ -2644,14 +2666,14 @@
               ;; RT.nth reads a CharSequence by charAt once Indexed has missed —
               ;; jrec-charseq-method (records.ss) resolves at call time.
               ((jrec-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
+              ((self-random-access? coll) (list-get (random-access-list! coll) i))
               ;; RT.nthFrom reads a Map.Entry: 0 is the key, 1 the value
-              ((jolt-host-entry coll)
-               => (lambda (kv) (case i ((0) (car kv)) ((1) (cdr kv))
-                                 (else (throw-jvm 'IndexOutOfBoundsException jolt-nil)))))
+              ((jolt-host-entry? coll)
+               (case i ((0 1) (jolt-host-entry-ref coll i))
+                 (else (throw-jvm 'IndexOutOfBoundsException jolt-nil))))
               ;; RT.nthFrom walks the seq of any other Sequential (a queue, an
               ;; eduction)
               ((or (jolt-sequential? coll) (self-sequential? coll)) (seq-nth coll i #f jolt-nil))
-              ((random-access? coll) (list-get coll i))
               (else (unsupported-on-type "nth" coll)))))
     ((coll i0 d)
      (let ((i (->idx i0)))
@@ -2669,10 +2691,12 @@
              ((jrec-charseq-method coll "charAt")
               => (lambda (m) (let ((n (jolt-count coll)))
                                (if (and (fx>=? i 0) (fx<? i n)) (jolt-invoke m coll i) d))))
-             ((jolt-host-entry coll)
-              => (lambda (kv) (case i ((0) (car kv)) ((1) (cdr kv)) (else d))))
+             ((self-random-access? coll)
+              (let ((coll (random-access-list! coll)))
+                (if (fx<? i (list-size coll)) (list-get coll i) d)))
+             ((jolt-host-entry? coll)
+              (case i ((0 1) (jolt-host-entry-ref coll i)) (else d)))
              ((or (jolt-sequential? coll) (self-sequential? coll)) (seq-nth coll i #t d))
-             ((random-access? coll) (if (fx<? i (list-size coll)) (list-get coll i) d))
              ;; NOT (else d). RT.nth's notFound answers an out-of-range INDEX on a
              ;; type that HAS nth; a type with no nth raises here exactly as it does
              ;; in the two-arity above. Returning d instead turned "you cannot index
@@ -2712,6 +2736,7 @@
 (define (jolt-count-base coll)
   ;; arms exhausted: a deftype/record counts through its declared method.
   (cond ((rec-coll-method coll "count") => (lambda (m) (jolt-invoke m coll)))
+        ((jolt-host-entry? coll) 2)
         (else (unsupported-on-type "count" coll))))
 (define (jolt-count coll)
   (cond ((pvec? coll) (pvec-count coll))

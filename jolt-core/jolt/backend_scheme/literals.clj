@@ -105,7 +105,7 @@
   [ctor nodes strs]
   (or (when-let [order-row (row-orderer nodes strs)]
         (large-ordered-call ctor strs order-row))
-      (ordered-call nodes strs
+      (ordered-call nil nodes strs
         (fn [strs]
           (or (large-ctor-call ctor strs)
               (str "(" ctor (if (empty? strs) "" (str " " (str/join " " strs))) ")"))))))
@@ -225,6 +225,14 @@
     ;; a Class value inside quoted structure (a macro spliced (resolve 'C) under
     ;; a quote) reconstructs through the interner, like #inst/#uuid.
     (form-class-value? form) (str "(jolt-class-for " (chez-str-lit (form-class-value-name form)) ")")
+    ;; ...and so does a deftype's or defrecord's, which its name holds as a
+    ;; procedure: read from its var, as the analyzer does for one quoted alone, so
+    ;; it is the same object, or by name when no var holds it any more
+    (jolt.host/class-object? form)
+    (let [plan (jolt.host/embed-plan form)]
+      (if (= :var (:kind plan))
+        (str "(var-deref " (chez-str-lit (:ns plan)) " " (chez-str-lit (:name plan)) ")")
+        (str "(jolt-class-for " (chez-str-lit (form-class-value-name form)) ")")))
     ;; ...and so do a Var and a namespace, by name
     (jolt.host/form-var-value? form)
     (str "(jolt-var " (chez-str-lit (jolt.host/form-var-value-ns form)) " "

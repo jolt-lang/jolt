@@ -101,9 +101,9 @@
 (define (eset-copy s) (make-eset (eset-info s) (vector-copy (eset-bits s))))
 ;; a Collection method over each element, answering whether any call changed it
 (define (eset-fold! s c op)
-  (fold-left (lambda (changed x) (or (op s x) changed)) #f (ecoll-list c)))
+  (fold-left (lambda (changed x) (or (op s x) changed)) #f (jutil-arg-elems c)))
 (define (eset-retain! s c)
-  (let ((keep (ecoll-list c)))
+  (let ((keep (jutil-arg-elems c)))
     (fold-left (lambda (changed x)
                  (if (exists (lambda (k) (eq? k x)) keep) changed (begin (eset-remove! s x) #t)))
                #f (eset-elems s))))
@@ -153,7 +153,7 @@
         (cons "addAll" (lambda (self c) (eset-fold! self c eset-add!)))
         (cons "removeAll" (lambda (self c) (eset-fold! self c (lambda (s x) (and (eset-remove! s x) #t)))))
         (cons "retainAll" (lambda (self c) (eset-retain! self c)))
-        (cons "containsAll" (lambda (self c) (for-all (lambda (x) (eset-contains? self x)) (ecoll-list c))))
+        (cons "containsAll" (lambda (self c) (for-all (lambda (x) (eset-contains? self x)) (jutil-arg-elems c))))
         (cons "iterator" (lambda (self)
                            (make-jutil-iterator (if (string=? (jhost-tag self) "enum-set-regular")
                                                     "enum-set-regular-iterator" "enum-set-jumbo-iterator")
@@ -215,7 +215,7 @@
 (define (emap-entries m) (map (lambda (p) (emap-entry m (car p))) (emap-slots m)))
 (define (emap-count m) (length (emap-slots m)))
 (define (emap-put-all! m src)
-  (for-each (lambda (e) (emap-put! m (jolt-nth e 0) (jolt-nth e 1))) (ecoll-list src)))
+  (for-each (lambda (e) (emap-put! m (jolt-nth e 0) (jolt-nth e 1))) (jutil-map-arg-elems src)))
 
 ;; (EnumMap. Class) | (EnumMap. EnumMap) | (EnumMap. Map), the last non-empty
 (define (emap-ctor x)
@@ -264,6 +264,7 @@
                             (cond ((not (jolt-nil? v)) (emap-put! self k v) v)
                                   (else (emap-remove! self k) jolt-nil)))))
         (cons "merge" (lambda (self k v f)
+                        (check-merge-args! v f)
                         (let* ((old (emap-get self k))
                                (nv (if (jolt-nil? old) v (jolt-fi-call f "apply" old v))))
                           (if (jolt-nil? nv)
@@ -316,8 +317,9 @@
 ;; The three views: live over the map, removal writes through, add is refused as
 ;; on the JDK. State: the map.
 (define (emap-view-entry-in? m e)
-  (and (or (jolt-map-entry? e) (jutil-entry? e))
-       (let ((v (emap-ref m (jolt-nth e 0)))) (and (not (eq? v emap-absent)) (objects-equals? v (jolt-nth e 1))))))
+  (let ((kv (map-entry-kv e)))
+    (and kv
+         (let ((v (emap-ref m (car kv)))) (and (not (eq? v emap-absent)) (objects-equals? v (cdr kv)))))))
 ;; ITEM projects a slot (index . value) to what the view's iterator hands out
 (define (emap-view tag elems contains? remove! item)
   (hashtable-set! jhost-tag->fqn tag

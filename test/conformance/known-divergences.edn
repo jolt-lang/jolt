@@ -92,6 +92,16 @@
    :check {:expr "(let [n (atom 0) s (map (fn [x] (swap! n inc) (if (= x 3) (throw (ex-info \"x\" {})) x)) (list 0 1 2 3 4)) go (fn [] (try (vec (doall s)) (catch Exception _ :threw)))] [(go) (go) @n])"
            :jvm "[:threw [0 1 2] 4]"
            :jolt "[:threw :threw 5]"}}
+  ;; locking's body is a thunk here (a fiber may park in it), which takes its
+  ;; captures as it is made. The reference compiles the body in place, so one that
+  ;; throws has let go only of what it had read.
+  {:category :host-model
+   :behavior "a lazy-seq read again after a throw inside a locking form in it"
+   :jvm "locals the locking body had not read yet keep their values"
+   :jolt "every local the locking body reads is nil"
+   :check {:expr "(do (def lkrerun-n (atom 0)) (defn lkrerun-b [x] (if (= 1 (swap! lkrerun-n inc)) (throw (ex-info \"x\" {})) x)) (let [a (identity :a) s (lazy-seq (locking lkrerun-b [(lkrerun-b 1) a]))] [(try (vec s) (catch Exception _ :threw)) (vec s)]))"
+           :jvm "[:threw [1 :a]]"
+           :jolt "[:threw [1 nil]]"}}
   ;; A namespace-qualified constructor head. Compiler.macroexpand1 desugars
   ;; (Name. …) from the symbol's NAME alone, so (other.ns/Name. 1) becomes
   ;; (new Name 1) and the namespace is dropped. jolt reads that head as the
@@ -166,6 +176,27 @@
            :jvm "[false :index]"
            :jolt "[false false]"}
    :note "Verified against Clojure 1.12.6 on JDK 27."}
+  ;; A persistent map's entrySet is a set built from its entries (apersistent-map.ss),
+  ;; so it is asked by hash; APersistentMap's own looks the key up in the map.
+  {:category :host-model
+   :behavior ".contains of a persistent map's entrySet with a Map.Entry of the program's own"
+   :jvm "true when the map has the entry"
+   :jolt "false: the entry has an identity hash"
+   :check {:expr "(.contains ^java.util.Set (.entrySet ^java.util.Map {\"a\" \"b\"}) (reify java.util.Map$Entry (getKey [_] \"a\") (getValue [_] \"b\")))"
+           :jvm "true"
+           :jolt "false"}
+   :note "The entry sets of java.util's maps answer as the JVM's."}
+  ;; Two fields of one name whose hints differ make a class the JVM loads, as the
+  ;; fields' descriptors differ. Its method bodies see the last of them; jolt binds
+  ;; a name to the first field that has it.
+  {:category :host-model
+   :behavior "a deftype with two fields of one name and different primitive hints"
+   :jvm "a method body reads the last field of that name"
+   :jolt "a method body reads the first"
+   :check {:expr "(load-string \"(do (defprotocol KdDp (kd-dp [x])) (deftype KdDup [^long a ^double a] KdDp (kd-dp [_] a)) (kd-dp (->KdDup 1 2.5)))\")"
+           :jvm "2.5"
+           :jolt "1"}
+   :note "Verified against Clojure 1.12.7 on JDK 27."}
   ;; Redefining a deftype replaces the TYPE, not just the name (jolt-nx2x). On the
   ;; JVM each deftype form is a fresh class: code compiled against the first keeps
   ;; constructing it, and its instances keep its methods. jolt keys a type's
@@ -613,8 +644,8 @@
   ;; A call the form itself proves can never succeed is refused at compile
   ;; time (:analyze/type-error), even in a branch that never runs. The JVM
   ;; compiles it and throws only if the call executes. Kept by decision for
-  ;; 0.8.32: the analysis uses only literals, core-op return types and
-  ;; type-test narrowing, so nothing that could run is rejected.
+  ;; 0.8.32: the analysis uses only what the form proves, and in a build what
+  ;; the program's definitions do, so nothing that could run is rejected.
   {:category :strictness
    :behavior "(defn f [] (+ \"s\" 1)), (when false (inc \"s\"))"
    :jvm "compiles; throws ClassCastException only if the call runs"
@@ -1588,6 +1619,13 @@
    :check :prose
    :why "the JVM answer loses a value, and the jolt answer depends on a timeout firing"
    :note "Probed on core.async 1.9.865. Pinned by the \"core.async / rendezvous\" rows in test/chez/unit.edn; the pairing is alt-claim-pair! in host/chez/java/async.ss."}
+  {:category :concurrency-model
+   :behavior "(let [c (chan) d (chan 1)] (>!! d 1) (alts!! [c d]) (datafy c)), and the counts of any alts! that finished on another port"
+   :jvm "when c was tried first, the finished op's handler stays in c's queue, and in :take-count or :put-count, until c's next cleanup"
+   :jolt "only ops still waiting are counted"
+   :check :prose
+   :why "when the reference cleans up depends on how many ops the channel has seen since; the count is meant to say who is waiting"
+   :note "ac-pending-count in host/chez/java/async.ss; the live counts are pinned by test/chez/datafy-async-test.clj."}
   ;; The blocking channel ops: <!!, >!! and alts!! throw InterruptedException and
   ;; clear the flag, as on the JVM, and a flag already set makes an op that would
   ;; wait throw at once while one that can complete completes. What differs is what
@@ -1609,14 +1647,101 @@
    :check :prose
    :why "needs a thread blocked in a channel op with an interrupt landing mid-wait"
    :note "Pinned by the \"interrupt / blocking channels\" rows in test/chez/unit.edn. The mechanism is ac-intr-wait! in host/chez/java/async.ss. The parking ops (<!, >!, alts!) are not interruptible on either runtime; on jolt's default :thread go backend a go body IS its thread, so an interrupt of that thread leaves the flag set where the go body reads it afterwards (the JVM resumes a parked go on a pool thread with its own flag)."}
-  ;; The piped streams are the one blocking read left outside the interruptible set.
+  {:category :host-model
+   :behavior "(set! *e nil), or *1, *2 or *3, in a script, -e or a -main"
+   :jvm "allowed: clojure.main binds the four around every entry"
+   :jolt "\"Can't change/establish root binding of: *e with set\""
+   :check :prose :why "the check runner evaluates inside a REPL-like binding of its own, where both hosts allow it"
+   :note "jolt's REPL binds them. Elsewhere they stay in the roots, where jolt.nrepl keeps an editor session's history."}
+  ;; Pipes (host/chez/java/io-streams.ss). The character pair is bounded, as the
+  ;; JVM's is; the byte pair is not.
   {:category :concurrency-model
-   :behavior "(.interrupt t) while t is blocked in (.read a-PipedInputStream)"
-   :jvm "the read throws java.io.InterruptedIOException"
-   :jolt "the read blocks until the writer writes or closes; the flag is set and readable afterwards"
-   :check :prose
-   :why "needs a thread blocked in a PipedInputStream read with an interrupt landing during it"
-   :note "PipedInputStream signals interruption with an IOException subclass rather than InterruptedException, so it is a different contract from the ops jolt-cv-wait-interruptibly covers. Bound the read with a timeout or close the write end to release a reader."}
+   :behavior "(.write a-PipedOutputStream (byte-array 2000)) with nobody reading"
+   :jvm "waits: the pipe holds 1024 bytes, or the size its PipedInputStream was made with"
+   :jolt "returns: a byte pipe grows, and its size is checked and otherwise unused"
+   :check {:expr "(let [o (java.io.PipedOutputStream.) i (java.io.PipedInputStream. o) p (promise)] (.start (doto (Thread. (fn [] (deliver p (try (.write o (byte-array 2000)) :written (catch java.io.IOException e :refused))))) (.setDaemon true))) (let [r (deref p 1500 :waiting)] (.close i) r))"
+           :jvm ":waiting"
+           :jolt ":written"}
+   :note "A program that runs on the JVM runs here, holding more in memory when its reader is slow. PipedReader and PipedWriter wait as the JVM's do."}
+  {:category :concurrency-model
+   :behavior "(.close a-PipedReader) or a PipedInputStream while a thread is blocked reading it"
+   :jvm "the read goes on waiting until the writer closes or its thread ends"
+   :jolt "the read throws IOException \"Pipe closed\""
+   :check {:expr "(let [w (java.io.PipedWriter.) r (java.io.PipedReader. w) p (promise)] (.start (doto (Thread. (fn [] (deliver p (try (.read r) (catch java.io.IOException e (ex-message e)))))) (.setDaemon true))) (Thread/sleep 200) (.close r) (deref p 1500 :waiting))"
+           :jvm ":waiting"
+           :jolt "\"Pipe closed\""}
+   :note "The read that starts after the close throws on both."}
+  {:category :string-model
+   :behavior "a PipedWriter over a pipe of N characters, given a supplementary character"
+   :jvm "it is two chars and takes two places"
+   :jolt "it is one character and takes one place"
+   :check {:expr "(let [w (java.io.PipedWriter.) r (java.io.PipedReader. w 2) p (promise)] (.start (doto (Thread. (fn [] (deliver p (try (.write w (str (String. (Character/toChars 0x1f600)) \"a\")) :written (catch java.io.IOException e :refused))))) (.setDaemon true))) (let [r2 (deref p 1500 :waiting)] (.close r) r2))"
+           :jvm ":waiting"
+           :jolt ":written"}
+   :note "The size bounds what is held, in jolt's characters. The text read is the same."}
+  ;; The same units at a Reader: what a program's own Reader puts in the array is
+  ;; joined into characters when it is buffered, and a high surrogate with no low one
+  ;; after it is no character.
+  {:category :string-model
+   :behavior "a BufferedReader over a Reader that answers half of a surrogate pair"
+   :jvm "reads the surrogate, 55357"
+   :jolt "reads the replacement character, 65533"
+   :check {:expr "(let [q (atom false)] (.read (java.io.BufferedReader. (proxy [java.io.Reader] [] (read ([b o l] (if (compare-and-set! q false true) (do (aset b o (char 0xd83d)) 1) -1))) (close [])))))"
+           :jvm "55357"
+           :jolt "65533"}
+   :note "A pair is read whole, split across the Reader's answers or not. Pinned by the \"io / Reader and Writer ends\" rows in test/chez/corpus.edn."}
+  ;; StringWriter.write(String) appends "null" for a nil and write(char[]) throws. The
+  ;; compiler does not type ^chars and the other array hints, so the call does not say
+  ;; which of the two a nil is, and jolt takes it for the String.
+  {:category :type-hint-model
+   :behavior "(let [^chars s nil] (.write a-StringWriter s))"
+   :jvm "throws NullPointerException"
+   :jolt "writes null, as for a nil String or an unhinted nil"
+   :check {:expr "(let [w (java.io.StringWriter.) ^chars s nil] (try (.write w s) (str w) (catch NullPointerException e :npe)))"
+           :jvm ":npe"
+           :jolt "\"null\""}
+   :note "Every other java.io Writer throws NullPointerException for a nil on both."}
+  ;; A FilterOutputStream made directly IS the stream it wraps (reg-ctor! in
+  ;; host/chez/java/io-streams.ss), which is what lets a proxy over one inherit every
+  ;; method it does not define. So an array goes on whole, where the JVM's hands its
+  ;; bytes to write(int) one at a time.
+  {:category :host-model
+   :behavior "(.write (java.io.FilterOutputStream. out) bytes)"
+   :jvm "calls out's write(int) once per byte"
+   :jolt "is out's own write(byte[], int, int)"
+   :check {:expr "(let [l (atom []) o (proxy [java.io.OutputStream] [] (write ([b] (swap! l conj b)) ([b o n] (swap! l conj [o n]))))] (.write (java.io.FilterOutputStream. o) (byte-array [1 2 3]) 1 2) @l)"
+           :jvm "[2 3]"
+           :jolt "[[1 2]]"}
+   :note "The bytes that arrive are the same. BufferedOutputStream and DataOutputStream are streams of their own and match."}
+  ;; The other way about, a BufferedInputStream reads no further into the stream it
+  ;; wraps than it was asked to: that stream's port is buffered already.
+  {:category :host-model
+   :behavior "reading a stream directly after a read through a BufferedInputStream over it"
+   :jvm "finds up to 8192 bytes already taken"
+   :jolt "goes on from the next byte"
+   :check {:expr "(let [i (java.io.ByteArrayInputStream. (byte-array [1 2 3])) b (java.io.BufferedInputStream. i)] [(.read b) (.read i)])"
+           :jvm "[1 -1]"
+           :jolt "[1 2]"}
+   :note "Mixing the two loses input on the JVM."}
+  ;; A Writer over a PrintStream hands it text, so its write takes a String too.
+  {:category :permissive
+   :behavior "(.write a-PrintStream \"text\")"
+   :jvm "throws IllegalArgumentException: there is no write(String)"
+   :jolt "prints the text"
+   :check {:expr "(let [b (java.io.ByteArrayOutputStream.)] (try (.write (java.io.PrintStream. b) \"s\") (str b) (catch IllegalArgumentException e :refused)))"
+           :jvm ":refused"
+           :jolt "\"s\""}
+   :note "PrintStream's print is the portable spelling."}
+  ;; *out* and *err* hold a port that takes bytes as well as text, so io/output-stream
+  ;; passes them through.
+  {:category :permissive
+   :behavior "(clojure.java.io/output-stream *out*)"
+   :jvm "throws IllegalArgumentException: Cannot open <…> as an OutputStream — *out* is a Writer"
+   :jolt "answers *out*, which writes the bytes it is given to standard output"
+   :check {:expr "(try (clojure.java.io/output-stream *out*) :opened (catch IllegalArgumentException e :refused))"
+           :jvm ":refused"
+           :jolt ":opened"}
+   :note "Every other Writer is refused, as on the JVM. System/out is the portable spelling."}
   ;; Object.wait / .notify / .notifyAll exist on every object now (jolt#1011) and are
   ;; interruptible like the rest of this family, with the monitor reacquired before
   ;; the throw. The corpus rows are "locking / wait-notify" in test/chez/corpus.edn
@@ -2235,6 +2360,13 @@
            :jvm ":iae"
            :jolt "2"}
    :note "A BigInt past the long range is a bignum and is refused as on the JVM."}
+  {:category :upstream-quirk
+   :behavior "(.listFiles dir), (.list dir) and file-seq on macOS, of a file whose name starts with U+FEFF"
+   :jvm "the name without it, which opens no file; Files/list keeps it, and so does File on Linux"
+   :jolt "the name the file has"
+   :check :prose
+   :why "java.io.File on macOS passes names through CFString, which drops a leading byte order mark"
+   :note "Pinned by test/chez/utf8-decode-test.ss."}
   ;; jolt computes java.lang.Math's transcendentals with the platform's libm (a
   ;; Chez flonum op or the C call behind it), not fdlibm. JDK 21's StrictMath is
   ;; fdlibm, and its Math is fdlibm too except where HotSpot substitutes a

@@ -576,9 +576,9 @@
   ;; the close below wakes it. What this adds over check 7 is WHICH path the
   ;; woken fiber then takes, and the two candidates are told apart by the
   ;; condition each raises:
-  ;;   "write to closed pipe"  -- the closed? test at the top of the retry loop
+  ;;   "Stream closed"  -- the closed? test at the top of the retry loop
   ;;       fired and proc-c-write was never called. The fix's own path.
-  ;;   "write to child failed" -- the retry re-ran proc-c-write against a fd the
+  ;;   "Bad file descriptor" -- the retry re-ran proc-c-write against a fd the
   ;;       close proc had already closed (and that the kernel is free to hand
   ;;       straight to an unrelated pipe/socket/open, since POSIX reuses the
   ;;       lowest free number) passing a buf the close proc had already
@@ -608,10 +608,10 @@
   (ok "9. closing the port unparked the parked write within the bound" f9-done)
   (set! f9-result (and f9-done (jolt-fiber-result f9)))
   (ok "9. the woken retry took the CLOSED short-circuit (proc-c-write never re-ran on the closed fd)"
-      (and (string? f9-result) (string-contains-substr? f9-result "write to closed pipe")))
+      (and (string? f9-result) (string-contains-substr? f9-result "Stream closed")))
   (ok "9. and did NOT reach the real-write error path (no syscall on the freed buf / closed fd)"
-      (and (string? f9-result) (not (string-contains-substr? f9-result "write to child failed"))))
-  (unless (and (string? f9-result) (string-contains-substr? f9-result "write to closed pipe"))
+      (and (string? f9-result) (not (string-contains-substr? f9-result "Bad file descriptor"))))
+  (unless (and (string? f9-result) (string-contains-substr? f9-result "Stream closed"))
     (printf "  check 9 fiber result: ~s\n" f9-result))
   (ev "(jolt.process/destroy p9)")
   (ev "(deref p9 5000 :reap-timeout)")

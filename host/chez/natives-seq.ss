@@ -60,7 +60,7 @@
 ;; as the reference's (dec n) is. Both go on while the count is positive, which a NaN
 ;; never is.
 (define (td-count n)
-  (cond ((jolt-num-slow? n) (jolt-need-num (jolt-num-operand n)))
+  (cond ((jolt-num-slow? n) (td-count (jolt-need-num (jolt-num-count n))))
         ((and (flonum? n) (nan? n)) 0)
         (else n)))
 (define (td-take n)
