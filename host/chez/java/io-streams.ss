@@ -2047,18 +2047,14 @@
                        (string-set! (vector-ref st 0) cnt x)
                        (vector-set! st 1 (fx+ cnt 1))))
                     (else
-                     (let ((s (if (jolt-nil? x) "null" (jolt-str-render-one x))))
+                     (let* ((p (writer-append-text self x '()))
+                            (s (if (jsurr? p) jolt-replacement-string p)))
                        (caw-write-str! st s 0 (string-length s))))))
             self)
            ((self csq start end)
-            (let* ((s (if (jolt-nil? csq) "null" (jolt-str-render-one csq)))
-                   (st (jhost-state self))
-                   (a (jolt-box-int start)) (b (jolt-box-int end)) (n (string-length s)))
-              (when (or (< a 0) (< b a) (> b n))
-                (throw-jvm 'IndexOutOfBoundsException
-                           (string-append "start " (number->string a) ", end " (number->string b)
-                                          ", length " (number->string n))))
-              (caw-write-str! st s a (fx- b a)))
+            (let ((s (writer-append-text self csq (list start end)))
+                  (st (jhost-state self)))
+              (caw-write-str! st s 0 (string-length s)))
             self)))
    (cons "reset" (lambda (self) (vector-set! (jhost-state self) 1 0) jolt-nil))
    (cons "toCharArray"

@@ -448,7 +448,10 @@
     ;; a PrintWriter over pprint's own writer (host-static-classes.ss)
     ("clojure.pprint" "clojure.pprint/-write")
     ;; post-prelude-str.ss wraps the overlay version
-    ("clojure.string" "clojure.string/replace")))
+    ("clojure.string" "clojure.string/replace")
+    ;; post-prelude.ss wires default-data-readers to the prelude reader vars
+    ("clojure.instant" "clojure.instant/read-instant-date")
+    ("clojure.uuid" "clojure.uuid/default-uuid-reader")))
 
 ;; --- reading a minted blob (prelude.ss) into records ------------------------
 ;; The prelude is a flat list of (guard CLAUSE (def-var! "ns" "name" V)) forms (+ the

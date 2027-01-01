@@ -339,6 +339,23 @@
 ;; No array can be built here (every constructor is degraded below), so nothing
 ;; is one; the host callables are multimethods, since no promise exists either.
 (def-var! "jolt.host" "array-value?" (lambda (x) jolt-nil))
+;; clojure.instant constructs ThreadLocal formatters at prelude load time;
+;; Gambit is single-threaded, so one slot per instance suffices.
+(define gambit-tl-unset (list 'unset))
+(define (gambit-make-thread-local . args)
+  (let ((init (if (pair? args) (car args) jolt-nil)))
+    (make-jhost "threadlocal" (vector init gambit-tl-unset))))
+(register-host-methods! "threadlocal"
+  (list (cons "get" (lambda (self)
+                      (let* ((st (jhost-state self)) (v (vector-ref st 1)))
+                        (if (eq? v gambit-tl-unset)
+                            (let ((nv (let ((i (vector-ref st 0)))
+                                        (if (jolt-nil? i) jolt-nil (jolt-invoke i)))))
+                              (vector-set! st 1 nv) nv)
+                            v))))
+        (cons "set" (lambda (self v) (vector-set! (jhost-state self) 1 v) jolt-nil))
+        (cons "remove" (lambda (self) (vector-set! (jhost-state self) 1 gambit-tl-unset) jolt-nil))))
+(def-var! "jolt.host" "make-thread-local" gambit-make-thread-local)
 ;; concurrency.ss is not in this boot, so there are no agent threads to mark
 (def-var! "jolt.host" "agent-threads-daemon!" (lambda () jolt-nil))
 (def-var! "jolt.host" "callable-host?"

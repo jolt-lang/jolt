@@ -4452,7 +4452,7 @@
 (define (executor-rejected-throw job ex)
   (jolt-throw (jolt-host-throwable
                "java.util.concurrent.RejectedExecutionException"
-               (string-append "Task " (jolt-str-render-one job) " rejected from " (executor-to-string ex)))))
+               (string-append "Task " (java-string-of job) " rejected from " (executor-to-string ex)))))
 (define (executor-reject-to-handler! self job)
   (let ((h (vector-ref (jhost-state self) 23)))
     (if h
