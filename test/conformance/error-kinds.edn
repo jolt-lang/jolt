@@ -56,7 +56,11 @@
 
  :read/invalid-number
  "A token that starts like a number but is not one — `1a`, `08`, `0x2g`, `2r2`.
-  A `NumberFormatException` on both runtimes."
+  A `NumberFormatException` on both runtimes. `1/0` is an `ArithmeticException`."
+
+ :read/invalid-regex
+ "A regex literal in source whose pattern does not compile: `#\"a(\"`. A
+  `PatternSyntaxException` on both runtimes, with the JVM's message and index."
 
  :read/invalid-tagged-literal
  "The text of an `#inst` that is no instant, or of a `#uuid` that is no UUID, in

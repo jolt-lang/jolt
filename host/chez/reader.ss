@@ -727,7 +727,8 @@
     (cond
       ((eq? n rdr-zero-denominator)
        (rdr-stop-past! s i)
-       (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
+       (rdr-literal-at s i (keyword "read" "invalid-number")
+                       (lambda () (throw-jvm 'ArithmeticException "Divide by zero"))))
       (n n)
       ;; a token that starts like a number but doesn't parse as one is an
       ;; invalid number (1a, 08, 0x2g, 2r2), never a symbol — like the JVM.
@@ -1266,18 +1267,26 @@
 (define (rdr-at s i k thunk)
   (jolt-catch-when (e ((rdr-positionless-read-error? e)
                        (rdr-stop-at! s k 'token)
-                       (let-values (((line col) (rdr-line-col-at s i)))
-                         (let ((v (jolt-unwrap-throw e)))
-                           ;; The CLASS is carried over, not rebuilt as an ExceptionInfo:
-                           ;; adding a position must not change what a catch clause matches.
-                           (jolt-throw
-                            (make-jolt-ex-info-record
-                             (jolt-ex-info-record-class-name v)
-                             (jolt-ex-info-record-message v)
-                             (jolt-ex-info-record-cause v)
-                             (rdr-diagnostic-data (rdr-read-error-kind e) line col)
-                             0))))))
+                       (rdr-throw-at s i (jolt-unwrap-throw e) (rdr-read-error-kind e))))
     (thunk)))
+;; The throwable V as a read error of KIND at index I. The CLASS is carried over, not
+;; rebuilt as an ExceptionInfo, and so is what its accessors answer (.getIndex): adding a
+;; position must not change what a catch clause matches or finds.
+(define (rdr-throw-at s i v kind)
+  (let-values (((line col) (rdr-line-col-at s i)))
+    (jolt-throw (make-jolt-ex-info-record
+                 (jolt-ex-info-record-class-name v) (jolt-ex-info-record-message v)
+                 (jolt-ex-info-record-cause v) (rdr-diagnostic-data kind line col)
+                 (jolt-ex-info-record-error-offset v)))))
+;; The value that MAKE builds of the literal at index I. One it refuses, a pattern that does
+;; not compile, is a read error there when it is in source; a read of data throws what MAKE
+;; does, as the JVM's read-string does.
+(define (rdr-literal-at s i kind make)
+  (if (rdr-data-read)
+      (make)
+      (jolt-catch-when (e ((jolt-ex-info-record? (jolt-unwrap-throw e))
+                           (rdr-throw-at s i (jolt-unwrap-throw e) kind)))
+        (make))))
 
 (define (rdr-read-error-of e)
   (let ((v (jolt-unwrap-throw e)))
@@ -2106,7 +2115,9 @@
        ;; source string.
        (let-values (((src j) (rdr-read-regex s (+ i 1) end)))
          (rdr-stop-at! s j #f)           ; the pattern may not compile
-         (values (jolt-re-pattern src) j)))
+         (values (rdr-literal-at s (- i 1) (keyword "read" "invalid-regex")
+                                 (lambda () (jolt-re-pattern src)))
+                 j)))
       ((char=? c #\_)                    ; #_ discard the next form
         (let-values (((d j pending) (rdr-take-form s i (+ i 1) end '())))
           ;; what is discarded is read like the rest: its tags' readers run, and what they
