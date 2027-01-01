@@ -17,7 +17,7 @@
                                                hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses captures-read]]
             [jolt.backend-scheme.fnsrc
-             :refer [*fnsrc-def-init?* *fnsrc-ns* *fnsrc-regs* fnsrc-maker-site
+             :refer [*fnsrc-def* *fnsrc-def-init?* *fnsrc-ns* *fnsrc-regs* fnsrc-maker-site
                      fnsrc-pos-table fnsrc-pos-file
                      fnsrc-name fnsrc-system-ns?]]))
 
@@ -551,8 +551,16 @@
 ;; against the wrong map. :live-names says what each source free name
 ;; became in this copy (a renamed local, or a constant with no capture
 ;; left) — absent for a literal that was not spliced.
-(defn- bind-anon-fn [node lambda fnsrc-nm src-ns variadic-fixed anon-label]
+;; QNAME, a def's direct init at run time, is the frame name of the var, as a
+;; defn's is: nothing else names the procedure there.
+(defn- bind-anon-fn [node lambda qname fnsrc-nm src-ns variadic-fixed anon-label]
   (cond
+    qname
+    (str "(letrec ((" qname " " lambda ")) "
+         (if variadic-fixed
+           (str "(jolt-register-variadic-literal! " variadic-fixed " " qname ")")
+           qname)
+         ")")
     (and (not fnsrc-nm) anon-label)
     (str "(let ((" anon-label " " lambda ")) "
          "(jolt-register-variadic-literal! " variadic-fixed " " anon-label "))")
@@ -595,11 +603,12 @@
   (some (fn [a] (when (:rest a) (count (:params a)))) arities))
 
 (defn- fn-frame-info [node def-init? once? self]
-  (let [qname (when (and self *qualifying-ns* def-init?)
-                (str (munge-name *qualifying-ns*) "/" self))
+  (let [qname (when-let [nm (and *qualifying-ns* def-init?
+                                 (or self (some-> *fnsrc-def* munge-name)))]
+                (str (munge-name *qualifying-ns*) "/" nm))
         src-ns (or (:src-ns node) *fnsrc-ns*)
         fnsrc-nm (fn-registry-name node def-init? src-ns)
-        site (when self (or qname fnsrc-nm self))
+        site (or qname (when self (or fnsrc-nm self)))
         id-nm (when (and (not once?) (empty? (:free-names node))) (fresh-label "_fnid$"))
         self-wrap (when (and self (trace-frames?))
                     {:tok (fresh-label "_srself$") :unsafe (atom false)})]
@@ -631,7 +640,7 @@
       (bind-named-fn node lambda qname fnsrc-nm src-ns (when reg-here? variadic-fixed) me)
       ;; a bare anonymous variadic fn still needs a binding to register through;
       ;; nothing maps its frame, so a fresh label costs no backtrace fidelity.
-      (bind-anon-fn node lambda fnsrc-nm src-ns variadic-fixed
+      (bind-anon-fn node lambda qname fnsrc-nm src-ns variadic-fixed
                     (when reg-here? (fresh-label "fnvar"))))))
 
 ;; The specializer owner a literal's body emits under (session *psite-owner*).
