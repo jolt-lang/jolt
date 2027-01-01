@@ -5,7 +5,7 @@
   unresolved-symbol report, and the wrapper that turns any throw out of analysis
   into a positioned diagnostic. No analysis of its own — jolt.analyzer and its
   helper namespaces raise through it."
-  (:require [jolt.host :refer [form-position form-sym? form-sym-name form-sym-ns form-elements
+  (:require [jolt.host :refer [form-position form-line form-sym? form-sym-name form-sym-ns form-elements
                                form-vec? form-vec-items form-macro?
                                compile-ns namespace-for resolvable-names resolve-global]]))
 
@@ -62,6 +62,23 @@
 (defn current-form-position []
   (let [f (when *positioned-form-box* @*positioned-form-box*)]
     (when (some? f) (form-position f))))
+
+;; What a macro made has no position of its own, but for the expansion itself, which has
+;; the call's (:made in the analyzer's env, analyze-macro-call).
+(defn made-from
+  "NODE, analyzed from FORM, saying which written form it is made from (:by-macro) when a
+  macro made FORM. The checker holds a program to the calls it wrote, and which of a
+  macro's own a run gets to is the macro's to say (jolt.passes.types.check level-at)."
+  [env form node]
+  (if (and (form-line form) (not (identical? form (:made env))))
+    node
+    (assoc node :by-macro (or (get node :pos) (current-form-position) true))))
+(defn made-call
+  "The same for NODE, a call of what HEAD names, when the macro names it, as in
+  (clojure.core/format x). In the (inc x) that -> makes of inc the program does, and the
+  call is as good as written."
+  [env head form node]
+  (if (and (form-sym? head) (form-sym-ns head)) (made-from env form node) node))
 
 ;; Raise a compile-time diagnostic. Two things this fixes over the bare string it
 ;; replaces — (throw (str "jolt/uncompilable: " why)):

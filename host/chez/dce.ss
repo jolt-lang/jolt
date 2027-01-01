@@ -1092,13 +1092,21 @@
     (for-each (lambda (e) (for-each (lambda (k) (hashtable-set! ht k #t)) (cdr e)))
               dce-runtime-gated-roots)
     ht))
+;; The KEYS, "ns/name", that one of MATCHERS matches.
+(define (dce-matched matchers keys)
+  (filter (lambda (k)
+            (let* ((ns (dce-fqn-ns k))
+                   (name (substring k (+ (string-length ns) 1) (string-length k))))
+              (exists (lambda (m) (m ns name)) matchers)))
+          keys))
 ;; What the calls by name the program can run mean for inference: (values OPEN
 ;; ESCAPES). OPEN is (def . fqn) for the first call that can reach any fn, or #f;
-;; ESCAPES the defs of NODES called where the fixpoint cannot see it: by a literal
-;; name, by a runtime shim, or, ENTRY-MAIN, by the launcher with the argv. A def only a literal name reaches runs as well, so
-;; its own calls count, to a fixpoint; a def nothing reaches counts for nothing. A
-;; prelude def is opaque here: one that runs code (clojure.main/repl) is open, and
-;; those that only look a name up (clojure.repl/dir-fn) call nothing they find.
+;; ESCAPES the vars reached where the fixpoint cannot see it: by a literal name, a
+;; library's too, and the defs of NODES called by a runtime shim or, ENTRY-MAIN, by the
+;; launcher with the argv. A def only a literal name reaches runs as well, so its own
+;; calls count, to a fixpoint; a def nothing reaches counts for nothing. A prelude def is
+;; opaque here: one that runs code (clojure.main/repl) is open, and those that only look
+;; a name up (clojure.repl/dir-fn) call nothing they find.
 (define (dce-wp-by-name nodes ns-records core-records entry-main)
   (let* ((records (dce-wp-node-records nodes))
          (all (append core-records ns-records records))
@@ -1122,22 +1130,31 @@
                                    '())
                            (loop (cdr ns) (cdr rs) (cdr v)))))
                     (else (loop (cdr ns) (cdr rs) matchers)))))))
+    (define (matched-vars matchers)
+      (append (filter (lambda (k) (or (equal? k entry-main)
+                                      (hashtable-ref dce-shim-called k #f)))
+                      keys)
+              (dce-matched matchers keys)
+              (dce-matched-others matchers keys)))
+    (define (all-matchers)
+      (cdr (fold-left dce-wp-sites (cons #f '()) nodes)))
     (let loop ((named '()))
       (let*-values (((runs kept) (dce-live-sets (cons (dce-rec #t #f named "") all) entry-main))
                     ((open matchers) (scan runs)))
         (if open
-            (values open '())
-            (let ((now (filter (lambda (k)
-                                 (let* ((ns (dce-fqn-ns k))
-                                        (name (substring k (+ (string-length ns) 1) (string-length k))))
-                                   (exists (lambda (m) (m ns name)) matchers)))
-                               keys)))
+            (values open (matched-vars (all-matchers)))
+            (let ((now (dce-matched matchers keys)))
               (if (= (length now) (length named))
-                  (values #f (append (filter (lambda (k) (or (equal? k entry-main)
-                                                             (hashtable-ref dce-shim-called k #f)))
-                                             keys)
-                                     now))
+                  (values #f (matched-vars matchers))
                   (loop now))))))))
+;; The vars that MATCHERS match and are not among KEYS.
+(define (dce-matched-others matchers keys)
+  (if (null? matchers)
+      '()
+      (let ((ours (make-hashtable string-hash string=?)))
+        (for-each (lambda (k) (hashtable-set! ours k #t)) keys)
+        (dce-matched matchers (filter (lambda (k) (not (hashtable-ref ours k #f)))
+                                      (vector->list (car (var-table-entries))))))))
 (define (dce-wp-opens? fqn) (eq? (dce-wp-by-name-kind fqn) 'open))
 
 ;; Did WP-NODES, a filtered input, hold every app def the emitted program can

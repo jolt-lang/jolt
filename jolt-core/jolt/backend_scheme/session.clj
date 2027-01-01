@@ -181,6 +181,11 @@
 ;; Is S, emitted code, an expression that runs, and not a name or a constant? One starts
 ;; with a parenthesis, or with the marker with-site writes before it.
 (defn expression-text? [s] (or (str/starts-with? s "(") (str/starts-with? s "#|")))
+;; NODE's call, whose operands BINDS, the text of a let*'s bindings, evaluates ahead of
+;; it. The calls among them carry markers of their own, so the call takes its line again:
+;; the nearest marker behind it would be the last operand's.
+(defn with-operands [node binds call]
+  (str "(let* (" binds ") " (with-site node call) ")"))
 
 ;; Source-map registration for a fn def: one hashtable insert at definition time,
 ;; no per-call cost, so a backtrace can name a frame ns/name (file:line) instead of

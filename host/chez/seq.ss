@@ -2009,6 +2009,10 @@
                         (if (eqv? y 0) (div0) (genop x y))))))))))
 (define-l-divop jolt-l-quot fxquotient quotient jolt-l-div0-throw)
 (define-l-divop jolt-l-rem  fxremainder remainder jolt-l-div0-throw)
+;; ...and over a long the JVM holds boxed (jolt.passes.numeric boxed-long-ops), where
+;; they are Numbers.quotient(Object, Object) and Numbers.remainder.
+(define-l-divop jolt-l-quot-boxed fxquotient quotient jolt-div0-throw)
+(define-l-divop jolt-l-rem-boxed  fxremainder remainder jolt-div0-throw)
 (define-l-divop jolt-l-mod  fxmodulo modulo jolt-div0-throw)
 (define-l-divop jolt-l-floor-mod fxmodulo modulo jolt-l-div0-throw)
 ;; java.lang.Math over proven-:long operands (jolt.passes.numeric math-lng-ops).

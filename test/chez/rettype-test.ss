@@ -53,12 +53,39 @@
 (ok "+ without its arg1-identity flag fails its :num-result? claim"
     (< 0 (ev "(count (spec-problems \"+\" + (dissoc (get jolt.op-registry/op-registry \"+\") :arg1-identity?)))")))
 
-;; the error-domain checks see a call that returns: a lenient op (str) over the
-;; rejected values is caught, so a domain claim the runtime contradicts would be
-(ok "an error domain that does not throw is caught (str over non-numbers)"
-    (< 0 (ev "(count (keep (fn [b] (returned str [b 1])) not-number-reps))")))
+;; a wrong signature is caught, whichever part of it is wrong
+(define (problems-with nm row)
+  (ev (string-append
+        "(with-redefs-fn {#'jolt.passes.types.signatures/core
+                          (assoc jolt.passes.types.signatures/core \"" nm "\" " row ")}
+           (fn [] (count (signature-problems \"clojure.core\" \"" nm "\"))))")))
+(define (sig-row takes gives)
+  (string-append "{:takes [{:need \"x\" :kinds (jolt.passes.types.kinds/mask " takes ")}] :gives " gives "}"))
+(ok "the signature of name as it is has no problem"
+    (= 0 (problems-with "name" (sig-row ":string :keyword :symbol :record :object" ":any"))))
+(ok "a domain that rejects what the fn takes is caught (name of a string)"
+    (< 0 (problems-with "name" (sig-row ":keyword :symbol :record :object" ":any"))))
+(ok "...or what only a user's type makes it take (first of a deftype)"
+    (< 0 (problems-with "first" (sig-row ":nil :string :vector :seq :map :set :record" ":any"))))
+(ok "an answer of the wrong kind is caught (name)"
+    (< 0 (problems-with "name" (sig-row ":string :keyword :symbol :record :object" ":kw"))))
+(ok "...and one whose items are (reverse)"
+    (< 0 (problems-with "reverse" "{:gives (jolt.passes.types.lattice/mk-seq :str)}")))
+;; a wrong row of k/classes is caught, on either side
+(ok "a class whose instances are of another kind is caught"
+    (< 0 (ev "(count (class-problems \"java.lang.String\" [(k/mask :symbol) k/all]))")))
+(ok "...and one a value of the kind need not be of"
+    (< 0 (ev "(count (class-problems \"java.lang.Long\" [k/all (k/without k/all (k/mask :number))]))")))
+(ok "...and one whose protocol methods others have"
+    (< 0 (ev "(count (dispatch-problems \"java.lang.Number\" [(k/mask :string) k/all]))")))
+(ok "...and one a user's type may be of"
+    (< 0 (ev "(count (class-problems \"clojure.lang.Named\" (get k/predicates \"ident?\")))")))
 (ok "the NaN escape the checker warns on is real ((min ##NaN \"s\") returns)"
-    (ev "(some? (returned min [##NaN \"s\"]))"))
+    (ev "(contains? (call min [##NaN \"s\"]) :ok)"))
+(ok "every fn with a signature is called with something it answers"
+    (let ((missed (ev "(pr-str (unanswered))")))
+      (unless (string=? missed "[]") (printf "  never answered: ~a\n" missed))
+      (string=? missed "[]")))
 
 (printf "~a/~a passed~n" (- total fails) total)
 (exit (if (zero? fails) 0 1))

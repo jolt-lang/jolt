@@ -404,6 +404,7 @@ timer-cancel!
 transient-associative?
 try-set-difference
 type-body-plan
+type-factory?
 type-satisfies?
 tz-backend
 tz-offset-seconds

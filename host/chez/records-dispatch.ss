@@ -2356,6 +2356,8 @@
   (and (jreify? x) (coll-print-shape (lambda (iface) (reify-isa? x iface)))))
 (register-pr-str-arm! reify-print-shape (lambda (x) (jrec-coll-pr x (reify-print-shape x) #f)))
 (register-pr-readable-arm! reify-print-shape (lambda (x) (jrec-coll-pr x (reify-print-shape x) #t)))
+(register-pr-stream-arm! reify-print-shape
+  (lambda (p x) (jrec-coll-pr-to! p x (reify-print-shape x) (jolt-pr-readable?))))
 ;; RT.count asks a Counted for its count, and a reify or proxy that is one answers
 ;; for itself, as a deftype does through jolt-count-base. post-prelude.ss's last arm
 ;; counts any other IPersistentCollection by walking its seq.

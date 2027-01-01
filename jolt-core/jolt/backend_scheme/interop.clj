@@ -5,7 +5,7 @@
   record-method-dispatch fallback."
   (:require [clojure.string :as str]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
-            [jolt.backend-scheme.session :refer [expression-text? fresh-label target var-cache?]]
+            [jolt.backend-scheme.session :refer [expression-text? fresh-label target var-cache? with-operands]]
             [jolt.backend-scheme.hoist :refer [*const-pool* hoist-const-per-site]]))
 
 ;; Host interop methods with a Chez RT shim (rt.ss jolt-host-call). A `.method`
@@ -253,19 +253,18 @@
 ;; receiver and args are bound once, in order, so nothing is
 ;; evaluated twice and the direct forms may splice `t` freely.
 ;; A receiver of any other type behaves exactly as before.
-(defn- unproven-receiver-emit [m t args]
+(defn- unproven-receiver-emit [node m t args]
   (let [tt (fresh-label "_ht$")
         as (mapv (fn [_] (fresh-label "_ha$")) args)
         sd (string-direct-emit m tt as)
         kd (keyword-direct-emit m tt as)
         generic (or (host-site-emit tt m as) (method-dispatch-emit tt m as))]
     (if (or sd kd)
-      (str "(let* ((" tt " " t ")"
-           (apply str (map (fn [a e] (str " (" a " " e ")")) as args))
-           ") (cond"
-           (when sd (str " ((string? " tt ") " sd ")"))
-           (when kd (str " ((keyword-t? " tt ") " kd ")"))
-           " (else " generic ")))")
+      (with-operands node (str "(" tt " " t ")" (apply str (map (fn [a e] (str " (" a " " e ")")) as args)))
+        (str "(cond"
+             (when sd (str " ((string? " tt ") " sd ")"))
+             (when kd (str " ((keyword-t? " tt ") " kd ")"))
+             " (else " generic "))"))
       (or (host-site-emit t m args) (method-dispatch-emit t m args)))))
 
 ;; A resolved call's argument casts. The JVM compiles a call whose receiver class
@@ -321,9 +320,9 @@
       (k t cs)
       (let [tt (when t (fresh-label "_ct$"))
             as (mapv (fn [_] (fresh-label "_ca$")) cs)]
-        (str "(let* (" (when t (str "(" tt " " t ")"))
-             (apply str (map (fn [a e] (str " (" a " " e ")")) as cs))
-             ") " (k tt as) ")")))))
+        (with-operands node (str (when t (str "(" tt " " t ")"))
+                                 (apply str (map (fn [a e] (str " (" a " " e ")")) as cs)))
+          (k tt as))))))
 
 ;; EMIT lowers the receiver and arguments when the node does not carry them
 ;; already bound (the back end's own emit: this namespace sits below it).
@@ -351,7 +350,7 @@
            *const-pool* (var-cache?))
       (str "(jrec-field-site-ref/i " (hoist-const-per-site "(jrec-field-site-make)") " "
            t " " (chez-str-lit m) ")")
-      chez? (unproven-receiver-emit m t args)
+      chez? (unproven-receiver-emit node m t args)
       :else (method-dispatch-emit t m args))))
 
 

@@ -54,23 +54,31 @@
     ((byte) sk-array-byte) ((char) sk-array-char)
     (else sk-array-seq)))
 
-;; The element type an array constructor was HANDED, as a backing kind. A primitive
-;; class token evaluates to its own name here — Integer/TYPE is "int", Double/TYPE is
-;; "double" — so on those eight names the mapping is the identity, and the type
-;; argument that into-array / make-array used to discard now picks the backing. A
-;; boxed or reference type (Integer, String, a record class) is one 'object array:
-;; jolt models every reference array as a single kind, which is the rule arraycopy
-;; states (host-static-methods.ss) and why their class is [Ljava.lang.Object;.
+;; The primitive classes' names (Integer/TYPE is the class named "int"), each with the
+;; backing kind of its arrays.
 (define na-prim-type-kinds
   '(("int" . int) ("long" . long) ("short" . short) ("double" . double)
     ("float" . float) ("boolean" . boolean) ("byte" . byte) ("char" . char)))
-;; A reference type is its component class name (see na-kind-class-name), taken
-;; through the interner so a simple name and a deftype's registered spelling land
-;; on the one JVM name its values report; Object is the plain 'object kind.
+;; The array kind of T, the element type into-array or make-array was handed. A
+;; reference type is its component class name (see na-kind-class-name), taken through
+;; the interner so a simple name and a deftype's registered spelling land on the one
+;; JVM name its values report; Object is the plain 'object kind. An interface
+;; definterface makes is a map here, not a class, and any reference type will do for
+;; it. Nothing else is a type: a string is no class name. The last answer is kept, a
+;; pair replaced whole: a loop making arrays asks about one class, and a class never
+;; changes its kind.
+(define na-type-memo (cons (list 'none) #f))
 (define (na-type-kind t)
-  (cond ((string? t) (if (assoc t na-prim-type-kinds) (na-name-kind t) (na-name-kind (jclass-name (jolt-class-for t)))))
-        ((jclass? t) (na-name-kind (jclass-name t)))
-        (else 'object)))
+  (let ((m na-type-memo))
+    (if (eq? t (car m))
+        (cdr m)
+        (let ((k (cond ((jclass? t) (na-name-kind (jclass-name t)))
+                       ((pmap? t) 'object)
+                       (else (jolt-cast-throw t "java.lang.Class" jolt-nil)))))
+          (let ((e (cons t k)))
+            (memory-order-release)
+            (set! na-type-memo e))
+          k))))
 ;; A class NAME's array kind. The JVM spelling is jch-munge-segments of the name,
 ;; a pure function of the string, so each name's answer is computed once: every
 ;; into-array / make-array asks, and the munge walk cost them 2x. Reads are the
@@ -80,13 +88,20 @@
 (hashtable-set! na-name-kind-tbl na-string-kind na-string-kind)
 (define (na-name-kind n)
   (or (hashtable-ref na-name-kind-tbl n #f)
-      (let* ((hit (assoc n na-prim-type-kinds))
-             (k (if hit
-                    (cdr hit)
-                    (let ((jvm (jch-jvm-spelling n)))
-                      (if (or (string=? jvm "java.lang.Object") (string=? jvm "Object")) 'object jvm)))))
-        (jolt-with-mutex na-name-kind-mu (hashtable-set! na-name-kind-tbl n k))
-        k)))
+      (if (string=? n "void")
+          (throw-jvm 'IllegalArgumentException jolt-nil)
+          (let* ((hit (assoc n na-prim-type-kinds))
+                 (k (if hit
+                        (cdr hit)
+                        (let ((jvm (jch-jvm-spelling n)))
+                          (if (or (string=? jvm "java.lang.Object") (string=? jvm "Object")) 'object jvm)))))
+            (jolt-with-mutex na-name-kind-mu
+              (or (hashtable-ref na-name-kind-tbl n #f)
+                  (let ((t (hashtable-copy na-name-kind-tbl #t)))
+                    (hashtable-set! t n k)
+                    (memory-order-release)
+                    (set! na-name-kind-tbl t)
+                    k)))))))
 ;; The kind of an array whose elements are arrays of KIND — make-array's outer
 ;; dimensions, and (class (make-array String 1 1)) is String[][].
 (define (na-array-of-kind k) (na-kind-class-name k))
@@ -1010,6 +1025,8 @@
 (define (na-make-array a . rest)
   (when (and (na-number? a) (pair? rest)) (jolt-cast-throw a "java.lang.Class"))
   (let* ((typed? (not (na-number? a)))
+         (_ (when (and typed? (null? rest))
+              (throw-jvm 'ArityException "Wrong number of args (1) passed to: clojure.core/make-array")))
          (kind (if typed? (na-type-kind a) 'object))
          (dims (map na-dimension (if typed? rest (list a)))))
     (let build ((kind kind) (dims dims))
@@ -1020,6 +1037,28 @@
               (vector-set! v i (build kind (cdr dims))))
             (make-jolt-array v (let wrap ((k kind) (n (length (cdr dims))))
                                  (if (fx=? n 0) k (wrap (na-array-of-kind k) (fx- n 1))))))))))
+;; Does what is known of the last store let one of V into an array of KIND? It is
+;; the check's hit path spelled inline, since three calls deep it cost a String[]
+;; store a third of its time: a String into a String[] (eq? on the kind the
+;; constructors hand out), nil, or the value's class matching the last yes the slow
+;; path kept (na-store-memo). A miss is not a no: it goes on to na-ref-store-check!,
+;; which asks the class model.
+(define na-store-memo (vector #f #f))
+(define-syntax na-store-key-fast
+  (syntax-rules ()
+    ((_ x) (cond ((flonum? x) 'flonum) ((fixnum? x) 'fixnum) ((string? x) 'string)
+                 ((jrec? x) (jrec-desc x))
+                 (else (instance-kind-key x))))))
+(define-syntax na-store-ok-fast?
+  (syntax-rules ()
+    ((_ kind v)
+     (let ((k kind) (x v))
+       (or (and (string? x) (eq? k na-string-kind))
+           (let ((m na-store-memo))
+             ;; the memo is always the two-slot vector built here, so the
+             ;; reads skip vector-ref's type and bounds checks
+             (and (eq? (sa-uvector-ref m 0) k) (eq? (sa-uvector-ref m 1) (na-store-key-fast x))))
+           (jolt-nil? x))))))
 ;; (into-array coll) | (into-array type coll). The typed form honors its element
 ;; type, so (into-array Integer/TYPE …) is an int[] and (into-array String …) a
 ;; String[]. The untyped form takes the class of the first element, as
@@ -1034,7 +1073,7 @@
 ;; instead, so one out of range is refused by the cast.
 (define (na-check-elements! kind xs)
   (for-each (lambda (x)
-              (unless (na-ref-storable? kind x)
+              (unless (or (na-store-ok-fast? kind x) (na-ref-storable? kind x))
                 (throw-jvm 'IllegalArgumentException "array element type mismatch")))
             xs))
 (define (na-ref-array-of kind x)
@@ -1302,27 +1341,6 @@
 ;; what it is handed against its component class, as the JVM's aastore does:
 ;; na-ref-store-check! below. A primitive or Object[] kind is a symbol, so
 ;; neither pays more than the string? test.
-;;
-;; na-store-ok-fast? is the check's hit path spelled inline, since three calls
-;; deep it cost a String[] store a third of its time: a String into a String[]
-;; (eq? on the kind the constructors hand out), nil, or the value's class
-;; matching the last yes the slow path kept (na-store-memo). A miss is not a
-;; no — it goes on to na-ref-store-check!, which asks the class model.
-(define na-store-memo (vector #f #f))
-(define-syntax na-store-key-fast
-  (syntax-rules ()
-    ((_ x) (cond ((flonum? x) 'flonum) ((fixnum? x) 'fixnum) ((string? x) 'string)
-                 (else (instance-kind-key x))))))
-(define-syntax na-store-ok-fast?
-  (syntax-rules ()
-    ((_ kind v)
-     (let ((k kind) (x v))
-       (or (and (string? x) (eq? k na-string-kind))
-           (let ((m na-store-memo))
-             ;; the memo is always the two-slot vector built here, so the
-             ;; reads skip vector-ref's type and bounds checks
-             (and (eq? (sa-uvector-ref m 0) k) (eq? (sa-uvector-ref m 1) (na-store-key-fast x))))
-           (jolt-nil? x))))))
 (define (na-array-set! a k v)
   (let ((kind (jolt-array-kind a))
         (j (if (fixnum? k) k (na-idx k))))
@@ -1555,6 +1573,11 @@
               (or (eq? k 'long)
                   (if (eq? k 'int) (fx<=? -2147483648 v 2147483647) (fx<=? -32768 v 32767))))
          (fxvector-set! bk i v) v)
+        ;; a typed reference array (its kind is a string, its backing a plain vector)
+        ;; and a value it is known to take. nil passes that test whatever the array, so
+        ;; the kind is asked too.
+        ((and (string? k) (na-store-ok-fast? k v) (fixnum? i) (fx<? -1 i (vector-length bk)))
+         (sa-uvector-set! bk i v) v)
         (else (jolt-vaset-coerce a bk i v))))))
 (define (jolt-vaset-coerce a bk i v)
   (let* ((j (if (fixnum? i) i (na-idx i)))

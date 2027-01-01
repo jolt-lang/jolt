@@ -197,6 +197,46 @@ done
 if [ "$("$tcapp/bin")" != built ]; then
   echo "  FAIL: the warning-only app's binary"; exit 1
 fi
+# The check goes by the program's own definitions too, in whichever namespace they are. A
+# call one of them rules out fails the build, unless that can change as the program runs:
+# its calls go through vars, or it runs code the build does not see. Then it warns.
+cat > "$tcapp/src/tc/lib.clj" <<'TCLIB'
+(ns tc.lib)
+(defprotocol Shape (area [s]))
+(defrecord Sq [^double w] Shape (area [_] (* w w)))
+(defn half [x] (/ x 2))
+TCLIB
+cat > "$tcapp/src/tc/core.clj" <<'TCOWN'
+(ns tc.core (:require [tc.lib :as lib]))
+(defn arg [] (lib/half "4"))
+(defn arity [] (lib/half 4 2))
+(defn field [] (lib/->Sq :wide))
+(defn method [] (lib/area 4))
+(defn -main [& code] (println (lib/half 4) (lib/area (lib/->Sq 3))))
+TCOWN
+if tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" 2>&1)"; then
+  echo "  FAIL: jolt build accepted a call its own definitions rule out"; exit 1
+fi
+case "$tcout" in
+  *'analyze/type-error'*'`tc.lib/half` requires a number (tc/lib.clj:4 passes it to `/`), but argument 1 ("4") is a string'*core.clj:2:14*) ;;
+  *) echo "  FAIL: a call its own definitions rule out failed the build with the wrong report:"; echo "$tcout"; exit 1 ;;
+esac
+for tcopen in --no-direct-link ""; do
+  if [ -z "$tcopen" ]; then
+    sed 's/(println/(run! load-string code) (println/' "$tcapp/src/tc/core.clj" > "$tcapp/open.clj"
+    mv "$tcapp/open.clj" "$tcapp/src/tc/core.clj"
+  fi
+  if ! tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" $tcopen 2>&1)"; then
+    echo "  FAIL: a program whose definitions can change did not build ($tcopen)"; echo "$tcout"; exit 1
+  fi
+  tcn="$(printf '%s\n' "$tcout" | grep -c 'core.clj:[2-5]:[0-9]*: warning: .*so this call always throws')"
+  if [ "$tcn" != 4 ]; then
+    echo "  FAIL: it was given $tcn warnings, not 4 ($tcopen)"; echo "$tcout"; exit 1
+  fi
+  if [ "$("$tcapp/bin")" != "2 9.0" ]; then
+    echo "  FAIL: its binary ($tcopen)"; exit 1
+  fi
+done
 rm -rf "$tcapp"
 
 # The cross-ns app.core -> app.util/shout reference is direct-linked in the plain
@@ -356,15 +396,15 @@ fi
 # the binding split and never rejoin. The first three lines print the compiled
 # read and the var-cell read of the SAME var; before the fix the left half stayed
 # nil/:original in a built binary while the right half moved, and only in a built
-# binary. fn-direct pins the other half of the closed world, unchanged: an
-# inlined direct CALL keeps the body it was compiled with, and ^:redef opts out.
+# binary. fn-direct is the call: the program holds root-fn's var, so its calls read it
+# rather than a body copied in at compile time.
 got_vr="$(cd / && "$out" --varroot 2>&1)"
 # grep per line, not one equality: -main prints its unconditional output around
 # these, exactly as the --redef check above works around.
 for line in 'same-ns: :set / :set' \
             'cross-ns: :set / :set' \
             'fn-value: :patched / :patched' \
-            'fn-direct: :original' \
+            'fn-direct: :patched' \
             'with-redefs: :bound' \
             'after-redefs: :set'; do
   if ! printf '%s\n' "$got_vr" | grep -qxF "$line"; then
@@ -1118,6 +1158,26 @@ if ! printf '%s' "$boom_err" | tr '\n' '|' \
   echo "--- got ----"; echo "$boom_err"
   exit 1
 fi
+
+# A program that replaces its own defs, with with-redefs or alter-var-root, answers as it
+# does under `jolt run`: no call keeps the type, the copied body or the constructor of
+# the first definition.
+echo "build smoke: with-redefs in a release build"
+redefs_app="$root/test/chez/redefs-app"
+for redefs in "core" "core --no-direct-link" "by-value"; do
+  set -- $redefs
+  redefs_out="$(dirname "$out")/redefs-bin-$1${2:-}"
+  if ! JOLT_PWD="$redefs_app" "$jolt" build -m "app.$1" -o "$redefs_out" ${2:-} >/dev/null 2>&1; then
+    echo "  FAIL: redefs-app build of $redefs exited non-zero"; exit 1
+  fi
+  redefs_want="$(cat "$redefs_app/$1.txt")"
+  redefs_got="$(cd "$redefs_app" && "$redefs_out" 2>&1)"
+  if [ "$redefs_got" != "$redefs_want" ]; then
+    echo "  FAIL: a build of $redefs does not follow a redefinition"
+    echo "--- want ---"; echo "$redefs_want"; echo "--- got ----"; echo "$redefs_got"
+    exit 1
+  fi
+done
 
 # A pure-fn fold must not discard a throwing op. scalar-replace folds
 # (:a {:a 1 :b (/ 1 0)}) -> 1 under --opt --direct-link, dropping the sibling;

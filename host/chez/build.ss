@@ -1280,9 +1280,15 @@
 ;; devirtualizes protocol calls at those sites (the back end reads the resulting
 ;; :hint/:devirt annotations). Optimized builds only; registries come from the
 ;; runtime tables populated as the app loaded.
-(define jolt-wp-infer!             (var-deref "jolt.passes.types" "wp-infer!"))
-(define jolt-wp-explain!           (var-deref "jolt.passes.types" "wp-explain!"))
-(define jolt-wp-converged?         (var-deref "jolt.passes.types" "wp-converged?"))
+(define jolt-wp-infer!             (var-deref "jolt.passes.types.whole" "wp-infer!"))
+(define jolt-wp-explain!           (var-deref "jolt.passes.types.whole" "wp-explain!"))
+(define jolt-wp-converged?         (var-deref "jolt.passes.types.whole" "wp-converged?"))
+(define jolt-wp-held-vars          (var-deref "jolt.passes.types.program" "held-vars"))
+(define jolt-wp-redefined          (var-deref "jolt.passes.types.program" "redefined"))
+(define jolt-wp-mark-held          (var-deref "jolt.passes.types.program" "mark-held"))
+(define jolt-wp-program-unit       (var-deref "jolt.passes.types.defs" "program-unit"))
+(define jolt-wp-check-in-program   (var-deref "jolt.passes.types.defs" "check-in-program"))
+(define jolt-wp-new-unit           (var-deref "jolt.passes.types" "new-unit"))
 (define jolt-wp-set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define jolt-wp-set-proto-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
 (define jolt-wp-host-record-shapes (var-deref "jolt.host" "record-shapes"))
@@ -1365,6 +1371,39 @@
            (if (and n (exact? n) (integer? n) (>= n 0))
                n
                (error 'jolt-build "JOLT_WP_MAX_ROUNDS must be a non-negative integer" s))))))
+
+;; A procedure that answers a node of the program with the vars the program holds marked
+;; in it (jolt.passes.types.program held-vars, mark-held). ALL is its nodes, NAMED the keys
+;; of the vars it reaches by a literal name. A program that is OPEN runs code the build
+;; cannot see, which can also replace any record's factory where calls go through vars; a
+;; linked call of one makes the record in place.
+(define (bld-held-marker all named open?)
+  (let* ((all-vec (apply jolt-vector all))
+         (factories (if (and open? (not hc-direct-link?))
+                        (seq->list (jolt-keys (jolt-wp-host-record-shapes #f)))
+                        '()))
+         (held (fold-left jolt-conj
+                          (jolt-wp-held-vars all-vec (apply jolt-vector (append named factories)) open?)
+                          (seq->list (jolt-seq (jolt-wp-redefined all-vec)))))
+         (marked (make-eq-hashtable)))
+    (if (jolt-truthy? (jolt-empty? held))
+        (lambda (node) node)
+        (lambda (node)
+          (or (hashtable-ref marked node #f)
+              (let ((m (jolt-wp-mark-held held node)))
+                (hashtable-set! marked node m)
+                m))))))
+
+;; What checks a form of the program whose forms are NODES, in load order, by all its
+;; definitions (jolt.passes.types.defs). CLOSED? when no other code can give one of its
+;; vars another value. #f when the checker fails: it must not fail a build.
+(define (bld-program-check nodes closed?)
+  (guard (_ (#t #f))
+    (let ((program (ei-timed "check: program"
+                     (lambda () (jolt-wp-program-unit (jolt-wp-host-record-shapes #f) (jolt-wp-host-proto-methods #f)
+                                                      (apply jolt-vector nodes)))))
+          (unit (jolt-wp-new-unit)))
+      (lambda (node) (jolt-wp-check-in-program program unit node closed?)))))
 
 ;; SELECT, given every analyzed node, answers (values NODES ESCAPES): the ones to
 ;; type the program from, all of them or what a tree-shaken binary keeps, and the
@@ -1450,22 +1489,27 @@
     ;; has not seen can pass anything anywhere: then nothing is seeded, and the
     ;; emit falls back to per-form inference.
     ;; So too when SELECT says the program can call a def it cannot see called.
-    (unless skipped?
-      (let*-values (((all) (reverse nodes)) ((selected escapes) (select all)))
-       (when selected
+    (let*-values (((all) (reverse nodes))
+                  ((selected escapes) (if skipped? (values #f '()) (select all)))
+                  ((mark) (bld-held-marker all escapes (not selected))))
+       (ei-mark-node mark)
+       (set! ns-nodes (map (lambda (p) (cons (car p) (map (lambda (n) (and n (mark n))) (cdr p)))) ns-nodes))
+       (unless (or skipped? jolt-check-off? (getenv "JOLT_NO_WP_INFER"))
+         (jolt-check-program (bld-program-check (map mark all) (and selected hc-direct-link? #t))))
+       (when (and selected (not (getenv "JOLT_NO_WP_INFER")))
         (when (getenv "JOLT_WP_TRACE")
           (display (string-append "[wp] typing from " (number->string (length selected))
                                   " of " (number->string (length all)) " forms\n")))
         (ei-timed "wp: fixpoint"
           (lambda ()
-            (let* ((program (apply jolt-vector selected))
+            (let* ((program (apply jolt-vector (map mark selected)))
                    (cap (bld-wp-max-rounds))
                    (opts (jolt-hash-map (keyword #f "max-rounds") (or cap jolt-nil)
                                         (keyword #f "escapes") (apply jolt-vector escapes))))
               (if report!
                   (report! (jolt-wp-explain! (ei-unit) program opts))
                   (jolt-wp-infer! (ei-unit) program opts))
-              (done! (jolt-truthy? (jolt-wp-converged? (ei-unit))))))))))
+              (done! (jolt-truthy? (jolt-wp-converged? (ei-unit)))))))))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
     ;; devirtualized call site. Run per-ns after wp-infer! (rich field types must be
@@ -3501,12 +3545,9 @@
 ;; closes here: a *print-length* the program set!s is not the emitter's. Compiled as a run
 ;; compiles it, since `jolt run` loads what this leaves in the cache.
 (define (bld-load-app-namespace name)
-  (dynamic-wind
-    (lambda () (bld-emit-as-run! #t))
-    (lambda ()
-      (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
-        (jolt-with-entry-vars (lambda () (load-namespace name)))))
-    (lambda () (bld-emit-as-run! #f))))
+  (jolt-ce-runtime-settings!)
+  (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
+    (jolt-with-entry-vars (lambda () (load-namespace name)))))
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (ei-profile-init!)
   (bld-check-includes! includes)
@@ -3682,17 +3723,18 @@
           ;; A #tag data-reader literal must compile in the binary the same as
           ;; it loads interpreted: both walks apply the reader rewrite to each
           ;; form (no-op unless the app registered data readers).
-          (parameterize ((ei-emit-form-hook
+          (parameterize ((jolt-check-program #f) ; bld-wp-infer! sets it
+                         (ei-mark-node (lambda (n) n))
+                         (ei-emit-form-hook
                           (lambda (form) (if (ldr-data-readers?) (ldr-apply-readers form) form))))
             (bld-call-emitting mode direct-link? (map car ordered)
               (lambda ()
               ;; whole-program param-type fixpoint before per-form emit — runs in
               ;; release and optimized (the inference modes). JOLT_NO_WP_INFER=1
-              ;; skips it: a documented escape for very large apps where the
-              ;; fixpoint's cost matters; emit then falls back to per-ns inference
+              ;; types nothing by it: a documented escape for very large apps where
+              ;; the fixpoint's cost matters; emit then falls back to per-ns inference
               ;; (run-passes still annotates from explicit ^double/^long hints).
-              (when (and (not (getenv "JOLT_NO_WP_INFER"))
-                         (or (string=? mode "release") (string=? mode "optimized")))
+              (when (or (string=? mode "release") (string=? mode "optimized"))
                 (let ((wp-cached (bld-wp-infer! ordered select
                                    (and wp-explain? (lambda (s) (set! wp-report s)))
                                    (lambda (ok?) (set! wp-converged ok?)))))

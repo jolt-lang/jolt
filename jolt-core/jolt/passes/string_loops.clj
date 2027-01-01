@@ -71,7 +71,7 @@
 (defn- core-str-call? [node]
   (let [f (get node :fn)]
     (and (= :invoke (get node :op))
-         (or (and (= :var (get f :op)) (= "clojure.core" (get f :ns)) (= "str" (get f :name)))
+         (or (= "str" (ir/core-callee f))
              (and (= :host (get f :op)) (= "str" (get f :name)))))))
 
 (defn- source-call [node source]

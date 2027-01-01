@@ -962,10 +962,15 @@
       (string-append (substring tag 0 (fx- (string-length tag) (string-length nm) 1)) "/" prefix nm)
       (length args))))
 ;; ->Name of the type whose class is C: it takes the fields and nothing else.
+;; Remembered by tag so host-contract.ss hc-type-factory? tells a type's own
+;; factory from a later (defn ->Name ..) over it.
+(define type-factories-tbl (make-hashtable string-hash string=?))
 (define (deftype-factory c)
-  (let ((tag (jclass-name c)))
-    (type-ctor (hashtable-ref chez-tag-desc tag #f) (hashtable-ref chez-record-prim-tbl tag #f)
-               (lambda (args) (type-factory-arity-error tag "->" args)))))
+  (let* ((tag (jclass-name c))
+         (f (type-ctor (hashtable-ref chez-tag-desc tag #f) (hashtable-ref chez-record-prim-tbl tag #f)
+                       (lambda (args) (type-factory-arity-error tag "->" args)))))
+    (jolt-with-mutex rec-tbl-mu (hashtable-set! type-factories-tbl tag f))
+    f))
 ;; make-deftype-class is what the deftype macro calls: the type's class, which its name
 ;; holds. make-deftype-ctor makes the same type and answers its constructor, which is
 ;; what the macro called when the name held that: a seed minted then, as stage0 may be,

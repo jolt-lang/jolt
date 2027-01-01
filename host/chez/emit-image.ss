@@ -677,6 +677,8 @@
 ;; The build's success-type check and its warnings run here: every app form passes
 ;; on every build (compile-eval.ss). A form that is broken does not hide an error
 ;; in emitting one before it.
+(define ei-mark-node
+  (sa-make-process-parameter (lambda (n) n) "a build takes over the process, and its compile workers read it"))
 (define (ei-analyze-ns ns-name src)
   (let ((acc '()))
     (with-exception-handler
@@ -693,8 +695,9 @@
             (let* ((macro? (eq? kind 'macro))
                    (ctx (make-analyze-ctx ns))
                    (node (or (ei-next-cached ns)
-                             (ei-timed "emit: analyze (uncached)"
-                               (lambda () (jolt-ce-analyze ctx (if macro? (car f) f)))))))
+                             ((ei-mark-node)
+                              (ei-timed "emit: analyze (uncached)"
+                                (lambda () (jolt-ce-analyze ctx (if macro? (car f) f))))))))
               (jolt-check-build-node! node)
               (set! acc (cons (make-ei-form node (and macro? nm) (and macro? (cdr f)) ctx
                                             (jolt-current-source))
@@ -756,18 +759,23 @@
         (cons "jolt.analyzer.objx" "jolt-core/jolt/analyzer/objx.clj")
         (cons "jolt.analyzer" "jolt-core/jolt/analyzer.clj")
         (cons "jolt.passes.facts" "jolt-core/jolt/passes/facts.clj")
+        (cons "jolt.passes.types.kinds" "jolt-core/jolt/passes/types/kinds.clj")
+        (cons "jolt.passes.types.lattice" "jolt-core/jolt/passes/types/lattice.clj")
+        (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
+        (cons "jolt.passes.types.signatures" "jolt-core/jolt/passes/types/signatures.clj")
+        (cons "jolt.passes.outcomes" "jolt-core/jolt/passes/outcomes.clj")
         (cons "jolt.passes.fold" "jolt-core/jolt/passes/fold.clj")
+        (cons "jolt.passes.loop-vars" "jolt-core/jolt/passes/loop_vars.clj")
         (cons "jolt.passes.numeric" "jolt-core/jolt/passes/numeric.clj")
         (cons "jolt.passes.transducers" "jolt-core/jolt/passes/transducers.clj")
         (cons "jolt.passes.inline" "jolt-core/jolt/passes/inline.clj")
         (cons "jolt.passes.loop-maps" "jolt-core/jolt/passes/loop_maps.clj")
         (cons "jolt.passes.string-loops" "jolt-core/jolt/passes/string_loops.clj")
         (cons "jolt.passes.edit-chains" "jolt-core/jolt/passes/edit_chains.clj")
-        (cons "jolt.passes.types.lattice" "jolt-core/jolt/passes/types/lattice.clj")
         (cons "jolt.passes.types.constraint" "jolt-core/jolt/passes/types/constraint.clj")
         (cons "jolt.passes.types.annotations" "jolt-core/jolt/passes/types/annotations.clj")
+        (cons "jolt.passes.types.colls" "jolt-core/jolt/passes/types/colls.clj")
         (cons "jolt.passes.types.check" "jolt-core/jolt/passes/types/check.clj")
-        (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
         (cons "jolt.passes.types.params" "jolt-core/jolt/passes/types/params.clj")
         (cons "jolt.passes.types.program" "jolt-core/jolt/passes/types/program.clj")
         (cons "jolt.passes.types.impls" "jolt-core/jolt/passes/types/impls.clj")
@@ -776,6 +784,8 @@
         (cons "jolt.passes.types.narrow" "jolt-core/jolt/passes/types/narrow.clj")
         (cons "jolt.passes.types.summary" "jolt-core/jolt/passes/types/summary.clj")
         (cons "jolt.passes.types" "jolt-core/jolt/passes/types.clj")
+        (cons "jolt.passes.types.whole" "jolt-core/jolt/passes/types/whole.clj")
+        (cons "jolt.passes.types.defs" "jolt-core/jolt/passes/types/defs.clj")
         (cons "jolt.passes.returns" "jolt-core/jolt/passes/returns.clj")
         (cons "jolt.passes" "jolt-core/jolt/passes.clj")
         (cons "jolt.backend-scheme.names" "jolt-core/jolt/backend_scheme/names.clj")

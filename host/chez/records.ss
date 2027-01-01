@@ -485,19 +485,16 @@
             (if (fx=? i (vector-length ks)) acc
                 (loop (fx+ i 1) (cons (cons (vector-ref ks i) (vector-ref vs i)) acc)))))
         '())))
-;; type-tag STRING -> fixed-arity ctor procedure: (lambda (f0 .. fn) (make-jrec ...))
-;; with one arg per field, no rest-list walk. Used by the backend's emit-invoke
-;; a jrec that is coll?, which is (instance? IPersistentCollection x): a record, or a
-;; deftype implementing it. ILookup(valAt) / Indexed(nth) / Counted(count) /
-;; Seqable(seq) alone do NOT make a value coll? (core.logic's LVar implements only
-;; valAt and is not coll?). jrec-type-isa? is records-coll.ss's, resolved at call
-;; time.
+;; a jrec that is coll?: a record, or a deftype that declares IPersistentCollection or
+;; an interface extending it. ILookup, Indexed, Counted or Seqable alone make none, and
+;; neither does a method some other interface or protocol calls cons. jrec-type-isa? is
+;; defined later (records-coll.ss); resolved at call time.
 (define (jrec-collection? x)
   (and (jrec? x)
        (or (jrec-record? x) (jrec-type-isa? x "clojure.lang.IPersistentCollection"))
        #t))
-;; a jrec that is map? — a record, or a deftype implementing clojure.lang
-;; .IPersistentMap (clojure.core.cache's caches do).
+;; a jrec that is map?: a record, or a deftype that declares IPersistentMap
+;; (clojure.core.cache's caches do).
 (define (jrec-maplike? x)
   (and (jrec? x)
        (or (jrec-record? x) (jrec-type-isa? x "clojure.lang.IPersistentMap"))
@@ -1170,6 +1167,65 @@
                                            (jolt-pr-readable (jrec-field-ref r i)))
                             acc))))))
     (string-append "{" (jolt-str-join-comma (jolt-limited-list-strs entry-strs)) "}")))
+;; Streaming counterparts for records, deftypes and collection reifies so
+;; *print-length* stops before rendering trailing fields and Writers receive
+;; per-token writes.
+(define (jrec-coll-pr-to! p r shape readable?)
+  (cond
+    ((and (memq shape '(jmap jvec jlist jset)) (not (jolt-pr-readable?)))
+     (put-string p (jolt-object-repr r readable?)))
+    ((jolt-print-hash?) (put-string p "#"))
+    (else
+      (with-deeper-print
+        (case shape
+          ((jmap) (pr-entries-to!* p (jolt-seq (record-method-dispatch r "entrySet" jolt-nil)) #f))
+          ((map)  (pr-entries-to!* p (jolt-seq r) #f))
+          ((seq jlist) (pr-elements-to! p (jolt-seq r) "(" ")"))
+          ((vec jvec)  (pr-elements-to! p (jolt-seq r) "[" "]"))
+          (else        (pr-elements-to! p (jolt-seq r) "#{" "}")))))))
+(define (jrec-field-ext-to! p ps start lim)
+  (let loop ((ps ps) (i start))
+    (cond ((null? ps))
+          ((pr-past-limit? lim i)
+           (unless (fx=? i 0) (put-string p ", "))
+           (put-string p "..."))
+          (else
+           (unless (fx=? i 0) (put-string p ", "))
+           (pr-to! p (caar ps))
+           (put-string p " ")
+           (pr-to! p (cdar ps))
+           (loop (cdr ps) (fx+ i 1))))))
+(define (jrec-field-pr-to! p r)
+  (put-string p "#")
+  (put-string p (jch-jvm-spelling (jrec-tag r)))
+  (if (jolt-print-hash?)
+      (put-string p "#")
+      (with-deeper-print
+        (let* ((fkeys (jrdesc-fkeys (jrec-desc r)))
+               (n (vector-length fkeys))
+               (lim (jolt-print-length)))
+          (put-string p "{")
+          (let loop ((i 0))
+            (cond
+              ((fx=? i n)
+               (let ((ext (jrec-ext r)))
+                 (unless (jolt-nil? ext) (jrec-field-ext-to! p (jrec-ext-pairs ext) i lim))))
+              ((pr-past-limit? lim i)
+               (unless (fx=? i 0) (put-string p ", "))
+               (put-string p "..."))
+              (else
+               (unless (fx=? i 0) (put-string p ", "))
+               (pr-to! p (vector-ref fkeys i))
+               (put-string p " ")
+               (pr-to! p (jrec-field-ref r i))
+               (loop (fx+ i 1)))))
+          (put-string p "}")))))
+(define (jrec-pr-to! p r readable?)
+  (cond
+    ((jrec-coll-print-shape r) => (lambda (shape) (jrec-coll-pr-to! p r shape readable?)))
+    ((or (jrec-record? r) (not (hashtable-ref chez-deftype-tag-set (jrec-tag r) #f))) (jrec-field-pr-to! p r))
+    ((rec-coll-method r "deref") (deref-print-to! p r jrec-deref-print-state readable?))
+    (else (put-string p (jolt-object-repr r readable?)))))
 
 ;; reify: instance-local method table. obj is a jreify carrying a method ht +
 ;; the protocol short-names it implements (for satisfies?/instance?).
