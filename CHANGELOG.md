@@ -106,8 +106,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what a type test leaves for either arm: `(if (number? x) 0 (inc x))` is an error. A
   call is rejected only when no run of it can return. One inside a `try` that catches,
   or in a fn literal handed to a call, is a warning of `jolt build`, and so is one in a
-  fn literal inside a vector, map or set handed to a call, which was an error.
+  fn literal inside a vector, map or set handed to a call, which was an error. A fn
+  the program has replaced by then, with `alter-var-root` say, is not checked.
   `JOLT_CHECK=0` turns the check off.
+- **`jolt build` rejects calls of a program's own fns that can only throw.** It has every
+  definition, so these are compile errors now: a wrong number of arguments to a fn, a
+  constructor or a protocol method; an argument the fn passes on to a call that cannot
+  take it; a use of an answer that cannot be right, `(inc (label x))` where `label`
+  returns a string; and a protocol method called on a type that does not implement it.
+  The message says why: "`app/half` requires a number (line 4 passes it to `/`), but
+  argument 1 ("x") is a string". Only definitions count, never what other callers pass.
+  They are warnings with `--no-direct-link` and in a program that runs code the build
+  cannot see, as `load-string` does, because that code can define a fn again.
+- **A local fn called with a wrong number of arguments is a compile error** everywhere,
+  `jolt run` and the REPL included: `(let [f (fn [a] a)] (f 1 2))`.
 - **More tests type the code under them.** `(instance? String x)`, `(= x "a")`, `case`,
   `condp`, `cond->` and a test a `let` names, `(let [s? (string? x)] (if s? ..))`, say as
   much of `x` as `(if (string? x) ..)` does, and of another local bound to the same value.
