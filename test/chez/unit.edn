@@ -4454,6 +4454,12 @@
   ;; ChunkBuffer throws); portable rows are in the corpus ("chunk-builder API").
   {:suite "chunk-builder overflow" :expr "(let [b (chunk-buffer 2)] (dotimes [i 5] (chunk-append b i)) (let [c (chunk b)] [(count c) (nth c 4)]))" :expected "[5 4]"}
 
+  ;; jolt.host/throwable-class-name: what Scheme code asks instead of reading the
+  ;; throwable record, whose layout and uid change. nil for anything else.
+  {:suite "throwable-class-name" :expr "(mapv jolt.host/throwable-class-name [(ex-info \"a\" {}) (StackOverflowError. \"b\") (java.io.IOException. \"c\")])" :expected "[\"clojure.lang.ExceptionInfo\" \"java.lang.StackOverflowError\" \"java.io.IOException\"]"}
+  {:suite "throwable-class-name" :expr "(mapv jolt.host/throwable-class-name [nil \"java.lang.Error\" {:a 1} Throwable (Object.)])" :expected "[nil nil nil nil nil]"}
+  {:suite "throwable-class-name" :expr "(let [caught (fn [f] (try (f) (catch Throwable t t))) ts [(caught #(/ 1 0)) (caught #((fn [a] a))) (caught #(+ 1 \"a\")) (proxy [java.io.IOException] [\"p\"])]] (= (mapv #(.getName (class %)) ts) (mapv jolt.host/throwable-class-name ts)))" :expected "true"}
+  {:suite "throwable-class-name" :expr "(do (require 'jolt.scheme) ((jolt.scheme/eval-string \"(lambda (x) ((var-deref \\\"jolt.host\\\" \\\"throwable-class-name\\\") x))\") (StackOverflowError.)))" :expected "\"java.lang.StackOverflowError\""}
   ;; (scheme ...) — inline Scheme, do-shaped: jolt READS the body (so booleans,
   ;; chars, and vectors are written in jolt spellings and rendered to Scheme),
   ;; multiple forms behave like (begin ...) with define splicing, and the last

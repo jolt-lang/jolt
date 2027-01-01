@@ -1883,7 +1883,7 @@
 ;; cause is always the field and ex-cause stays a field read. The layout is
 ;; image surface: images drop the capture (a continuation cannot be written) and
 ;; read the v1 and v2 layouts through a legacy arm (state-image.ss); those uids
-;; are retired.
+;; are retired. Code outside the runtime asks jolt.host/throwable-class-name.
 (define-record-type (jolt-ex-info-record make-jolt-ex-info-record* jolt-ex-info-record?)
   (fields class-name message (mutable cause) data (mutable error-offset) (mutable capture))
   (nongenerative jolt-ex-info-record-v3))

@@ -19,7 +19,8 @@
     "call-on-main-thread" "call-on-main-thread-async" "class-names" "extend-class!"
     "jolt-class-for" "park-until-interrupt" "ref-get" "ref-put!"
     "register-class-supers!" "register-enum!" "run-main-pump" "stop-main-pump"
-    "table?" "tagged-table"})
+    "table?" "tagged-table"
+    "throwable-class-name"})
 
 (deftest public-var-boundary
   (testing "ordinary namespaces retain their public vars"
