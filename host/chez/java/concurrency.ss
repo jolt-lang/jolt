@@ -950,6 +950,7 @@
 (define (jolt-agent-await . agents)
   (jolt-agent-await-check)
   (for-each (lambda (a) (agent-op-check a agent-dispatch-method)) agents)
+  (when (null? agents) (jolt-interrupt-poll-check! "agent await"))   ; no wait below asks
   (unless (or (null? agents) (not (eq? agent-send-executor 'send))) (exit-hold-pooled!))
   (for-each
     (lambda (a)
@@ -968,6 +969,7 @@
     (jolt-throw (jolt-host-throwable "java.lang.Exception" "Can't await in agent action")))
   ;; before the hold: a refused call dispatched nothing, so nothing keeps the process up
   (for-each (lambda (a) (agent-op-check a agent-dispatch-method)) agents)
+  (when (null? agents) (jolt-interrupt-poll-check! "agent await-for"))
   (unless (or (null? agents) (not (eq? agent-send-executor 'send))) (exit-hold-pooled!))
   (let ((deadline (ms->deadline-millis ms)) (ok #t))
     (for-each
