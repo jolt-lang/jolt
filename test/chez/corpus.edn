@@ -6853,6 +6853,7 @@
   {:suite "untested / JVM-shape stubs (documented jolt behavior)" :label "print-method nil writer throws" :expected :throws :actual "(print-method 1 nil)" :portability :common}
   {:suite "untested / JVM-shape stubs (documented jolt behavior)" :label "uri? string" :expected "false" :actual "(uri? \"http://x\")" :portability :common}
   {:suite "untested / JVM-shape stubs (documented jolt behavior)" :label "uri? nil" :expected "false" :actual "(uri? nil)" :portability :common}
+  {:suite "untested / JVM-shape stubs (documented jolt behavior)" :label "uri? of a java.net.URI, and of what only looks like one" :expected "[true true false false false false]" :actual "(mapv uri? [(java.net.URI. \"http://x/a\") (java.net.URI/create \"a\") (java.net.URL. \"http://x/\") (java.io.File. \"a\") \"http://x\" nil])" :portability :jvm}
   {:suite "untested / JVM-shape stubs (documented jolt behavior)" :label "definterface defines" :expected "false" :actual "(var? (definterface IFoo (foo [x])))" :portability :jvm}
   {:suite "untested / JVM-shape stubs (documented jolt behavior)" :label "enumeration-seq" :expected "(quote (1 2))" :actual "(enumeration-seq [1 2])" :portability :jvm}
   {:suite "untested / JVM-shape stubs (documented jolt behavior)" :label "iterator-seq" :expected "(quote (1 2))" :actual "(iterator-seq [1 2])" :portability :common}
