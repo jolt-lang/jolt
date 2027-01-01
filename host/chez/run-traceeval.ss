@@ -125,4 +125,28 @@
 ;; ...and the traced run DID grow it, so the check above is not vacuous
 (gate-check "(2) tracing grew the registry earlier" (fx>? reg-before 0) #t)
 
+;; --- (3) no trace names the reader's own procedures ------------------------------
+;; They are hidden by the prefix of their names (srcreg-plumbing-name?), so a procedure
+;; reader.ss defines under another one shows in the trace of every read error it is part
+;; of. These few work on text and raise nothing.
+(define reader-text-helpers
+  '(arriving-scan! bare-cr-line? fold-line-endings jstring-trim lnpr-advance make-text-reader
+    set-rdr-file-name-of! string-join-back))
+(define reader-procedures
+  (call-with-input-file "host/chez/reader.ss"
+    (lambda (p)
+      (let loop ((acc '()))
+        (let ((form (read p)))
+          (cond ((eof-object? form) acc)
+                ((not (and (pair? form) (eq? (car form) 'define))) (loop acc))
+                ((pair? (cadr form)) (loop (cons (caadr form) acc)))
+                ((and (pair? (cddr form)) (pair? (caddr form)) (memq (caaddr form) '(lambda case-lambda)))
+                 (loop (cons (cadr form) acc)))
+                (else (loop acc))))))))
+(gate-check "(3) reader.ss's procedures were found" (> (length reader-procedures) 200) #t)
+(gate-check "(3) each is hidden in a trace, or listed as one that raises nothing"
+            (filter (lambda (nm) (not (or (srcreg-plumbing-name? (symbol->string nm)) (memq nm reader-text-helpers))))
+                    reader-procedures)
+            '())
+
 (gate-summary "trace-eval")

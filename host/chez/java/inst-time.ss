@@ -1787,14 +1787,16 @@
         'pass)))
 ;; java.sql.Date has the day accessors and refuses the time ones, so it lists its
 ;; own.
-(define (sql-date-no-time self . _) (throw-jvm 'IllegalArgumentException jolt-nil))
+(define (sql-date-no-time) (throw-jvm 'IllegalArgumentException jolt-nil))
+(define (sql-date-get-time self) (sql-date-no-time))
+(define (sql-date-set-time self n) (sql-date-no-time))
 (register-host-methods! "sql-date"
-  (list (cons "getHours" sql-date-no-time)
-        (cons "getMinutes" sql-date-no-time)
-        (cons "getSeconds" sql-date-no-time)
-        (cons "setHours" sql-date-no-time)
-        (cons "setMinutes" sql-date-no-time)
-        (cons "setSeconds" sql-date-no-time)
+  (list (cons "getHours" sql-date-get-time)
+        (cons "getMinutes" sql-date-get-time)
+        (cons "getSeconds" sql-date-get-time)
+        (cons "setHours" sql-date-set-time)
+        (cons "setMinutes" sql-date-set-time)
+        (cons "setSeconds" sql-date-set-time)
         (cons "getTime" date-value-ms)
         (cons "hashCode" date-hashcode-of)
         (cons "equals" date-values=?)

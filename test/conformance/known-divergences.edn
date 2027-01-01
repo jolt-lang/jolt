@@ -212,16 +212,6 @@
            :jvm "[5 1]"
            :jolt "[1 0]"}
    :note "Pass the value through a Clojure fn, (identity x), or tag it ^Object, and both take the element; cast it, (int x), and both take the index. A list that such a method returned is the same case from the other side: the JVM removes the element for any argument."}
-  ;; A persistent map's entrySet is a set built from its entries (apersistent-map.ss),
-  ;; so it is asked by hash; APersistentMap's own looks the key up in the map.
-  {:category :host-model
-   :behavior ".contains of a persistent map's entrySet with a Map.Entry of the program's own"
-   :jvm "true when the map has the entry"
-   :jolt "false: the entry has an identity hash"
-   :check {:expr "(.contains ^java.util.Set (.entrySet ^java.util.Map {\"a\" \"b\"}) (reify java.util.Map$Entry (getKey [_] \"a\") (getValue [_] \"b\")))"
-           :jvm "true"
-           :jolt "false"}
-   :note "The entry sets of java.util's maps answer as the JVM's."}
   ;; Two fields of one name whose hints differ make a class the JVM loads, as the
   ;; fields' descriptors differ. Its method bodies see the last of them; jolt binds
   ;; a name to the first field that has it.
@@ -289,12 +279,12 @@
   ;; certified by the corpus rows under "interop / completable future"; these are
   ;; the detail of it jolt does not reproduce.
   {:category :host-model
-   :behavior "the thread an async stage runs on"
-   :jvm "a ForkJoinPool.commonPool worker (\"ForkJoinPool.commonPool-worker-N\"), and orTimeout/completeOnTimeout fire on the \"CompletableFutureDelayScheduler\" thread"
-   :jolt "a worker of a cached thread pool jolt makes on first use (the pool newCachedThreadPool builds, which does not hold the process open either); a timeout fires on the runtime's shared timer and is handed to that pool, so dependents never run on the timer thread"
-   :check {:expr "(.startsWith (.join (java.util.concurrent.CompletableFuture/supplyAsync (fn [] (.getName (Thread/currentThread))))) \"ForkJoinPool.commonPool-worker-\")"
-           :jvm "true"
-           :jolt "false"}}
+   :behavior "the thread that runs what depends on a CompletableFuture's timeout"
+   :jvm "orTimeout and completeOnTimeout fire on the \"CompletableFutureDelayScheduler\" thread, and so does what depends on the future"
+   :jolt "the timeout fires on the runtime's shared timer and is handed to the pool async stages run on, so nothing of the program's runs on the timer thread. That pool has the common pool's thread names and is a cached one: it starts a thread where the JVM's would queue the stage"
+   :check {:expr "(let [f (java.util.concurrent.CompletableFuture.) p (promise)] (.whenComplete f (fn [_ _] (deliver p (.getName (Thread/currentThread))))) (.orTimeout f 1 java.util.concurrent.TimeUnit/MILLISECONDS) (re-find #\"^\\D+\" (deref p 5000 \"none\")))"
+           :jvm "\"CompletableFutureDelayScheduler\""
+           :jolt "\"ForkJoinPool.commonPool-worker-\""}}
   {:category :host-model
    :behavior "(contains? P :on) / :on-interface / :method-builders on a protocol value"
    :jvm "true — defprotocol also generates the interface my.ns.P, and these three keys describe it"

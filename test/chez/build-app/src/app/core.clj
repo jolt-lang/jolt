@@ -215,6 +215,8 @@
   (println "greet-loud:" (util/greet :loud))
   (println "greet-soft:" (util/greet :soft))
   (println "boot-threads:" boot-future boot-thread)
+  ;; a receiver known to be a String, and a call: it runs once
+  (let [n (atom 0)] (println "once:" (.length (str (do (swap! n inc) "abc"))) @n))
   ;; the future above ran on the agent system's pool: end it, as a JVM program
   ;; does, so the binary exits now rather than after the pool's keep-alive
   (shutdown-agents))

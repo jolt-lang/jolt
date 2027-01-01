@@ -93,17 +93,19 @@
 (define (api-static-member-table class)
   (lookup-class class-statics-tbl class))
 
+;; A constructor's overload is a static member named <init> (records-interop.ss
+;; register-ctor-sig!): the class's constructor lists it, not its methods.
 (define (api-add-static-members! methods class)
   (let ((h (api-static-member-table class)))
     (when h
       (let-values (((names values) (hashtable-entries h)))
         (vector-for-each
           (lambda (name f)
-            (when (procedure? f)
-              (let* ((public-name (api-public-member-name name))
-                     (declared (hashtable-ref host-static-arities
-                                 (string-append (short-class-name class) "/" public-name) #f)))
-                (api-add-procedure! methods name #t 'registry f #f declared))))
+            (let ((public-name (api-public-member-name name)))
+              (when (and (procedure? f) (not (string=? public-name "<init>")))
+                (api-add-procedure! methods name #t 'registry f #f
+                  (hashtable-ref host-static-arities
+                    (string-append (short-class-name class) "/" public-name) #f)))))
           names values)))))
 
 (define (api-add-host-methods! methods class)
@@ -346,12 +348,11 @@
            (api-kw "support") (api-kw (if (api-proven-signature? class name static? origin row)
                                         "signature" "arity"))))
 
-(define (api-method-map class state)
-  (let* ((name (vector-ref state 0))
-         (static? (vector-ref state 1))
-         (origin (vector-ref state 2))
-         (signatures (api-method-signatures class name static?))
-         (arities (list-sort < (vector-ref state 3)))
+;; What a method and a constructor say alike: the counts they take, the signatures
+;; registered for them, and whether those cover every count.
+(define (api-callable-entries class name static? origin arities varargs varargs-min)
+  (let* ((signatures (api-method-signatures class name static?))
+         (arities (list-sort < arities))
          (exact-arities
            (map (lambda (row) (length (vector-ref row 2)))
                 (filter (lambda (row) (api-proven-signature? class name static? origin row))
@@ -359,21 +360,24 @@
          (precision (cond ((null? exact-arities) "arity")
                           ((for-all (lambda (arity) (memv arity exact-arities)) arities) "signature")
                           (else "mixed"))))
+    (append
+      (list (api-kw "arities") (api-vec arities)
+            (api-kw "varargs") varargs
+            (api-kw "precision") (api-kw precision)
+            (api-kw "signatures") (api-vec (map (lambda (row)
+                                                  (api-signature-map class name static? origin row))
+                                                signatures))
+            (api-kw "targets") (api-kw "all"))
+      (if varargs-min (list (api-kw "varargs-min") varargs-min) '()))))
+
+(define (api-method-map class state)
+  (let ((name (vector-ref state 0)) (static? (vector-ref state 1)) (origin (vector-ref state 2)))
     (apply api-map
-      (append
-        (list (api-kw "name") name
-              (api-kw "static?") static?
-              (api-kw "arities") (api-vec arities)
-              (api-kw "varargs") (vector-ref state 4)
-              (api-kw "precision") (api-kw precision)
-              (api-kw "signatures") (api-vec (map (lambda (row)
-                                                    (api-signature-map class name static? origin row))
-                                                  signatures))
-              (api-kw "origin") (api-kw (symbol->string origin))
-              (api-kw "targets") (api-kw "all"))
-        (if (vector-ref state 5)
-            (list (api-kw "varargs-min") (vector-ref state 5))
-            '())))))
+      (api-kw "name") name
+      (api-kw "static?") static?
+      (api-kw "origin") (api-kw (symbol->string origin))
+      (api-callable-entries class name static? origin (vector-ref state 3)
+                            (vector-ref state 4) (vector-ref state 5)))))
 
 (define (api-methods class)
   (let ((methods (make-hashtable equal-hash equal?)))
@@ -424,18 +428,13 @@
 (define (api-constructors class)
   (let ((ctor (lookup-class class-ctors-tbl class)))
     (if (procedure? ctor)
-        (let ((shape (api-procedure-shape ctor #f)))
+        ;; the counts a call site checks against, which ctor-arities.ss states for a
+        ;; constructor whose procedure takes any
+        (let ((shape (api-mask-shape (or (ctor-arity-mask class ctor) (procedure-arity-mask ctor)) #f)))
           (api-vec
             (list (apply api-map
-                    (append
-                      (list (api-kw "arities") (api-vec (list-sort < (car shape)))
-                            (api-kw "varargs") (cadr shape)
-                            (api-kw "precision") (api-kw "arity")
-                            (api-kw "signatures") (api-vec '())
-                            (api-kw "targets") (api-kw "all"))
-                      (if (caddr shape)
-                          (list (api-kw "varargs-min") (caddr shape))
-                          '()))))))
+                    (api-callable-entries class "<init>" #t 'registry (car shape)
+                                          (cadr shape) (caddr shape))))))
         (api-vec '()))))
 
 ;; The classes whose instance methods are listed in full, so a method with no row is

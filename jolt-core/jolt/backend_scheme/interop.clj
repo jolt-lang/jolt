@@ -5,7 +5,7 @@
   record-method-dispatch fallback."
   (:require [clojure.string :as str]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
-            [jolt.backend-scheme.session :refer [fresh-label target var-cache?]]
+            [jolt.backend-scheme.session :refer [expression-text? fresh-label target var-cache?]]
             [jolt.backend-scheme.hoist :refer [*const-pool* hoist-const-per-site]]))
 
 ;; Host interop methods with a Chez RT shim (rt.ss jolt-host-call). A `.method`
@@ -198,7 +198,9 @@
 ;; bound to a name first, in order. PREFIX i names the i-th.
 (defn- with-simple-operands [prefix es emit]
   (let [bs (vec (map-indexed (fn [i e]
-                               (if (contains? #{"(" "\""} (subs e 0 1)) [(fresh-label (prefix i)) e] [e nil]))
+                               (if (or (expression-text? e) (str/starts-with? e "\""))
+                                 [(fresh-label (prefix i)) e]
+                                 [e nil]))
                              es))
         binds (str/join " " (keep (fn [[l e]] (when e (str "(" l " " e ")"))) bs))]
     (when-let [call (emit (mapv first bs))]

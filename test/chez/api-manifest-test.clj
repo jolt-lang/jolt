@@ -33,6 +33,15 @@
   (testing "statics, constructors, and hierarchy-only types"
     (is (= [1] (:arities (method-entry (class-entry inv "java.lang.Math") "abs" true))))
     (is (= [0 1] (-> (class-entry inv "java.util.ArrayList") :constructors first :arities)))
+    (testing "a constructor lists the counts it takes and the overloads the compiler picks from"
+      (is (= [[1 2] false] ((juxt :arities :varargs) (-> (class-entry inv "java.lang.ref.WeakReference") :constructors first))))
+      (is (= [[1 3] false] ((juxt :arities :varargs) (-> (class-entry inv "java.sql.Date") :constructors first))))
+      (let [tree-map (class-entry inv "java.util.TreeMap")
+            ctor (first (:constructors tree-map))]
+        (is (= [[0 1] :mixed] ((juxt :arities :precision) ctor)))
+        (is (= [[["java.util.Comparator"] :signature] [["java.util.Map"] :signature] [["java.util.SortedMap"] :signature]]
+               (mapv (juxt :params :support) (:signatures ctor))))
+        (is (not-any? #(re-find #"init" (:name %)) (:methods tree-map)))))
     (is (= :type-only (:support (class-entry inv "java.io.Serializable"))))
     (is (some #(and (= "PI" (:name %)) (:static? %))
               (:fields (class-entry inv "java.lang.Math")))))
@@ -41,8 +50,7 @@
                      method (:methods class)]
                  [(:name class) (:name method) (:static? method)])]
       (is (= (count rows) (count (distinct rows)))))
-    (is (not-any? #(re-find #"\(int\)|\(reflect\)|\(d2f" (:name %))
-                  (mapcat :methods (:classes inv)))))
+    (is (not-any? #(re-find #"\(|<" (:name %)) (mapcat :methods (:classes inv)))))
   (testing "varargs and exact signatures stay distinct"
     (is (true? (:varargs (method-entry (class-entry inv "java.lang.String") "format" true))))
     (let [method (method-entry (class-entry inv "java.lang.Math") "abs" true)]
@@ -288,30 +296,6 @@
    [["doubles" 0 1 2 3] ["ints" 0 1 2 3] ["isDeprecated" 0] ["longs" 0 1 2 3]
     ["nextDouble" 1 2] ["nextExponential" 0] ["nextFloat" 1 2] ["nextGaussian" 2]
     ["nextLong" 1 2]]
-   "java.util.concurrent.atomic.AtomicBoolean"
-   [["compareAndExchange" 2] ["compareAndExchangeAcquire" 2]
-    ["compareAndExchangeRelease" 2] ["getAcquire" 0] ["getOpaque" 0] ["getPlain" 0]
-    ["lazySet" 1] ["setOpaque" 1] ["setPlain" 1] ["setRelease" 1] ["weakCompareAndSet" 2]
-    ["weakCompareAndSetAcquire" 2] ["weakCompareAndSetPlain" 2]
-    ["weakCompareAndSetRelease" 2] ["weakCompareAndSetVolatile" 2]]
-   "java.util.concurrent.atomic.AtomicInteger"
-   [["compareAndExchange" 2] ["compareAndExchangeAcquire" 2]
-    ["compareAndExchangeRelease" 2] ["getAcquire" 0] ["getOpaque" 0] ["getPlain" 0]
-    ["lazySet" 1] ["setOpaque" 1] ["setPlain" 1] ["setRelease" 1] ["weakCompareAndSet" 2]
-    ["weakCompareAndSetAcquire" 2] ["weakCompareAndSetPlain" 2]
-    ["weakCompareAndSetRelease" 2] ["weakCompareAndSetVolatile" 2]]
-   "java.util.concurrent.atomic.AtomicLong"
-   [["compareAndExchange" 2] ["compareAndExchangeAcquire" 2]
-    ["compareAndExchangeRelease" 2] ["getAcquire" 0] ["getOpaque" 0] ["getPlain" 0]
-    ["lazySet" 1] ["setOpaque" 1] ["setPlain" 1] ["setRelease" 1] ["weakCompareAndSet" 2]
-    ["weakCompareAndSetAcquire" 2] ["weakCompareAndSetPlain" 2]
-    ["weakCompareAndSetRelease" 2] ["weakCompareAndSetVolatile" 2]]
-   "java.util.concurrent.atomic.AtomicReference"
-   [["compareAndExchange" 2] ["compareAndExchangeAcquire" 2]
-    ["compareAndExchangeRelease" 2] ["getAcquire" 0] ["getOpaque" 0] ["getPlain" 0]
-    ["lazySet" 1] ["setOpaque" 1] ["setPlain" 1] ["setRelease" 1] ["weakCompareAndSet" 2]
-    ["weakCompareAndSetAcquire" 2] ["weakCompareAndSetPlain" 2]
-    ["weakCompareAndSetRelease" 2] ["weakCompareAndSetVolatile" 2]]
    "java.util.regex.Matcher"
    [["appendReplacement" 2] ["appendTail" 1] ["hasAnchoringBounds" 0] ["hasMatch" 0]
     ["hasTransparentBounds" 0] ["hitEnd" 0] ["namedGroups" 0] ["pattern" 0]
