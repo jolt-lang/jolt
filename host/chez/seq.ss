@@ -1459,11 +1459,15 @@
 ;; min/max return the ORIGINAL operand (type and exactness kept, like
 ;; Numbers.min): (min 1 2.0) is 1, not 1.0. A NaN operand wins.
 (define (jolt-min2 a b)
-  (cond ((jolt-nan-operand? a) a)
+  (cond ((and (fixnum? a) (fixnum? b)) (if (fx<? a b) a b))
+        ((and (flonum? a) (flonum? b)) (if (or (fl<? a b) (nan? a)) a b))
+        ((jolt-nan-operand? a) a)
         ((jolt-nan-operand? b) b)
         (else (if (jolt-lt2 a b) a b))))
 (define (jolt-max2 a b)
-  (cond ((jolt-nan-operand? a) a)
+  (cond ((and (fixnum? a) (fixnum? b)) (if (fx>? a b) a b))
+        ((and (flonum? a) (flonum? b)) (if (or (fl>? a b) (nan? a)) a b))
+        ((jolt-nan-operand? a) a)
         ((jolt-nan-operand? b) b)
         (else (if (jolt-gt2 a b) a b))))
 
