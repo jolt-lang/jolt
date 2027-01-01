@@ -1,5 +1,5 @@
-;; Every name the runtime's Scheme refers to is defined by something it loads,
-;; and every procedure it calls by name takes that many arguments.
+;; Every name the runtime's Scheme and the gates' own scripts refer to is defined by
+;; something they load, and every procedure called by name takes that many arguments.
 ;;   chez --script test/chez/unbound-names-test.ss
 ;;
 ;; Chez compiles a reference to a name nothing defines, and a call with an
@@ -19,10 +19,10 @@
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
 
-(define scheme-files
-  (let ((dir (lambda (d) (map (lambda (f) (string-append d "/" f))
-                              (filter (lambda (f) (string=? (path-extension f) "ss")) (list-sort string<? (directory-list d)))))))
-    (append (dir "host/chez") (dir "host/chez/java"))))
+(define (scheme-files-in d)
+  (map (lambda (f) (string-append d "/" f))
+       (filter (lambda (f) (string=? (path-extension f) "ss")) (list-sort string<? (directory-list d)))))
+(define scheme-files (append (scheme-files-in "host/chez") (scheme-files-in "host/chez/java")))
 (define (read-forms file)
   (call-with-input-file file
     (lambda (p) (let loop ((acc '())) (let ((x (read p))) (if (eof-object? x) (reverse acc) (loop (cons x acc))))))))
@@ -55,6 +55,7 @@
 ;; a name a file sets -> (how often . how many arguments the lambdas it is set to
 ;; take between them, as procedure-arity-mask says it, #f when one is no lambda)
 (define defined (make-eq-hashtable))
+(define own defined)                   ; the same, for the file being walked
 (define refs '())                      ; (file . name), once per file
 (define calls '())                     ; (file name . argument count)
 (define (formals-mask formals)
@@ -66,7 +67,7 @@
     ((case-lambda) (fold-left (lambda (m clause) (logor m (formals-mask (car clause)))) 0 (cdr x)))
     (else #f)))
 (define (define-name! name x)
-  (hashtable-update! defined name
+  (hashtable-update! own name
     (lambda (old) (let ((m (value-mask x))) (cons (fx+ 1 (car old)) (and m (cdr old) (logor m (cdr old))))))
     '(0 . 0)))
 (define (primitive-ref? x) (and (pair? x) (eq? (car x) '$primitive)))
@@ -124,7 +125,7 @@
 (define (arity-of head)
   (if (pair? head)
       (let ((v (eval head))) (and (procedure? v) (procedure-arity-mask v)))
-      (let ((d (hashtable-ref defined head '(0 . #f))) (b (hashtable-ref bound-at-boot head #f)))
+      (let ((d (hashtable-ref own head (hashtable-ref defined head '(0 . #f)))) (b (hashtable-ref bound-at-boot head #f)))
         (or (cdr d) (and (fx<=? (car d) 1) (integer? b) b)))))
 (define (wrong-calls)
   (filter (lambda (c) (let ((m (arity-of (cadr c)))) (and m (not (logbit? (cddr c) m))))) calls))
@@ -134,6 +135,69 @@
 (define wrong (wrong-calls))
 (for-each (lambda (c) (printf "FAIL: ~a\n" (call-line c))) (reverse wrong))
 (printf "calls: ~a, ~a wrong\n" (length calls) (length wrong))
+
+;; --- scripts ----------------------------------------------------------------
+;; The gates' own scripts call the runtime's procedures too, and one that has not kept
+;; up with a change there fails in whatever CI shard gets to it. A script is expanded
+;; like a file of the runtime, over the runtime. It and the scripts it loads are one
+;; program: what any of them defines, all of them have.
+(define script-files
+  (filter (lambda (f) (not (member f runtime-files)))
+          (append scheme-files (scheme-files-in "test/chez") (scheme-files-in "tools"))))
+;; what a script has from code it writes, or from who runs it
+(define run-time-names
+  '(("test/chez/footprint-chunks.ss" footprint-report)
+    ("test/chez/top-level-inline-test.ss" tli$read tli$add1)
+    ("test/chez/vfasl-shared-strings-test.ss" vss-a vss-b vss-c vss-d)))
+(define (scripts-loaded-by file)
+  (let loop ((todo (loads-of file)) (found '()))
+    (cond ((null? todo) found)
+          ((or (member (car todo) found) (not (member (car todo) script-files))) (loop (cdr todo) found))
+          (else (loop (append (loads-of (car todo)) (cdr todo)) (cons (car todo) found))))))
+(define programs
+  (let* ((all (map (lambda (f) (cons f (scripts-loaded-by f))) script-files))
+         (loaded (apply append (map cdr all))))
+    (filter (lambda (p) (not (member (car p) loaded))) all)))
+;; Leaves what PROGRAM defines in own, and its refs and calls. Expanding a definition
+;; rebinds the name, which may be a keyword: each is put back.
+(define (walk-program! program)
+  (let ((was '()))
+    (define (rebinds! name) (set! was (cons (cons name (top-level-syntax name)) was)))
+    (define (walk-file! file)
+      (let ((seen (make-eq-hashtable)))
+        (for-each
+          (lambda (form)
+            (case (and (pair? form) (car form))
+              ((load import) (void))
+              ((define-syntax) (rebinds! (cadr form)) (eval form))
+              (else
+               (when (and (pair? form) (eq? (car form) 'define))
+                 (rebinds! (if (pair? (cadr form)) (caadr form) (cadr form))))
+               (walk! seen file (expand form)))))
+          (read-forms file))))
+    (set! refs '())
+    (set! calls '())
+    (set! own (make-eq-hashtable))
+    (for-each walk-file! (append (cdr program) (list (car program))))
+    (for-each (lambda (b) (define-top-level-syntax (car b) (cdr b))) was)))
+(define script-failures
+  (let loop ((ps programs) (lines '()))
+    (if (null? ps)
+        (reverse lines)
+        (begin
+          (walk-program! (car ps))
+          (loop (cdr ps)
+                (fold-left (lambda (lines l) (if (member l lines) lines (cons l lines))) lines
+                  (append
+                    (map (lambda (m) (format "~a refers to ~a, which nothing defines" (car m) (cdr m)))
+                         (filter (lambda (r) (not (or (hashtable-contains? own (cdr r)) (hashtable-contains? defined (cdr r))
+                                                      (hashtable-ref bound-at-boot (cdr r) #f)
+                                                      (memq (cdr r) (cdr (or (assoc (car r) run-time-names) '(#f)))))))
+                                 refs))
+                    (map call-line (wrong-calls)))))))))
+(for-each (lambda (l) (printf "FAIL: ~a\n" l)) script-failures)
+(printf "scripts: ~a files, ~a wrong\n" (length script-files) (length script-failures))
+(set! own defined)
 
 ;; the check on calls that are known
 (set! calls '())
@@ -210,4 +274,6 @@
 (printf "unbound names: ~a emitted forms, ~a missing\n" (length emitted-forms) (length emitted-missing))
 
 ;; a scan that read next to nothing passes too
-(when (or (pair? missing) (pair? wrong) (not sample-ok) (pair? emitted-missing) (< (length runtime-files) 60)) (exit 1))
+(when (or (pair? missing) (pair? wrong) (pair? script-failures) (not sample-ok) (pair? emitted-missing)
+          (< (length runtime-files) 60) (< (length script-files) 100))
+  (exit 1))

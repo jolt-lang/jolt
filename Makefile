@@ -2247,6 +2247,7 @@ regexreplace:
 # refusals jolt makes of patterns the JVM compiles (known-divergences.edn).
 regexsyntax:
 	@$(CHEZ) --script test/chez/regex-syntax-test.ss
+	@$(CHEZ) --script test/chez/regex-compare.ss
 
 # java.io.File/getCanonicalPath's LEXICAL half, per platform (#991). On Windows
 # realpath(3) is not bound, so the fallback IS getCanonicalPath there — and its
