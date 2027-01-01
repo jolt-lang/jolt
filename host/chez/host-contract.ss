@@ -220,11 +220,17 @@
                                   (keyword "jolt.error" "type") (keyword #f "analysis-error"))
                       0))
         (rdr-error-here* class kind msg))))
+(define (hc-settle-tag-meta! x)
+  (let ((tm (jolt-get x rdr-kw-tag-meta)))
+    (when (and (pmap? tm) (not (rdr-settled? tm)))
+      (hc-read-literal x (lambda () (rdr-form->data tm))))))
 (define (hc-inst-source x)
+  (hc-settle-tag-meta! x)
   (let ((s (jolt-get x hc-kw-form)))
     (when (string? s) (hc-read-literal x (lambda () (rdr-inst-fields s #f list))))
     s))
 (define (hc-uuid-source x)
+  (hc-settle-tag-meta! x)
   (let ((s (jolt-get x hc-kw-form)))
     (when (string? s) (hc-read-literal x (lambda () (jolt-uuid-from-string s))))
     s))
@@ -643,7 +649,9 @@
               (or (eq? tag hc-kw-uuid)
                   (and (eq? tag hc-kw-bigdec) jolt-host-bigdec?)
                   (and (eq? tag hc-kw-inst) jolt-host-inst?))
-              (hc-read-literal x (lambda () (rdr-built-in-value tag f)))))))
+              (begin
+                (hc-settle-tag-meta! x)
+                (hc-read-literal x (lambda () (rdr-built-in-value tag f))))))))
 (define (hc-macro-visit x) (or (hc-set-form->set x) (hc-literal-form->value x)))
 ;; Rewrite X, remembering the collections found unchanged in CTX's table, which
 ;; lives as long as the top-level form's analysis.
