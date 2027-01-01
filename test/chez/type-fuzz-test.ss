@@ -62,6 +62,51 @@
 
 (printf "type-fuzz: ~a programs, ~a answer, ~a typed, ~a with a call that always throws, ~a do not compile, ~a wrong\n"
         n answered typed flagged skipped fails)
+
+;; --- programs with definitions -----------------------------------------------------
+(define program-unit (var-deref "jolt.passes.types.defs" "program-unit"))
+(define held-vars (var-deref "jolt.passes.types.program" "held-vars"))
+(define mark-held (var-deref "jolt.passes.types.program" "mark-held"))
+(define protocol-methods (var-deref "jolt.host" "protocol-methods"))
+(define dn (env-number "TYPE_FUZZ_DEFS" (quotient n 2)))
+(define d-answered 0) (define d-flagged 0) (define d-skipped 0) (define d-fails 0)
+;; Program I in a namespace of its own: each definition run as it is reached, and then the
+;; expression. One whose definitions do not load is not a program.
+(define (check-definitions i)
+  (let* ((forms (seq->list (jolt-seq ((fz "program-with-definitions") i))))
+         (ns (string-append "fuzzed.p" (number->string i)))
+         (defs (list-head forms (- (length forms) 1)))
+         (srcs (map (fz "plain") forms)))
+    ((fz "start!"))
+    (let* ((loaded? (guard (e (#t #f))
+                      (jolt-compile-eval (string-append "(ns " ns ")") "user")
+                      (jolt-compile-eval "(refer 'type-fuzz :only '[chk u shown])" ns)
+                      (for-each (lambda (form) (jolt-compile-eval ((fz "traced") form) ns)) defs)
+                      #t))
+           (out (and loaded?
+                     (guard (e (#t #f))
+                       (jolt-compile-eval ((fz "text-of") ((fz "traced") (list-ref forms (length defs)))) ns))))
+           (ids (deref (fz "returned")))
+           (nodes (and out
+                       (guard (e (#t #f))
+                         (map (lambda (src) (analyze (make-analyze-ctx ns) (jolt-ce-read src))) srcs)))))
+      (if (not nodes)
+          (set! d-skipped (+ d-skipped 1))
+          (let* ((held (held-vars (apply jolt-vector nodes) (jolt-vector) #f))
+                 (nodes (apply jolt-vector (map (lambda (node) (mark-held held node)) nodes)))
+                 (program (program-unit (chez-record-shapes-map) (protocol-methods #f) nodes))
+                 (r ((fz "problems-with-definitions") program (apply jolt-vector forms) nodes ids out))
+                 (ps (jolt-nth r 0)))
+            (when (= 3 (jolt-count out)) (set! d-answered (+ d-answered 1)))
+            (when (> (jolt-nth r 1) 0) (set! d-flagged (+ d-flagged 1)))
+            (when (> (jolt-count ps) 0)
+              (set! d-fails (+ d-fails 1))
+              (printf "FAIL program with definitions ~a:\n" i)
+              (for-each (lambda (src) (printf "~a\n" src)) srcs)
+              (do ((j 0 (+ j 1))) ((= j (jolt-count ps))) (printf "  ~a\n" (jolt-nth ps j)))))))))
+(do ((i from (+ i 1))) ((= i (+ from dn))) (check-definitions i))
+(printf "type-fuzz: ~a programs with definitions, ~a answer, ~a with a call that always throws, ~a do not load, ~a wrong\n"
+        dn d-answered d-flagged d-skipped d-fails)
 ;; a generator whose programs all throw, or are all :any, would test nothing
 (define (enough what count least)
   (or (> count least)
@@ -70,6 +115,8 @@
   (let* ((a (enough "answer" answered (quotient n 5)))
          (t (enough "are typed" typed (quotient n 2)))
          (f (enough "have a call that always throws" flagged (quotient n 40)))
-         (c (enough "compile" (- n skipped) (- n (quotient n 10) 1))))
-    (and a t f c)))
-(exit (if (and (= 0 fails) tests-enough?) 0 1))
+         (c (enough "compile" (- n skipped) (- n (quotient n 10) 1)))
+         (da (enough "programs with definitions answer" d-answered (quotient dn 8)))
+         (df (enough "programs with definitions have a call that always throws" d-flagged (quotient dn 10))))
+    (and a t f c da df)))
+(exit (if (and (= 0 fails d-fails) tests-enough?) 0 1))

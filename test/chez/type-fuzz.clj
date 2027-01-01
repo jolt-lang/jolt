@@ -10,6 +10,10 @@
 ;;   - a call the checker calls an :error did not return
 ;;   - compiled with inference's folds and specializations it answers the same
 ;;
+;; A program with definitions is a few fns, records, protocols and values, and then an
+;; expression that uses them. The first two hold of every form of it when it is checked by
+;; what the program defines, as `jolt build` does (jolt.passes.types.defs).
+;;
 ;; Program I of a run is a function of I alone, so a failure is reproduced by its
 ;; number.
 
@@ -83,6 +87,14 @@
     ifn? sequential? associative? true? false? float? list? not boolean map-entry? ident?])
 (def ^:private names '[x y z])
 
+;; What the definitions before the form being made give it to call, as in `calls`.
+(def ^:private defined (atom []))
+(defn- pick-defined [percent] (when (and (seq @defined) (chance? percent)) (pick @defined)))
+(defn- miscounted
+  "SPECS, or now and then one more or fewer."
+  [specs]
+  (case (roll 24) 0 (conj (vec specs) :any) 1 (butlast specs) specs))
+
 (declare gen)
 (defn- gen-arg
   "An argument of a spec: a kind, a form with kinds in it, or a constant."
@@ -93,7 +105,8 @@
         (seq? spec) (cons (first spec) (map (fn [s] (gen-arg s depth env)) (rest spec)))
         :else spec))
 (defn- gen-call [kind depth env]
-  (let [[f & specs] (pick (get calls (if (contains? calls kind) kind :any)))]
+  (let [[f & specs :as own] (pick-defined 45)
+        [f & specs] (if own (cons f (miscounted specs)) (pick (get calls (if (contains? calls kind) kind :any))))]
     (apply call f (map (fn [s] (gen-arg s depth env)) specs))))
 
 (def ^:private every-call (into [] cat (vals calls)))
@@ -103,7 +116,7 @@
   "A call that takes the local X, of a library fn or, now and then, of X, and half the
   time only when X is of the kind it takes."
   [x depth env]
-  (let [[f & specs] (pick every-call)
+  (let [[f & specs] (or (pick-defined 40) (pick every-call))
         slots (into [] (keep-indexed (fn [i s] (when (keyword? s) i))) specs)]
     (if (or (empty? slots) (chance? 5))
       (call x (gen :any depth env))
@@ -214,11 +227,77 @@
     (and (= :vec kind) (chance? 30)) (vec (gen-items (roll 3) depth env))
     :else (gen-call kind depth env)))
 
-(defn program [i]
+(defn- start-program! [i]
   (reset! state (+ 7919 (* 104729 i)))
   (dotimes [_ 3] (roll 2))
   (reset! call-id 0)
+  (reset! defined []))
+(defn program [i]
+  (start-program! i)
   (gen (pick (conj kinds :any :any)) (+ 2 (roll 4)) []))
+
+;; --- programs with definitions --------------------------------------------------------
+;; Each of these makes one form, of the Ith of a program, with the names VALS of the values
+;; defined before it: [form, what it gives to call, the name of a value or nil].
+(defn- numbered [prefix i] (symbol (str prefix i)))
+(defn- a-body [ps vals] (gen (pick (conj kinds :any :any)) (+ 1 (roll 2)) (into (vec vals) ps)))
+(defn- a-fn [i vals]
+  (let [nm (numbered "f" i) [k1 k2] (repeatedly 2 (fn [] (pick kinds)))]
+    (case (roll 10)
+      (0 1 2) [(list 'defn nm '[x] (a-body '[x] vals)) [[nm k1]]]
+      (3 4) [(list 'defn nm '[x y] (a-body '[x y] vals)) [[nm k1 k2]]]
+      5 [(list 'defn nm (list '[x] (a-body '[x] vals)) (list '[x y] (a-body '[x y] vals))) [[nm k1] [nm k1 k2]]]
+      6 [(list 'defn nm '[x & z] (a-body '[x z] vals)) [[nm k1] [nm k1 k2 :any]]]
+      7 [(list 'defn nm [(symbol (pick ["^double x" "^long x" "^String x"])) 'y] (a-body '[x y] vals)) [[nm :num k2]]]
+      ;; one that calls itself, or goes round
+      8 [(list 'defn nm '[x y] (list 'if '(< y 2) (call nm (a-body '[x y] vals) '(inc y)) (a-body '[x y] vals)))
+         [[nm k1 :int]]]
+      9 [(list 'defn nm '[x y] (list 'if '(< y 2) (list 'recur (a-body '[x y] vals) '(inc y)) (a-body '[x y] vals)))
+         [[nm k1 :int]]])))
+(defn- a-type [i _]
+  (let [nm (numbered "R" i) factory (symbol (str "->" nm)) ctor (symbol (str nm "."))
+        hint (pick ["b" "^double b" "^long b"])]
+    [(list (pick '[defrecord defrecord deftype]) nm ['a (symbol hint)])
+     [[factory :any :num] [ctor :any :num] [:a (list factory :any :num)]]]))
+(def ^:private class-kind
+  '{String :str Number :num Long :int clojure.lang.Keyword :kw clojure.lang.IPersistentMap :map Object :any nil :nil
+    java.util.List :vec clojure.lang.Sequential :seq clojure.lang.IFn :fn Character :char Boolean :bool
+    clojure.lang.Named :sym})
+(defn- a-protocol [i vals]
+  (let [nm (numbered "P" i) m (numbered "m" i) made (map first (filter (fn [[f]] (str/starts-with? (str f) "->")) @defined))
+        classes (distinct (repeatedly (+ 1 (roll 3)) (fn [] (pick (vec (keys class-kind))))))
+        impl (fn [] (if (chance? 50)
+                      (list m (list '[s] (a-body '[s] vals)) (list '[s y] (a-body '[s y] vals)))
+                      (list m '[s] (a-body '[s] vals))))
+        own (when (and (seq made) (chance? 50)) (symbol (subs (str (pick (vec made))) 2)))]
+    [(list 'do (list 'defprotocol nm (list m '[s] '[s y]))
+           (concat (list 'extend-protocol nm) (mapcat (fn [c] [c (impl)]) (if own (conj classes own) classes))))
+     (into (if own [[m (list (symbol (str "->" own)) :any :num)]] [])
+           (mapcat (fn [c] (let [k (get class-kind c)] [[m k] [m k :any]]))) classes)]))
+(defn- a-value [i vals]
+  (let [nm (numbered "v" i) k (pick kinds)]
+    [(list 'def nm (if (chance? 60) (pick (get literals k)) (gen k 1 (vec vals)))) [] nm]))
+(defn- a-replacement
+  "A form that gives one of the fns defined before it another."
+  [_ _]
+  (if-let [fns (seq (filter (fn [[f]] (str/starts-with? (str f) "f")) @defined))]
+    (let [f (first (pick (vec fns))) had @defined]
+      (reset! defined [])               ; a fn that calls what calls it may never end
+      (let [body (a-body '[z] [])]
+        (reset! defined had)
+        [(list 'alter-var-root (list 'var f) (list 'fn '[_] (list 'fn '[& z] body))) []]))
+    ['(do nil) []]))
+(defn program-with-definitions
+  "The forms of program I, the last one an expression."
+  [i]
+  (start-program! i)
+  (loop [j 0 forms [] vals []]
+    (if (< j (+ 2 (roll 4)))
+      (let [make (case (roll 12) (0 1 2 3 4 5) a-fn (6 7) a-type (8 9) a-protocol 10 a-value 11 (if (chance? 40) a-replacement a-value))
+            [form gives value] (make j vals)]
+        (swap! defined into gives)
+        (recur (inc j) (conj forms form) (if value (conj vals value) vals)))
+      (conj forms (gen (pick (conj kinds :any :any)) (+ 2 (roll 2)) vals)))))
 
 ;; --- its two texts ----------------------------------------------------------------
 (defn- quoted-literal? [form] (and (seq? form) (= 'quote (first form))))
@@ -262,7 +341,7 @@
 (defn- kind-of [v]
   (cond (nil? v) :nil (false? v) :false (true? v) :true (double? v) :double (number? v) :number
         (char? v) :char (string? v) :string (keyword? v) :keyword (symbol? v) :symbol
-        (vector? v) :vector (seq? v) :seq (map? v) :map (set? v) :set (fn? v) :fn :else :object))
+        (vector? v) :vector (seq? v) :seq (record? v) :record (map? v) :map (set? v) :set (fn? v) :fn :else :object))
 (defn fits? [v t]
   (cond
     (= :any t) true
@@ -272,24 +351,31 @@
     (lat/nilable? t) (fits? v (lat/strip-nilable t))
     (lat/vec-type? t) (every? (fn [x] (fits? x (lat/velem t))) v)
     (lat/set-type? t) (every? (fn [x] (fits? x (lat/selem t))) v)
+    (:type t) (and (= (:type t) (.getName (class v)))
+                   (or (not (record? v)) (every? (fn [[f ft]] (fits? (get v f) ft)) (lat/sfields t))))
     (lat/struct-type? t) (and (every? (fn [[f ft]] (fits? (get v f) ft)) (lat/sfields t))
                               (or (not (:closed t)) (every? (fn [f] (contains? (lat/sfields t) f)) (keys v))))
     :else true))
 
-(def ^:private unit (types/new-unit))
-(defn verdict
-  "The inferred type of the analyzed program NODE, and the lines its :error
-  diagnostics are on."
-  [node]
+(defn- verdict-in
+  "The inferred type of the analyzed form NODE, and the lines its :error diagnostics are
+  on, by what UNIT knows. EXTRA joins the walk's env."
+  [unit node extra]
   (let [diags (atom [])
-        [t] (types/infer-body unit node {} {:checking? true :diags diags})]
+        [t] (types/infer-body unit node {} (assoc extra :checking? true :diags diags))]
     [t (into #{} (keep (fn [d] (when (= :error (:level d)) (or (:line (:pos d)) 0)))) @diags)]))
+(def ^:private unit (types/new-unit))
+(defn verdict [node] (verdict-in unit node {}))
+(defn- flagged-calls
+  "The ids of the calls of FORM on LINES."
+  [form lines]
+  (let [order (vec (ids-in-order form))]
+    (into #{} (keep (fn [line] (nth order (- line 2) nil))) lines)))
 (defn problems
   "What is wrong with the claims [T LINES] about FORM, whose run answered OUT and whose
   optimized run OPT."
   [form [t lines] ids out opt]
-  (let [order (vec (ids-in-order form))
-        flagged (into #{} (keep (fn [line] (nth order (- line 2) nil))) lines)]
+  (let [flagged (flagged-calls form lines)]
     (cond-> []
       (and (= :ok (first out)) (not (fits? (nth out 1) t)))
       (conj (str "its value " (nth out 2) " is not of type " (pr-str t)))
@@ -297,3 +383,21 @@
       (conj (str "a call said to always throw returned: line " (pr-str (sort lines))))
       (and (= :ok (first out)) (not @printed-object?) (not= (nth out 2) (nth opt 2 :threw)))
       (conj (str "it answers " (nth out 2) ", and optimized " (nth opt 2 "throws"))))))
+(defn problems-with-definitions
+  "What is wrong with what PROGRAM (jolt.passes.types.defs program-unit), made of the
+  analyzed NODES, says of the FORMS they are of, whose run answered OUT:
+  [problems, how many calls it says always throw, the type of the last form]."
+  [program forms nodes ids out]
+  (let [verdicts (mapv (fn [node] (verdict-in program node {:report-only? true})) nodes)
+        flagged (into #{} (mapcat (fn [form [_ lines]] (flagged-calls form lines)) forms verdicts))
+        [t] (peek verdicts) wrong (filter ids flagged)]
+    [(cond-> []
+       (and (= :ok (first out)) (not (fits? (nth out 1) t)))
+       (conj (str "its value " (nth out 2) " is not of type " (pr-str t)))
+       (seq wrong)
+       (conj (str "calls said to always throw returned: "
+                  (str/join ", " (for [form forms id (filter (set wrong) (ids-in-order form))]
+                                   (first (str/split-lines (str/replace (pr-str (first (filter (fn [x] (and (seq? x) (= 'CALL (first x)) (= id (second x))))
+                                                                                               (tree-seq coll? seq form))))
+                                                                        #"CALL \d+ " ""))))))))
+     (count flagged) t]))

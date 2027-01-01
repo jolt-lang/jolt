@@ -1937,7 +1937,8 @@ rettype:
 
 # Random programs against the same claims: the value is of the type inferred, a
 # call the checker rejects did not return, and the optimized program answers the
-# same. TYPE_FUZZ_FROM and TYPE_FUZZ_COUNT choose the programs, by number.
+# same. TYPE_FUZZ_FROM and TYPE_FUZZ_COUNT choose the programs, by number, and
+# TYPE_FUZZ_DEFS how many of them have definitions, which their calls are checked by.
 typefuzz:
 	@$(CHEZ) --script test/chez/type-fuzz-test.ss
 
