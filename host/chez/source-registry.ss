@@ -237,8 +237,9 @@
 ;; a scheduler procedure be named without the prefix, puts carrier internals back
 ;; into every go-block trace.
 ;;
-;; The reader's own procedures (reader.ss, every one rdr-) are plumbing by the
-;; same kind of rule. A read error used to print ten of them — rdr-read-form,
+;; The reader's own procedures (reader.ss: rdr-, txr- for a stream, jsq- for a syntax
+;; quote) are plumbing by the same kind of rule, and run-traceeval.ss checks that each has
+;; such a name. A read error used to print ten of them — rdr-read-form,
 ;; rdr-read-seq, rdr-read-form … — above the one line that said what was wrong;
 ;; they name the parser's shape, never anything in the program being read. A
 ;; list of them went stale the first time a raise moved out of tail position in
@@ -248,7 +249,7 @@
                   (let ((n (string-length prefix)))
                     (and (fx>=? (string-length nm) n) (string=? (substring nm 0 n) prefix))))))
     (or (hashtable-ref srcreg-plumbing-names nm #f)
-        (named? "$") (named? "jolt-") (named? "rdr-") (named? "ldr-"))))
+        (named? "$") (named? "jolt-") (named? "rdr-") (named? "txr-") (named? "jsq-") (named? "ldr-"))))
 
 ;; An inspector message that may return ZERO values (e.g. 'source-path when a
 ;; frame carries no source) — read it as one value or #f. `guard` alone cannot
