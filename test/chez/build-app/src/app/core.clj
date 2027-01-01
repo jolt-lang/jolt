@@ -72,10 +72,8 @@
     (println "cross-ns:" util/root-val "/" (var-get #'util/root-val))
     (alter-var-root #'util/root-fn (constantly (fn [] :patched)))
     (println "fn-value:" ((identity util/root-fn)) "/" ((var-get #'util/root-fn)))
-    ;; A DIRECT CALL is the other half of the closed world and is NOT expected to
-    ;; follow: the inline pass may have spliced root-fn's old body into this site
-    ;; (here it const-folds to :original outright), so there is no read left to
-    ;; redirect. ^:redef / ^:dynamic opt a var out of that, as --redef pins.
+    ;; and so must a direct call: the inline pass splices no body of a fn whose var
+    ;; the program holds
     (println "fn-direct:" (util/root-fn))
     (println "with-redefs:" (with-redefs [util/root-val :bound] util/root-val))
     (println "after-redefs:" util/root-val))

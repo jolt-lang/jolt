@@ -1724,6 +1724,7 @@
 (register-class-statics! "String"
   (list (cons "CASE_INSENSITIVE_ORDER" string-ci-comparator)
         (cons "valueOf" string-value-of)
+        (cons "valueOf(Object)" java-string-of)
         (cons "valueOf([C)" string-value-of-chars)
         (cons "copyValueOf" string-copy-value-of)
         ;; String.join(delim, elems) — elems as a collection or spread as varargs,

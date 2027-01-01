@@ -274,3 +274,8 @@
         (cons "checkedMap" (jxk-map-static "java.util.Map" "jx-checked-map"))
         (cons "checkedSortedMap" (jxk-map-static "java.util.SortedMap" "jx-checked-sortedmap"))
         (cons "checkedNavigableMap" (jxk-map-static "java.util.NavigableMap" "jx-checked-navmap"))))
+(for-each (lambda (t)
+            (register-list-removers! t
+              (lambda (self x) (jolt-coll-remove-object (jxw-inner self) x))
+              (lambda (self i) (jolt-list-remove-index (jxw-inner self) i))))
+          '("jx-checked-list" "jx-checked-ralist"))

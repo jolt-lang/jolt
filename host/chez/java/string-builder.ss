@@ -295,10 +295,23 @@
 ;; one with no arrays answers #f from its jolt-array? and never enters the other
 ;; two.
 (define (char-array-arg? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'char)))
+;; StringBuilder.append(Object) and the other non-char[] overloads: a char[]
+;; renders through Object.toString ("[C@..."), never as its characters.
 (define (sb-piece x)
   ;; string first: this runs on the open-coded .append path (sb-direct-emit), where
   ;; a string is nearly every argument and a char the next most common, and
   ;; render-piece would reach its own arms for them only after failed tests.
+  (if (or (string? x) (char? x) (jsurr? x)) x (render-piece x)))
+;; StringBuilder.append(char[]): nil throws NullPointerException as the JDK's
+;; AbstractStringBuilder.append(char[]) does when reading str.length.
+(define (sb-chars-piece x)
+  (when (jolt-nil? x)
+    (throw-jvm 'NullPointerException "Cannot read the array length because \"str\" is null"))
+  (char-array->string x))
+;; Reflective append/insert: Clojure's Reflector picks append(char[]) when the
+;; runtime argument is a char[] (since char[] subsumes Object) and append(Object)
+;; otherwise.
+(define (sb-reflect-piece x)
   (cond ((or (string? x) (char? x) (jsurr? x)) x)
         ((char-array-arg? x) (char-array->string x))
         (else (render-piece x))))
@@ -371,7 +384,7 @@
      (list
       (cons "append"
             (case-lambda
-              ((self x) (let ((p (sb-piece x))) (guard (st self) (%sb-append! st p))) self)
+              ((self x) (let ((p (sb-reflect-piece x))) (guard (st self) (%sb-append! st p))) self)
               ((self x a b)
                (let ((p (sb-piece-range x a b (quote IndexOutOfBoundsException))))
                  (guard (st self) (%sb-append-range! st p)))
@@ -515,7 +528,7 @@
                              (%sb-splice! st o o p)))
                          self)))
               (case-lambda
-                ((self offset x) (ins self offset (let ((p (sb-piece x)))
+                ((self offset x) (ins self offset (let ((p (sb-reflect-piece x)))
                                                     (cond ((char? p) (string p))
                                                           ((jsurr? p) jolt-replacement-string)
                                                           (else p)))))
@@ -601,3 +614,17 @@
         'pass)))
 (register-count-arm! sb-jhost? (lambda (x) (sb-length* x)))
 (register-seq-arm! sb-jhost? (lambda (x) (jolt-seq (sb-str* x))))
+
+;; Resolved StringBuilder/StringBuffer.append(Object) and append(char[]) for
+;; receivers not taking the open-coded sb-direct-emit path (e.g. a constructor
+;; expression or chained append, or the Gambit target).
+(define (jolt-sb-append-object self x)
+  (if (sb-jhost? self)
+      (begin (sb-append*! self (sb-piece x)) self)
+      (record-method-dispatch self "append" (list->cseq (list x)))))
+(define (jolt-sb-append-chars self x)
+  (if (sb-jhost? self)
+      (begin (sb-append*! self (sb-chars-piece x)) self)
+      (record-method-dispatch self "append" (list->cseq (list x)))))
+(def-var! "jolt.host" "sb-append-object" jolt-sb-append-object)
+(def-var! "jolt.host" "sb-append-chars" jolt-sb-append-chars)

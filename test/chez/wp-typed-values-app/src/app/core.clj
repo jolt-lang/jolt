@@ -107,11 +107,10 @@
 
 ;; --- what a ^double field holds ---------------------------------------------
 (defrecord Dbl [^double w])
-(defn dbl-cmp [x] (:w (->Dbl (< 1.0 (double x)))))
 (defn double-fields []
   (check :widened "1.0" (str (:w (->Dbl 1))))
   (check :widened-local "1.0" (let [d (->Dbl @n)] (str (:w d))))
-  (check :comparison 'ClassCastException (dbl-cmp @n))
+  (check :comparison 'ClassCastException (:w (->Dbl (< 1.0 (double @n)))))
   (check :nil 'NullPointerException (:w (->Dbl nil))))
 
 ;; --- what a fn passes itself --------------------------------------------------
