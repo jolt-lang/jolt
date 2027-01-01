@@ -183,6 +183,7 @@
   {:suite "clojure-reflect" :expr "(do (require 'clojure.reflect) (contains? (:bases (clojure.reflect/type-reflect 'java.lang.Integer)) 'java.lang.Number))" :expected "true"}
   {:suite "clojure-reflect" :expr "(do (require 'clojure.reflect) (defprotocol Prf (prf [this])) (deftype Trf [] Prf (prf [_] 1)) (contains? (set (map (comp str :name) (:members (clojure.reflect/reflect Trf)))) \"prf\"))" :expected "true"}
   {:suite "clojure-reflect" :expr "(do (require 'clojure.reflect) (defrecord Rr2 [a]) (= (clojure.reflect/reflect Rr2) (clojure.reflect/reflect (->Rr2 1))))" :expected "true"}
+  {:suite "clojure-reflect" :expr "(do (require 'clojure.reflect) (definterface IrA (^ints f [^doubles a ^long b])) [(clojure.reflect/typename (class (byte-array 0))) (mapv (juxt :return-type :parameter-types) (:members (clojure.reflect/reflect IrA)))])" :expected "[\"byte[]\" [[int<> [double<> long]]]]"}
   {:suite "clojure-reflect" :expr "(do (require 'clojure.reflect) (map? (clojure.reflect/type-reflect 'java.lang.String :ancestors true)))" :expected "true"}
   {:suite "assert-args" :expr "(:private (meta #'clojure.core/assert-args))" :expected "true"}
   {:suite "assert-args" :expr "(:macro (meta #'clojure.core/assert-args))" :expected "true"}

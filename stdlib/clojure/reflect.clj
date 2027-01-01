@@ -22,10 +22,6 @@
 ;   class jolt models by other means (String's methods are a `cond`, not data)
 ;   reports no members rather than guessing. :bases and :flags come from the
 ;   class graph and are faithful.
-;
-; * typesym uses .getName. The reference routes through ASM's Type to spell
-;   arrays as byte[] rather than [B; jolt's own array class names already read
-;   that way, so the extra hop has nothing to correct.
 
 (ns clojure.reflect
   (:require [clojure.set :as set]
@@ -48,7 +44,7 @@
   (typename [s] (str/replace (str s) "<>" "[]"))
 
   java.lang.Class
-  (typename [c] (.getName c))
+  (typename [c] (.getTypeName c))
 
   java.lang.String
   (typename [s] (str/replace s "<>" "[]")))
