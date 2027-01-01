@@ -302,10 +302,15 @@
                     (hashtable-set! class-isa-rows child (cons epoch row))))))
           answer))))
 ;; NAME joined the graph without a new epoch (jch-register-leaf!): what its token's row
-;; says was found while the graph had no such class.
+;; says was found while the graph had no such class. A row of no epoch goes in its place.
+;; Reads take no lock, and an entry deleted from an eq table loses its link to the next
+;; one in the bucket, which a reader may be about to follow.
 (define (class-isa-forget! name)
   (let ((tok (hashtable-ref jolt-class-for-tbl name #f)))
-    (when tok (jolt-with-mutex class-isa-mu (hashtable-delete! class-isa-rows tok)))))
+    (when tok
+      (jolt-with-mutex class-isa-mu
+        (when (hashtable-ref class-isa-rows tok #f)
+          (hashtable-set! class-isa-rows tok (cons -1 #f)))))))
 ;; A deftype registered AFTER its JVM spelling was interned — through resolve, an
 ;; :import, or a direct jolt-class-for call — left a token under that spelling
 ;; that is not the type's. Drop it, so the next lookup re-interns through the
