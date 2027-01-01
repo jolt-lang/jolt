@@ -81,7 +81,6 @@
 
 ;; --- answers -------------------------------------------------------------------
 (def ^:private a-seq (mk-seq :any))
-(def ^:private object-kind (k/mask :object))
 (def ^:private chars-kinds (k/mask :nil :string))
 (def ^:private entries-kinds (k/mask :nil :map))
 (def ^:private user-seq-t (from-kinds (k/mask :seq :record :object)))

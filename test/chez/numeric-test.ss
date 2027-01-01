@@ -192,10 +192,12 @@
 ;; lowering rule beats two).
 (let ((e (emitf "u" "(fn* ([^double a ^double b ^double c] (+ a b c)))")))
   (ok "3-arg double + folds into nested binary fl+" (has? e "(#3%fl+ (#3%fl+ ")))
-;; the unchecked ops are 2-arg PROCEDURES, so an unfolded call was an arity error
-;; at run time rather than a syntax error at compile time.
+;; unchecked-add is strictly 2-arg (jolt-985, matching JVM Clojure): a 3-arg call
+;; must NOT fold into nested jolt-uncadd2, whereas nested 2-arg calls specialize.
 (let ((e (emitf "u" "(fn* ([^long a ^long b ^long c] (unchecked-add a b c)))")))
-  (ok "3-arg unchecked-add folds into nested jolt-uncadd2" (has? e "(jolt-uncadd2 (jolt-uncadd2 ")))
+  (ok "3-arg unchecked-add does not fold into nested jolt-uncadd2" (not (has? e "(jolt-uncadd2 (jolt-uncadd2 "))))
+(let ((e (emitf "u" "(fn* ([^long a ^long b ^long c] (unchecked-add (unchecked-add a b) c)))")))
+  (ok "nested 2-arg unchecked-add emits nested jolt-uncadd2" (has? e "(jolt-uncadd2 (jolt-uncadd2 ")))
 ;; comparisons keep their own expansion: (< a b c) is (and (< a b) (< b c)), which
 ;; is a chain over the ORIGINAL operands, not a fold over the previous result.
 (let ((e (emitf "u" "(fn* ([^long a ^long b ^long c] (< a b c)))")))
@@ -313,9 +315,12 @@
 (ok "n-ary long + overflow-checks each step, not just the result"
     (eq? (ev "(try ((fn* ([^long a ^long b ^long c] (+ a b c))) 9223372036854775807 1 -1) (catch ArithmeticException e :overflow))")
          (keyword #f "overflow")))
-(ok "3-arg unchecked-add runtime wraps at each step (no throw)"
+(ok "3-arg unchecked-add throws ArityException"
+    (eq? (ev "(try ((fn* ([^long a ^long b ^long c] (unchecked-add a b c))) 9223372036854775807 1 1) (catch clojure.lang.ArityException _ :arity))")
+         (keyword #f "arity")))
+(ok "nested 2-arg unchecked-add runtime wraps at each step (no throw)"
     (= -9223372036854775807
-       (jnum->exact (ev "((fn* ([^long a ^long b ^long c] (unchecked-add a b c))) 9223372036854775807 1 1)"))))
+       (jnum->exact (ev "((fn* ([^long a ^long b ^long c] (unchecked-add (unchecked-add a b) c))) 9223372036854775807 1 1)"))))
 ;; the site this regressed on: a three-term long hash mix.
 (ok "three-term long hash mix runtime"
     (= 902766131

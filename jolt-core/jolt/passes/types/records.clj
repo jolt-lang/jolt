@@ -8,7 +8,7 @@
   (:require [jolt.host :refer [type-factory?]]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer
-             [struct-type? mk-struct vec-type? mk-vec mk-items velem set-type? mk-set selem
+             [struct-type? mk-struct vec-type? mk-items velem set-type? mk-set selem
               join nilable? strip-nilable decl kinds-of]]))
 
 ;; inferred record field types: ctor-key "ns/->Name" -> {field-kw -> type}. Each

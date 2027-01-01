@@ -370,7 +370,14 @@
           vform)))
 
 (defn- analyze-arity [ctx pvec body env fn-name type-method?]
-  (let [pp (parse-params ctx (vec (form-vec-items pvec)))
+  (let [;; uniquify over fixed AND rest together BEFORE filing param hints: the
+        ;; rest param shares the one Scheme formal list ((lambda (a b . r))), so
+        ;; a positional duplicating it ([_ x & _]) must rename too, and hints on
+        ;; an earlier shadowed slot ([^double _ _]) must stay on that slot.
+        pp (parse-params ctx (vec (form-vec-items pvec))
+                         (fn [raw rst]
+                           (let [u (uniquify-params (cond-> raw rst (conj rst)) gen-name)]
+                             (if rst (subvec u 0 (dec (count u))) u))))
         ;; The reference's limit (Compiler FnMethod.parse, MAX_POSITIONAL_ARITY):
         ;; more than 20 REQUIRED params is a compile error, a rest param aside.
         ;; A defmacro's &form/&env count, as they do there; a type's method does
@@ -378,12 +385,7 @@
         _ (when (and (not type-method?) (> (count (:fixed pp)) 20))
             (analysis-error :analyze/invalid-arity "Can't specify more than 20 params"))
         rst (:rest pp)
-        ;; uniquify over fixed AND rest together: the rest param shares the one
-        ;; Scheme formal list ((lambda (a b . r))), so a positional duplicating
-        ;; it ([_ x & _]) must rename too. The rest is the last occurrence and
-        ;; always keeps its name, so only fixed slots ever change.
-        fixed (let [u (uniquify-params (cond-> (vec (:fixed pp)) rst (conj rst)) gen-name)]
-                (if rst (subvec u 0 (dec (count u))) u))
+        fixed (:fixed pp)
         ;; Always a recur target, variadic included: the back end gives the rest
         ;; param an ordinary positional slot (holding the collected seq), so recur
         ;; is a self-call carrying the rest seq directly — Clojure semantics.

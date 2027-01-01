@@ -162,8 +162,8 @@
 ;; jolt.backend-scheme/dbl-ops resp. lng-ops, or emit-numeric splices a nil op.
 (defn- dbl-spec [nm n]
   (cond
-    (and (>= n 1) (contains? #{"+" "-" "*" "min" "max"
-                               "unchecked-add" "unchecked-subtract" "unchecked-multiply"} nm)) :double
+    (and (>= n 1) (contains? #{"+" "-" "*" "min" "max"} nm)) :double
+    (and (= n 2) (contains? #{"unchecked-add" "unchecked-subtract" "unchecked-multiply"} nm)) :double
     ;; Not unary /: Clojure inlines / only at two or more operands, so (/ x) is a
     ;; call through the Object path, which raises on a zero divisor even for 0.0.
     (and (>= n 2) (= "/" nm)) :double
@@ -176,8 +176,8 @@
 ;; (they aren't native ops otherwise).
 (defn- lng-spec [nm n]
   (cond
-    (and (>= n 1) (contains? #{"+" "-" "*" "min" "max"
-                               "unchecked-add" "unchecked-subtract" "unchecked-multiply"} nm)) :long
+    (and (>= n 1) (contains? #{"+" "-" "*" "min" "max"} nm)) :long
+    (and (= n 2) (contains? #{"unchecked-add" "unchecked-subtract" "unchecked-multiply"} nm)) :long
     (and (= n 1) (contains? #{"inc" "dec" "unchecked-inc" "unchecked-dec" "unchecked-negate"} nm)) :long
     (and (= n 2) (contains? #{"quot" "rem" "mod"} nm)) :long
     ;; the -int family: an int-range integer for any operands
@@ -792,8 +792,9 @@
 ;; (Util.equiv(double,double) is numeric ==, which the generic = over a cast
 ;; would not be). The bit ops have only long overloads.
 (defn- dcast-arity? [kind nm n]
-  (cond (contains? #{"+" "*" "min" "max" "unchecked-add" "unchecked-multiply" "/"} nm) (>= n 2)
-        (contains? #{"-" "unchecked-subtract"} nm) (>= n 1)
+  (cond (contains? #{"+" "*" "min" "max" "/"} nm) (>= n 2)
+        (= "-" nm) (>= n 1)
+        (contains? #{"unchecked-add" "unchecked-subtract" "unchecked-multiply"} nm) (= n 2)
         (contains? #{"inc" "dec" "unchecked-inc" "unchecked-dec" "unchecked-negate"
                      "zero?" "pos?" "neg?"} nm) (= n 1)
         (contains? #{"<" ">" "<=" ">=" "==" "quot" "rem"} nm) (= n 2)
