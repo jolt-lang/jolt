@@ -283,15 +283,6 @@
 ;; Cleared on entering a fn boundary (lambda.clj) or an opaque catch block.
 (def ^:dynamic *sentinel-catches* {})
 (def ^:dynamic *known-procs* {})
-(defn with-shadowed
-  "Calls emit-form with the locals in names taken out of *known-procs*: a form that
-  binds one may hold any IFn in it. Its inits are covered too, where the name can
-  still be the fn. A call there only loses its direct form."
-  [names emit-form]
-  (let [shadowed (filter (fn [n] (contains? *known-procs* n)) (map munge-name names))]
-    (if (seq shadowed)
-      (binding [*known-procs* (apply dissoc *known-procs* shadowed)] (emit-form))
-      (emit-form))))
 ;; munged local name -> the Scheme name holding its backing flvector, for the
 ;; ^doubles PARAMS of the arities being emitted. emit-arity-clause binds one per
 ;; such param at entry ((_av$N (jolt-array-vec-of a))), and a proven aget/aset
@@ -331,6 +322,26 @@
 ;; {:fields [field keys in slot order] :casts [a hint casts it?] or nil}. A field read
 ;; or write the layout puts where the deftype macro put it is a bare slot access.
 (def ^:dynamic *proven-recs* {})
+(defn- dissoc-present [m ms]
+  (if (empty? m) m (apply dissoc m ms)))
+(defn with-shadowed
+  "Calls emit-form with the locals in names taken out of *known-procs*,
+  *self-recs*, and *proven-recs*: a form that binds one may hold any value in
+  it. Its inits are covered too, where the name can still be the outer binding.
+  A use there only loses its direct form."
+  [names emit-form]
+  (if (and (empty? *known-procs*) (empty? *self-recs*) (empty? *proven-recs*))
+    (emit-form)
+    (let [ms (mapv munge-name names)
+          kp (dissoc-present *known-procs* ms)
+          sr (dissoc-present *self-recs* ms)
+          pr (dissoc-present *proven-recs* ms)]
+      (if (and (= (count kp) (count *known-procs*))
+               (= (count sr) (count *self-recs*))
+               (= (count pr) (count *proven-recs*)))
+        (emit-form)
+        (binding [*known-procs* kp *self-recs* sr *proven-recs* pr]
+          (emit-form))))))
 ;; When set (in the :def emit path), the def's direct named init is emitted with
 ;; a qualified letrec binding (ns/name) so Chez reports a unique per-var frame
 ;; name — no collisions across namespaces — and that name is what the source

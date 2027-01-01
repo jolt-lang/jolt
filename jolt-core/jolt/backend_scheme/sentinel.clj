@@ -19,10 +19,13 @@
                      *tail?* *trace-frame* fresh-label target trace-frames?
                      with-site]]))
 
-(defn dissoc-locals [sc bindings]
+(defn dissoc-names [sc names]
   (if (empty? sc)
     sc
-    (apply dissoc sc (map (fn [b] [:local (nth b 0)]) bindings))))
+    (apply dissoc sc (map (fn [n] [:local n]) names))))
+
+(defn dissoc-locals [sc bindings]
+  (dissoc-names sc (map first bindings)))
 
 (defn- sentinel-key-of [expr]
   (when (map? expr)
@@ -152,9 +155,14 @@
         (or (boolean (some (fn [b] (has-lexical-throw? (nth b 1) sk)) bs))
             (and (not (and (= :local (first sk)) (shadows-name? bs (second sk))))
                  (has-lexical-throw? (:body node) sk))))
+      :let-values
+      (or (has-lexical-throw? (:init node) sk)
+          (and (not (and (= :local (first sk)) (some (fn [n] (= n (second sk))) (:names node))))
+               (has-lexical-throw? (:body node) sk)))
       :try
-      (if (:catch-sym node)
-        (or (has-lexical-throw? (:catch-body node) sk)
+      (if-let [cs (:catch-sym node)]
+        (or (and (not (and (= :local (first sk)) (= cs (second sk))))
+                 (has-lexical-throw? (:catch-body node) sk))
             (has-lexical-throw? (:finally node) sk))
         (or (has-lexical-throw? (:body node) sk)
             (has-lexical-throw? (:finally node) sk)))
@@ -218,6 +226,7 @@
              chez-slot (str "(set-virtual-register! 2 " chez-slot ") ")
              :else "")
        "(let ((r " (binding [*array-vecs* (dissoc *array-vecs* (munge-name cs) raw)
+                             *sentinel-catches* (dissoc *sentinel-catches* [:local cs])
                              *tail?* (or (some? *dbg-scope*) *tail?*)]
                     (emit (:catch-body node))) ")) "
        (if cl (str "(jolt-catch-leave! " cl ") ") "")
@@ -260,12 +269,17 @@
 
 (defn- emit-catch-thunk-body
   [emit {:keys [evar user-e class-test class-else ident-test ident-else]} thunk-lbl]
-  (let [ident-t (binding [*tail?* false] (emit ident-test))
-        ident-e (emit ident-else)
-        inner   (str "(if (jolt-truthy? " ident-t ") (" thunk-lbl ") " ident-e ")")
-        bound   (if (= user-e evar)
-                  inner
-                  (str "(let ((" (munge-name user-e) " " (munge-name evar) ")) " inner ")"))]
+  (let [emit-inner (fn []
+                     (let [ident-t (binding [*tail?* false] (emit ident-test))
+                           ident-e (emit ident-else)]
+                       (str "(if (jolt-truthy? " ident-t ") (" thunk-lbl ") " ident-e ")")))
+        bound (if (= user-e evar)
+                (emit-inner)
+                (str "(let ((" (munge-name user-e) " " (munge-name evar) ")) "
+                     (session/with-shadowed [user-e]
+                       #(binding [*array-vecs* (dissoc *array-vecs* (munge-name user-e))]
+                          (emit-inner)))
+                     ")"))]
     (if class-test
       (str "(if (jolt-truthy? " (binding [*tail?* false] (emit class-test)) ") "
            bound " " (emit class-else) ")")

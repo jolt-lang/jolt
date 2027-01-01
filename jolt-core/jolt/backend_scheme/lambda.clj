@@ -9,7 +9,7 @@
             [jolt.analyzer.tree :as tree]
             [jolt.ir :as ir :refer [reduce-ir-children]]
             [jolt.backend-scheme.session
-             :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
+             :refer [*array-vecs* *self-recs* *proven-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?* site-entry
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
                      debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames? var-cache? with-shadowed]]
@@ -84,6 +84,7 @@
   (let [op (:op node)]
     (cond
       (or (= op :let) (= op :loop)) (some (fn [b] (= p (nth b 0))) (:bindings node))
+      (= op :let-values) (some (fn [q] (= p q)) (:names node))
       (= op :fn) (or (= p (:name node))
                      (some (fn [a] (or (some (fn [q] (= p q)) (:params a)) (= p (:rest a))))
                            (:arities node)))
@@ -282,6 +283,9 @@
 
 (defn- emit-fn-clauses [emit arities self site frame once-clears self-wrap]
   (binding [*known-procs* (if self (assoc *known-procs* self site) *known-procs*)
+            *array-vecs* (if self (dissoc *array-vecs* self) *array-vecs*)
+            *self-recs* (if self (dissoc *self-recs* self) *self-recs*)
+            *proven-recs* (if self (dissoc *proven-recs* self) *proven-recs*)
             *once-clears* once-clears
             *trace-site* site
             *trace-frame* frame
@@ -748,7 +752,7 @@
   (let [methods (mapv #(update % :arities (fn [as] (mapv reify-arity as))) methods)
         names (vec (sort (into #{} (mapcat :captures) (mapcat :arities methods))))
         index (zipmap names (range))
-        procs (binding [*array-vecs* {} *self-recs* {} *known-procs* {} *defn-self* nil
+        procs (binding [*array-vecs* {} *self-recs* {} *proven-recs* {} *known-procs* {} *defn-self* nil
                         *letrec-binders* #{} *psite-owner* :none *fnsrc-def-init?* false
                         *sentinel-catches* {} *step-variant* nil]
                 (mapv (fn [m]
