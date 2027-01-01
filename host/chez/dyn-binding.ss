@@ -106,8 +106,13 @@
 ;; between the push and the wind left the frame on the stack, and one between the
 ;; thunk's return and the after-thunk left it there too.
 (define (dyn-with-frame pairs thunk)
-  (let ((outer (dyn-binding-stack)))
-    (jolt-wind* (lambda () #f) (dyn-push-frame! pairs) thunk (dyn-binding-stack outer))))
+  (let ((outer (dyn-binding-stack))
+        (lv (jolt-locks-held)))
+    (jolt-locks-enter!)
+    (dyn-push-frame! pairs)
+    (dynamic-wind (lambda () #f)
+                  (jolt-masked-body thunk)
+                  (jolt-masked-after lv (dyn-binding-stack outer)))))
 
 ;; Var.getThreadBindingFrame / Var.resetThreadBindingFrame: the whole stack as
 ;; an opaque value, and installing one. For embedders that suspend a computation
@@ -306,7 +311,9 @@
 ;; cannot leave the frame standing for the rest of the thread. Same relationship
 ;; jolt-with-ns-load-vars has to its own push!/pop! pair.
 (define (jolt-with-thread-bindings frame thunk)
-  (dyn-with-frame (thread-binding-pairs frame) thunk))
+  (dyn-with-frame (thread-binding-pairs frame)
+                  (if (procedure? thunk) thunk (lambda () (jolt-invoke thunk)))))
+(def-var! "jolt.host" "with-thread-bindings" jolt-with-thread-bindings)
 ;; What Var.pushThreadBindings asks before it binds CELL to V. Only a var that says
 ;; ^:dynamic can be bound, and its FLAG says so: a field set by the def that declared it
 ;; (rt.ss def-var-with-meta!/set-var-meta!, and def-dynvar! for the runtime ones) or by
@@ -334,6 +341,14 @@
   (dyn-push-frame! (list (cons cell v)))
   jolt-nil)
 (def-var! "jolt.host" "push-binding1!" jolt-push-binding1!)
+;; Scoped single-var binding: push and restore run masked inside dyn-with-frame
+;; so an async limit error or interrupt cannot land between push and try or
+;; before pop-thread-bindings and leak the binding frame.
+(define (jolt-with-binding1 cell v thunk)
+  (dyn-check-push cell v)
+  (dyn-with-frame (list (cons cell v))
+                  (if (procedure? thunk) thunk (lambda () (jolt-invoke thunk)))))
+(def-var! "jolt.host" "with-binding1" jolt-with-binding1)
 
 ;; A stack conveyed to a future starts at a FLOOR: an empty frame marking where
 ;; the conveyed frames begin, as binding-conveyor-fn hands the worker
