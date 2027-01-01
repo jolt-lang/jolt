@@ -428,7 +428,7 @@
   '((("shift_jis" "sjis" "shift-jis" "ms_kanji" "x-sjis" "csshiftjis")
      ((#\\ #x5C) (#\~ #x7E))
      ((#\xA5 . #\\) (#\x203E . #\~)))
-    (("windows-31j" "ms932" "windows-932" "cswindows31j")
+    (("cp932" "windows-31j" "ms932" "windows-932" "cswindows31j")
      ((#\xA5 #x5C) (#\x203E #x7E) (#\xA2 #x81 #x91) (#\xA3 #x81 #x92) (#\xAB #x81 #xE1) (#\xAC #x81 #xCA)
       (#\xAF #x81 #x50) (#\xB5 #x83 #xCA) (#\xB7 #x81 #x45) (#\xB8 #x81 #x43) (#\xBB #x81 #xE2) (#\x3094 #x83 #x94))
      ())

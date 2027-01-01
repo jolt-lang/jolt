@@ -13360,7 +13360,7 @@
    (first (t (fn [] (.exec rt ^\"[Ljava.lang.String;\" (strings \"echo\" nil)))))
    (set (remove (fn [s] (.startsWith ^String s \"PWD=\"))
                 (clojure.string/split-lines
-                  (out (.exec rt \"/usr/bin/env\" ^\"[Ljava.lang.String;\" (strings \"A=1\" \"=B=2\" \"C\" \"D=x=y\" \"E=cut\\u0000here\"))))))
+                  (out (.exec rt \"env\" ^\"[Ljava.lang.String;\" (strings \"A=1\" \"=B=2\" \"C\" \"D=x=y\" \"E=cut\\u0000here\"))))))
    (first (t (fn [] (.exec rt \"true\" ^\"[Ljava.lang.String;\" (strings \"A=1\" nil)))))])"
    :portability :jvm}
   {:suite "java.lang / ProcessBuilder" :label "environment is a Map, to clojure.core as to its own methods"

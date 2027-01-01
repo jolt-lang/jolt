@@ -684,8 +684,8 @@
 ;; clone of a HashMap there too, and only System.getenv(String) ignores case. So
 ;; a "PATH" put beside an inherited "Path" is a second entry on the JVM as well.
 (same "the environment map keeps PATH and Path apart, as the JDK's HashMap does"
-      (let ((em (make-proc-env-from-strings (jolt-vector "Path=C:\\old"))))
-        (hashtable-set! (jhost-state em) "PATH" "C:\\new")   ; what .put does
+      (let ((em (proc-env-from-strings (jolt-vector "Path=C:\\old"))))
+        (proc-env-put! em "PATH" "C:\\new")
         (length (proc-env-map-pairs em)))
       2)
 
