@@ -1392,7 +1392,7 @@
           (dynamic-wind
             jolt-ns-load-vars-push!
             (lambda ()
-           (parameterize ((rdr-source-file (cdr nf)))
+           (ei-with-source-file (cdr nf)
              (jolt-enter-file! (cdr nf))   ; so a failure here names the file
              (ei-walk-forms (car nf) (ei-timed "wp: parse" (lambda () (ei-read-all-for (car nf) src)))
                (lambda (form ord)
@@ -1830,7 +1830,7 @@
             (lambda (nf)
               (let ((name (car nf)) (src (ldr-read-source (cdr nf))))
                 (put-string out (string-append "\n;; --- AOT " name " ---\n"))
-                (parameterize ((rdr-source-file (cdr nf)))
+                (ei-with-source-file (cdr nf)
                   (put-string out "(jolt-ns-load-vars-push!)\n")
                   (for-each (lambda (s) (put-string out s) (put-string out "\n"))
                             (bld-ns-prelude name src))
@@ -3725,7 +3725,7 @@
                                (string-append "namespace " (car nf)))))
                       (jolt-enter-file! (cdr nf))   ; name the file on a failure
                       (bld-seed-name-counters! (car nf) 'emit)
-                      (parameterize ((rdr-source-file (cdr nf)))
+                      (ei-with-source-file (cdr nf)
                         ;; RT.load-parity bracket (dyn-binding.ss): the
                         ;; ns's replayed forms run under fresh
                         ;; *warn-on-reflection*/*assert* bindings.

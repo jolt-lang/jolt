@@ -29,6 +29,10 @@
     "each macro in a top-level expansion chain runs once"
     "a macro expanding to do runs its expander once"
     "a macro expanding to false runs its expander once"
+    "with-redefs"
+    "with-redefs rebinds"
+    "with-redefs-fn"
+    "a redef is visible to a thread that did not inherit it"
     "with-redefs on deref reaches @ inside a fn"
     "one-argument str goes through the var, so with-redefs reaches it, inline and from a defn"))
 
@@ -46,16 +50,19 @@
                           src))))
     file))
 
-;; The types earlier rows defined: one this row defines by the same name is not a type
-;; defined twice (records.ss chez-redefined-type-tbl).
+;; What earlier rows defined, which is not in the process of this one. A type this row
+;; defines by the name of theirs is not a type defined twice (records.ss
+;; chez-redefined-type-tbl), and a literal of its def not theirs (rt.ss jolt-site-const,
+;; which a build keys by the def's name).
 (define cb-base-types (hashtable-copy chez-tag-desc #t))
-(define (cb-forget-types!)
+(define (cb-forget-rows!)
   (jolt-with-mutex rec-tbl-mu
     (vector-for-each
       (lambda (tag)
         (unless (hashtable-contains? cb-base-types tag) (hashtable-delete! chez-tag-desc tag)))
       (hashtable-keys chez-tag-desc))
-    (hashtable-clear! chez-redefined-type-tbl)))
+    (hashtable-clear! chez-redefined-type-tbl))
+  (jolt-with-mutex site-const-mu (hashtable-clear! site-const-tbl)))
 
 (define-syntax cb-quietly
   (syntax-rules ()
@@ -63,10 +70,8 @@
                           (current-error-port (open-output-string)))
              (jolt-with-entry-vars (lambda () e))))))
 
-;; For what it defines: neither its speed nor, but for a row that answers as a run, its
-;; value matters.
 (define (cb-load file)
-  (cb-quietly (parameterize ((ldr-source-only? #t) (current-eval interpret)) (load-jolt-file file))))
+  (cb-quietly (parameterize ((ldr-source-only? #t)) (load-jolt-file file))))
 
 ;; The Scheme text a release build makes of FILE, a string per form.
 (define (cb-emit file)
@@ -78,7 +83,7 @@
       (for-each (lambda (p) (ei-set-cached! (car p) (cdr p)))
                 (bld-wp-infer! (list (cons "user" file)) typed-from #f (lambda (converged?) #t)))
       (bld-seed-name-counters! "user" 'emit)
-      (parameterize ((rdr-source-file file))
+      (ei-with-source-file file
         (map dce-rec-str (ei-emit-ns-records "user" (ldr-read-source file)))))))
 
 (define (cb-run text)
@@ -99,7 +104,7 @@
 
 ;; The value of the program SRC in a binary.
 (define (cb-eval src)
-  (cb-forget-types!)
+  (cb-forget-rows!)
   (parameterize ((jolt-macro-log (make-eq-hashtable)))
     (let* ((file (cb-write-row! src))
            (failure #f)

@@ -637,6 +637,7 @@ printf '{:paths ["src"]}\n' > "$nsl_app/deps.edn"
 cat > "$nsl_app/src/nsl/core.clj" <<'NSL_EOF'
 (ns nsl.core "doc" (:load "core_extra") (:load "clause_uses") (:load "clause_later"))
 (load "core_top" "more/nested")
+(defmacro here [] *file*)
 (declare sib-declared)
 (load "sib_zero" "sib_uses" "sib_later")
 ;; defined after the loads: code in the loaded files still means core's
@@ -646,14 +647,19 @@ cat > "$nsl_app/src/nsl/core.clj" <<'NSL_EOF'
   (println "top:" (top-helper) (uses-core-second [1 2]) (later-in-extra))
   (println "nested:" (nested-helper) (str/upper-case "required by a loaded file") (second [1 2]))
   (println "siblings:" (sib-uses-first [1 2]) (sib-uses-both) (sib-uses-declared) (first [1 2]) (sib-both))
-  (println "clauses:" (clause-uses-last [1 2]) (last [1 2])))
+  (println "clauses:" (clause-uses-last [1 2]) (last [1 2]))
+  (println "files:" (here) (sib-here) (= (class sib-r1) (class sib-r2)) (instance? Runnable sib-r1)))
 NSL_EOF
 # Files named by one load form share the outer file's form ordinal, so what tells
 # them apart is their order: a later sibling's def is not visible to an earlier one,
 # while an earlier sibling's, or one the outer file declared first, stays visible.
+# A macro expands under the *file* of the file its use is in, and two reifies at one
+# line and column are two classes when they are in two files.
 cat > "$nsl_app/src/nsl/sib_zero.clj" <<'NSL_EOF'
 (in-ns 'nsl.core)
+(def sib-r1 (reify Object (toString [_] "one")))
 (defn sib-both [] :zero)
+(defn sib-here [] (here))
 NSL_EOF
 cat > "$nsl_app/src/nsl/sib_uses.clj" <<'NSL_EOF'
 (in-ns 'nsl.core)
@@ -663,6 +669,7 @@ cat > "$nsl_app/src/nsl/sib_uses.clj" <<'NSL_EOF'
 NSL_EOF
 cat > "$nsl_app/src/nsl/sib_later.clj" <<'NSL_EOF'
 (in-ns 'nsl.core)
+(def sib-r2 (reify Runnable (run [_])))
 (defn first [_] :shadow-first)
 (defn sib-both [] :later)
 (defn sib-declared [] :declared)
@@ -699,7 +706,8 @@ nsl_want='helper: 40 doc
 top: 10 2 50
 nested: :deep REQUIRED BY A LOADED FILE :shadow
 siblings: 1 :later :declared :shadow-first :later
-clauses: 2 :shadow-last'
+clauses: 2 :shadow-last
+files: nsl/core.clj nsl/sib_zero.clj false false'
 if ! nsl_build="$(JOLT_PWD="$nsl_app" "$jolt" build -m nsl.core -o "$nsl_app/bin" 2>&1)"; then
   echo "  FAIL: an app with loaded files did not build:"; echo "$nsl_build"; exit 1
 fi
