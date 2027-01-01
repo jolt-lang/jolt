@@ -22,7 +22,7 @@
               str-ret-fns string-ns-ret-fns nilable?
               interop-ret-type decl decl-of erase-decl]]
             [jolt.passes.types.records :refer
-             [*field-type-box* *field-type-reads* record-type-from-entry record-t? map->-self-for-record?
+             [*field-type-box* *field-type-reads* record-type-from-entry record-t?
               derive-field-types hinted-field-types shallow-field-type shallow-field-type-rich]]
             [jolt.passes.types.fields :refer [call-writes new-writes method-writes literal-field-keys fold-writes every-record]]
             [jolt.passes.types.explain :as explain]
@@ -598,18 +598,7 @@
 (defn- arg-tys [ares] (mapv (fn [r] (erase-decl (ty r))) ares))
 (defn- note-call-writes! [node args ares env]
   (note-field-writes! env node
-    ;; what a map->T body does to its own T is T's caller's doing: calling
-    ;; map->T, or passing it, demotes the record. Its assoc of a computed key is
-    ;; behind a case that takes the field keys out, so it writes no record's field
-    (fn [shapes]
-      (remove (fn [w]
-                (let [x (nth w 1)]
-                  (if (= every-record x)
-                    (some? (get env :map->-ctor-key))
-                    (and (string? x)
-                       (or (= (get env :map->-ctor-key) x)
-                           (map->-self-for-record? (get env :self-name) x))))))
-              (call-writes (get node :fn) args (arg-tys ares) shapes)))))
+    (fn [shapes] (call-writes (get node :fn) args (arg-tys ares) shapes))))
 
 (defn- infer-conj-into
   "conj/into: track the element type of a vector being grown."
@@ -1084,7 +1073,7 @@
   ;; a nested closure resets the self/loop context: its own recur/self-call
   ;; targets IT, not the enclosing whole-program def, so it must not collect
   ;; into that def's param key.
-  (let [fenv (cond-> (assoc env :self-name nil :self-key nil :self-params nil :in-loop? false
+  (let [fenv (cond-> (assoc env :self-key nil :self-params nil :in-loop? false
                                   :loop-recurs nil)
                ;; a closure's body runs when it is called, if ever
                (and (get env :summary?) (not runs?)) (assoc :summary-conditional? true))
@@ -1112,18 +1101,7 @@
 ;; registering every def would keep each fn body's IR for the process lifetime.
 (defn- infer-def [node tenv env]
   (when (get env :strict?) (register-user-fn! node env))
-  (let [nm (get node :name)
-        ;; a defrecord emits (def map->Name (fn [m] (->Name (get m :f) ...)))
-        ;; whose body is the untyped-map ctor path. Mark it so note-call-writes!
-        ;; skips that template site (a CALLED/escaped map->Name demotes the
-        ;; record separately — see jolt.passes.types.fields/derive-field-types), else a
-        ;; never-called map-> would poison every field to :any.
-        env' (if (and nm (.startsWith ^String nm "map->"))
-               (let [ck (str (get node :ns) "/->" (.substring ^String nm 5))
-                     shapes (get env :record-shapes)]
-                 (if (contains? shapes ck) (assoc env :map->-ctor-key ck) env))
-               env)
-        env' (assoc env' :defining (var-key node))]
+  (let [env' (assoc env :defining (var-key node))]
     [:any (let [n (assoc-ir node :init (nth (infer (get node :init) tenv env') 1))]
             ;; evaluated metadata is code too (a :test fn): infer it like the init
             (if-let [me (get node :meta-expr)]
@@ -1210,7 +1188,7 @@
 ;; form of its own, so what it calls and builds counts as any caller's does, and an
 ;; error in it is not one the try around the site catches.
 (defn- load-time-env [env]
-  (assoc env :self-name nil :self-key nil :self-params nil :own-name nil :own-key nil
+  (assoc env :self-key nil :self-params nil :own-name nil :own-key nil
              :in-loop? false :loop-recurs nil :caught? false :summary-conditional? true))
 
 ;; A throw and a load-time value: their :expr walked, no type of their own.

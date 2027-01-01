@@ -141,7 +141,7 @@
       (define name (overload-method-name row))
       (define (under-lock)
         (stream-method f mask (cond ((assoc name buffered) => cdr) (else #f))))
-      (cond ((or (member name free) (member name stream-free-methods)) f)
+      (cond ((or (member name free) (member name stream-free-methods)) #f)
             ((assoc name free-on)
              => (lambda (e)
                   (let ((free? (cdr e)) (locked (under-lock)))
@@ -160,7 +160,7 @@
 
 ;; io-streams.ss has the questions about a port, host-static-classes.ss those about a
 ;; string and a pushback reader.
-(guard-stream-methods! "in-stream" '("transferTo") '()
+(guard-stream-methods! "in-stream" '("transferTo" "skipNBytes") '()
   (list (cons "close" #t) (cons "available" (lambda (self) (in-stream-available-late self))))
   (list (cons "read" (case-lambda ((self) (in-stream-holds-byte? self)) ((self . args) #f)))))
 ;; A close waits for a write in the stream, as the JDK's does: what a slow reader has not
@@ -176,6 +176,7 @@
 (guard-stream-methods! "reader-adapter" '("transferTo") '() reader-soon
   (list (cons "read" (case-lambda ((self) (reader-adapter-holds-char? self)) ((self . args) #f)))))
 (guard-stream-methods! "string-reader" '("transferTo") '() reader-soon '())
+(guard-stream-methods! "char-array-reader" '("transferTo") '() reader-soon '())
 (guard-stream-methods! "pushback-reader" '("transferTo") '() reader-soon
   (list (cons "read" (case-lambda ((self) (pushback-reader-holds-char? self)) ((self . args) #f)))
         (cons "unread" (lambda args #t))))

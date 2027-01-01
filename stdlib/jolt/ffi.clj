@@ -565,7 +565,8 @@
 ;; entry to be removed when the memory goes away: an allocator hands the same
 ;; address out again, and a leftover entry would answer a size for a block that
 ;; never had one. So `free` forgets, and an arena forgets its blocks and views
-;; when it closes.
+;; when it closes: a block before it is freed, since another thread can have the
+;; address the moment after, and of a view only what the view recorded.
 ;;
 ;; It is host state rather than an atom here because every allocation writes it.
 ;; A single atom holding a persistent map made each alloc rebuild a path through
@@ -583,10 +584,6 @@
 
 (defn- forget-size! [pointer]
   (jolt.ffi/__forget-size! pointer)
-  nil)
-
-(defn- forget-sizes! [pointers]
-  (jolt.ffi/__forget-sizes! pointers)
   nil)
 
 (defn pointer?
@@ -697,16 +694,32 @@
                        :caller (jolt.host/thread-id)})))
     a))
 
-;; Release one group: views first (their cleanup functions may still want to read
-;; the memory), then callbacks, then the blocks in reverse allocation order.
-;; Every step runs even if an earlier one threw — a cleanup function that raises
-;; must not strand the rest of the group — and the first failure is re-thrown
-;; once the group is empty.
 (defn- attempt-release! [failure f value]
   (try
     (f value)
     (catch Throwable e
       (when-not @failure (vreset! failure e)))))
+
+(defn- release-block! [[usable raw]]
+  (forget-size! usable)
+  (jolt.ffi/__free raw))
+
+;; Release one group: views first (their cleanup functions may still want to read
+;; the memory, or ask for a size), then callbacks, then the blocks in reverse
+;; allocation order. Every step runs even if an earlier one threw — a cleanup
+;; function that raises must not strand the rest of the group — and the first
+;; failure is re-thrown once the group is empty.
+(defn- release-each! [{:keys [views callables blocks]}]
+  (let [failure (volatile! nil)]
+    (doseq [[p cleanup] views]
+      (when cleanup (attempt-release! failure cleanup p)))
+    (doseq [addr callables]
+      (attempt-release! failure jolt.ffi/free-callable addr))
+    (doseq [view views]
+      (attempt-release! failure jolt.ffi/__forget-view! view))
+    (doseq [block (rseq blocks)]
+      (attempt-release! failure release-block! block))
+    (when @failure (throw @failure))))
 
 (def ^:private empty-group {:open? true :blocks [] :callables [] :views []})
 (def ^:private closed-group (assoc empty-group :open? false))
@@ -739,31 +752,13 @@
      ;; of the fiber there would leave the rest of it to nobody.
      (jolt.host/fiber-masked
       (fn []
-        (let [group (take-group! state exclusive?)]
-          (when (:open? group)
-            (let [views (:views group)
-                  callables (:callables group)
-                  blocks (:blocks group)]
-              (if (and (empty? views) (empty? callables) (= 1 (count blocks)))
-                ;; One ordinary allocation is the other dominant lexical-arena shape.
-                ;; There is no later cleanup to preserve after a failure, so finally
-                ;; can forget its size directly without failure aggregation or seq
-                ;; traversal. The allocator's raw/usable distinction is retained.
-                (let [[usable raw] (first blocks)]
-                  (try (jolt.ffi/__free raw)
-                       (finally (forget-size! usable))))
-                ;; one local volatile records the first failure; pass cleanup
-                ;; arguments directly instead of allocating one closure per release
-                (let [failure (volatile! nil)]
-                  (doseq [view views]
-                    (when (second view)
-                      (attempt-release! failure (second view) (first view))))
-                  (doseq [addr callables]
-                    (attempt-release! failure jolt.ffi/free-callable addr))
-                  (doseq [block (reverse blocks)]
-                    (attempt-release! failure jolt.ffi/__free (second block)))
-                  (forget-sizes! (concat (map first blocks) (map first views)))
-                  (when @failure (throw @failure))))))
+        (let [group (take-group! state exclusive?)
+              blocks (:blocks group)]
+          ;; One ordinary allocation is the other dominant lexical-arena shape, and
+          ;; leaves nothing to go on with after a failure.
+          (if (and (= 1 (count blocks)) (empty? (:views group)) (empty? (:callables group)))
+            (release-block! (nth blocks 0))
+            (release-each! group))
           nil))))))
 
 ;; Draining is what makes an automatic arena's release observable: the collector
@@ -899,7 +894,7 @@
                       before))
                   (arena-swap-add! state key value))]
      (when-not (:open? before)
-       (when on-lost (on-lost))
+       (when on-lost (on-lost value))
        (throw (ex-info "jolt.ffi: the arena closed while this allocation was in flight"
                        {:arena-kind (:jolt.ffi/kind a)})))
      value)))
@@ -946,7 +941,7 @@
            raw (jolt.ffi/__calloc (if over? (+ byte-count alignment -1) byte-count))
            remainder (if over? (rem raw alignment) 0)
            usable (if (zero? remainder) raw (+ raw (- alignment remainder)))]
-       (arena-add! a :blocks [usable raw] (fn [] (jolt.ffi/__free raw)))
+       (arena-add! a :blocks [usable raw] release-block!)
        (remember-size! usable byte-count)))))
 
 (defn alloc
@@ -993,11 +988,10 @@
    (let [arena (arena-usable! arena "string->ptr")]
      (jolt.host/fiber-masked
       (fn []
-        (let [p (jolt.ffi/__string->ptr s)]
-          (if (jolt.ffi/null? p)
-            p                                   ; nil: nothing was allocated
-            (do (arena-add! arena :blocks [p p] (fn [] (jolt.ffi/__free p)))
-                (remember-size! p (+ 1 (jolt.ffi/__utf8-length s)))))))))))
+        (let [p (jolt.ffi/__string->sized-ptr s)]
+          (when-not (jolt.ffi/null? p)          ; nil: nothing was allocated
+            (arena-add! arena :blocks [p p] release-block!))
+          p))))))
 
 (defn free
   "Release a caller-owned block from `alloc` and answer nil, and forget the size
@@ -1041,6 +1035,15 @@
      (jolt.ffi/__copy src dst n)
      dst)))
 
+(defn- arena-view!
+  "Pointer p, of a size that lasts as long as the arena, which calls cleanup with p
+  when it closes."
+  [arena what p byte-count cleanup]
+  (let [arena (arena-usable! arena what)
+        view [p cleanup (byte-count-of byte-count)]]
+    (arena-add! arena :views view)
+    (remember-size! p view)))
+
 (defn segment
   "A pointer to addr. With a byte count, records that size so `size`, copy and
   clone can use it. With an arena first, the arena forgets the size when it
@@ -1054,10 +1057,7 @@
      (throw (ex-info "jolt.ffi/segment: the arena comes first — (segment arena addr byte-count)"
                      {:arena addr})))
    (remember-size! addr (byte-count-of byte-count)))
-  ([arena addr byte-count]
-   (let [arena (arena-usable! arena "segment")]
-     (arena-add! arena :views [addr nil])
-     (remember-size! addr (byte-count-of byte-count)))))
+  ([arena addr byte-count] (arena-view! arena "segment" addr byte-count nil)))
 
 (defn slice
   "A pointer `offset` bytes into p. With a length — a byte count, a type
@@ -1078,16 +1078,7 @@
      (throw (ex-info "jolt.ffi/slice: the arena comes first — (slice arena p offset len)"
                      {:arena p})))
    (remember-size! (+ p offset) (byte-count-of len)))
-  ([arena p offset len]
-   (let [arena (arena-usable! arena "slice")
-         q (+ p offset)]
-     (arena-add! arena :views [q nil])
-     (remember-size! q (byte-count-of len)))))
-
-(defn- reinterpret-in [arena p byte-count cleanup]
-  (let [arena (arena-usable! arena "reinterpret")]
-    (arena-add! arena :views [p cleanup])
-    (remember-size! p (byte-count-of byte-count))))
+  ([arena p offset len] (arena-view! arena "slice" (+ p offset) len nil)))
 
 (defn reinterpret
   "Declare that pointer p addresses `byte-count` bytes, and answer p. This is how
@@ -1119,8 +1110,8 @@
   ([a b c] (reinterpret a b c nil))
   ([a b c cleanup]
    (if (and (not (arena? a)) (arena? c))
-     (reinterpret-in c a b cleanup)                ; (reinterpret p byte-count arena cleanup)
-     (reinterpret-in a b c cleanup))))
+     (arena-view! c "reinterpret" a b cleanup)     ; (reinterpret p byte-count arena cleanup)
+     (arena-view! a "reinterpret" b c cleanup))))
 
 ;; -- reading and writing ------------------------------------------------------
 
@@ -2156,7 +2147,7 @@
     (jolt.host/fiber-masked
      (fn []
        (let [addr (make)]
-         (arena-add! arena :callables addr (fn [] (jolt.ffi/free-callable addr))))))))
+         (arena-add! arena :callables addr jolt.ffi/free-callable))))))
 
 ;; A macro for the same reason cfn is.
 (defmacro callback

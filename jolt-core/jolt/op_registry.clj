@@ -27,6 +27,11 @@
     :arity   predicate on the call's arg count — a use of another arity is not
              lowered (falls back to a var call).
     :fixed   {arg-count -> specialized proc} for a hot fixed arity.
+    :paired? clojure.core inlines the op with nary-inline: a call of more than two
+             arguments is left-nested pairs, (op (op a b) c), so an argument from
+             the third on is evaluated once the pair before it has answered, and
+             not at all if that raises (calls.clj paired-call, ondemand.ss
+             od-paired-form).
 
   Classifier facts (booleans) used by the type/inference/fold passes. Each was
   formerly a hand-maintained set in a separate namespace; the value in each
@@ -69,13 +74,13 @@
 (def op-registry
   ;; arithmetic
   {"+"   {:call "jolt-n+"    :value "jolt-add"   :dbl "fl+"  :lng "jolt-l+"    :bd "jbd-add"
-          :arg1-identity? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
+          :paired? true :arg1-identity? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
    "-"   {:call "jolt-n-"    :value "jolt-sub"   :dbl "fl-"  :lng "jolt-l-"    :bd "jbd-sub"
-          :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
+          :paired? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
    "*"   {:call "jolt-n*"    :value "jolt-mul"   :dbl "fl*"  :lng "jolt-l*"    :bd "jbd-mul"
-          :arg1-identity? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
+          :paired? true :arg1-identity? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
    "/"   {:call "jolt-n-div" :value "jolt-div"   :dbl "fl/"                   :bd "jbd-div"
-          :dbl-contagion? true :num-result? true :num-args? true :foldable? true}
+          :paired? true :dbl-contagion? true :num-result? true :num-args? true :foldable? true}
    ;; comparisons: vacuously true at arity 1 and don't inspect the arg, but
    ;; Scheme's < demands a number even there — cmp1-ops special-cases that.
    "<"   {:cmp1? true :arity #(>= % 1) :call "jolt-n<"   :value "jolt-lt" :bool? true
@@ -98,11 +103,16 @@
    "not" {:call "jolt-not" :value "jolt-not-fn" :arity #(= % 1) :bool? true :pure? true}
    "min" {:call "jolt-n-min" :value "jolt-min"
           :dbl "flmin" :lng "jolt-l-min" :bd "jbd-min"
-          :arg1-identity? true :num-result? true :num-args? true :pure? true}
+          :paired? true :arg1-identity? true :num-result? true :num-args? true :pure? true}
    "max" {:call "jolt-n-max" :value "jolt-max"
           :dbl "flmax" :lng "jolt-l-max" :bd "jbd-max"
-          :arg1-identity? true :num-result? true :num-args? true :pure? true}
+          :paired? true :arg1-identity? true :num-result? true :num-args? true :pure? true}
    "abs" {:num-result? true :num-args? true :pure? true}  ; a var the runtime defines, not a native op
+   ;; clojure.core fns, not native ops
+   "+'" {:paired? true}
+   "-'" {:paired? true}
+   "*'" {:paired? true}
+   "bit-and-not" {:paired? true}
    ;; no :bd — there is no jbd-mod. The bigdec kind is only assigned to quot/rem
    ;; (passes.numeric bd-result-kind), so a "jbd-mod" here never reached emission;
    ;; it did reach registry-emitted-names, reserving a name nothing defines and
@@ -320,11 +330,11 @@
    ;; Scheme impl is 2-arg, so a value-position arity-3 use (via the variadic
    ;; overlay) would mis-emit.
    "bit-and"                 {:call "jolt-bit-and"  :value "jolt-bit-and*" :arity #(= % 2)
-                              :num-result? true :num-args? true :pure? true :foldable? true}
+                              :paired? true :num-result? true :num-args? true :pure? true :foldable? true}
    "bit-or"                  {:call "jolt-bit-or"   :value "jolt-bit-or*"  :arity #(= % 2)
-                              :num-result? true :num-args? true :pure? true :foldable? true}
+                              :paired? true :num-result? true :num-args? true :pure? true :foldable? true}
    "bit-xor"                 {:call "jolt-bit-xor"  :value "jolt-bit-xor*" :arity #(= % 2)
-                              :num-result? true :num-args? true :pure? true :foldable? true}
+                              :paired? true :num-result? true :num-args? true :pure? true :foldable? true}
    "bit-not"                 {:call "jolt-bit-not"  :arity #(= % 1) :num-args? true}
    "bit-shift-left"          {:call "jolt-bit-shift-left"          :arity #(= % 2) :num-args? true}
    "bit-shift-right"         {:call "jolt-bit-shift-right"         :arity #(= % 2) :num-args? true}

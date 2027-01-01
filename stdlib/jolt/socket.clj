@@ -243,6 +243,12 @@
 
 (defn- inet-by-name [host] (first (all-inets host)))
 
+(defn- inet-address-of
+  "The InetAddress host names, or nil when it does not resolve."
+  [host]
+  (try (inet-by-name host)
+       (catch java.io.IOException _ nil)))
+
 (defn- host-arg->inet
   "An InetAddress argument as it is, anything else resolved as a host name."
   [h]
@@ -487,13 +493,24 @@
                put-fd!
                #(throw (java.net.SocketException. "Socket is closed")))))
 
+(defn- check-port!
+  ([p] (check-port! p "port out of range:"))
+  ([p message]
+   (when-not (<= 0 p 65535)
+     (throw (IllegalArgumentException. (str message p))))
+   p))
+
 (defn- socket-ctor [& args]
   (let [inst (tt :socket "java.net.Socket")]
     (jolt.host/ref-put! inst :closed? false)
     (jolt.host/ref-put! inst :connected? false)
     (if (= 2 (count args))
-      (let [inet (host-arg->inet (first args))
-            p    (int (second args))
+      (let [host (first args)
+            ;; the JDK looks the name up, then checks the port, and connecting to a host
+            ;; it does not know fails with the name alone
+            inet (if (inet? host) host (inet-address-of host))
+            p    (check-port! (int (second args)))
+            _    (when-not inet (throw (java.net.UnknownHostException. (str host))))
             fam  (inet-family inet)]
         (scope/keeping
          (fn [hold]
@@ -1046,8 +1063,13 @@
 ;; do: a negative len must not reach recv, where it is a huge size_t.
 ;; A nil buffer is the JDK's NullPointerException; the unhinted alength would
 ;; pun it to 0 (jolt-gcce6) and let a read or write of nothing succeed.
-(defn- need-buffer [b]
-  (if (nil? b) (throw (NullPointerException.)) b))
+(defn- need-buffer
+  ([b] (need-buffer b "b"))
+  ([b arg-name]
+   (when (nil? b)
+     (throw (NullPointerException.
+             (str "Cannot read the array length because \"" arg-name "\" is null"))))
+   b))
 
 (defn- check-from-index-size! [b off len]
   (let [n (alength (need-buffer b))]
@@ -1121,8 +1143,8 @@
      ;; (jolt#954). This is the same argument-shaped dispatch io-streams.ss's
      ;; out-stream/write does.
      ([self b]
-      (if (bytes? b)
-        (write-bytes! self b 0 (alength b))
+      (if (or (nil? b) (bytes? b))
+        (write-bytes! self b 0 (alength (need-buffer b)))
         (let [_ (ensure-open! self)
               fd (jolt.host/ref-get self :fd)
               buf (ffi/alloc 1)]
@@ -1205,7 +1227,7 @@
       (put-fd! (new-fd! native/af-inet) native/af-inet)
       (jolt.host/ref-put! :closed? false)
       (jolt.host/ref-put! :bound? false))
-    (let [port    (int (first args))
+    (let [port    (check-port! (int (first args)) "Port value out of range: ")
           backlog (if (>= (count args) 2) (int (second args)) 50)
           inet    (if (and (>= (count args) 3) (some? (nth args 2)))
                     (host-arg->inet (nth args 2))
@@ -1486,17 +1508,6 @@
     (jolt.host/ref-put! :host host)
     (jolt.host/ref-put! :addr addr)
     (jolt.host/ref-put! :port (int port))))
-
-(defn- check-port! [p]
-  (when-not (<= 0 p 65535)
-    (throw (IllegalArgumentException. (str "port out of range:" p))))
-  p)
-
-(defn- inet-address-of
-  "The InetAddress host names, or nil when it does not resolve."
-  [host]
-  (try (inet-by-name host)
-       (catch java.io.IOException _ nil)))
 
 (defn- isa-ctor [& args]
   (case (count args)
@@ -2157,19 +2168,11 @@
     (jolt.host/ref-put! :fd (jolt.host/ref-get ch :fd))
     (jolt.host/ref-put! :socket ch)))
 
-;; the array of a channel stream's read or write, which the JDK measures first and
-;; names in its NullPointerException
-(defn- stream-array [b arg-name]
-  (when (nil? b)
-    (throw (NullPointerException.
-            (str "Cannot read the array length because \"" arg-name "\" is null"))))
-  b)
-
 ;; A stream's reads, and its writes, are synchronized on it, as the JDK's are, and its
 ;; close is not.
 (defn- generic-channel-read-into! [self b off len]
   (locking self
-    (check-from-index-size! (stream-array b "bs") off len)
+    (check-from-index-size! (need-buffer b "bs") off len)
     (if (zero? len)
       0
       (.read (jolt.host/ref-get self :channel)
@@ -2185,7 +2188,7 @@
             n (generic-channel-read-into! self b 0 1)]
         (if (= n 1) (bit-and (aget b 0) 0xff) -1)))
      ([self b]
-      (generic-channel-read-into! self b 0 (alength (stream-array b "b"))))
+      (generic-channel-read-into! self b 0 (alength (need-buffer b))))
      ([self b off len]
       (generic-channel-read-into! self b off len)))
    "available"
@@ -2202,7 +2205,7 @@
 ;; it, and nothing is held back, so there is nothing to flush.
 (defn- generic-channel-write-from! [self b off len]
   (locking self
-    (check-from-index-size! (stream-array b "bs") off len)
+    (check-from-index-size! (need-buffer b "bs") off len)
     (when (pos? len)
       (let [ch (jolt.host/ref-get self :channel)
             bb (java.nio.ByteBuffer/wrap b off len)]
@@ -2216,7 +2219,7 @@
      ([self b]
       (if (number? b)
         (generic-channel-write-from! self (byte-array [(unchecked-byte b)]) 0 1)
-        (generic-channel-write-from! self b 0 (alength (stream-array b "b")))))
+        (generic-channel-write-from! self b 0 (alength (need-buffer b)))))
      ([self b off len]
       (generic-channel-write-from! self b off len)))
    "flush" (fn [_] nil)

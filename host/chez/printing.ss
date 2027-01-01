@@ -64,7 +64,7 @@
 ;; values, recurses forever, and the JVM raises StackOverflowError for it. Here
 ;; the stack limit is sized from the heap, so the heap would fill first; instead
 ;; the nesting is checked for a cycle as it goes, with Brent's method: vreg 14
-;; holds #(saved depth power) for this thread's innermost IDeref being printed.
+;; holds #(saved depth power) for this thread's innermost one being printed.
 ;; Each level compares itself with saved, and when its depth reaches power it
 ;; becomes saved and power doubles. Printing walks one path at a time and takes
 ;; the same step from the same value, so a cycle on that path repeats and meets
@@ -81,6 +81,10 @@
           (else (loop (cdr as))))))
 (define (display-to port s) (display s port))
 (define (deref-print-to! port x state readable?)
+  (print-nested! x (lambda () (deref-print-body! port x state readable?))))
+;; Run THUNK, which prints a part of X that can lead back to X: what an IDeref holds, a
+;; var's metadata.
+(define (print-nested! x thunk)
   (let* ((st (virtual-register jolt-vreg-deref-printing))
          (saved (if (vector? st) (vector-ref st 0) #f))
          (depth (if (vector? st) (fx+ (vector-ref st 1) 1) 1))
@@ -94,7 +98,7 @@
     (jolt-locks-enter!)
     (dynamic-wind
       (lambda () (set-virtual-register! jolt-vreg-deref-printing next))
-      (jolt-masked-body (lambda () (deref-print-body! port x state readable?)))
+      (jolt-masked-body thunk)
       (jolt-masked-after lv (set-virtual-register! jolt-vreg-deref-printing st)))))
 ;; The {:status … :val …} part is a map print-method prints, so it is one more
 ;; *print-level* (# past the level, the value one deeper) and takes
@@ -335,10 +339,6 @@
 (define (pr-plain-to! p x)
   (unless (and pr-user-method-write (pr-user-method-write x p))
     (pr-builtin-to! p x)))
-(define (pr-dispatch-to! p x)
-  (cond ((pr-dup-mode?) (pr-dup-write x p))
-        ((and pr-user-method-write (pr-user-method-write x p)))
-        (else (pr-own-to! p x))))
 
 ;; Run thunk with the thread's print-dup slot set to on (#t or #f), restored
 ;; after. Under print-dup a string or a char prints readably whatever
@@ -513,25 +513,24 @@
         (if (jolt-truthy? t) t m))
       m))
 (define (pr-meta-to! p m)
-  (put-string p "^") (pr-dispatch-to! p (pr-meta-shown m)) (put-string p " "))
-;; The metadata to print before x, or jolt-nil. A var prints as #'ns/name (its
-;; {:ns :name} is derived, not user metadata) and a procedure is opaque — skip both.
-;; Empty metadata prints nothing, as print-meta's (pos? (count m)) has it.
+  (put-string p "^") (pr-to! p (pr-meta-shown m)) (put-string p " "))
+;; The metadata to print before x, or jolt-nil. Empty metadata prints nothing, as
+;; print-meta's (pos? (count m)) has it.
 (define (pr-user-meta x)
-  (if (or (var-cell? x) (procedure? x))
-      jolt-nil
-      (let ((m (jolt-meta x)))
-        (if (or (jolt-nil? m) (fx=? 0 (jolt-count m))) jolt-nil m))))
+  (let ((m (jolt-meta x)))
+    (if (or (jolt-nil? m) (fx=? 0 (jolt-count m))) jolt-nil m)))
+;; Writes the metadata of x, if any, before x is. A var can be in its own metadata.
+(define (pr-meta-of-to! p x)
+  (let ((m (pr-user-meta x)))
+    (cond ((jolt-nil? m))
+          ((var-cell? x) (print-nested! x (lambda () (pr-meta-to! p m))))
+          (else (pr-meta-to! p m)))))
 
 ;; ^meta only on the built-in path, as pr-to! above
 (define (jolt-pr-readable x)
-  (cond ((and (not (pr-metaless? x)) (pr-print-meta?))
-         (let ((m (pr-user-meta x)))
-           (if (jolt-nil? m)
-               (jolt-pr-readable-dispatch x)
-               (or (and pr-user-method-render (pr-user-method-render x))
-                   (string-append "^" (jolt-pr-readable-dispatch (pr-meta-shown m)) " "
-                                  (if (pr-fast-type? x) (jolt-pr-readable-base x) (pr-own-string x)))))))
+  (cond ((and (not (pr-metaless? x)) (pr-print-meta?) (not (jolt-nil? (pr-user-meta x))))
+         (or (and pr-user-method-render (pr-user-method-render x))
+             (pr-to-string (lambda (p x) (pr-meta-of-to! p x) (pr-own-to! p x)) x)))
         ;; a collection is written into one port rather than built level by
         ;; level; a scalar's or a host object's text is one string already
         (else (jolt-pr-readable-dispatch x))))
@@ -542,11 +541,8 @@
 ;; borrows one for its own type -- (defmethod print-method IPersistentMap ...)
 ;; calling the saved original -- does not come back to itself.
 (define (pr-builtin-to! p x)
-  (if (pr-stream-meta? x)
-      (let ((m (pr-user-meta x)))
-        (unless (jolt-nil? m) (pr-meta-to! p m))
-        (pr-own-to! p x))
-      (pr-own-to! p x)))
+  (when (pr-stream-meta? x) (pr-meta-of-to! p x))
+  (pr-own-to! p x))
 
 ;; What the JVM's built-in collection methods write: each prints the value in its
 ;; KEY's shape, over (seq x), whatever x is. IPersistentVector's writes a queue or
@@ -565,9 +561,7 @@
   (if (pr-shape-native? shape x)
       (pr-builtin-to! p x)
       (begin
-        (when (pr-stream-meta? x)
-          (let ((m (pr-user-meta x)))
-            (unless (jolt-nil? m) (pr-meta-to! p m))))
+        (when (pr-stream-meta? x) (pr-meta-of-to! p x))
         (if (jolt-print-hash?)
             (put-string p "#")
             (with-deeper-print

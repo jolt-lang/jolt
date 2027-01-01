@@ -895,17 +895,13 @@
 ;; keys/vals over a jrec read its entry seq (jolt-seq is method-first, so a
 ;; map-like deftype delegates to its Seqable; a defrecord's seq is its fields, so
 ;; the result is unchanged for records).
-(define (jrec-seq-col m which)
-  (let loop ((s (jolt-seq m)) (acc '()))
-    (if (jolt-nil? s) (list->cseq (reverse acc))
-        (loop (seq-step s) (cons (jolt-nth (seq-first s) which) acc)))))
 (define %r-jolt-keys jolt-keys)
 (set! jolt-keys (lambda (m) (cond ((jrec-plain? m) (list->cseq (jrec-plain-fold m (lambda (k v acc) (cons k acc)))))
-                                   ((jrec? m) (jrec-seq-col m 0))
+                                   ((jrec? m) (entry-seq-part m 0 sk-key-seq))
                                    (else (%r-jolt-keys m)))))
 (define %r-jolt-vals jolt-vals)
 (set! jolt-vals (lambda (m) (cond ((jrec-plain? m) (list->cseq (jrec-plain-fold m (lambda (k v acc) (cons v acc)))))
-                                   ((jrec? m) (jrec-seq-col m 1))
+                                   ((jrec? m) (entry-seq-part m 1 sk-val-seq))
                                    (else (%r-jolt-vals m)))))
 ;; A plain record's entries, as a right fold: STEP is called (k v acc) from the
 ;; LAST entry back to the first, so consing builds the entries in seq order —

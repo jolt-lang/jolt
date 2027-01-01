@@ -1846,17 +1846,18 @@ if [ "$got_pmb" != "member: pm:UTC 7 pq:UTC" ]; then
 fi
 
 # Every other way a program names a class: a constructor call (Class. ...), inside a
-# set literal, inside metadata, and in (Class/forName "..."). A provider each, since
-# one spelling alone would pull a shared one in for the others.
+# set literal, inside metadata, and in (Class/forName "...") with a slash or a dot. A
+# provider each, since one spelling alone would pull a shared one in for the others.
 echo "build smoke: provider of a class named by (Class. ...), in a set, in metadata, by Class/forName"
 ctp_app="$(mktemp -d)/ctp-app"
 mkdir -p "$ctp_app/src/ctp" "$ctp_app/lib/src/provct"
 echo '{:paths ["src"] :deps {local/provct {:local/root "lib"}}}' > "$ctp_app/deps.edn"
 cat > "$ctp_app/lib/deps.edn" <<'CTP_EOF'
 {:paths ["src"] :jolt/provides {provct.dot ["com.example.CtDot"] provct.set ["com.example.CtSet"]
-                                provct.meta ["com.example.CtMeta"] provct.forname ["com.example.CtForname"]}}
+                                provct.meta ["com.example.CtMeta"] provct.forname ["com.example.CtForname"]
+                                provct.dotname ["com.example.CtDotname"] provct.callname ["com.example.CtCallname"]}}
 CTP_EOF
-for ctp in Dot Set Meta Forname; do
+for ctp in Dot Set Meta Forname Dotname Callname; do
   ctp_ns="$(echo "$ctp" | tr 'A-Z' 'a-z')"
   cat > "$ctp_app/lib/src/provct/$ctp_ns.clj" <<CTP_EOF
 (ns provct.$ctp_ns)
@@ -1872,7 +1873,9 @@ cat > "$ctp_app/src/ctp/core.clj" <<'CTP_EOF'
            (t #(com.example.CtDot.))
            (t #(first #{(new com.example.CtSet)}))
            (t #(:a (meta ^{:a (new com.example.CtMeta)} [1])))
-           (t #(.getName (Class/forName "com.example.CtForname")))))
+           (t #(.getName (Class/forName "com.example.CtForname")))
+           (t #(.getName (. Class forName "com.example.CtDotname")))
+           (t #(.getName (. java.lang.Class (forName "com.example.CtCallname"))))))
 CTP_EOF
 ctp_out="$(dirname "$out")/ctp-bin"
 if ! JOLT_PWD="$ctp_app" "$jolt" build -m ctp.core -o "$ctp_out" >"$ctp_out.log" 2>&1; then
@@ -1880,8 +1883,9 @@ if ! JOLT_PWD="$ctp_app" "$jolt" build -m ctp.core -o "$ctp_out" >"$ctp_out.log"
 fi
 got_ctp="$(cd / && "$ctp_out" 2>&1)"
 rm -rf "$(dirname "$ctp_app")"
-if [ "$got_ctp" != "named: dot set meta com.example.CtForname" ]; then
-  echo "  FAIL: a class-spelling provider missing from the binary — want 'named: dot set meta com.example.CtForname', got \`$got_ctp\`"; exit 1
+want_ctp="named: dot set meta com.example.CtForname com.example.CtDotname com.example.CtCallname"
+if [ "$got_ctp" != "$want_ctp" ]; then
+  echo "  FAIL: a class-spelling provider missing from the binary — want '$want_ctp', got \`$got_ctp\`"; exit 1
 fi
 
 # Two providers no class name in the entry leads to. A runtime method can answer a

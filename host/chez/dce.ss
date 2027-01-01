@@ -367,9 +367,6 @@
     ;; post-prelude's read-line wrapper routes a host reader in *in* to its own
     ;; readLine and closes over the overlay version for the reify reader
     "clojure.core/read-line"
-    ;; the LispReader$StringReader shim (host-static-methods.ss) pulls the literal
-    ;; off the reader it is handed, a line at a time, through the IReader method
-    "clojure.core/-read-line"
      ;; post-prelude taxonomy wrappers close over the overlay versions
      "clojure.core/ifn?" "clojure.core/seqable?"
      ;; post-prelude's coll? (deftype and reify collections) closes over the
@@ -388,6 +385,9 @@
     "clojure.core/__print1"
     ;; load-reader (compile-eval.ss) drains its reader through slurp
     "clojure.core/slurp"
+    ;; *in* reads standard input through these (reader.ss), which the host defines
+    "clojure.core/__stdin-read-line" "clojure.core/__stdin-read-chunk"
+    "clojure.core/__stdin-ready?"
     ;; the multimethod dispatch cache resolves the hierarchy value per call
     ;; (mm-current-hierarchy, multimethods.ss); mm-prefers? walks parents
     "clojure.core/global-hierarchy" "clojure.core/parents"
@@ -437,7 +437,9 @@
      "clojure.core.async.impl.protocols/blockable?"
      "clojure.core.async.impl.protocols/__claim-handler"
      "clojure.core.async.impl.protocols/__claim-handler-pair"
-     "clojure.core.async.impl.protocols/__same-handler-lock?")
+     "clojure.core.async.impl.protocols/__same-handler-lock?"
+     ;; chan asks a buffer of the program's whether it is one
+     "clojure.core.async.impl.protocols/UnblockingBuffer")
     ;; nio-file.ss: FileTime/from of an Instant
     ("jolt.time.instant" "jolt.time.instant/inst?" "jolt.time.instant/inst-nanos")
     ;; clojure.edn/read over a host reader (post-prelude.ss, io.ss)

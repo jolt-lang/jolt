@@ -41,7 +41,7 @@
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor flonum-node? emit-seed-callable-invoke
-                     call-orderer ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
+                     call-orderer ifn-kind lookup-restore native-op node-inline-chain ordered-call paired-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
                      plain-call protocol-shim-call? record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
@@ -1105,7 +1105,8 @@
        :else (emit-native-invoke c)))))
 
 (defn- emit-invoke [node]
-  (let [tail? *tail?*]           ; capture: children below emit non-tail
+  (let [tail? *tail?*            ; capture: children below emit non-tail
+        node (or (paired-call node) node)]
    (binding [*tail?* false]
     (or (emit-fused-invoke emit node tail?)
       (emit-closed-reify emit node)
@@ -1413,11 +1414,13 @@
     :proto-guard (spec/emit-proto-guard emit node)
     ;; (set! (.-field obj) val) -> mutate the deftype instance field in place.
     ;; Inside a def the site keeps the resolved slot (records.ss jolt-set-own-field!).
-    :set-field (let [kw (hoist-const (str "(keyword #f " (chez-str-lit (:field node)) ")"))]
-                 (if (and (var-cache?) *const-pool*)
-                   (str "(jolt-set-own-field! " (hoist-const-per-site "(jrec-field-site-make)") " "
-                        (emit (:obj node)) " " kw " " (emit (:val node)) ")")
-                   (str "(jolt-set-field! " (emit (:obj node)) " " kw " " (emit (:val node)) ")")))
+    :set-field (let [kw (hoist-const (str "(keyword #f " (chez-str-lit (:field node)) ")"))
+                     head (if (and (var-cache?) *const-pool*)
+                            (str "(jolt-set-own-field! " (hoist-const-per-site "(jrec-field-site-make)") " ")
+                            "(jolt-set-field! ")
+                     operands [(:obj node) (:val node)]]
+                 (ordered-call operands (mapv emit operands)
+                               (fn [[obj v]] (str head obj " " kw " " v ")"))))
     ;; a non-top-level defmacro -> def the expander fn + mark the var a macro at
     ;; runtime (the spine does the same for top-level forms). mark-macro! answers
     ;; the var, which is the form's value, as defmacro's defn is on the JVM.
@@ -1567,6 +1570,7 @@
      (binding [*const-pool* nil
                ;; it runs as the unit loads
                session/*in-fn?* false
+               jolt.backend-scheme.hoist/*fn-pool* nil
                jolt.backend-scheme.hoist/*cache-cells* nil
                jolt.backend-scheme.hoist/*const-ids* nil
                literals/*quote-pool* nil
@@ -1863,7 +1867,7 @@
    #'jolt.backend-scheme.lambda/*step-variant*
    #'jolt.backend-scheme.hoist/*cache-cells*
    #'jolt.backend-scheme.hoist/*const-pool* #'jolt.backend-scheme.hoist/*pool-at-load?*
-   #'jolt.backend-scheme.hoist/*const-ids*
+   #'jolt.backend-scheme.hoist/*const-ids* #'jolt.backend-scheme.hoist/*fn-pool*
    #'jolt.backend-scheme.hoist/*load-time-pool*
    #'jolt.backend-scheme.once/*once-clears*
    #'session/*in-emit?* #'session/*unit-line-base* #'session/*in-fn?* #'session/*callsites-at-load?*

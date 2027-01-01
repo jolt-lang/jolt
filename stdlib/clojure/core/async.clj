@@ -892,7 +892,7 @@
   (a raw fd read, a blocking FFI call): that pins the fiber's
   carrier, and a real OS thread is the escape."
   [& body]
-  `(thread-call (fn [] ~@body) :io))
+  `(thread-call (^:once fn* [] ~@body) :io))
 
 ;; --- pipe / pipeline --------------------------------------------------------
 

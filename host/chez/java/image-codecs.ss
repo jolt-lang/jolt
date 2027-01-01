@@ -132,6 +132,11 @@
   (lambda (w) (vector (jhost-tag w) (list (jxw-inner w))))
   (lambda (tag) (let ((w (make-jhost tag (vector #f #f)))) (vector-set! (jhost-state w) 1 (object-monitor w)) w))
   (lambda (w items) (vector-set! (jhost-state w) 0 (car items))))
+;; a persistent map's keySet, values and entrySet (apersistent-map.ss) with the map
+(register-image-codec! "clojure.lang.APersistentMap$5" '("jx-pm-keyset" "jx-pm-values" "jx-pm-entryset")
+  (lambda (v) (vector (jhost-tag v) (list (pmv-map v))))
+  (lambda (tag) (make-jhost tag (vector #f)))
+  (lambda (v items) (vector-set! (jhost-state v) 0 (car items))))
 ;; a checked one (jutil-checked.ss) with the classes it checks against too
 (register-image-codec! "java.util.Collections$CheckedCollection"
   '("jx-checked-coll" "jx-checked-queue" "jx-checked-set" "jx-checked-sortedset" "jx-checked-navset"
@@ -277,6 +282,6 @@
 (register-image-refusal!
   '("in-stream" "out-stream" "char-reader" "char-writer" "reader-adapter" "pushback-reader"
     "piped-reader" "piped-writer"
-    "line-numbering-pushback-reader" "string-reader" "print-stream" "print-writer" "port-writer"
+    "line-numbering-pushback-reader" "string-reader" "char-array-reader" "print-stream" "print-writer" "port-writer"
     "random-access-file" "file-channel" "console")
   "it is an open stream over a port this process holds; write what it reads or wrote instead")

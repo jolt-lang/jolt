@@ -540,8 +540,12 @@
 (define (jolt-rec-short v) (jolt-short-cast (field-number v)))
 (define (jolt-rec-byte v) (jolt-byte-cast (field-number v)))
 (define (jolt-rec-float v) (jolt-float (field-number v)))
-(define (jolt-rec-char v) (if (jolt-char-pred? v) v (jolt-cast-throw v "java.lang.Character")))
-(define (jolt-rec-boolean v) (if (boolean? v) v (jolt-cast-throw v "java.lang.Boolean")))
+(define (jolt-rec-char v)
+  (if (jolt-char-pred? v) v
+      (jolt-cast-throw v "java.lang.Character" (jolt-null-invoke "java.lang.Character.charValue()" "x"))))
+(define (jolt-rec-boolean v)
+  (if (boolean? v) v
+      (jolt-cast-throw v "java.lang.Boolean" (jolt-null-invoke "java.lang.Boolean.booleanValue()" "x"))))
 (define jolt-field-casts
   (list (cons "int" jolt-rec-int) (cons "short" jolt-rec-short) (cons "byte" jolt-rec-byte)
         (cons "float" jolt-rec-float) (cons "char" jolt-rec-char) (cons "boolean" jolt-rec-boolean)))
@@ -552,8 +556,10 @@
 ;; name, which is what (.f x) then calls; (.-f x) still reads the field. final? is
 ;; a field with no mutability hint, which set! refuses.
 (define chez-type-fields-tbl (make-hashtable string-hash string=?))
+(define (chez-type-fields cls)
+  (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-type-fields-tbl cls '())))
 (define (chez-type-field cls nm)
-  (let ((es (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-type-fields-tbl cls '()))))
+  (let ((es (chez-type-fields cls)))
     (or (assoc nm es)
         ;; another spelling of it: (.my_field x), as jrec-member-field
         (and (pair? es)

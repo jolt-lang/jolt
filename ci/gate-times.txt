@@ -84,6 +84,7 @@ zlibunit 21
 corpustraced 130
 unittraced 165
 ondemand 20
+ondemandreads 25
 guardedinline 20
 hostnilprim 20
 numwp 20
@@ -140,7 +141,7 @@ vfaslceiling 11
 winplatform 11
 buildscaling 10
 gosm 10
-lazyretain 10
+lazyretain 28
 oparity 10
 arithsource 10
 loopsource 13

@@ -227,15 +227,14 @@
   (vec (reverse (drop-while pred (reverse xs)))))
 
 (defn- evaluate-frame?
-  "A frame line of `evaluate` itself. Its own capture can name it
-  jolt.nrepl/evaluate or render it bare, as `evaluate`, and a fn literal inside
-  it (the body that runs the eval under its try) by its label,
-  jfn$jolt.nrepl/evaluate$<n>."
+  "A frame line of `evaluate` itself, or of evaluate-form, its part that runs the eval
+  under a try. Its own capture can name it jolt.nrepl/evaluate or render it bare, as
+  `evaluate`, and a fn literal inside it by its label, jfn$jolt.nrepl/evaluate$<n>."
   [line]
   (let [t (str/trim line)]
     (or (str/starts-with? t "jolt.nrepl/evaluate")
-        (str/starts-with? t "jfn$jolt.nrepl/evaluate$")
-        (= "evaluate" (first (str/split t #"\s"))))))
+        (str/starts-with? t "jfn$jolt.nrepl/evaluate")
+        (contains? #{"evaluate" "evaluate-form"} (first (str/split t #"\s"))))))
 
 (defn- cut-at-eval
   "Frame lines (\"    ns/fn (file:line)\") down to the first of `evaluate`'s own.
@@ -535,6 +534,26 @@
                  (when (and (thread-bound? v) (not (identical? (var-get v) (get before v v))))
                    (swap! kept assoc v (var-get v))))))))))
 
+(defn- evaluate-form
+  "Call EV, which evaluates code, and print what it returns -> the state eval-result reads."
+  [ev]
+  (let [phase (volatile! nil)
+        state (volatile! {})]
+    (try
+      (let [v (if-let [w *eval-wrapper*] (w ev) (ev))]
+        (vreset! state {:result v :evaluated true})
+        (vreset! phase :print-eval-result)
+        (vswap! state assoc :printed (pr-str v)))
+      (catch :default e
+        ;; the stack below this handler is evaluate's own and its caller's: taken
+        ;; here, only when an eval fails, since a stack walk per eval was most of
+        ;; its cost
+        (let [f (eval-failure e @phase (outer-frames))]
+          (reset! last-backtrace (:backtrace f))
+          (vswap! state merge (dissoc f :backtrace)))))
+    (record-history! @state)
+    (assoc @state :ns-after (str (ns-name *ns*)))))
+
 (defn evaluate
   "Evaluate `code` (optionally in loaded ns `ns-str`). Returns
   {:value .. :out .. :ns .. :err ..}. As JVM nREPL's eval does, it binds *ns*
@@ -566,6 +585,12 @@
   start with the values in it and it takes the ones the code set!s: how a session
   has a (set! *print-length* 20) hold for the evals after it.
 
+  With :each in the map the forms of `code` are evaluated one after another, as JVM
+  nREPL evaluates them, and it is called with the answer of each, a map such as this
+  returns, once what the form wrote is flushed. One that throws does not keep the
+  forms after it from being evaluated; one that does not read is the last. What
+  evaluate returns is the last one's. A :load is one form here.
+
   On an error :value is nil and :err is the message (err-msg), then a newline and
   the trace block when the error has frames of its own (see
   last-error-backtrace). Alongside it, for a middleware that sends what JVM
@@ -575,42 +600,32 @@
     :ex-class       the `ex` string, \"class java.lang.ArithmeticException\"
     :root-ex-class  the `root-ex` string, the class of the root cause"
   ([code ns-str] (evaluate code ns-str nil))
-  ([code ns-str {on-out :out on-err :err load? :load file :file :as opts}]
+  ([code ns-str {on-out :out on-err :err load? :load file :file each :each :as opts}]
    (let [eval-ns (start-ns ns-str)
          state (atom {:ns-after (str (ns-name eval-ns))})
          kept (or (:vars opts) (atom {}))
          ;; the code's source path as eval-string / load-string take it
          src (when file
                (if (contains? opts :file-name) [file (:file-name opts)] [file]))
+         run-form (fn [ev]
+                    (reset! state (evaluate-form ev))
+                    (when each
+                      (.flush *err*)
+                      (flush)
+                      (each (eval-result @state ""))))
+         ;; strict, as clojure.main's REPL and `jolt repl`: an undefined name is
+         ;; "Unable to resolve symbol", and a forward reference across evals takes
+         ;; a declare. eval-string, not load-string: load-string binds *ns* for its
+         ;; own load, and this eval's switch must reach :ns. A load-file op is a
+         ;; load, as nREPL's is (Compiler.load): the file's ns form does not switch
+         ;; the session.
          run (fn []
                (binding [*capturing-thread* (Thread/currentThread)
                          *ns* eval-ns]
-                 (let [phase (volatile! nil)]
-                   (try
-                        ;; strict, as clojure.main's REPL and `jolt repl`: an
-                        ;; undefined name is "Unable to resolve symbol", and a
-                        ;; forward reference across evals takes a declare.
-                        ;; eval-string, not load-string: load-string binds *ns*
-                        ;; for its own load, and this eval's switch must reach :ns
-                        (let [ev (fn []
-                                   (if load?
-                                     ;; a load-file op is a load, as nREPL's is
-                                     ;; (Compiler.load): the file's ns form does
-                                     ;; not switch the session
-                                     (if src (apply jolt.host/load-string code src) (load-string code))
-                                     (if src (apply jolt.host/eval-string code src) (jolt.host/eval-string code))))
-                              v (if-let [w *eval-wrapper*] (w ev) (ev))]
-                          (swap! state assoc :result v :evaluated true)
-                          (vreset! phase :print-eval-result)
-                          (swap! state assoc :printed (pr-str v)))
-                        (catch :default e
-                          ;; the stack below this handler is evaluate's own
-                          ;; and its caller's: taken here, only when an eval fails,
-                          ;; since a stack walk per eval was most of its cost
-                          (let [f (eval-failure e @phase (outer-frames))]
-                            (reset! last-backtrace (:backtrace f))
-                            (swap! state merge (dissoc f :backtrace))))
-                        (finally (swap! state assoc :ns-after (str (ns-name *ns*))))))))
+                 (cond
+                   load? (run-form (fn [] (apply jolt.host/load-string code src)))
+                   each  (apply jolt.host/eval-forms code run-form src)
+                   :else (run-form (fn [] (apply jolt.host/eval-string code src))))))
          run (fn [] (with-kept-vars kept run))
          out (if on-out
                (let [ow (chunk-writer on-out)
@@ -620,7 +635,6 @@
                       (finally (.flush ow) (when ew (.flush ew))))
                  "")
                (with-out-str (run)))]
-     (record-history! @state)
      (eval-result @state out))))
 
 ;; ops middleware advertise via describe (built-ins + any a library registers).
@@ -733,17 +747,27 @@
                               :vars (atom (if vars @vars {}))})
     id))
 
+(defn- respond-with-answer
+  "Send what a form came to: its value, or for an error, as JVM nREPL sends one, the
+  err->msg text and then the classes with eval-error."
+  [request {:keys [value ns err err-msg ex-class root-ex-class]}]
+  (if err
+    (do (respond request {"err" err-msg})
+        (respond request {"ex" ex-class "root-ex" root-ex-class "status" ["eval-error"]}))
+    (respond request {"value" value "ns" ns})))
+
 (defn- respond-to-eval
-  "Run the code of an eval or a load-file request and answer it."
+  "Run the code of an eval or a load-file request and answer each of its forms, then done."
   [request load?]
   (let [sid (get request "session")
         code (wire-> (get request (if load? "file" "code")))
         ;; output goes out as it is printed, each flush its own `out` (or
         ;; `err`) message, ahead of the value
         req-ns (explicit-ns request)
-        {:keys [value ns err err-msg ex-class root-ex-class]}
+        {:keys [ns]}
         (evaluate code (or req-ns (session-ns-name sid))
-                  {:out #(respond request {"out" %})
+                  {:each #(respond-with-answer request %)
+                   :out #(respond request {"out" %})
                    :err #(respond request {"err" %})
                    :vars (get-in @sessions [sid :vars])
                    :load load?
@@ -758,13 +782,7 @@
     ;; nREPL restores the session's *ns* after one.
     (when (nil? req-ns)
       (swap! sessions (fn [m] (if (contains? m sid) (assoc-in m [sid :ns] ns) m))))
-    ;; an error goes out as JVM nREPL sends it: the err->msg text, then the
-    ;; classes with eval-error, then done on its own
-    (if err
-      (do (respond request {"err" err-msg})
-          (respond request {"ex" ex-class "root-ex" root-ex-class "status" ["eval-error"]})
-          (respond request {"status" ["done"]}))
-      (respond request {"value" value "ns" ns "status" ["done"]}))))
+    (respond request {"status" ["done"]})))
 
 (defn- built-in-handler [request]
   (let [op (get request "op")

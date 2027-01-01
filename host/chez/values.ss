@@ -988,9 +988,8 @@
         ((and (procedure? a) (procedure? b)) #f)
         ;; ...and a fn is never equal to a base scalar or to jolt's own vector,
         ;; map or set: no collection's equiv accepts one. data.json asks
-        ;; (= value-fn v) of every map entry it writes. A class is another
-        ;; matter (a deftype's token is a procedure) and stays below. The pairs
-        ;; are in eq-fast-probes.
+        ;; (= value-fn v) of every map entry it writes. The pairs are in
+        ;; eq-fast-probes.
         ((and (procedure? a) (or (base-scalar? b) (pvec? b) (pmap? b) (pset? b))) #f)
         ((and (procedure? b) (or (base-scalar? a) (pvec? a) (pmap? a) (pset? a))) #f)
         ;; two vars: the same ns and name (vars.ss). Every binding frame is a
@@ -1003,6 +1002,20 @@
         ;; ahead of the walk it sat at the end of (records-coll.ss jrec-equiv=?,
         ;; loads later — runtime forward ref). The pair is in eq-fast-probes.
         ((and (jrec? a) (jrec? b)) (jrec-equiv=? a b))
+        ;; Two classes, by class-model.ss's rule (by name; a retired one only to
+        ;; itself), and a class against a base scalar, never equal (Class.equals
+        ;; is identity). A handler table keyed by class (Fressian's writer, a
+        ;; multimethod's) asks this per entry, and the walk has ~28 arms ahead of
+        ;; a class's, more per library loaded.
+        ;; jolt-class-value? answers #f until class-model.ss installs jclass?, so
+        ;; jolt=2 can run during boot, before classes exist. jolt-class-compare
+        ;; (class-model.ss jclass-compare) gives the class arms' answer for a
+        ;; class against another class, a procedure or a base scalar, and 'walk
+        ;; for anything else. Those pairs are in eq-fast-probes.
+        ((jolt-class-value? a) (let ((r (jolt-class-compare a b)))
+                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
+        ((jolt-class-value? b) (let ((r (jolt-class-compare b a)))
+                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
         ;; one of jolt's own vector, map or set types against a base scalar, in
         ;; either order: Util.equiv asks the collection's equiv, which is false
         ;; against a non-collection, so nothing else is asked. (= v "s") used
@@ -1051,20 +1064,6 @@
                ((and (char? a) (char? b)) (char=? a b))
                ((and (boolean? a) (boolean? b)) (eq? a b))
                (else #f)))
-        ;; Two classes, by class-model.ss's rule (by name; a retired one only to
-        ;; itself), and a class against a base scalar, never equal (Class.equals
-        ;; is identity). A class sat behind ~28 arms, more per library loaded, so
-        ;; (= Long Double) cost 373 ns where the JVM takes 9, and a handler table
-        ;; keyed by class (Fressian's writer, a multimethod's) paid it per entry.
-        ;; jolt-class-value? answers #f until class-model.ss installs jclass?, so
-        ;; jolt=2 can run during boot, before classes exist. jolt-class-compare
-        ;; (class-model.ss jclass-compare) gives the class arms' answer for a
-        ;; class against another class, a procedure or a base scalar, and 'walk
-        ;; for anything else. Those pairs are in eq-fast-probes.
-        ((jolt-class-value? a) (let ((r (jolt-class-compare a b)))
-                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
-        ((jolt-class-value? b) (let ((r (jolt-class-compare b a)))
-                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
         (else (jolt=2-walk a b))))
 ;; A type's own equals or equiv answers ahead of the arms, where Util.equiv asks it: an
 ;; arm claims every pair with a value of its type on either side, and says false for a

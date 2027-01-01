@@ -188,7 +188,8 @@
     (go-chan-register! w)                     ; before the spawn — see async.ss
     (jolt-fiber-spawn/chan
      (lambda ()
-       (let ((r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))
+       ;; a kill goes by: the fiber dies of it, which closes w (fibers.ss jolt-fiber-dead!)
+       (let ((r (jolt-catch-when (e ((not (jolt-kill? e)) (cons #f e))) (cons #t (jolt-invoke thunk)))))
          (if (car r)
              (begin
                (when task? (jthread-task-over!))
@@ -409,8 +410,8 @@
   (lambda (fib throwable) (if (jolt-fiber-interrupt! fib throwable) #t #f)))
 (def-var! "jolt.host" "fiber-kill!"
   (lambda (fib throwable) (if (jolt-fiber-kill! fib throwable) #t #f)))
-(def-var! "jolt.host" "fiber-masked" (lambda (f) (jolt-fiber-masked (lambda () (jolt-invoke f)))))
-(def-var! "jolt.host" "fiber-unmasked" (lambda (f) (jolt-fiber-unmasked (lambda () (jolt-invoke f)))))
+(def-var! "jolt.host" "fiber-masked" (lambda (f) (jolt-fiber-masked (lambda () (jolt-invoke0 f)))))
+(def-var! "jolt.host" "fiber-unmasked" (lambda (f) (jolt-fiber-unmasked (lambda () (jolt-invoke0 f)))))
 ;; Unguarded full collect for the R8 gate: System/gc swallows Chez's
 ;; "cannot collect when multiple threads are active" refusal (the JVM-faithful
 ;; guarded no-op), but the gate must SEE that refusal when the poller's blocking

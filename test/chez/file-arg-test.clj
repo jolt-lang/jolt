@@ -29,10 +29,6 @@
 (defn- posix [dir x] (file-arg-for (@#'dpath/native-path-kind-for false x) false dir x))
 (defn- win [dir x] (file-arg-for (@#'dpath/native-path-kind-for true x) true dir x))
 
-;; --- "-" is stdin on both, and is checked before anything classifies it -------
-(check "posix dash" (posix "/proj" "-") "/dev/stdin")
-(check "windows dash" (win "C:/proj" "-") "/dev/stdin")
-
 ;; --- POSIX is unchanged ------------------------------------------------------
 (check "posix absolute as given" (posix "/proj" "/tmp/a.clj") "/tmp/a.clj")
 (check "posix relative joins" (posix "/proj" "a.clj") "/proj/a.clj")

@@ -123,7 +123,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke emitcachesmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   corpustraced unittraced unituncached readscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable ondemand expandpreempt poolshape coreproc grenadine sentinelthrow \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable ondemand ondemandreads expandpreempt poolshape coreproc grenadine sentinelthrow \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer typeconstraint inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
   deadhost recordshadow guardcheck emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
@@ -189,7 +189,7 @@ CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaud
   transient sortedcoll rrbprop rrbscaling stateimage infer typeconstraint inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash stringloops opfacts instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext termopen dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
-  fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
+  fnform ondemand ondemandreads expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
   inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck tablelockcheck mmepochcheck threadparamcheck parkcheck guardcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure collecthurry buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke chezpatches attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
@@ -844,11 +844,11 @@ readscaling: testbin
 # in backend emit-fn).
 lazyretain: testbin
 	@t=test/lazy_retention_test.clj; j=target/release/jolt; fails=0; n=0; \
-	 for c in $$(JOLT_NO_USER_DEPS=1 $$j run $$t); do \
+	 for c in $$(JOLT_NO_USER_DEPS=1 $$j run $$t); do for m in run script; do \
 	   n=$$((n + 1)); \
-	   out=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=256m timeout 60 $$j run $$t $$c 2>&1 | tail -1); \
-	   case "$$out" in "$$c ok") ;; *) fails=$$((fails + 1)); echo "FAIL lazyretain: $$c: $${out:-timed out}";; esac; \
-	 done; \
+	   out=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=256m timeout 60 $$j $$m $$t $$c 2>&1 | tail -1); \
+	   case "$$out" in "$$c ok") ;; *) fails=$$((fails + 1)); echo "FAIL lazyretain: jolt $$m, $$c: $${out:-timed out}";; esac; \
+	 done; done; \
 	 [ "$$fails" = 0 ] || exit 1; \
 	 echo "lazyretain: $$n cases in constant memory under a 256MB heap"
 
@@ -1821,6 +1821,12 @@ fnform:
 ondemand: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/ondemand-smoke.sh
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_OD_TIER_THRESHOLD=1 sh test/chez/ondemand-smoke.sh
+
+# No read of a local on demand finds the slot its last use emptied, in a sample of the
+# corpus with nothing tiered up.
+ondemandreads:
+	@JOLT_ON_DEMAND=1 JOLT_OD_TIER_THRESHOLD=0 JOLT_CORPUS_READS=1 JOLT_CORPUS_LIMIT=2400 \
+	  $(CHEZ) --script host/chez/run-corpus.ss
 
 # Protocol calls on built-in types answer from the flat table (protocols.ss
 # proto-host-vtable-ref) as the tag walk would, across extension, redefinition and

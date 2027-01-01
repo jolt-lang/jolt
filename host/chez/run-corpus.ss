@@ -14,6 +14,9 @@
 ;;   JOLT_CHEZ_ZJ_FLOOR=N   override the regression floor (default 4590)
 ;;   JOLT_CORPUS_LIMIT=N    every-Nth stride (fast iteration; floor drops to 0)
 ;;   JOLT_DUMP_CRASH_LABELS=1   list crash + allowlisted labels
+;;   JOLT_CORPUS_READS=1    with JOLT_ON_DEMAND=1: check only that no read of a local
+;;                          finds the slot its last use emptied (ondemand.ss); what a
+;;                          row answers there is the ondemand gate's
 (import (chezscheme))
 
 (load "host/chez/run-gate-harness.ss")
@@ -159,6 +162,12 @@
 (define (corpus-eval src)
   (parameterize ((current-output-port (open-output-string))) (jolt-compile-eval src "user")))
 
+(define reads? (equal? (getenv "JOLT_CORPUS_READS") "1"))
+(define emptied '())       ; (label . local)
+(define row-label #f)
+(when reads?
+  (set! od-emptied-read! (lambda (name) (set! emptied (cons (cons row-label name) emptied)))))
+
 (define t0 (current-time))
 (let loop ((i 0))
   (when (< i (pvec-count corpus))
@@ -166,6 +175,7 @@
            (label (jolt-get row kw-label))
            (ev-src (jolt-get row kw-expected))
            (av-src (jolt-get row kw-actual)))
+      (set! row-label label)
       (cond
         ((hashtable-ref skip-blocking label #f)
          (set! throws (+ throws 1)))
@@ -200,6 +210,15 @@
                    (else (set! diverged (cons (cons label (zj-clean (jolt-final-str av))) diverged))))))))
          (zj-reset!))))
     (loop (+ i stride))))
+
+(when reads?
+  (for-each (lambda (p) (printf "  [~a] reads ~a after its last use\n" (car p) (cdr p)))
+            (list-head emptied (min 40 (length emptied))))
+  (printf "~a: ~a reads of an emptied local in ~a rows, ~a fn arities compiled on demand\n"
+          (if (null? emptied) "ok" "FAIL") (length emptied)
+          (+ pass throws (length crashes) (length diverged) (length known-hit))
+          od-stat-arities-compiled)
+  (exit (if (and (null? emptied) (> od-stat-arities-compiled 1000)) 0 1)))
 
 (define n-eval (+ pass (length crashes) (length diverged) (length known-hit)))
 (define secs (let ((d (time-difference (current-time) t0)))

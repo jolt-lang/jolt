@@ -750,7 +750,7 @@
 ;; to render as "#object[[C …]" straight into the stream. A byte[] is NOT handled
 ;; here: print/println have no byte[] overload on the JVM and fall to
 ;; print(Object), so it renders as an object, and only write puts its bytes out.
-;; char-array-arg? is string-builder.ss's, char-array->string natives-array.ss's.
+;; char-array-arg? is string-builder.ss's, char-array-piece natives-array.ss's.
 (define (byte-array-arg? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
 ;; What print(x) and println(x) put out: String.valueOf, so a number is its
 ;; digits where write(int)'s is a character. A char[] is its characters, by name and
@@ -917,6 +917,17 @@
       (else (throw-jvm 'NullPointerException
                        (jolt-null-invoke "String.getChars(int, int, char[], int)"
                                          (if (eq? family 'buffered) "s" "str")))))))
+;; The LEN characters of a String or char[] from OFF on, or #f when they are not all
+;; there or none are asked for, which each kind of writer answers in its own way.
+(define (writer-range-piece x off len)
+  (and (fixnum? off) (fixnum? len) (fx<=? 0 off) (fx<? 0 len)
+       (cond ((string? x)
+              (let ((n (string-length x)))
+                (cond ((fx=? len n) (and (fx=? off 0) x))
+                      ((fx<=? len (fx- n off)) (substring x off (fx+ off len)))
+                      (else #f))))
+             ((char-array-arg? x) (and (fx<=? len (fx- (ja-len x) off)) (char-array-piece x off len)))
+             (else #f))))
 (define (writer-piece-range sink x rest)
   (define (refuse) (no-method-throw "write" sink (fx+ 1 (length rest))))
   (define (bytes?) (and (byte-array-arg? x) (string=? (jhost-tag sink) "port-writer")))
@@ -930,6 +941,7 @@
            (else (refuse))))
     ((not (and (pair? (cdr rest)) (null? (cddr rest)) (writer-int? (car rest)) (writer-int? (cadr rest))))
      (refuse))
+    ((writer-range-piece x (car rest) (cadr rest)))
     ((string? x) (string-write-range sink x (jnum->exact (car rest)) (jnum->exact (cadr rest))))
     ;; a char[] region is (off, len) over the array's own units
     ((char-array-arg? x)
@@ -1316,22 +1328,29 @@
 ;; none. close flushes, then calls close-fn if given; a second close does nothing.
 ;; (binding [*out* (PrintWriter-on f nil)] …) routes print/pr through it because
 ;; they write via the jhost's "write" method.
-;; State is #(buffer flush-fn close-fn closed?).
+;; State is #(buffer flush-fn close-fn closed?), the buffer a box with the pieces written
+;; since the last flush, newest first.
 (define (pwo-buf self) (vector-ref (jhost-state self) 0))
 (define (pwo-flush-fn self) (vector-ref (jhost-state self) 1))
 (define (pwo-close-fn self) (vector-ref (jhost-state self) 2))
 (define (pwo-closed? self) (vector-ref (jhost-state self) 3))
+(define (pwo-text self) (strings-append (reverse (unbox (pwo-buf self)))))
 (define (pwo-add! self s)
-  (stream-call self #t (set-box! (pwo-buf self) (string-append (unbox (pwo-buf self)) s))))
+  (unless (fx=? (string-length s) 0)
+    (stream-call self #t (set-box! (pwo-buf self) (cons s (unbox (pwo-buf self)))))))
 (define (pwo-flush! self)
   (let ((b (pwo-buf self)) (ff (pwo-flush-fn self)))
-    (unless (or (pwo-closed? self) (string=? (unbox b) ""))
-      (unless (jolt-nil? ff) (jolt-invoke ff (unbox b)))
-      (set-box! b ""))
+    (unless (or (pwo-closed? self) (null? (unbox b)))
+      (unless (jolt-nil? ff) (jolt-invoke ff (pwo-text self)))
+      (set-box! b '()))
     jolt-nil))
-(define (jolt-print-writer-on flush-fn close-fn)
-  (make-print-writer
-    (list (make-jstream "print-writer-on" (vector (box "") flush-fn close-fn #f) (new-program-lock)))))
+(define jolt-print-writer-on
+  (case-lambda
+    ((flush-fn close-fn) (jolt-print-writer-on flush-fn close-fn #f))
+    ((flush-fn close-fn autoflush?)
+     (make-print-writer
+       (list (make-jstream "print-writer-on" (vector (box '()) flush-fn close-fn #f) (new-program-lock))
+             autoflush?)))))
 (register-host-methods! "print-writer-on"
   (list (cons "write" (lambda (self x . rest)
                         (pwo-add! self (sink-text self (writer-piece-range self x rest)))
@@ -1348,7 +1367,7 @@
                           (let ((cf (pwo-close-fn self)))
                             (unless (jolt-nil? cf) (jolt-invoke cf))))
                         jolt-nil))
-        (cons "toString" (lambda (self) (unbox (pwo-buf self))))))
+        (cons "toString" pwo-text)))
 (def-var! "clojure.core" "PrintWriter-on" jolt-print-writer-on)
 
 ;; ---- java.util.HashMap ------------------------------------------------------
@@ -1656,7 +1675,8 @@
 ;; be map-like through one of them and opaque through another.
 (define-jhost-tag-pred (hm-hashmap? t)
   (or (string=? t "hashmap") (string=? t "properties") (string=? t "chm")
-      (string=? t "jx-weak-hashmap") (string=? t "jx-identity-hashmap")))
+      (string=? t "jx-weak-hashmap") (string=? t "jx-identity-hashmap")
+      (string=? t "jolt-env-map")))
 (define (hm-copy-into-ordered! self src)  ; copy a jolt map or hashmap, keeping insertion order
   (if (hm-hashmap? src)
       (for-each (lambda (kv) (hm-put! self (car kv) (cdr kv))) (hm-pairs-ordered src))
@@ -2383,12 +2403,11 @@
     ((long) "atomic-long")
     ((boolean) "atomic-boolean")
     (else "atomic-reference")))
-(define atomic-tags '("atomic-integer" "atomic-long" "atomic-boolean" "atomic-reference"))
 ;; A jhost is a nongenerative record, so an atomic written into a jolt image
 ;; travels with its tag STRING, and this build still reads image formats 2 to 7.
 ;; Every atomic dumped before the tag split carries the old shared "atomic", and
 ;; a tag with no method table answers no method at all — the restored cell would
-;; be inert. Registering the same table under it keeps those images working
+;; be inert. Registering every method under it keeps those images working
 ;; exactly as they did: the methods read the kind out of the state, and an old
 ;; atomic reports :object to (class x) there, as it always has (there is one FQN
 ;; per tag, and the old tag names four classes).
@@ -2428,22 +2447,42 @@
            (next (atomic-wrap self (+ old delta))))
       (set-box! (atomic-box self) next)
       (if return-old? old next))))
+;; Whether compareAndSet finds the value it expects.
+(define (atomic-same? self current expected)
+  (case (atomic-kind self)
+    ((reference boolean) (eq? current expected))
+    ((integer long) (= current expected))
+    (else #f)))
 ;; CAS under the atomic's mutex. updateAndGet/getAndUpdate run the user fn
 ;; LOCK-FREE in a CAS retry loop (JVM parity), so the fn may re-enter the same
 ;; atomic; a mutex-held fn deadlocked on the non-recursive Chez mutex there
 ;; (PSL R4 cluster 4).
 (define (atomic-cas! self o n)
-  (let* ((kind (atomic-kind self))
-         (expected (atomic-convert self o))
-         (next (atomic-convert self n)))
+  (let ((expected (atomic-convert self o))
+        (next (atomic-convert self n)))
+    (jolt-with-mutex (atomic-lock self)
+      (if (atomic-same? self (unbox (atomic-box self)) expected)
+          (begin (set-box! (atomic-box self) next) #t)
+          #f))))
+;; compareAndExchange: the value that was there, EXPECTED itself when N replaced it.
+(define (atomic-exchange! self o n)
+  (let ((expected (atomic-convert self o))
+        (next (atomic-convert self n)))
     (jolt-with-mutex (atomic-lock self)
       (let ((current (unbox (atomic-box self))))
-        (if (case kind
-              ((reference boolean) (eq? current expected))
-              ((integer long) (= current expected))
-              (else #f))
-            (begin (set-box! (atomic-box self) next) #t)
-            #f)))))
+        (when (atomic-same? self current expected) (set-box! (atomic-box self) next))
+        current))))
+;; The members that read, write and compare-and-set, with the JDK's memory-order
+;; variants of each. The variants are the strong operation here: every access is
+;; ordered by the mutex or by the release barrier of a plain set, which is more
+;; than any of them promises. The atomic arrays take them too (atomic-arrays.ss).
+(define (atomic-access-methods get set cas exchange)
+  (define (named f . names) (map (lambda (nm) (cons nm f)) names))
+  (append (named get "get" "getPlain" "getOpaque" "getAcquire")
+          (named set "set" "lazySet" "setPlain" "setOpaque" "setRelease")
+          (named cas "compareAndSet" "weakCompareAndSet" "weakCompareAndSetPlain"
+                 "weakCompareAndSetVolatile" "weakCompareAndSetAcquire" "weakCompareAndSetRelease")
+          (named exchange "compareAndExchange" "compareAndExchangeAcquire" "compareAndExchangeRelease")))
 ;; updateAndGet / getAndUpdate / accumulateAndGet / getAndAccumulate: F runs
 ;; LOCK-FREE in a CAS retry loop (JVM parity), so it may re-enter the same atomic.
 ;; atomic-cas! re-normalizes V and N, which keeps every CAS caller behind one
@@ -2477,28 +2516,35 @@
             '("AtomicLong" "java.util.concurrent.atomic.AtomicLong"))
   (for-each (lambda (n) (register-class-ctor! n bool-ctor))
             '("AtomicBoolean" "java.util.concurrent.atomic.AtomicBoolean")))
-;; The four tags share ONE method table — the methods read the kind out of the
-;; state, so nothing here is per-class.
-(let ((atomic-methods
-  (list (cons "get" (lambda (self) (unbox (atomic-box self))))
-        ;; Serialization of the plain set method against read-modify-write
-        ;; methods is a separate concern. Preserve its current write boundary
-        ;; here while ensuring conversion completes before state changes.
-        (cons "set" (lambda (self v)
-          (let ((next (atomic-convert self v)))
-            ;; set is a volatile write: what was built before it is visible to
-            ;; a get on another thread
-            (memory-order-release)
-            (set-box! (atomic-box self) next)
-            jolt-nil)))
+;; The methods read the kind out of the state, so the four tags share them, and
+;; each tag takes the ones its class has: AtomicBoolean has no update members and
+;; only the two numbers have arithmetic.
+(let* ((access
+  (append
+   (atomic-access-methods
+     (lambda (self) (unbox (atomic-box self)))
+     ;; Serialization of the plain set method against read-modify-write
+     ;; methods is a separate concern. Preserve its current write boundary
+     ;; here while ensuring conversion completes before state changes.
+     (lambda (self v)
+       (let ((next (atomic-convert self v)))
+         ;; set is a volatile write: what was built before it is visible to
+         ;; a get on another thread
+         (memory-order-release)
+         (set-box! (atomic-box self) next)
+         jolt-nil))
+     (lambda (self o n) (atomic-cas! self o n))
+     (lambda (self o n) (atomic-exchange! self o n)))
+   (list
         (cons "getAndSet" (lambda (self v)
           (let ((next (atomic-convert self v)))
             (jolt-with-mutex (atomic-lock self)
               (let ((o (unbox (atomic-box self))))
                 (set-box! (atomic-box self) next)
                 o)))))
-        (cons "compareAndSet" (lambda (self o n) (atomic-cas! self o n)))
-        (cons "updateAndGet" (lambda (self f)
+        (cons "toString" (lambda (self) (java-string-of (unbox (atomic-box self))))))))
+       (update
+  (list (cons "updateAndGet" (lambda (self f)
           (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v)) #f)))
         (cons "getAndUpdate" (lambda (self f)
           (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v)) #t)))
@@ -2507,8 +2553,9 @@
             (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v x)) #f))))
         (cons "getAndAccumulate" (lambda (self x f)
           (let ((x (atomic-convert self x)))
-            (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v x)) #t))))
-        (cons "incrementAndGet"
+            (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v x)) #t))))))
+       (arithmetic
+  (list (cons "incrementAndGet"
           (lambda (self) (atomic-numeric-transition! self 1 #f)))
         (cons "decrementAndGet"
           (lambda (self) (atomic-numeric-transition! self -1 #f)))
@@ -2526,10 +2573,11 @@
           (if (eq? (atomic-kind self) 'long)
               (jolt-unchecked-int (unbox (atomic-box self)))
               (jnum->exact (unbox (atomic-box self))))))
-        (cons "longValue" (lambda (self) (jnum->exact (unbox (atomic-box self)))))
-        (cons "toString" (lambda (self) (java-string-of (unbox (atomic-box self))))))))
-  (for-each (lambda (t) (register-host-methods! t atomic-methods))
-            (cons atomic-legacy-tag atomic-tags)))
+        (cons "longValue" (lambda (self) (jnum->exact (unbox (atomic-box self))))))))
+  (register-host-methods! "atomic-boolean" access)
+  (register-host-methods! "atomic-reference" (append access update))
+  (for-each (lambda (t) (register-host-methods! t (append access update arithmetic)))
+            (list "atomic-integer" "atomic-long" atomic-legacy-tag)))
 ;; java.util.Collections/unmodifiable* and synchronized*, and the empty and
 ;; fixed collections, are in jutil-views.ss.
 
@@ -2813,8 +2861,8 @@
 ;; answer — a reify with no ready, one whose ready throws — says no, which is
 ;; java.io.Reader's own default.
 (define (reader-ready? r)
-  (guard (_ (#t #f))
-    (jolt-truthy? (record-method-dispatch r "ready" jolt-nil))))
+  (define (ask) (jolt-truthy? (record-method-dispatch r "ready" jolt-nil)))
+  (if (or (jhost? r) (iface-method r "ready" #f)) (ask) (guard (_ (#t #f)) (ask))))
 
 ;; Reader.read(CharBuffer), which every java.io.Reader inherits: the buffer's
 ;; remaining room is read through the reader's own read(char[],int,int) and put
@@ -2835,6 +2883,26 @@
      (if (and (null? rest) (nb? x))
          (reader-read-charbuffer self x)
          (apply read self x rest)))))
+;; The char[] methods of *in*, SELF, a reify over the text reader T (reader.ss).
+(def-var! "clojure.core" "__text-read-chars"
+  (lambda (self t buf . range)
+    (cond
+      ((and (null? range) (nb? buf)) (reader-read-charbuffer self buf))
+      (else
+       (txr-open! t)
+       (let*-values (((buf off len) (reader-read-buf-args (cons buf range)))
+                     ((s) (if (eqv? len 0) "" (txr-read-text t len))))
+         (if (jolt-nil? s)
+             -1
+             (let ((n (string-length s)))
+               (do ((i 0 (fx+ i 1))) ((fx=? i n) (->num n))
+                 (ja-set! buf (fx+ off i) (string-ref s i))))))))))
+(def-var! "clojure.core" "__text-unread-chars"
+  (lambda (t buf . range)
+    (let ((off (if (pair? range) (jnum->exact (car range)) 0))
+          (len (if (pair? range) (jnum->exact (cadr range)) (ja-len buf))))
+      (txr-room! t len)
+      (txr-unread-text! t (char-array-region buf off len)))))
 
 ;; How far a reader may be read past its mark, checked before anything else is.
 (define (read-ahead-limit n0)
@@ -2928,20 +2996,22 @@
 ;; back. prev-at-line-start? is what an unread restores at-line-start? to.
 ;;
 ;; wrapped-reader is what reads come from, and a form read replaces it: the
-;; drain-parse-refill path of host-reader-read-form (io.ss) drains it and puts a
+;; drain-parse-refill path of host-reader-read (io.ss) drains it and puts a
 ;; StringReader over the unconsumed tail in its place. owned-reader is the
 ;; reader the constructor was handed, which that swap never touches, and it is
 ;; what close closes (jolt-lang/jolt#1117) -- closing slot 0 after a read closed
 ;; the in-memory tail and left the file open until a GC.
 ;; Slot 10 is the pushback buffer's size, 1 unless the constructor names one, and
 ;; slot 11 is set by close; slot 12 is pbr-unbuffered?, or put-back for a reader that
-;; is there to hold what a read gave back (pbr-put-under). An image from before may have
-;; none of them.
+;; is there to hold what a read gave back (pbr-put-under); slot 13 is what was read since
+;; captureString, newest character first, or #f. An image from before may have none of them.
 (define (make-pbr-state rdr line-numbering? size)
   (let ((size (if (pair? size) (jnum->exact (car size)) 1)))
     (unless (> size 0) (throw-jvm 'IllegalArgumentException "size <= 0"))
     (vector rdr '() line-numbering? 0 1 #f #t #t rdr #f size #f
-            (and line-numbering? (string-reader-jhost? rdr)))))
+            (and line-numbering? (string-reader-jhost? rdr)) #f)))
+(define (pbr-capture st) (and (fx>? (vector-length st) 13) (vector-ref st 13)))
+(define (pbr-capture! st cs) (when (fx>? (vector-length st) 13) (vector-set! st 13 cs)))
 ;; A line-numbering reader is buffered: the first read of one over a StringReader
 ;; takes the text (all of it, where the JVM's takes 8192 characters at a time) into
 ;; a StringReader of its own in slot 0, and leaves the program's at the end.
@@ -3055,15 +3125,35 @@
          (else (vector-set! st 9 #t) c))))))
 ;; Every java.io.Reader has close(), so the JVM's PushbackReader.close can call
 ;; in.close() unconditionally. jolt can be handed something a JVM PushbackReader
-;; could not: clojure.core's *in* is a reify over IReader (jolt-core/clojure/
-;; core/50-io.clj) with no close method at all, and dispatching one at it would
-;; throw where the JVM has nothing to throw about. So a record or reify is asked
-;; whether it HAS the method; a host reader (io/reader, StringReader, the port
+;; could not, a program's reify with a read and no close at all, and dispatching one at
+;; it would throw where the JVM has nothing to throw about. So a record or reify is
+;; asked whether it HAS the method; a host reader (io/reader, StringReader, the port
 ;; readers) always does and is dispatched straight.
 (define (pbr-closeable? rdr)
   (if (or (jrec? rdr) (jreify? rdr))
       (and (iface-method rdr "close" #f) #t)
       #t))
+;; The three parts of a bulk read. What was pushed back goes to BUF first: how many.
+(define (pbr-read-pushed! st buf off len)
+  (let loop ((i 0) (pushed (vector-ref st 1)))
+    (if (or (null? pushed) (>= i len))
+        (begin (vector-set! st 1 pushed) i)
+        (begin (ja-set! buf (+ off i) (unit->jolt-char (char->cp (car pushed)))) (loop (+ i 1) (cdr pushed))))))
+(define (pbr-read-inner! st buf off len)
+  (reader-adapter-inner-read (vector-ref st 0) buf off len))
+;; A LineNumberReader's: its first character may block, the rest are only what the
+;; wrapped reader has, and each is counted. LineNumberingPushbackReader overrides read()
+;; alone, so no column moves. A reader found at its end has ended its line.
+(define (pbr-read-lines! st buf off len)
+  (jnum->exact
+    (let ((asked? #f))
+      (reader-fill-available! buf off len
+        (lambda ()
+          (let ((u (pbr-next st #t)))
+            (if (or (jolt-nil? u) (< (jnum->exact u) 0))
+                (begin (unless asked? (pbr-end-line! st)) (eof-object))
+                (begin (set! asked? #t) (unit->jolt-char (jnum->exact u))))))
+        (lambda () (reader-ready? (vector-ref st 0)))))))
 (define (pbr-ready? self)
   (let ((st (jhost-state self)))
     (pbr-open! st)
@@ -3106,35 +3196,22 @@
                       (else
                        (vector-set! st 6 #f)
                        (vector-set! st 4 (+ 1 (vector-ref st 4)))))
+                (when (and n (>= n 0) (pbr-capture st))
+                  (pbr-capture! st (cons (integer->char n) (pbr-capture st))))
                 c))
-            ;; a bulk read's: LineNumberingPushbackReader overrides read() alone,
-            ;; so it moves no column
-            (define (read1-raw st)
-              (if (vector-ref st 2) (pbr-next st #t) (read-unit (vector-ref st 0))))
             (pbr-open! (jhost-state self))
             (if (null? rest)
                 (read1)
                 ;; .read(cbuf, off, len) -> what is pushed back, and then, with room
-                ;; left, one bulk read of the wrapped reader: its first character may
-                ;; block, the rest are only what it has. Count, or -1 at immediate EOF;
-                ;; a wrapped reader found at its end has ended its line, whatever the
-                ;; pushback gave.
+                ;; left, one bulk read of the wrapped reader. Count, or -1 at
+                ;; immediate EOF.
                 (let-values (((cbuf off len) (reader-read-buf-args rest)))
-                  (let ((st (jhost-state self)) (asked? #f))
-                    (reader-fill-available! cbuf off len
-                      (lambda ()
-                        (let ((pushed (vector-ref st 1)))
-                          (if (pair? pushed)
-                              (begin (vector-set! st 1 (cdr pushed))
-                                     (integer->char (jnum->exact (car pushed))))
-                              (let ((u (read1-raw st)))
-                                (if (or (jolt-nil? u) (< (jnum->exact u) 0))
-                                    (begin (unless asked? (pbr-end-line! st)) (eof-object))
-                                    (begin (set! asked? #t)
-                                           (integer->char (jnum->exact u))))))))
-                      (lambda ()
-                        (or (pair? (vector-ref st 1)) (not asked?)
-                            (reader-ready? (vector-ref st 0)))))))))))
+                  (let* ((st (jhost-state self)) (pushed (pbr-read-pushed! st cbuf off len)))
+                    (if (>= pushed len)
+                        (->num pushed)
+                        (let ((n ((if (vector-ref st 2) pbr-read-lines! pbr-read-inner!)
+                                  st cbuf (+ off pushed) (- len pushed))))
+                          (->num (cond ((>= n 0) (+ pushed n)) ((= pushed 0) -1) (else pushed)))))))))))
         (cons "markSupported" (lambda (self) #f))
         (cons "mark" (lambda (self limit) (pbr-no-mark)))
         (cons "reset" (lambda (self) (pbr-no-mark)))
@@ -3149,21 +3226,34 @@
                 (let loop ((i (- (+ off len) 1)) (acc (vector-ref st 1)))
                   (if (< i off)
                       (vector-set! st 1 acc)
-                      (loop (- i 1) (cons (->num (char->integer (ja-ref ch i))) acc)))))
+                      (loop (- i 1) (cons (->num (char->cp (ja-ref ch i))) acc)))))
               (cond
                 ;; unread(char[] cbuf, off, len) — push cbuf[off,off+len) so cbuf[off]
                 ;; reads back first (the list head).
                 ((pair? rest) (push-chars! (jnum->exact (car rest)) (jnum->exact (cadr rest))))
                 ((and (not (number? ch)) (char-array-arg? ch)) (push-chars! 0 (ja-len ch)))
-                ;; unread(int|char) — push one code unit back, and step the column
-                ;; back over it (only this arity is LineNumberingPushbackReader's
-                ;; own; the char[] ones are PushbackReader's and leave it)
+                ;; unread(int|char) — push one code unit back, and step the counters and
+                ;; the capture back over it (only this arity is
+                ;; LineNumberingPushbackReader's own; the char[] ones are
+                ;; PushbackReader's and leave them)
                 (else
                  (pbr-room! st 1)
                  (vector-set! st 4 (- (vector-ref st 4) 1))
-                 (vector-set! st 1 (cons (if (char? ch) (->num (char->integer ch)) ch) (vector-ref st 1)))))
-              (vector-set! st 6 (vector-ref st 7)))
+                 (vector-set! st 1 (cons (if (number? ch) ch (->num (char->cp ch))) (vector-ref st 1)))
+                 (vector-set! st 6 (vector-ref st 7))
+                 (let ((cs (pbr-capture st)))
+                   (cond ((pair? cs) (pbr-capture! st (cdr cs)))
+                         (cs (throw-jvm 'StringIndexOutOfBoundsException
+                                        "Index -1 out of bounds for length 0")))))))
             jolt-nil))
+        ;; What was read from here on is kept, and getString answers it, once.
+        (cons "captureString"
+          (lambda (self) (pbr-capture! (jhost-state self) '()) jolt-nil))
+        (cons "getString"
+          (lambda (self)
+            (let* ((st (jhost-state self)) (cs (pbr-capture st)))
+              (pbr-capture! st #f)
+              (if cs (list->string (reverse cs)) jolt-nil))))
         ;; java.io.PushbackReader.close() is `in.close()` — it closes the reader it
         ;; WRAPS, and a no-op here leaked every one of them (jolt-lang/jolt#1109).
         ;; with-open over a PushbackReader is the normal spelling, so nothing else
@@ -3211,6 +3301,13 @@
                      (n (and (number? u) (jnum->exact u))))
                 (cond
                   ((or (jolt-nil? u) (and n (< n 0)))
+                   ;; captured as the reference has it: the first character's own read, and
+                   ;; then the rest of the line, null when there is none, with a newline
+                   (let* ((st (jhost-state self)) (cs (pbr-capture st)))
+                     (when (and cs (pair? acc))
+                       (pbr-capture! st (append (if (null? (cdr acc)) (list #\newline #\l #\l #\u #\n)
+                                                    (list #\newline))
+                                                cs))))
                    (if (null? acc) jolt-nil (list->string (reverse acc))))
                   ((eqv? n 10)
                    (when (pair? acc) (line-done!))
@@ -4634,12 +4731,6 @@
                                          (string=? (hsc-last-segment t) iface)))
                         tags)))))
 
-;; values that carry metadata (mirrors jolt-with-meta's set in natives-meta.ss).
-;; A deftype is one only by declaring the interface, which its tags answer for.
-(define (hsc-imeta? x)
-  (or (pvec? x) (pmap? x) (pset? x) (cseq? x) (empty-list-t? x)
-      (jolt-lazyseq? x) (jrec-record? x) (and (jreify? x) (not (jreify-proxy? x)))
-      (procedure? x) (symbol-t? x)))
 (register-instance-check-arm!
   (lambda (type-sym val)
     ;; the value's own class-graph tags (value-host-tags) are authoritative — the
@@ -4651,21 +4742,9 @@
       (let* ((iface (jch-simple-name-for tname))
              (hit (cond
                    ((hsc-simple-name-in-tags? tname iface tags) #t)
-                   ;; IObj/IMeta — metadata-bearing values not tagged via jch-tags
-                   ;; (cseq, empty-list, procedure, sorted-map/set)
-                   ((or (string=? iface "IObj") (string=? iface "IMeta")) (hsc-imeta? val))
                    ((or (string=? iface "IMapEntry") (string=? iface "MapEntry")) (jolt-map-entry? val))
                    ;; IRecord applies only to defrecord, not bare deftype (JVM contract).
                    ((string=? iface "IRecord") (jrec-record? val))
-                   ;; IFn — maps/sets/vectors are callable in jolt beyond the JVM
-                   ;; class hierarchy, so jch-tags doesn't cover them for these types.
-                   ;; A no on these falls THROUGH rather than deciding: a deftype or
-                   ;; reify that declares clojure.lang.IFn is callable and answers
-                   ;; instance? through its own declared interfaces.
-                   ((string=? iface "IFn")
-                    (or (procedure? val) (keyword? val) (symbol-t? val)
-                        (pmap? val) (pset? val) (pvec? val)
-                        'none))
                    ;; reader jhosts — data.json re-wraps a reader in a new
                    ;; PushbackReader unless (instance? PushbackReader r), so this
                    ;; must hold for repeated reads from one reader to work.
@@ -4691,7 +4770,7 @@
                            => (lambda (c) (jch-isa? c "java.io.BufferedReader")))
                           ((not (reader-jhost? val)) #f)
                           ((pushback-reader-tag? (jhost-tag val)) #f)
-                          ((string=? (jhost-tag val) "piped-reader") #f)
+                          ((member (jhost-tag val) '("piped-reader" "char-array-reader")) #f)
                           ((string=? (jhost-tag val) "string-reader") (string-reader-buffered? val))
                           (else #t)))
                    (else 'none))))
@@ -4782,21 +4861,23 @@
                      (map (lambda (k) (ctor-obj cls k))
                           (filter (lambda (k) (bitwise-bit-set? mask k)) ctor-arity-probe))))))
       (else (jolt-vector)))))
-;; "java.lang.Object, java.lang.Object" — the parameter list a member's toString
-;; prints between its parens. jolt carries no signatures, so every parameter is an
-;; Object; the COUNT is the part that is real, and it is the part a caller reading
-;; the string is looking for.
-(define (jreflect-param-str n)
-  (if (fx=? n 0) ""
-      (let loop ((k (fx- n 1)) (acc "java.lang.Object"))
-        (if (fx=? k 0) acc (loop (fx- k 1) (string-append acc ", java.lang.Object"))))))
+;; "long,java.lang.Object", the parameter list a member's toString prints between its
+;; parens. jolt has a signature only for the constructor of a program's type, whose fields
+;; it is; any other parameter is an Object, and what is real of such a list is its length.
+(define (jreflect-param-str types)
+  (if (null? types)
+      ""
+      (fold-left (lambda (acc t) (string-append acc "," t)) (car types) (cdr types))))
+(define (jreflect-object-params n) (make-list n "java.lang.Object"))
+(define (ctor-param-types self)
+  (let* ((st (jhost-state self))
+         (fields (map (lambda (f) (or (cadr f) "java.lang.Object")) (chez-type-fields (jclass-name (vector-ref st 0))))))
+    (append fields (jreflect-object-params (fxmax 0 (fx- (vector-ref st 1) (length fields)))))))
 (register-host-methods! "class-ctor"
   (list (cons "getParameterCount" (lambda (self) (->num (vector-ref (jhost-state self) 1))))
         (cons "getParameterTypes"
               (lambda (self)
-                (make-jolt-array (make-vector (vector-ref (jhost-state self) 1)
-                                              (jolt-class-for "java.lang.Object"))
-                                 "java.lang.Class")))
+                (make-jolt-array (list->vector (map jolt-class-for (ctor-param-types self))) "java.lang.Class")))
         (cons "getDeclaringClass" (lambda (self) (vector-ref (jhost-state self) 0)))
         ;; Constructor.getName is the DECLARING CLASS's fully qualified name on
         ;; the JVM, not a member name of its own.
@@ -4813,13 +4894,12 @@
               (lambda (self . args)
                 (apply reflect-construct (vector-ref (jhost-state self) 0)
                        (reflect-varargs args))))
-        ;; the JVM's shape — "public user.Foo(java.lang.Object, java.lang.Object)".
-        ;; It used to print the bare class name, which is also what getName answers,
-        ;; so two constructors of different arity were indistinguishable in output.
+        ;; the JVM's shape, "public user.Foo(long,java.lang.Object)", which tells two
+        ;; constructors of a class apart
         (cons "toString"
               (lambda (self)
                 (string-append "public " (jclass-name (vector-ref (jhost-state self) 0))
-                               "(" (jreflect-param-str (vector-ref (jhost-state self) 1)) ")")))))
+                               "(" (jreflect-param-str (ctor-param-types self)) ")")))))
 (register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "class-ctor")))
                       (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
 
@@ -6144,45 +6224,11 @@
 (register-count-arm! hs-hashset? (lambda (c) (hashtable-size (hm-tbl c))))
 ;; contains? on a java.util.Set is Set.contains (RT.contains)
 (register-contains-arm! hs-hashset? (lambda (c k) (if (hashtable-contains? (hm-tbl c) k) #t #f)))
-;; IEditableCollection / ITransient* answer from the representation: the
-;; transient-able persistent collections are editable; a transient reports its
-;; kind's interfaces. Widening only — anything else passes to the other arms.
-(register-instance-check-arm!
-  (lambda (type-sym val)
-    (if (and (symbol-t? type-sym)
-             (or (pvec? val) (pset? val) (pmap? val) (jolt-transient? val)))
-        (let ((short (jch-simple-name-for (symbol-t-name type-sym))))
-          (cond
-             ((string=? short "IEditableCollection")
-              ;; a MapEntry is pvec-backed but not editable on the JVM
-              (if (or (and (pvec? val) (not (jolt-map-entry? val))) (pset? val)
-                      (pmap? val))
-                 #t 'pass))
-            ((string=? short "ITransientCollection")
-             (if (jolt-transient? val) #t 'pass))
-            ((string=? short "ITransientVector")
-             (if (and (jolt-transient? val) (eq? 'vec (jolt-transient-shape val))) #t 'pass))
-            ((or (string=? short "ITransientMap") (string=? short "ITransientAssociative"))
-             (if (and (jolt-transient? val) (eq? 'map (jolt-transient-shape val))) #t 'pass))
-            ((string=? short "ITransientSet")
-             (if (and (jolt-transient? val) (eq? 'set (jolt-transient-shape val))) #t 'pass))
-            (else 'pass)))
-        'pass)))
 ;; (seq a-HashMap) walks its entrySet, like RT.seqFrom over a java.util.Map: the
 ;; map's own entries in the map's own order (hm-seq-entries)
 (register-seq-arm! hm-hashmap? (lambda (x) (jutil-ff-seq x (hm-seq-entries x))))
 ;; Which shims are Iterable (seqable?) is the java.util registry's answer
 ;; (jutil-colls.ss jhost-seqable-shim?): every shim above registers there.
-;; a MapEntry does not carry meta on the JVM (AMapEntry); deny IObj/IMeta so the
-;; pvec backing doesn't claim it.
-(register-instance-check-arm!
-  (lambda (type-sym val)
-    (if (and (symbol-t? type-sym) (jolt-map-entry? val))
-        (let ((tn (symbol-t-name type-sym)))
-          (if (or (string=? tn "IObj") (string=? tn "clojure.lang.IObj")
-                  (string=? tn "IMeta") (string=? tn "clojure.lang.IMeta"))
-              #f 'pass))
-        'pass)))
 ;; a reader-conditional value reports its JVM class, not its tagged-map backing.
 (define (reader-conditional-value? x)
   (jolt-reader-conditional-record? x))

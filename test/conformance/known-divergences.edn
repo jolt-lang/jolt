@@ -4,9 +4,9 @@
  {:numeric-model
   "jolt has the full numeric tower (exact integer / Ratio / double / BigDecimal); binary ops dispatch by operand category with JVM contagion rules",
   :host-model
-  "no JVM host: classes->name strings, type->symbol, *in* is a map, inline-impl extenders, duck-typed with-open close",
+  "no JVM host: classes->name strings, type->symbol, inline-impl extenders, duck-typed with-open close",
   :reader-model
-  "jolt reader features (:jolt :bb) + syntax-quote literal collapse (spec 2.4 S25); map source-order preserved. nested #() literals read where the JVM rejects them. (#=(...) evaluates at read time gated by *read-eval* now, like the JVM.) The # dispatch table is open for punctuation (jolt.reader), which is where the #$ interpolation reader lives.",
+  "jolt's reader feature :jolt + syntax-quote literal collapse (spec 2.4 S25); map source-order preserved. nested #() literals read where the JVM rejects them. (#=(...) evaluates at read time gated by *read-eval* now, like the JVM.) The # dispatch table is open for punctuation (jolt.reader), which is where the #$ interpolation reader lives.",
   :printer-model
   "jolt printer renders transients/atoms/print-method overrides differently from JVM #object",
   :strictness
@@ -139,30 +139,6 @@
            :jvm "\"Call to clojure.core/let did not conform to spec.\""
            :jolt "\"Bad binding form, expected matched symbol expression pairs\""}
    :note "jolt does not load spec into clojure.core; the call is rejected either way"}
-  ;; #:{...} names no namespace. The reference prints the namespace object it
-  ;; read with Java's String.valueOf, so a missing one reads "null"; jolt reports
-  ;; the value it has (host/chez/reader.ss rdr-read-ns-map).
-  {:category :host-model
-   :behavior "(read-string \"#:{:b 1}\") error message"
-   :jvm "\"Namespaced map must specify a valid namespace: null\""
-   :jolt "\"Namespaced map must specify a valid namespace: nil\""
-   :check {:expr "(try (read-string \"#:{:b 1}\") (catch Throwable e (.getMessage e)))"
-           :jvm "\"Namespaced map must specify a valid namespace: null\""
-           :jolt "\"Namespaced map must specify a valid namespace: nil\""}}
-  ;; The JVM's read-string reads through a plain PushbackReader, not a
-  ;; LineNumberingPushbackReader, so nothing it returns carries source metadata at
-  ;; all — that only happens for forms the compiler reads out of a file. jolt's
-  ;; reader counts line and column unconditionally, so a form read out of a string
-  ;; knows where in THAT STRING it sat. A superset: :line/:column describe the
-  ;; string that was read, and code that reads meta off the JVM's read-string gets
-  ;; nil there and so cannot depend on either answer.
-  ;;
-  ;; What the two DO agree on is :file, which is absent on both. jolt binds the
-  ;; source file around a whole file load, and read-string reads a string rather
-  ;; than that file, so it reads with the binding off — otherwise a
-  ;; (read-string s) a loaded file's own code runs at runtime came back tagged
-  ;; with that file, and a read error carried a position into the string rendered
-  ;; against it.
   ;; The protocol VALUE's key set. jolt supplies :sigs, :doc, :method-map and
   ;; :var — certified rows pin each (corpus "defprotocol / protocol value") — but
   ;; not the three keys that describe the interface the reference's defprotocol
@@ -188,6 +164,18 @@
            :jvm "[false :index]"
            :jolt "[false false]"}
    :note "Verified against Clojure 1.12.6 on JDK 27."}
+  ;; The class a type's body makes has the methods its interfaces declare, and the JVM
+  ;; refuses any other. jolt refuses one beneath a protocol or a definterface, where it
+  ;; is a misspelling, and keeps one written beneath Object or a host interface:
+  ;; libraries written for jolt give their types methods of their own there. Object's
+  ;; final methods are refused on both.
+  {:category :permissive
+   :behavior "a method of a deftype, defrecord or reify beneath Object or a host interface, that no interface of the type declares"
+   :jvm "refused: Can't define method not in interfaces"
+   :jolt "a method of the type's own, called as (.name x)"
+   :check {:expr "(do (eval '(deftype KdOwn [n] Object (size-of [_] n) Runnable (run [_] nil) (twice [_ m] (* 2 n m)))) (eval '(let [x (KdOwn. 3)] [(.size-of x) (.twice x 5)])))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "[3 30]"}}
   ;; A class file has one superclass, and the reference makes every type's Object, so a
   ;; class in a type body is refused there and proxy is the way to extend one. A jolt
   ;; type's class graph has no such limit: a type that names an open class is an instance
@@ -957,6 +945,15 @@
    :check :prose
    :why "jdk.net.ExtendedSocketOptions is not modelled, so there is nothing to name the options by"
    :note "SO_KEEPALIVE itself works."}
+  ;; JDK 21 closes only what is behind a Socket whose connect failed. The API of later
+  ;; releases has the Socket itself closed (Socket.connect, JDK 25).
+  {:category :host-model
+   :behavior "a java.net.Socket after a connect that was refused, timed out or had an unresolved address"
+   :jvm "on JDK 21 isClosed is false; the next call throws \"Socket closed\", getInputStream \"Socket is not connected\", and after an unresolved address the socket can still connect"
+   :jolt "closed, as in later JDKs: isClosed is true and the next call throws \"Socket is closed\""
+   :check :prose
+   :why "the gate would need a port that refuses a connection"
+   :note "Either way another attempt takes a new Socket."}
   ;; sun.misc.Signal (#1679). INT, TERM and HUP are the shutdown watcher's; any
   ;; other signal a handler is registered for goes through the kernel's signal
   ;; relay (chez-patches/0009). A jolt on a stock Chez has no relay and blocks
@@ -1396,25 +1393,6 @@
            :jvm "throws ClassCastException"
            :jolt "\"hi\""}
    :note "Widening only. Anything that works on the JVM works here."}
-  ;; a read stops at the end of the FORM; the JVM's LispReader consumes the
-  ;; character that terminated a bare token as part of scanning it. Only visible
-  ;; through .getLineNumber between two reads, and only for a token that ends at a
-  ;; newline rather than a delimiter — (read) of "(a)\n(b)" agrees exactly
-  ;; (corpus, "interop / read over a host reader").
-  {:category :reader-model
-   :behavior "(.getLineNumber lnpbr) after reading the bare token on line 1 of \"1\\n2\\n\""
-   :jvm "2 — the newline that ended the token was consumed with it"
-   :jolt "1 — the reader stopped at the end of the token"
-   :check :prose
-   :why "LineNumberingPushbackReader is a JVM-only class; there is nothing for jolt to evaluate"
-   :note "Extent of a token read, not a counting error: the next read still returns the next form, and a delimited form counts identically."}
-  ;; On the JVM syntax-quote is purely a reader macro, so nothing of it survives a
-  ;; read. jolt's compile-path reader emits (clojure.core/syntax-quote form) and
-  ;; the analyzer lowers it, which is invisible except when the form is itself
-  ;; quoted. The data path (read-string / read) does expand at read time and
-  ;; agrees with the JVM. The marker is qualified precisely so it reserves nothing:
-  ;; a bare `syntax-quote` is an ordinary name a program may define (corpus,
-  ;; "reader / syntax-quote is not a reserved name").
   ;; Integer/toHexString of a byte read out of a byte[]. Unlike format's %x (which
   ;; infers the width and is handled in :entries), these statics name their width.
   {:category :integer-box-model
@@ -2024,6 +2002,16 @@
            :jvm "true"
            :jolt "false"}
    :note "A class whose methods jolt models as a cond rather than a table under-reports; a member that IS registered reports its JVM class (java.lang.reflect.Method/Field/Constructor) and prints like one. getMethod raises NoSuchMethodException only for a name no registry has."}
+  ;; A fn's class is a name worked out from the fn, not a class anything is filed under,
+  ;; so the name alone leads back to nothing.
+  {:category :reflection-member-model
+   :behavior "(Class/forName (.getName (class inc))) — the class of a fn by its name"
+   :jvm "the class, which the class loader defined"
+   :jolt "ClassNotFoundException; a type, a reify and a proxy are found"
+   :check {:expr "(= (class inc) (Class/forName (.getName (class inc))))"
+           :jvm "true"
+           :jolt "throws ClassNotFoundException"}
+   :note "Members of Class and java.lang.reflect that jolt does not have: Class.getPackage, toGenericString and isSealed, Field.set, the volatile bit of a mutable field, and the record constructor that also takes the two cached hashes."}
   ;; chunk seals a ChunkBuffer into a plain vector where the JVM builds an
   ;; ArrayChunk, an IChunk. Every consumer — chunk-cons, chunk-first, nth —
   ;; reads the Indexed block it is, so only the class differs. IChunk itself
@@ -2035,6 +2023,16 @@
    :check {:expr "(instance? clojure.lang.IChunk (chunk (chunk-buffer 1)))"
            :jvm "true"
            :jolt "false"}}
+  ;; The seq of a string, of an array and of a subvec is an IndexedSeq on the JVM: it
+  ;; keeps what it walks and where it is. A jolt seq cell keeps its first element and
+  ;; the rest, so it has no index to answer.
+  {:category :seq-type-model
+   :behavior "(instance? clojure.lang.IndexedSeq (seq \"ab\")), (.index (seq \"ab\"))"
+   :jvm "true, 0"
+   :jolt "false, no such method"
+   :check {:expr "(mapv (fn [x] (instance? clojure.lang.IndexedSeq (seq x))) [\"ab\" (object-array 1) (subvec [1 2] 1)])"
+           :jvm "[true true true]"
+           :jolt "[false false false]"}}
   ;; A call's rest arguments are Chez's own list, seen as conses; the JVM hands the fn
   ;; the array it packed them into. Counting them is linear here, so counted? says no.
   ;; What apply passes on is the caller's own seq, on both.
@@ -2508,19 +2506,18 @@
    :check :prose
    :why "the jolt side is the host libm's answer, which differs between macOS, glibc, musl and Windows; the JVM side differs between CPUs for the intrinsics"
    :note "Chosen for speed: an fdlibm port in Scheme made Math calls 1.3x to 20x slower. sqrt, cbrt, log10, hypot, expm1, log1p, IEEEremainder, toRadians and toDegrees match JDK 21 bit for bit. java.util.Random.nextGaussian takes StrictMath.log, so a seeded Random's gaussians can differ in the last digit the same way; the draws it consumes, and so every later value, are the JVM's."}
-  ;; double? is a native op (op_registry.clj), so a direct call compiles to the
-  ;; flonum test rather than a load of the var: the numeric pass reads it as a
-  ;; type test that narrows its operand to :double, which is what lets a
-  ;; (if (double? x) …) branch take the fl ops. Clojure's double? is a plain defn
-  ;; with no :inline, so rebinding the var reaches every caller there.
+  ;; A native op (op_registry.clj): the name compiles to the op, not to a load of the
+  ;; var, which makes these calls cheap and lets the numeric pass take
+  ;; (if (double? x) ...) as a type test. The JVM inlines its arithmetic the same way,
+  ;; and calls every other fn through the var.
   {:category :impl-detail
-   :behavior "(with-redefs [double? f] (double? x)), a rebinding of double? seen by a direct call"
+   :behavior "(with-redefs [first f] (first x)), a rebinding of a clojure.core fn that jolt compiles to a native op"
    :jvm "the call goes through the var, so it answers what f does"
-   :jolt "the call is compiled to the native flonum test, so it answers whether x is a double"
-   :check {:expr "(with-redefs [double? (constantly true)] (double? \"x\"))"
-           :jvm "true"
-           :jolt "false"}
-   :note "A higher-order use, (mapv double? xs), answers the same way."}
+   :jolt "the call is the op, so it answers what first does"
+   :check {:expr "(let [f (constantly :f)] [(with-redefs [first f] (first [1])) (with-redefs [conj f] (conj [1] 2)) (with-redefs [double? f] (double? 1)) (with-redefs [identity f] (mapv identity [1 2]))])"
+           :jvm "[:f :f :f [:f :f]]"
+           :jolt "[1 [1 2] false [1 2]]"}
+   :note "These are apply, assoc, chunked-seq?, concat, conj, cons, contains?, dissoc, double?, drop, empty?, even?, ex-info, filter, first, hash-map, hash-set, identity, into, keys, last, list, map, mod, next, not, odd?, peek, pop, range, reduce, reduce-kv, remove, rest, reverse, seq, some?, take, vals and vector, distinct?, find and not= of two arguments, and the calls of the arithmetic, comparison and bit fns, get, identical? and nth that the JVM does not inline. A name passed as a value is the op too."}
   ;; A fn used as a Comparator: AFunction.compare takes the intValue of a
   ;; numeric result, so a long difference past the int range wraps (4294967296
   ;; is 0 as an int) and a fraction truncates to 0, "equal". jolt orders by the

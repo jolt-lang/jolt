@@ -14,6 +14,10 @@
 (define jolt-vector-filter-map-comp
   (capture-optional-guard-procedure "clojure.core" "comp"))
 
+;; What bean answers is a type here (clojure.core's BeanMap) and a proxy of
+;; APersistentMap on the JVM, so its class has the proxy's place in the class graph.
+(jch-set-supers! "clojure.core.BeanMap" '("clojure.lang.APersistentMap" "clojure.lang.IProxy"))
+
 ;; Native assoc-in / update-in / fnil (seq.ss, natives-seq.ss): installed before
 ;; jolt-assoc-in-original captures the final root so edit-chains' guard matches.
 (def-var! "clojure.core" "assoc-in" jolt-assoc-in)
@@ -164,15 +168,20 @@
                         (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
                                        " cannot be cast to class clojure.lang.IPending"))))
           (else (jolt-invoke overlay-realized? x)))))))
-;; clojure.edn/read over a reader: one form off a jhost reader (io.ss
-;; chez-edn-read), with the opts map (:readers/:default/:eof) honored.
-(def-var! "clojure.edn" "read"
-  (case-lambda
-    ((reader) (jolt-invoke (var-deref "clojure.edn" "read") empty-pmap reader))
-    ((opts reader)
-     (if (reader-jhost? reader)
-         (chez-edn-read opts reader)
-         (jolt-invoke (var-deref "clojure.edn" "read-string") opts (jolt-str-render-one reader))))))
+;; clojure.edn/read's one form off STREAM, a java.io reader (io.ss host-reader-read) or
+;; one of clojure.core's own, which *in* is (50-io.clj IReader): MAKE is how a tagged
+;; element is made (reader.ss rdr-edn-mode).
+(def-var! "clojure.core" "__read-edn-from"
+  (lambda (stream make eof-error? eof-value)
+    (cond
+      ((reader-jhost? stream)
+       (let-values (((v found? text)
+                     (host-reader-read stream (rdr-edn-maker make) (jolt-truthy? eof-error?))))
+         (if found? v eof-value)))
+      ((reify-method-ref stream "-read-edn")
+       => (lambda (m) (jolt-invoke m stream make eof-error? eof-value)))
+      (else (jolt-cast-throw stream "java.io.PushbackReader"
+                             (jolt-null-invoke "java.io.Reader.read()" "r"))))))
 ;; line-seq: a jhost reader (io/reader result) -> drain+split; a map-reader (the
 ;; overlay's :read-line-fn model, e.g. with-in-str) -> the overlay version.
 (let ((overlay-line-seq (var-deref "clojure.core" "line-seq")))
@@ -264,7 +273,7 @@
       (() (jolt-invoke (var-deref "clojure.core" "read") (var-deref "clojure.core" "*in*")))
       ((stream)
        (if (reader-jhost? stream)
-           (let-values (((form found? text) (host-reader-read stream #f #f #t)))
+           (let-values (((form found? text) (host-reader-read stream #f #t)))
              form)
            (jolt-invoke ov-read stream)))
       ;; :features and :read-cond hold for the read (reader.ss
@@ -274,12 +283,12 @@
            (let* ((eof? (host-read-eof-opt? opts kw-eof)))
              (let-values (((form found? text)
                            (rdr-call-with-read-opts opts
-                             (lambda () (host-reader-read stream #f #f (not eof?))))))
+                             (lambda () (host-reader-read stream #f (not eof?))))))
                (if found? form (jolt-get opts kw-eof))))
            (jolt-invoke ov-read opts stream)))
       ((stream e? ev)
        (if (reader-jhost? stream)
-           (let-values (((form found? text) (host-reader-read stream #f #f (jolt-truthy? e?))))
+           (let-values (((form found? text) (host-reader-read stream #f (jolt-truthy? e?))))
              (if found? form ev))
            (jolt-invoke ov-read stream e? ev)))
       ;; the 4th argument is the JVM reader's recursive? bookkeeping, not ours
@@ -317,7 +326,7 @@
       ;; consumed, whitespace off both ends
       ((stream e? ev)
        (if (reader-jhost? stream)
-           (let-values (((form found? text) (host-reader-read stream #f #f (jolt-truthy? e?) #t)))
+           (let-values (((form found? text) (host-reader-read stream #f (jolt-truthy? e?) #t)))
              (jolt-vector (if found? form ev) (jstring-trim (fold-line-endings text))))
            (jolt-invoke ov-rps stream e? ev))))))
 

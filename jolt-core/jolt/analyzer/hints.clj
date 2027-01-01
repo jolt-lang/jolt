@@ -1149,11 +1149,24 @@
                                  (cond t (tag-jtype ctx t)
                                        (get m :jolt/unknown-type) :unknown))))))
 
-(defn- rest-param-name [r]
-  (when-not (form-sym? r)
+;; A param's name; a macro's (fn [x] ...) under a syntax-quote has a qualified one.
+(defn- param-name [p]
+  (when-not (form-sym? p)
+    (analysis-error :analyze/invalid-fn-parameters "fn params must be Symbols"))
+  (when (form-sym-ns p)
     (analysis-error :analyze/invalid-fn-parameters
-                    "Bad rest parameter, expected symbol"))
-  (form-sym-name r))
+                    (str "Can't use qualified name as parameter: " (form-sym-ns p) "/" (form-sym-name p))))
+  (form-sym-name p))
+
+;; The name after the & at I, which ends the list.
+(defn- rest-param-name [pvec i]
+  (let [[r extra] (mapv param-name (subvec pvec (inc i)))]
+    (cond
+      (or (nil? r) (= "&" r) (= "&" extra))
+      (analysis-error :analyze/invalid-fn-parameters "Invalid parameter list")
+      extra
+      (analysis-error :analyze/invalid-fn-parameters "Unexpected parameter")
+      :else r)))
 
 (defn parse-params [ctx pvec]
   ;; :hints is a vector of [name hint] pairs (vector, not a map, so the caller
@@ -1166,11 +1179,8 @@
                   :ahints [] :dhints [] :jclasses [] :jlocals []}]
     (if (< i (count pvec))
       (let [p (nth pvec i)]
-        (when-not (form-sym? p)
-          (analysis-error :analyze/invalid-fn-parameters
-                          "Bad parameter, expected symbol"))
-        (if (= "&" (form-sym-name p))
-          (recur (+ i 2) (assoc acc :rest (rest-param-name (nth pvec (inc i)))))
+        (if (= "&" (param-name p))
+          (assoc acc :rest (rest-param-name pvec i))
           (recur (inc i) (add-param ctx acc p))))
       acc)))
 

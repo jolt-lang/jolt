@@ -347,6 +347,8 @@
     ("chm" "remove" 1 2)
     ("immutable-list" "toArray" 0 1)
     ("calendar" "set" 2 3 5 6)
+    ("char-array-reader" "mark" 1)
+    ("char-array-reader" "read" 0 1 3)
     ("char-reader" "mark" 1)
     ("char-reader" "read" 0 1 3)
     ("char-writer" "append" 1 3)
@@ -404,6 +406,7 @@
     ("in-stream" "read" 0 1 3)
     ("in-stream" "readNBytes" 1 3)
     ("in-stream" "skip" 1)
+    ("in-stream" "skipNBytes" 1)
     ("in-stream" "unread" 1 3)
     ("j-future" "cancel" 1)
     ("j-future" "get" 0 2)
@@ -1176,8 +1179,9 @@
 
 ;; A tag's guard is what its methods run under, as a stream's run under the stream's
 ;; lock (stream-lock.ss): (guard name f mask) answers the procedure the table holds for
-;; the method f, which takes the numbers of arguments in mask. It is set before the
-;; tag's first method, so there is none without it, a library's included.
+;; the method f, which takes the numbers of arguments in mask, or #f for a method that
+;; runs as it is. It is set before the tag's first method, so none misses it, a library's
+;; included.
 (define host-method-guards (make-eq-hashtable))   ; method table -> (guard . name -> the method itself)
 (define (guard-host-methods! tag guard)
   (when (hashtable-ref host-methods-tbl tag #f)
@@ -1187,7 +1191,7 @@
     (cons guard (make-hashtable string-hash string=?))))
 (define (guarded-host-method! guard name f declared)
   (hashtable-set! (cdr guard) name declared)
-  ((car guard) name f (procedure-arity-mask declared)))
+  (or ((car guard) name f (procedure-arity-mask declared)) declared))
 ;; The method NAME of TAG without its guard, or #f: what a method that takes its place
 ;; and may hand a call on to it calls, being under the guard itself.
 (define (host-method-behind tag name)
@@ -1383,6 +1387,8 @@
 ;; abstract is in its table too, raising what the proxy macro's stub raises for a
 ;; method the body omits: UnsupportedOperationException naming the method.
 ;; Keyed by the class's qualified name; io-streams.ss registers the java.io four.
+;; A proxy of a class jolt can build inherits from the instance under it, which knows
+;; its own way to do what the abstract class above it does too.
 (define abstract-methods-tbl (make-hashtable string-hash string=?))   ; FQN -> (method-ht)
 (define (register-abstract-methods! class members)
   (jolt-with-mutex host-registry-mu
@@ -1391,12 +1397,17 @@
                    (hashtable-set! abstract-methods-tbl class h) h))))
       (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members))))
 (define (abstract-class-method obj method-name)
-  (let loop ((tags (jreify-host-tags obj)))
+  (let loop ((tags (if (jreify-delegate obj) '() (jreify-host-tags obj))))
     (cond ((null? tags) #f)
           ((hashtable-ref abstract-methods-tbl (car tags) #f)
            => (lambda (h) (or (hashtable-ref h method-name #f) (loop (cdr tags)))))
           (else (loop (cdr tags))))))
 (set-abstract-class-method-hook! abstract-class-method)
+;; clojure.lang.AFn, and so every collection class that extends it: each is a call
+(register-abstract-methods! "clojure.lang.AFn"
+  (list (cons "applyTo" (lambda (self args) (apply jolt-invoke self (seq->list (jolt-seq args)))))
+        (cons "call" (lambda (self) (jolt-invoke self)))
+        (cons "run" (lambda (self) (jolt-invoke self) jolt-nil))))
 
 ;; ---- how a host value travels in a state image -------------------------------
 ;; A host value whose state is a Chez structure an image cannot write as it is —
@@ -2038,10 +2049,6 @@
   (syntax-rules ()
     ((_ (n args) (name expr) ...)
      (begin (hashtable-set! number-method-tbl name (lambda (n args) expr)) ...))))
-;; ...and one row with its argument counts (biginteger.ss)
-(define (register-number-method! name arities f)
-  (hashtable-set! number-method-arities name (number-arity-mask arities))
-  (hashtable-set! number-method-tbl name f))
 ;; The Number projections as the JVM computes them. An integer truncates and
 ;; keeps the low bits of its width (BigInteger.intValue, the narrowing casts); a
 ;; double saturates at the width's range with NaN as 0, the JLS (int)/(long)
@@ -2135,10 +2142,18 @@
                 c))))
       (let ((h (hashtable-ref mutable-statics-tbl class #f)))
         (and h (hashtable-ref h member #f)))))
-(def-var! "jolt.host" "set-static-field!"
-  (lambda (class member val)
-    (vector-set! (mutable-static-cell class member #t) 0 val)
+;; What has no cell is no field to write: the read says so when there is none by that
+;; name, and any other is a constant.
+(define (host-static-set! class member val)
+  (let ((cell (mutable-static-cell class member #f)))
+    (unless cell
+      (host-static-ref class member)
+      (throw-jvm 'IllegalAccessError
+                 (string-append "Update to static final field " class "." member
+                                " attempted from a different class than the field's declaring class")))
+    (vector-set! cell 0 val)
     val))
+(def-var! "jolt.host" "set-static-field!" host-static-set!)
 ;; clojure.lang.RT.checkSpecAsserts — a JVM-internal flag clojure.spec.alpha reads
 ;; and writes; default false. Pre-seed the cell so a read before any write works.
 (vector-set! (mutable-static-cell "clojure.lang.RT" "checkSpecAsserts" #t) 0 #f)

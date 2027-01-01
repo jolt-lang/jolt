@@ -13,7 +13,6 @@ public-embedded-resources register-public-embedded-resource! boot
 jolt-check-printed jolt-print-diags! written by a build only, which has one thread
 jolt-signal-raise-sets jolt-signal-default! the signal watcher's own, and there is one watcher
 jrdesc-ifc-tbl jrdesc-ifc a memo: a miss is worked out again and stored under the lock
-meta-table meta-table-empty? reads the size and walks no cells
 pm-builtins make-pm-builtin runs once, when the prelude defines print-method
 proc-hasheq-tbl jolt-identity-hasheq/locked holds proc-hasheq-lock, a word both writers claim by hand
 sa-block-profile-cache sa-block-profile-file read by a build only, which has one thread

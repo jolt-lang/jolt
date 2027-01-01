@@ -90,6 +90,51 @@
         (or (hashtable-ref ok-looks-again k #f)
             (begin (hashtable-set! ok-looks-again k #t) #t)))))
 
+;; a delete clears the link that a reader is about to follow, and the reader faults
+;; before it can look again
+(define bad-looks-again (make-weak-eq-hashtable))
+(define (bad-looks-again! k)
+  (or (hashtable-ref bad-looks-again k #f)
+      (jolt-with-mutex mu
+        (or (hashtable-ref bad-looks-again k #f)
+            (begin (hashtable-set! bad-looks-again k #t) #t)))))
+(define (looked-at! k) (jolt-with-mutex mu (hashtable-delete! bad-looks-again k)))
+
+(define ok-size (make-weak-eq-hashtable))
+(define (ok-size! k) (jolt-with-mutex mu (hashtable-set! ok-size k #t) (hashtable-delete! ok-size k)))
+(define (ok-size-none?) (fx=? 0 (hashtable-size ok-size)))
+
+(define ok-one-thread (make-weak-eq-hashtable))
+(define (ok-one-thread! k) (jolt-with-mutex mu (hashtable-set! ok-one-thread k #t) (hashtable-delete! ok-one-thread k)))
+(define (ok-one-thread-ref k)
+  (if jolt-mt? (jolt-with-mutex mu (hashtable-ref ok-one-thread k #f)) (hashtable-ref ok-one-thread k #f)))
+(define bad-many-threads (make-weak-eq-hashtable))
+(define (many-threads! k) (jolt-with-mutex mu (hashtable-set! bad-many-threads k #t)))
+(define (many-threads-ref k) (if (not jolt-mt?) #f (hashtable-ref bad-many-threads k #f)))
+
+;; a table to a shard, and a lock to a table
+(define shard-mutexes (make-vector 4))
+(define bad-shards (make-vector 4))
+(define ok-shards (make-vector 4))
+(define bad-bare-shards (make-vector 4))
+(do ((i 0 (fx+ i 1))) ((fx= i 4))
+  (vector-set! shard-mutexes i (make-mutex))
+  (vector-set! bad-shards i (make-eqv-hashtable))
+  (vector-set! ok-shards i (make-hashtable string-hash string=?))
+  (vector-set! bad-bare-shards i (make-hashtable string-hash string=?)))
+(define (shard-put! i k)
+  (let ((m (vector-ref shard-mutexes i)))
+    (jolt-lock! m)
+    (hashtable-set! (vector-ref bad-shards i) k #t)
+    (hashtable-set! (vector-ref ok-shards i) k #t)
+    (jolt-unlock! m)))
+(define (shard-drop! i k)
+  (let ((t (vector-ref ok-shards i)))
+    (jolt-with-mutex (vector-ref shard-mutexes i) (hashtable-delete! t k))))
+(define (shard-get i k)
+  (or (hashtable-ref (vector-ref bad-shards i) k #f) (hashtable-ref (vector-ref ok-shards i) k #f)))
+(define (bare-shard! i k) (hashtable-set! (vector-ref bad-bare-shards i) k #t))
+
 ;; called at boot here, and by code the compiler emits (compiler.clj)
 (define bad-emitted (make-hashtable string-hash string=?))
 (define (emitted-register! k) (hashtable-set! bad-emitted k #t))

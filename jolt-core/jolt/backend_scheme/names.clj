@@ -196,7 +196,7 @@
                   "jolt-cast-lo-char" "jolt-cast-hi-char"
                   ;; the trace site-restore around a non-tail call (site-restore,
                   ;; lookup-restore) and a fn clause's read of the site slot at
-                  ;; entry (lambda.clj site-entry): they read and write the slot and
+                  ;; entry (session.clj site-entry): they read and write the slot and
                   ;; test and unbox its value (unbox is listed below). honeysql's (let [pair? ...]) turned
                   ;; such a test into a call to its boolean. Gambit's two-slot
                   ;; restore still tests pair?.

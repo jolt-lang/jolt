@@ -25,7 +25,21 @@
 ;; (loop [] (with-out-str (recur))) spun forever. The thunk is no fn of the
 ;; reference's either, whose body can set! a field of the type it is in.
 (defmacro with-out-str [& body]
-  `(__with-out-str (~(with-meta 'fn* {:jolt/same-objx true}) [] (try ~@body))))
+  `(__with-out-str (~(with-meta 'fn* {:jolt/same-objx true :once true}) [] (try ~@body))))
+
+;; Macro-argument validation, the reference implementation verbatim: each
+;; pred/message pair expands to a check that throws IllegalArgumentException
+;; naming the calling macro (via &form) and the requirement. Private on the JVM,
+;; but reachable there as @#'clojure.core/assert-args, which typedclojure and
+;; other macro-heavy libraries use.
+(defmacro ^{:private true} assert-args
+  [& pairs]
+  `(do (when-not ~(first pairs)
+         (throw (IllegalArgumentException.
+                  (str (first ~'&form) " requires " ~(second pairs) " in " ~'*ns* ":" (:line (meta ~'&form))))))
+     ~(let [more (nnext pairs)]
+        (when more
+          (list* `assert-args more)))))
 
 ;; defmulti/defmethod are sugar over defmulti-setup/defmethod-setup (ctx-capturing
 ;; clojure.core fns) so they compile as plain invokes. defmulti's name is passed
@@ -54,9 +68,9 @@
     ;; (def ~name) declares at ANALYSIS time (analyze-def interns the cell), so
     ;; a reference later in the same top-level form resolves under strict
     ;; analysis — the JVM's defmulti interns the same way by expanding through
-    ;; def. defmulti-setup then fills the root; declare never resets one.
-    ;; defmulti returns the var (JVM), not the multifn value defmulti-setup returns.
-    `(do (def ~name) (defmulti-setup (quote ~qname) ~dispatch ~@opts) (var ~name))))
+    ;; def. defmulti-setup then fills the root; declare never resets one. It answers
+    ;; nil for a multimethod that is there already, and so does the form, as on the JVM.
+    `(do (def ~name) (when (defmulti-setup (quote ~qname) ~dispatch ~@opts) (var ~name)))))
 
 ;; The multimethod is an expression, as in the reference's (. mm addMethod …): a name
 ;; that resolves to nothing does not compile, and a value that is no multimethod is
@@ -269,17 +283,18 @@
 ;; being refused.
 (defmacro locking [x & body]
   ;; the thunk is no class of the reference's (it has a let and a try), so it
-  ;; names nothing (jolt.analyzer.objx)
-  `(jolt.host/with-monitor ~x (~(with-meta 'fn* {:jolt/same-objx true}) [] (try ~@body))))
+  ;; names nothing (jolt.analyzer.objx). ^:once: it runs once, and its frame lets
+  ;; go of a local where the reference's inline body would.
+  `(jolt.host/with-monitor ~x (~(with-meta 'fn* {:jolt/same-objx true :once true}) [] (try ~@body))))
 
 ;; STM macros over the host transaction seams (refs.ss). sync keeps the
 ;; reference's (sync flags & body) shape — flags are ignored, like the JVM.
 (defmacro sync [flags & body]
-  `(clojure.core/__sync-call (fn* [] ~@body)))
+  `(clojure.core/__sync-call (fn [] ~@body)))
 
 ;; dosync: run body in a serialized transaction (single global mutex).
 (defmacro dosync [& body]
-  `(clojure.core/__sync-call (fn* [] ~@body)))
+  `(sync nil ~@body))
 
 ;; io!: inside a transaction, throws WITHOUT evaluating body; an optional
 ;; leading literal string is the exception message.
@@ -328,6 +343,9 @@
 ;; write. The frame is scoped like `binding`'s, so leaving the form — by a throw as
 ;; much as by returning — unbinds them again.
 (defmacro with-local-vars [bindings & body]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (even? (count bindings)) "an even number of forms in binding vector")
   (let [ps (partition 2 bindings)
         binds (reduce (fn [acc p] (conj (conj acc (first p)) `(__local-var))) [] ps)
         pairs (reduce (fn [acc p] (conj (conj acc (first p)) (second p))) [] ps)]
@@ -339,12 +357,17 @@
 ;; Canonical recursive expansion; closing goes through the host seam __close
 ;; (a map-like value's :close fn or a host file — no .close interop here).
 (defmacro with-open [bindings & body]
-  (if (zero? (count bindings))
-    `(do ~@body)
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (even? (count bindings)) "an even number of forms in binding vector")
+  (cond
+    (zero? (count bindings)) `(do ~@body)
+    (symbol? (first bindings))
     `(let [~(first bindings) ~(second bindings)]
        (try
          (with-open ~(vec (drop 2 bindings)) ~@body)
-         (finally (__close ~(first bindings)))))))
+         (finally (__close ~(first bindings)))))
+    :else (throw (IllegalArgumentException. "with-open only allows Symbols in bindings"))))
 
 ;; Binds *math-context* to a java.math.MathContext, expanding as the JVM's does;
 ;; BigDecimal arithmetic in the dynamic scope rounds its results to it (default
@@ -400,42 +423,33 @@
 (defmacro if-not [test then & [else]]
   `(if (not ~test) ~then ~else))
 
-;; Macro-argument validation, the reference implementation verbatim: each
-;; pred/message pair expands to a check that throws IllegalArgumentException
-;; naming the calling macro (via &form) and the requirement. Private on the JVM,
-;; but reachable there as @#'clojure.core/assert-args — the shape typedclojure
-;; and other macro-heavy libraries use, and what this exists to serve.
-(defmacro ^{:private true} assert-args
-  [& pairs]
-  `(do (when-not ~(first pairs)
-         (throw (IllegalArgumentException.
-                  (str (first ~'&form) " requires " ~(second pairs) " in " ~'*ns* ":" (:line (meta ~'&form))))))
-     ~(let [more (nnext pairs)]
-        (when more
-          (list* `assert-args more)))))
-
 ;; Conditional binding macros: the name is bound ONLY in the taken branch (the
 ;; auto-gensym temp# tests the value; the else/empty branch sees the surrounding
 ;; scope). temp# is a single template-local gensym — referenced twice, same symbol.
-(defmacro if-let [bindings then & [else]]
-  (when-not (= 2 (count bindings))
-    (throw (new IllegalArgumentException "if-let requires exactly 2 forms in binding vector")))
+(defmacro if-let [bindings then & [else & more]]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (nil? more) "1 or 2 forms after binding vector"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [form (bindings 0) tst (bindings 1)]
     `(let [temp# ~tst]
        (if temp# (let [~form temp#] ~then) ~else))))
 
 ;; when-let lives in 00-syntax (not here): 20-coll uses it, which loads before this tier.
 
-(defmacro if-some [bindings then & [else]]
-  (when-not (= 2 (count bindings))
-    (throw (new IllegalArgumentException "if-some requires exactly 2 forms in binding vector")))
+(defmacro if-some [bindings then & [else & more]]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (nil? more) "1 or 2 forms after binding vector"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [form (bindings 0) tst (bindings 1)]
     `(let [temp# ~tst]
        (if (some? temp#) (let [~form temp#] ~then) ~else))))
 
 (defmacro when-some [bindings & body]
-  (when-not (= 2 (count bindings))
-    (throw (new IllegalArgumentException "when-some requires exactly 2 forms in binding vector")))
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [form (bindings 0) tst (bindings 1)]
     `(let [temp# ~tst]
        (if (some? temp#) (let [~form temp#] ~@body) nil))))
@@ -445,6 +459,9 @@
 
 ;; n goes through long, as the reference's does: (dotimes [i 2.5] …) runs twice.
 (defmacro dotimes [bindings & body]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [i (bindings 0) n (bindings 1)]
     `(let [n# (long ~n)]
        (loop [~i 0]
@@ -456,6 +473,9 @@
 ;; Lazy-safe: take only the head via first (Clojure uses (seq coll), but Jolt's
 ;; eager seq would realize an infinite coll like (repeat nil) and hang).
 (defmacro when-first [bindings & body]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [[x xs] bindings]
     `(when-let [xs# (seq ~xs)]
        (let [~x (first xs#)]
@@ -489,6 +509,7 @@
     `(let [~g ~expr ~@(thread-binds g steps)] ~(if (empty? steps) g (last steps)))))
 
 (defmacro cond->> [expr & clauses]
+  (check-clause-pairs clauses)
   (let [g (fresh-sym)
         steps (map (fn [pair] `(if ~(first pair) (->> ~g ~(second pair)) ~g))
                    (partition 2 clauses))]
@@ -509,11 +530,14 @@
 (defmacro pvalues [& exprs]
   `(pcalls ~@(map (fn [e] `(fn [] ~e)) exprs)))
 
+;; fn* and ^:once, as the reference writes both: a map that leads the body is code
+;; there, not fn's conditions, and what the body captures is let go of at its last
+;; use, though the delay or the running task holds the thunk.
 (defmacro delay [& body]
-  `(make-delay (fn [] ~@body)))
+  `(make-delay (~(with-meta 'fn* {:once true}) [] ~@body)))
 
 (defmacro future [& body]
-  `(future-call (fn [] ~@body)))
+  `(future-call (~(with-meta 'fn* {:once true}) [] ~@body)))
 
 ;; Build the fn* form via a template (a reader-list array): cons/list in a macro
 ;; body produce a plist the evaluator can't call as a form.
@@ -579,6 +603,17 @@
         (type-body-error (apply str "Unsupported option(s) - " (interpose " " bad)))
         b))))
 
+;; A method's params by the names its class gives them. The namespace a syntax-quote
+;; puts on one is dropped, but the instance's, whose param no name in the body then
+;; reaches (Compiler.NewInstanceMethod.parse).
+(defn- unqualified-params [argv]
+  (with-meta (mapv (fn [p i]
+                     (if (qualified-symbol? p)
+                       (with-meta (if (zero? i) (fresh-sym) (symbol (name p))) (meta p))
+                       p))
+                   argv (range))
+    (meta argv)))
+
 ;; X, a method spec of a type body, or an error when it is not one.
 (defn- checked-method-spec [x]
   (cond
@@ -586,6 +621,8 @@
     (type-body-error (str "Expected a method (name [params*] body*) in the type body, got: " (pr-str x)))
     (empty? (second x))
     (type-body-error (str "Must supply at least one argument for 'this' in: " (first x)))
+    (some qualified-symbol? (second x))
+    (with-meta (list* (first x) (unqualified-params (second x)) (nnext x)) (meta x))
     :else x))
 
 ;; Group a type body's specs into [[head spec spec ...] ...] runs: a symbol starts
@@ -760,8 +797,8 @@
 ;; that is not a symbol becomes a gensym, destructured in a let the caller wraps
 ;; the body in. Returns [param-vector let-bindings]. core.logic's Substitutions
 ;; has (cons [this [k v]] …), and the JVM accepts it — deftype's own params are
-;; not the fn macro's, so each definer desugars them itself. (reify and
-;; extend-type reach fn directly and get this for free.)
+;; not the fn macro's, so each definer desugars them itself. (extend-type reaches fn
+;; directly and gets this for free.)
 (defn- destructured-params [argv]
   (loop [ps (seq argv) nps [] lets []]
     (if ps
@@ -935,28 +972,25 @@
 (defn- deftype-method-clause [tname fields spec]
   (field-method-clause fields (fn [inst] (this-typed inst tname)) deftype-field-bind spec))
 
-;; A type's inline method clause, its arglist marked so the analyzer knows it is
-;; a method of the class rather than a fn: the reference's NewInstanceMethod has
-;; no 20-param limit (jolt.analyzer.hints/arglist-type-method?).
-(defn- type-method-clause [clause]
-  (cons (vary-meta (first clause) assoc :jolt/type-method true
-                   ;; the class it is a method of, which names a reify inside it
-                   ;; (jolt.analyzer.objx)
-                   :jolt/objx (str (munge (str *ns*)) "." (name (:jolt/type-name (meta (first clause))))))
-        (rest clause)))
+;; A method's arglist, marked so the analyzer knows the fn is a method of class CLS
+;; rather than a fn: the reference's NewInstanceMethod has no 20-param limit
+;; (jolt.analyzer.hints/arglist-type-method?), a reify inside it is named by CLS
+;; (jolt.analyzer.objx), and a stack trace names its frame CLS and NM.
+(defn- method-arglist [argv cls nm]
+  (vary-meta argv assoc :jolt/type-method true :jolt/objx cls :jolt/method nm))
 
 ;; inline impls register for dispatch but are NOT extenders of the
 ;; protocol (the JVM compiles them into the class) — register-inline-method,
 ;; not extend-type. One registration per head, then one per method name filed under it,
 ;; each the merged fn BY-NAME has for that name, its clauses made by CLAUSE from the specs.
 (defn- inline-impl-registrations [tname clause heads by-name]
-  (let [clauses (reduce-kv (fn [m nm specs] (assoc m nm (mapv clause specs))) {} by-name)]
+  (let [cls (type-class-name tname)
+        method-clause (fn [nm spec] (let [c (clause spec)] (cons (method-arglist (first c) cls nm) (rest c))))
+        clauses (reduce-kv (fn [m nm specs] (assoc m nm (mapv (fn [spec] (method-clause nm spec)) specs))) {} by-name)]
     (mapcat (fn [[key names]]
               (cons `(register-inline-protocol! ~(name tname) ~key)
                     (map (fn [[nm written]]
-                           `(register-inline-method ~(name tname) ~key ~nm
-                                                    (fn ~@(map (fn [c] (type-method-clause (cons (vary-meta (first c) assoc :jolt/type-name (name tname)) (rest c))))
-                                                               (get clauses written)))))
+                           `(register-inline-method ~(name tname) ~key ~nm (fn ~@(get clauses written))))
                          names)))
             heads)))
 
@@ -1052,15 +1086,25 @@
       :else [d s o])))
 
 ;; The value's :sigs map, keyed by method keyword (see the comment above).
-(defn- protocol-sigs-map [sigs]
+(defn- protocol-sigs-map [pname sigs]
   (reduce (fn [m sig]
             (let [mname (first sig)
+                  k (keyword (name mname))
                   args (rest sig)
+                  arglists (filter vector? args)
                   doc (when (string? (last args)) (last args))]
-              (assoc m (keyword (name mname))
+              (when (some empty? arglists)
+                (throw (IllegalArgumentException.
+                        (str "Definition of function " mname " in protocol " pname
+                             " must take at least one arg."))))
+              (when (contains? m k)
+                (throw (IllegalArgumentException.
+                        (str "Function " mname " in protocol " pname
+                             " was redefined. Specify all arities in single definition."))))
+              (assoc m k
                      {:tag (:tag (meta mname))
                       :name (with-meta mname nil)
-                      :arglists (apply list (filter vector? args))
+                      :arglists (apply list arglists)
                       :doc doc})))
           {} sigs))
 
@@ -1138,7 +1182,7 @@
                              (let [k (keyword (name (first sig)))]
                                (assoc m k k)))
                            {} sigs)
-        sigs-map (protocol-sigs-map sigs)
+        sigs-map (protocol-sigs-map pname sigs)
         ;; the protocol's identity: this namespace plus the name (see protocol-key).
         ;; Baked here so the value, the dispatch shims and every later impl
         ;; registration all key on one string.
@@ -1289,7 +1333,7 @@
 ;;   (name ([params*] body*) ([params*] body*) ...)  — several
 ;; Only the first was handled, so the multi-arity form fed reify a spec whose
 ;; "arglist" was the whole ([params*] body*) list and destructuring died on the
-;; body expression ("unsupported destructuring pattern: (.read src buf off ...)").
+;; body expression ("Unsupported binding form: (.read src buf off ...)").
 ;; reify wants one (name [params*] body*) per arity and groups same-named specs
 ;; into a multi-arity fn, so both shapes flatten to the same list here. `this` is
 ;; implicit in a proxy body and explicit in a reify one, hence the cons.
@@ -1354,12 +1398,14 @@
                  (if (contains? clauses k) order (conj order k))))))))
 ;; The interface is a class of this namespace, mapped by its name and answered, with
 ;; no type behind it: what is kept of its methods is their names and argument
-;; counts, for the AbstractMethodError of a type that leaves one out.
+;; counts, " name/count name/count ", for the AbstractMethodError of a type that
+;; leaves one out.
 (defmacro definterface [name-sym & sigs]
   (when (some (fn [sig] (some #{\-} (name (strip-with-meta-form (first sig))))) sigs)
     (throw (IllegalArgumentException. "Interface methods must not contain '-'")))
-  `(make-interface-class (quote ~(strip-with-meta-form name-sym))
-                         ~(mapv (fn [sig] [(name (strip-with-meta-form (first sig))) (count (second sig))]) sigs)))
+  `(make-interface-class ~(name (strip-with-meta-form name-sym))
+                         ~(apply str " " (mapcat (fn [sig] [(name (strip-with-meta-form (first sig))) "/" (count (second sig)) " "])
+                                                 sigs))))
 
 ;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
 ;; String methods: the macro runs on every host.
@@ -1386,6 +1432,19 @@
                  :else nsm)
            "$reify__" (id (if (vector? o) pos (unit pos))))
       (str nsm "$reify__" (name (gensym ""))))))
+
+;; One clause of a reify method, from its spec. fn*'s, not fn's: a map that leads a
+;; method's body is code, not conditions.
+(defn- reify-method-clause [cls spec]
+  (let [params (nth spec 1)
+        dp (destructured-params params)
+        argv (nth dp 0)
+        dlets (nth dp 1)
+        body (drop 2 spec)
+        used (body-sym-names (concat dlets body))
+        body (if (seq dlets) (list (list* 'clojure.core/let dlets body)) body)]
+    (cons (method-arglist (with-meta argv (meta params)) cls (name (first spec)))
+          (method-recur-body argv used body))))
 
 ;; make-reified-at is a fn (clojure.core). The site's SHAPE — its method names and
 ;; protocol keys, as a literal [[name …] [proto …]] of strings — is a constant, so
@@ -1416,8 +1475,7 @@
         ;; implements can be redefined (records-dispatch.ss reify-site-shape).
         instance `(make-reified-at
                     (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@(map first order)] [~@(map first heads)] ~cls]))
-                    ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
-                                               (get methods k))))
+                    ~@(map (fn [k] `(fn* ~@(map (fn [spec] (reify-method-clause cls spec)) (get methods k))))
                            (map second order)))]
     ;; The JVM drops source positions and evaluates the remaining metadata
     ;; values in the enclosing scope when the instance is constructed.
@@ -1442,36 +1500,18 @@
                             {:jolt.error/kind :analyze/invalid-type-fields
                              :jolt.error/type :analysis-error})))
         tn (name name-sym)
-        arrow (symbol (str "->" tn))
         mapf (symbol (str "map->" tn))
         m (fresh-sym)
         [heads by-name] (type-body (type-class-file name-sym) (impl-groups (drop-type-opts body)) true)
         field-methods (same-named-methods fields (mapcat val by-name) record-nullary-methods)]
     `(do
-       ;; deftype already defines ->name (= the ctor); no (name. …) interop needed,
-       ;; so defrecord compiles too. map->name builds via that ctor.
+       ;; it defines ->name too
        (deftype ~name-sym ~fields ~@(when (seq field-methods) [:jolt/field-methods field-methods]))
        ;; mark the type a record (map?/record?/field-seq); a bare deftype is not.
        (register-record-type! (quote ~name-sym))
-       ;; build via the positional ctor for declared fields, then carry any
-       ;; remaining keys as extension fields (JVM keeps them on the record).
-       ;; One pass over the map carries the extensions, skipping the field keys
-       ;; by identity: no dissoc copy of the map, and no separate test for
-       ;; whether there are any (a count plus a contains? per field cost a map
-       ;; that HAS extensions 1.2-1.3x what the copy did).
        (def ~(factory-name mapf [m] (str "Factory function for class " (type-class-name name-sym)
                                          ", taking a map of keywords to field values."))
-                  (fn* [~m]
-                    (let* [~m (clojure.core/__map-source ~m)]
-                      ~(let [r (gensym "r") k (gensym "k") v (gensym "v")
-                             ctor `(~arrow ~@(map (fn [f] `(get ~m ~(keyword (name f)))) fields))]
-                         (if (seq fields)
-                           `(reduce-kv (fn* [~r ~k ~v]
-                                         (case ~k
-                                           ~(apply list (map (fn [f] (keyword (name f))) fields)) ~r
-                                           (assoc ~r ~k ~v)))
-                                       ~ctor ~m)
-                           `(reduce-kv assoc ~ctor ~m))))))
+         (record-map-factory ~name-sym))
        ~@(inline-impl-registrations name-sym (fn [spec] (defrecord-method-clause name-sym fields spec)) heads by-name)
        ~name-sym)))
 

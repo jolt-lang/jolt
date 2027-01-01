@@ -498,11 +498,6 @@
      (and (jhost? val) (string=? (jhost-tag val) "uri")))
     ((member tname '("File" "java.io.File")) (jfile? val))
     ((member tname '("UUID" "java.util.UUID")) (juuid? val))
-    ;; clojure.lang.IPending — the realized?-able types (Promise/Future/Delay/
-    ;; LazySeq all implement isRealized on the JVM). A tap> that hands a promise to
-    ;; a tap fn relies on this so the fn can deliver it.
-    ((member tname '("IPending" "clojure.lang.IPending"))
-     (or (jolt-promise? val) (jolt-future? val) (jolt-delay? val) (jolt-lazyseq? val)))
     (else #f)))
 
 ;; str of a record uses a custom (Object toString) impl if the type defines one
@@ -1409,6 +1404,9 @@
     (case-lambda ((cause) (exc-of-cause c (exc-io-cause cause)))
                  ((m cause) (exc-message-cause c (exc-string m) (exc-io-cause cause)))))
   "java.io.UncheckedIOException")
+(register-exc-ctor!
+  (lambda (c) (lambda (cause) (exc-of-cause c (exc-io-cause cause))))
+  "java.nio.file.DirectoryIteratorException")
 (register-exc-ctor!
   (lambda (c)
     (lambda (name cause)
@@ -2421,6 +2419,8 @@
     ("remove" 1) ("replace" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("compute" 2) ("merge" 3))
    ("java.util.Map$Entry" "java.lang.Object" ("getKey" 0) ("getValue" 0) ("setValue" 1))
    ("java.util.concurrent.atomic.AtomicReference" "java.lang.Object" ("get" 0) ("getAndSet" 1)
+    ("getPlain" 0) ("getOpaque" 0) ("getAcquire" 0) ("compareAndExchange" 2)
+    ("compareAndExchangeAcquire" 2) ("compareAndExchangeRelease" 2)
     ("getAndUpdate" 1) ("updateAndGet" 1) ("getAndAccumulate" 2) ("accumulateAndGet" 2))
    ("java.lang.ref.Reference" "java.lang.Object" ("get" 0))
    ("java.lang.ThreadLocal" "java.lang.Object" ("get" 0))

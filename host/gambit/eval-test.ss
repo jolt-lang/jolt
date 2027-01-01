@@ -579,7 +579,7 @@
 (check "(try (set! *print-length* 2) (catch IllegalStateException e (ex-message e)))"
        "\"Can't change/establish root binding of: *print-length* with set\"")
 
-;; String.repeat, compiled for a known String, and StringBuilder's
+;; String.repeat, and StringBuilder's
 (check "[(.repeat \"ab\" 3) (.repeat \"\" 5) (str (.repeat (StringBuilder. \"x\") \"ab\" 2))]" "[\"ababab\" \"\" \"xabab\"]")
 (check "(try (.repeat \"ab\" -1) (catch IllegalArgumentException e (ex-message e)))" "\"count is negative: -1\"")
 

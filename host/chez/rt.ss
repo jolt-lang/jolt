@@ -1850,13 +1850,11 @@
         ((char? x) (jolt-num-cast-throw x))
         ;; a BigDecimal (jolt-unchecked-long is longValue too)
         (else (jolt-unchecked-long x))))
-;; ((Number) x).doubleValue(). jolt-double-slow answers for a number outside
-;; Chez's tower, a BigDecimal, and throws for anything else.
+;; ((Number) x).doubleValue(): the double cast (converters.ss), a flonum answered here.
 (define (jolt->fl x)
   (cond ((flonum? x) x)
         ((number? x) (exact->inexact x))
-        ((jfloat? x) (jfloat-fl x))
-        (else (jolt-double-slow x))))
+        (else (jolt-double x))))
 ;; jolt `not`: only nil and false are falsey.
 ;; Spliced, like the predicates in values.ss (see jolt-nil? there for why).
 (define (jolt-not-fn x) (if (jolt-truthy? x) #f #t))
@@ -2390,16 +2388,29 @@
 ;; Call it directly when its code object identifies the top handler. Never
 ;; look past a host handler, and use raise as usual if the code is unknown.
 (define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
+;; The handler of a program's try, and the one of the runtime's own jolt-answer. The
+;; first declines the kill the fiber is dying of (fibers.ss jolt-fiber-kill!): it is
+;; raised like any error, and whatever the runtime cleans up after one is cleaned up, but
+;; of the program's code it is for the finally blocks and not for the catch clauses. A
+;; kill met anywhere else, kept as a task's failure say, is the throwable it carries.
+;;
 ;; The handler stack is put back here and not only by the winder's exit: an error
 ;; thrown at a collection (the stack limit's) can land after the unwind took the
 ;; winder off and before its exit ran, and the rethrow would find this handler
 ;; again, for ever.
 (define (jolt-guard-handler k old-w old-hs)
   (lambda (c)
+    (when (and (jolt-kill? c) (jolt-fiber-dying-of? c)) (raise-continuable c))
+    (sa-unwind-to! old-w)
+    (sa-handler-stack-set! old-hs)
+    (k (make-jolt-caught c))))
+(define (jolt-answer-handler k old-w old-hs)
+  (lambda (c)
     (sa-unwind-to! old-w)
     (sa-handler-stack-set! old-hs)
     (k (make-jolt-caught c))))
 (define jolt-guard-code (sa-procedure-code (jolt-guard-handler void '() '())))
+(define jolt-answer-code (sa-procedure-code (jolt-answer-handler void '() '())))
 (define (jolt-raise-thrown v)
   (if (jolt-nil? v)
       ;; athrow of null raises the NullPointerException it is
@@ -2407,8 +2418,9 @@
                                        "Cannot throw exception because \"null\" is null"))
       (let* ((hs (sa-handler-stack))
              (handler (and (pair? hs) (car hs)))
+             (code (sa-procedure-code handler))
              (c (make-jolt-throw-condition (jolt-throw-message v) v)))
-        (if (and jolt-guard-code (eq? (sa-procedure-code handler) jolt-guard-code))
+        (if (and code (or (eq? code jolt-guard-code) (eq? code jolt-answer-code)))
             (handler c)
             (raise c)))))
 
@@ -2490,6 +2502,7 @@
 (define (jolt-unwrap-throw x)
   (cond ((jolt-throw-condition? x) (jolt-throw-condition-value x))
         ((condition? x) (jolt-fault->throwable x))
+        ((jolt-kill? x) (jolt-kill-throwable x))
         (else x)))
 ;; The raw condition a converted fault came from, or #f: the reporter reads the
 ;; continuation Chez attached to it (source-registry.ss). Installed with the
@@ -2937,12 +2950,13 @@
 ;; into a strong hashtable lose each other — see var-table above).
 (define var-linked-tbl (make-eq-hashtable))
 (define var-linked-mu (make-mutex))
-;; C's row, or #f. The table is keyed by address, so a reader can walk past a cell that
-;; an insert on another thread is moving to a larger one: a miss is settled under the
-;; lock. A row missed here would move the root and leave the binding behind.
+;; C's row, or #f. The table is keyed by address, so an insert on another thread can move
+;; the cells under a reader, and a remove-ns there makes it fault. A row missed here would
+;; move the root and leave the binding behind.
 (define (var-linked-row c)
-  (or (hashtable-ref var-linked-tbl c #f)
-      (and jolt-mt? (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f)))))
+  (if jolt-mt?
+      (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f))
+      (hashtable-ref var-linked-tbl c #f)))
 ;; Called with the cell on every root write once something installs it: the
 ;; inline stash (host-contract.ss) drops a body stashed by a direct-linked REPL
 ;; form when its var is written again, since a caller compiled after that must
@@ -3643,15 +3657,30 @@
 ;; limited-string walkers never truncate.
 (define plevel-cell #f)
 (define plength-cell #f)
-;; Neither limits a print under *print-dup*, which has to read back whole.
+;; Each answers a count, a fixnum from 0, or #f for no limit. Neither limits a print
+;; under *print-dup*, which has to read back whole.
 (define (jolt-print-level)
   (unless plevel-cell (set! plevel-cell (jolt-var "clojure.core" "*print-level*")))
   (let ((v (jolt-var-get plevel-cell)))
-    (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
+    (and (not (jolt-nil? v)) (jolt-print-limit v (lambda (n) #t) 0))))
 (define (jolt-print-length)
   (unless plength-cell (set! plength-cell (jolt-var "clojure.core" "*print-length*")))
   (let ((v (jolt-var-get plength-cell)))
-    (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
+    (and (not (jolt-nil? v)) (jolt-print-limit v (lambda (n) (jolt-num-equiv2 n v)) #f))))
+;; The count that V, a number of any kind, comes to. core_print counts a length down and
+;; stops at zero itself, which a negative one, and one with a fraction, pass by; a level it
+;; counts down until it is below zero, so there the whole part counts. (COUNTS? n) says
+;; whether V's whole part N will do, and BELOW is what a negative number is.
+(define (jolt-print-limit v counts? below)
+  (cond
+    ((or (eq? v #f) (eq? (virtual-register jolt-vreg-print-dup) #t)) #f)
+    ((fixnum? v) (if (fx>=? v 0) v below))
+    ((and (flonum? v) (not (finite? v))) (and (fl<? v 0.0) below))
+    (else
+     (let ((n (jolt-bigint (jolt-inc v))))   ; inc refuses what is no number
+       (cond ((not (counts? (- n 1))) #f)
+             ((< n 1) below)
+             (else (and (fixnum? n) (fx- n 1))))))))
 (define jolt-print-depth (sa-make-fresh-parameter 0))
 ;; A collection at depth >= *print-level* renders as "#". The top-level collection
 ;; is depth 0, so *print-level* 0 collapses any collection, 1 keeps the outermost.
@@ -4350,10 +4379,13 @@
 ;; the enter left them (an escape and a re-entry through a continuation put back
 ;; the very pairs the enter pushed).
 (define (jolt-guard-enter! k)
-  (let* ((old-hs (sa-handler-stack))
-         (old-w (sa-winders))
-         (new-hs (cons (jolt-guard-handler k old-w old-hs) old-hs))
-         (lv (virtual-register 7)))
+  (let ((hs (sa-handler-stack)))
+    (jolt-handlers-enter! hs (cons (jolt-guard-handler k (sa-winders) hs) hs))))
+(define (jolt-answer-enter! k)
+  (let ((hs (sa-handler-stack)))
+    (jolt-handlers-enter! hs (cons (jolt-answer-handler k (sa-winders) hs) hs))))
+(define (jolt-handlers-enter! old-hs new-hs)
+  (let ((lv (virtual-register 7)))
     (set-virtual-register! 7 (fx+ lv 1))
     (sa-handler-stack-set! new-hs)
     (sa-winders-set! (cons (sa-make-winder (lambda () (sa-handler-stack-set! new-hs))
@@ -4383,16 +4415,18 @@
 ;; The program's code itself never runs in a hold: a recursion in it would have no limit.
 ;; It is called through jolt-call-program, jolt-run-program or jolt-pass-program.
 ;;
-;; (jolt-held e ...): E ... in a hold, the value of the last (one value). The count goes
-;; back to what it was before a raise goes on. A park leaves a hold as it leaves a lock:
-;; not at all, so what may park is the program's code, and called as that.
+;; (jolt-held e ...): E ... in a hold, the value of the last (one value). A raise or an
+;; escape puts the count back as it unwinds. A park leaves a hold as it leaves a lock: not
+;; at all, so what may park is the program's code, and called as that.
 (define-syntax jolt-held
   (syntax-rules ()
     ((_ e ...) (jolt-hold-around (lambda () e ...)))))
 ;; What E answers, a pair; or (#f . condition) if it raised.
 (define-syntax jolt-answer
   (syntax-rules ()
-    ((_ e) (let ((r (call/1cc (lambda (k) (jolt-guard-body k e)))))
+    ((_ e) (let ((r (call/1cc (lambda (k)
+                                (jolt-answer-enter! k)
+                                (let ((v e)) (jolt-guard-leave!) v)))))
              (if (jolt-caught? r) (cons #f (jolt-caught-val r)) r)))))
 (define (jolt-answer->value r)
   (if (car r) (cdr r) (raise (cdr r))))
@@ -4401,9 +4435,11 @@
     (cond ((jolt-count-held? lv) (thunk))
           (else
            (jolt-hold-enter!)
-           (let ((r (jolt-answer (cons #t (thunk)))))
+           (jolt-wind-enter! jolt-finally-in (lambda () (set-virtual-register! 7 lv)))
+           (let ((r (thunk)))
+             (sa-winders-set! (cdr (sa-winders)))
              (set-virtual-register! 7 lv)
-             (jolt-answer->value r))))))
+             r)))))
 ;; The program's E with every hold let go, and nothing to catch what it raises: for a task
 ;; that is run many times over. The raise leaves the count let go, so what catches it is
 ;; jolt-answer-held, which puts it back.
@@ -4416,15 +4452,24 @@
              (set-virtual-register! 7 (jolt-count-unheld lv))
              (let ((v e)) (set-virtual-register! 7 lv) v))
            e)))))
-;; The answer of an E that may pass the program's code. There are two guards, the outer for
-;; an error the runtime raises on the way out of that code, where the inner has done its
-;; work and the count is not back yet.
+;; The answer of an E that may pass the program's code. A raise out of that code finds the
+;; count let go, so the runtime may raise an error of its own as the handler begins. That
+;; one is E's too: the handler is on the stack twice, and the second takes it.
 (define-syntax jolt-answer-held
   (syntax-rules ()
     ((_ e)
-     (let* ((lv (jolt-locks-held)) (r (jolt-answer (jolt-answer e))))
+     (let* ((lv (jolt-locks-held))
+            (r (call/1cc (lambda (k)
+                           (jolt-answer-twice-enter! k)
+                           (let ((v e)) (jolt-answer-twice-leave!) v)))))
        (set-virtual-register! 7 lv)
-       r))))
+       (if (jolt-caught? r) (cons #f (jolt-caught-val r)) r)))))
+(define (jolt-answer-twice-enter! k)
+  (let* ((hs (sa-handler-stack)) (h (jolt-answer-handler k (sa-winders) hs)))
+    (jolt-handlers-enter! hs (cons h (cons h hs)))))
+(define (jolt-answer-twice-leave!)
+  (jolt-guard-leave!)
+  (sa-handler-stack-set! (cdr (sa-handler-stack))))
 ;; Call the program's THUNK with every hold let go: (#t . value), or (#f . condition) if
 ;; it raised, held again either way.
 (define (jolt-call-program thunk)
@@ -5010,9 +5055,9 @@
 ;; ZonedDateTime/OffsetDateTime, localized formatting, java.util.Locale) is the
 ;; jolt-lang/time library — one implementation of each, not carried in core.
 
-;; Chez-side data reader: read-string / __parse-next /
-;; __read-tagged. Loads after inst-time.ss — __read-tagged reuses its #uuid/#inst
-;; constructors, and the reader needs the full value/collection layer above.
+;; Chez-side data reader: read-string, and the reader *in* is over. Loads after
+;; inst-time.ss, whose #uuid/#inst constructors it uses; it needs the full
+;; value/collection layer above.
 (load "host/chez/reader.ss")
 
 ;; reader/macro runtime support: #?() feature set, reader-conditional + re-matcher

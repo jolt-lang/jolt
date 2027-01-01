@@ -49,6 +49,17 @@
           n   (.read (.getInputStream client) buf 0 16)]
       (check-eq "roundtrip server->client" (String. buf 0 n "UTF-8") "pong"))))
 
+;; a nil array is refused before the stream is asked anything, closed or not
+(with-pair
+  (fn [server client conn]
+    (let [in (.getInputStream client) out (.getOutputStream client) ^bytes none nil
+          refusals (fn [] (mapv (fn [f] (try (f) (catch NullPointerException e (.getMessage e))))
+                                [#(.read in none) #(.read in none 0 1) #(.write out none) #(.write out none 0 1)]))
+          named (vec (repeat 4 "Cannot read the array length because \"b\" is null"))]
+      (check-eq "a nil array on a socket's streams" (refusals) named)
+      (.close client)
+      (check-eq "a nil array on a closed socket's streams" (refusals) named))))
+
 ;; hostname resolution (gethostbyname path)
 (let [server (java.net.ServerSocket. 0)
       client (java.net.Socket. "localhost" (.getLocalPort server))]
@@ -422,6 +433,24 @@
           (try (.bind (java.net.Socket.) (java.net.InetSocketAddress/createUnresolved "nope" 0))
                (catch java.net.SocketException e (.getMessage e)))
           "Unresolved address")
+
+;; the constructors look the host up, then check the port, then connect
+(let [refusal (fn [f] (try (.close ^java.io.Closeable (f)) :opened
+                           (catch Exception e [(.getSimpleName (class e)) (.getMessage e)])))]
+  (check-eq "Socket refuses a port that is none"
+            [(refusal #(java.net.Socket. "127.0.0.1" 70000))
+             (refusal #(java.net.Socket. (java.net.InetAddress/getByName "127.0.0.1") -1))]
+            [["IllegalArgumentException" "port out of range:70000"]
+             ["IllegalArgumentException" "port out of range:-1"]])
+  (check-eq "ServerSocket refuses one too"
+            [(refusal #(java.net.ServerSocket. 131072)) (refusal #(java.net.ServerSocket. -1 5))]
+            [["IllegalArgumentException" "Port value out of range: 131072"]
+             ["IllegalArgumentException" "Port value out of range: -1"]])
+  (check-eq "a Socket to a host nobody knows says its name, once the port is one"
+            [(refusal #(java.net.Socket. "no-such-host.invalid" 80))
+             (refusal #(java.net.Socket. "no-such-host.invalid" 70000))]
+            [["UnknownHostException" "no-such-host.invalid"]
+             ["IllegalArgumentException" "port out of range:70000"]]))
 
 ;; java.net.StandardSocketOptions and the three calls that take one.
 (let [o java.net.StandardSocketOptions/SO_RCVBUF s (java.net.Socket.)]

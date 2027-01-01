@@ -99,18 +99,17 @@
           ;; is not plain WAITING: TIMED_WAITING for a wait with a deadline,
           ;; BLOCKED for entering a monitor. #f otherwise, cleared on the resume.
           (mutable wstate)
-          ;; where a kill (jolt-fiber-kill!) leaves to: the continuation of the
-          ;; fiber's entry, and of its outermost unmasked region while it is in
-          ;; one (#f otherwise). A kill escapes rather than raises, so no guard
-          ;; -- no try/catch -- between the safe point and here sees it.
-          (mutable exit-k)
-          (mutable edge-k)
+          ;; whether its body runs on a stack a kill (jolt-fiber-kill!) can be raised
+          ;; through, down to where it lands: every body but a CPS'd one's
+          (mutable stack?)
+          ;; whether it is in an unmasked region; the outermost is where a kill lands
+          (mutable open?)
           ;; the channel a go block's fiber answers through, or #f: closed by
           ;; jolt-fiber-dead! when the fiber ends without its body having done it.
           (mutable chan)
           ;; its ThreadLocals (jolt-thread-locals), or #f
           (mutable locals))
-  (nongenerative jolt-fiber-v10))
+  (nongenerative jolt-fiber-v11))
 
 ;; --- the per-fiber dynamic slice ---------------------------------------------
 ;; R2 (jolt-nvpr.3). jolt's `binding` macro pushes by calling the
@@ -1195,9 +1194,9 @@
 
 ;; (jolt-fiber-interrupt! f throwable) -> #t if F will raise THROWABLE, #f if F
 ;; had already finished. Callable from any thread or fiber.
-;; A kill is an interrupt that leaves by escape: pending, it is this record in
-;; the fiber's interrupt field, which every "is an interrupt pending" test reads
-;; as true; only jolt-fiber-check-interrupt! tells it apart.
+;; A kill is an interrupt that no catch clause of F's takes: pending, it is this record
+;; in the fiber's interrupt field, which every "is an interrupt pending" test reads as
+;; true, and it is raised as that, not as its throwable.
 (define-record-type jolt-kill
   (fields throwable)
   (nongenerative jolt-kill-v1))
@@ -1231,13 +1230,16 @@
           (else (void)))))                  ; a delivery won the claim and wakes it
     live?))
 
-;; Kill F with THROWABLE, as Erlang's kill: delivered as an interrupt is, but at
-;; its safe point F escapes instead of raising, so no try/catch of F's sees it
-;; and only its finally blocks (dynamic-wind exits) run. It lands at F's
-;; outermost unmasked region, and is raised there, in the masked code around
-;; it -- the cleanup the mask exists for -- or, outside any, at F's entry, and F
-;; dies with it. A CPS'd go body has no stack to escape and is raised into as an
-;; interrupt is. #f when F had already finished.
+;; Kill F with THROWABLE, as Erlang's kill: delivered and raised as an interrupt is,
+;; but F's own catch clauses decline it (rt.ss jolt-guard-handler), so of the program's
+;; code only the finally blocks run. The runtime's guards take it as they take any
+;; error: a wait takes its registration back, a task that will not answer now is
+;; recorded as failed. It lands at F's outermost unmasked region, where its throwable
+;; is raised in the masked code around it -- the cleanup the mask exists for -- or,
+;; outside any, at F's entry, and F dies with it. Until then it stays pending, so a
+;; guard that keeps it, or a finally that waits, only puts it off to F's next safe
+;; point, or to the end of its body. A CPS'd go body has no stack to raise it through
+;; and gets the throwable as an interrupt. #f when F had already finished.
 (define (jolt-fiber-kill! f throwable)
   (jolt-fiber-deliver-interrupt! f (make-jolt-kill throwable)))
 
@@ -1251,24 +1253,30 @@
       (jolt-fiber-parked-on-set! f #f)
       (jolt-adjust-interrupts! (jolt-current-disable-count)
                                (jolt-carrier-sic (jolt-fiber-carrier f)))
-      (if (jolt-kill? e)
-          ;; A kill stays pending until it lands, so a finally that reaches a
-          ;; safe point on the way out escapes again, to the same place.
-          (let ((out (or (jolt-fiber-edge-k f) (jolt-fiber-exit-k f))))
-            (if out
-                (out e)
-                (begin (jolt-fiber-interrupt-set! f #f)
-                       (jolt-throw (jolt-kill-throwable e)))))
-          (begin (jolt-fiber-interrupt-set! f #f)
-                 (jolt-throw e))))))
+      (cond ((and (jolt-kill? e) (jolt-fiber-stack? f)) (raise e))
+            (else (jolt-fiber-interrupt-set! f #f)
+                  (jolt-throw (if (jolt-kill? e) (jolt-kill-throwable e) e)))))))
 
-;; What an escape target does with what reached it: a kill is raised here, where
-;; it landed, and is no longer pending; anything else is the value it returned.
-(define (jolt-fiber-landed f v)
-  (if (jolt-kill? v)
-      (begin (when (eq? v (jolt-fiber-interrupt f)) (jolt-fiber-interrupt-set! f #f))
-             (jolt-throw (jolt-kill-throwable v)))
-      v))
+;; The kill the calling fiber is dying of, and no other.
+(define (jolt-fiber-dying-of? kill)
+  (let ((f (jolt-current-fiber))) (and f (eq? kill (jolt-fiber-interrupt f)))))
+;; For the runtime's own code after a task of the program's: a kill the task's guard kept
+;; as its failure ends the fiber here, before it starts on anything else.
+(define (jolt-fiber-check-killed!)
+  (let ((f (jolt-current-fiber)))
+    (when (and f (jolt-kill? (jolt-fiber-interrupt f))) (jolt-fiber-check-interrupt! f))))
+;; THUNK's value, where a kill of the fiber F lands: what is raised here, then, is its
+;; throwable, and it is no longer pending. Anything else raised in THUNK goes by.
+(define (jolt-fiber-land f thunk)
+  (let ((r (call/1cc
+             (lambda (k)
+               (with-exception-handler
+                 (lambda (e) (if (jolt-fiber-dying-of? e) (k e) (raise-continuable e)))
+                 thunk)))))
+    (cond ((jolt-kill? r)
+           (jolt-fiber-interrupt-set! f #f)
+           (jolt-throw (jolt-kill-throwable r)))
+          (else r))))
 
 ;; --- masking ----------------------------------------------------------------
 ;; A region that must not be torn by an interrupt -- a process telling its links
@@ -1278,67 +1286,62 @@
 ;;
 ;;   (masked (fn [] (let [r (try (unmasked body) (catch ...))] (cleanup r))))
 ;;
-;; lets body be interrupted and never cleanup. The mask is a per-fiber count,
+;; lets body be interrupted and never cleanup. The mask is the fiber's, 1 or 0,
 ;; written only by the fiber itself, so it needs no lock; it survives a park, and
 ;; a masked fiber parked when an interrupt comes is left parked (interrupt!
 ;; skips the wake), since it would only defer the raise.
 ;;
 ;; A park inside either region escapes through its winds and a resume rewinds
-;; them, so both keep the count across a park, as the loader's claim does: the
-;; before-thunk acts on the first entry only, the after-thunk not while a park
+;; them, so both keep the mask across a park, as the loader's claim does: entering
+;; the wind again changes nothing, and the after-thunk does nothing while a park
 ;; unwinds (jolt-park-unwinding?).
 (define (jolt-fiber-masked thunk)
   (let ((f (jolt-current-fiber)))
-    (if (not f)
+    (if (or (not f) (not (fx=? 0 (jolt-fiber-mask f))))
+        ;; nothing to mask, or masked already until the region around this one ends
         (thunk)
         ;; The wind's own edges are masked against an escape (jolt-wind*,
         ;; locks.ss); the counted-lock mask is dropped before the pending
         ;; interrupt is raised, which would otherwise leave it held.
-        (let ((entered #f) (lv (jolt-locks-held)))
+        (let ((lv (jolt-locks-held)))
           (jolt-locks-enter!)
+          (jolt-fiber-mask-set! f 1)
           (dynamic-wind
-            (lambda ()
-              (unless entered
-                (set! entered #t)
-                (jolt-fiber-mask-set! f (fx+ 1 (jolt-fiber-mask f)))))
+            (lambda () #f)
             (jolt-masked-body thunk)
             (lambda ()
               (unless (jolt-park-unwinding?)
-                (jolt-fiber-mask-set! f (fx- (jolt-fiber-mask f) 1))
+                (jolt-fiber-mask-set! f 0)
                 (when (fx>? (jolt-locks-held) lv) (jolt-locks-exit!))
-                ;; leaving the outermost masked region: a pending interrupt lands
-                (when (fx=? 0 (jolt-fiber-mask f))
-                  (jolt-fiber-check-interrupt! f)))))))))
+                ;; a pending interrupt lands
+                (jolt-fiber-check-interrupt! f))))))))
 
-;; The outermost unmasked region is where a kill lands: its edge-k is set on
-;; entry and cleared on exit (a park's unwind and rewind leave it, as they leave
-;; the mask), and the kill is raised once the mask is back, after the region.
+;; The outermost unmasked region is where a kill lands: open? is set on entry and
+;; cleared on exit (a park's unwind and rewind leave it, as they leave the mask), and
+;; the kill's throwable is raised once the mask is back, after the region.
 (define (jolt-fiber-unmasked thunk)
   (let ((f (jolt-current-fiber)))
-    (if (not f)
-        (thunk)
-        (jolt-fiber-landed f
-          (call/cc
-            (lambda (out)
-              (let ((saved #f) (outermost? #f) (lv (jolt-locks-held)))
-                (jolt-locks-enter!)
-                (dynamic-wind
-                  (lambda ()
-                    (unless saved
-                      (set! saved (jolt-fiber-mask f))
-                      (jolt-fiber-mask-set! f 0)
-                      (unless (jolt-fiber-edge-k f)
-                        (set! outermost? #t)
-                        (jolt-fiber-edge-k-set! f out))))
-                  (jolt-masked-body
-                    (lambda ()
-                      ;; an interrupt that waited for the mask to open lands at once
-                      (jolt-fiber-check-interrupt! f)
-                      (thunk)))
-                  (jolt-masked-after lv
-                    (unless (jolt-park-unwinding?)
-                      (when outermost? (jolt-fiber-edge-k-set! f #f))
-                      (jolt-fiber-mask-set! f saved)))))))))))
+    (cond ((not f) (thunk))
+          ((jolt-fiber-open? f) (jolt-fiber-open f #f thunk))
+          (else (jolt-fiber-land f (lambda () (jolt-fiber-open f #t thunk)))))))
+(define (jolt-fiber-open f outermost? thunk)
+  (let ((saved #f) (lv (jolt-locks-held)))
+    (jolt-locks-enter!)
+    (dynamic-wind
+      (lambda ()
+        (unless saved
+          (set! saved (jolt-fiber-mask f))
+          (jolt-fiber-mask-set! f 0)
+          (when outermost? (jolt-fiber-open?-set! f #t))))
+      (jolt-masked-body
+        (lambda ()
+          ;; an interrupt that waited for the mask to open lands at once
+          (jolt-fiber-check-interrupt! f)
+          (thunk)))
+      (jolt-masked-after lv
+        (unless (jolt-park-unwinding?)
+          (when outermost? (jolt-fiber-open?-set! f #f))
+          (jolt-fiber-mask-set! f saved))))))
 
 ;; --- monitors (the observable half of swish's, erlang.ss:434) ----------------
 ;; A fiber that dies is otherwise unobservable. fibers-async.ss and sm.ss both
@@ -1668,13 +1671,14 @@
         (let ((r (guard (e (#t (jolt-fiber-dead! f e)))
                     ;; the entry is where a kill outside any unmasked region
                     ;; lands, raised inside this guard so the fiber dies of it
-                    (jolt-fiber-landed f
-                      (call/cc
-                        (lambda (exit)
-                          (jolt-fiber-exit-k-set! f exit)
-                          ;; interrupted before it ever ran: it dies on entry
-                          (jolt-fiber-check-interrupt! f)
-                          ((jolt-fiber-thunk f))))))))
+                    (jolt-fiber-land f
+                      (lambda ()
+                        (jolt-fiber-stack?-set! f #t)
+                        ;; interrupted before it ever ran: it dies on entry
+                        (jolt-fiber-check-interrupt! f)
+                        (let ((r ((jolt-fiber-thunk f))))
+                          (jolt-fiber-check-killed!)
+                          r))))))
           (jolt-fiber-done! f r)))))
     (else (error 'jolt-fiber-run "fiber in unexpected state"
                  (jolt-fiber-state f)))))

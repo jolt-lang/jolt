@@ -46,12 +46,14 @@
 
 ;; Each interface's lambda class: the tag's class, a subtype of the interface,
 ;; answering the abstract method by calling its procedure. Fixed arities, so the
-;; host-method arity check reads the method's real shape.
+;; host-method arity check reads the method's real shape. The class is final, its
+;; package's own and written in no other.
 (for-each
  (lambda (e)
    (let* ((iface (car e)) (tag (fi-lambda-tag iface)) (fqn (string-append iface "$$Lambda")))
      (hashtable-set! jhost-tag->fqn tag fqn)
      (jch-register-supers! fqn (list iface))
+     (jch-mark-final! fqn) (jch-mark-inner! fqn) (jch-mark-package-private! fqn)
      (register-host-methods! tag
        (list (cons (cadr e)
                    (case (caddr e)
