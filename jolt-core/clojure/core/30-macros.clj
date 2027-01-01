@@ -351,8 +351,8 @@
         pairs (reduce (fn [acc p] (conj (conj acc (first p)) (second p))) [] ps)]
     `(let* [~@binds
             frame# (array-map ~@pairs)]
-       (jolt.host/with-thread-bindings frame#
-         (~(with-meta 'fn* {:jolt/same-objx true :once true}) [] (try ~@body))))))
+       (push-thread-bindings frame#)
+       (try (do ~@body) (finally (pop-thread-bindings))))))
 
 ;; Canonical recursive expansion; closing goes through the host seam __close
 ;; (a map-like value's :close fn or a host file — no .close interop here).
@@ -552,14 +552,17 @@
     (vector? bindings) "a vector for its binding"
     (even? (count bindings)) "an even number of forms in binding vector")
   (if (= 2 (count bindings))
-    ;; one var: pushed and restored masked without building a frame map
-    ;; (dyn-binding.ss jolt-with-binding1), mirroring locking's with-monitor.
-    `(jolt.host/with-binding1 (var ~(first bindings)) ~(second bindings)
-       (~(with-meta 'fn* {:jolt/same-objx true :once true}) [] (try ~@body)))
+    ;; one var: pushed without the frame map (dyn-binding.ss jolt-push-binding1!).
+    ;; let*, not do: a top-level do is split into separate top-level forms, which
+    ;; would drop the record of this expansion an error report names
+    `(let* []
+       (jolt.host/push-binding1! (var ~(first bindings)) ~(second bindings))
+       (try (do ~@body) (finally (pop-thread-bindings))))
     (let [pairs (reduce (fn [acc p] (conj (conj acc `(var ~(first p))) (second p)))
                         [] (partition 2 bindings))]
-      `(jolt.host/with-thread-bindings (array-map ~@pairs)
-         (~(with-meta 'fn* {:jolt/same-objx true :once true}) [] (try ~@body))))))
+      `(let* [frame# (array-map ~@pairs)]
+         (push-thread-bindings frame#)
+         (try (do ~@body) (finally (pop-thread-bindings)))))))
 
 ;; condp: clauses are test-expr result-expr, or test-expr :>> result-fn (calls
 ;; result-fn on the truthy (pred test-expr value)); a lone trailing expr is the

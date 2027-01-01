@@ -1424,8 +1424,9 @@
                             (spec/emit-specialized-then emit test (:then node))
                             (emit (:then node)))
            " " (emit (:else node)) ")"))
-    (str "(begin " (binding [*tail?* false] (str/join " " (mapv emit (:statements node))))
-         (if (empty? (:statements node)) "" " ") (emit (:ret node)) ")")))
+    (or (sentinel/emit-masked-binding-do emit node)
+        (str "(begin " (binding [*tail?* false] (str/join " " (mapv emit (:statements node))))
+             (if (empty? (:statements node)) "" " ") (emit (:ret node)) ")"))))
 
 ;; (jolt.host/load-time-value expr): EXPR is emitted on its own — none of the
 ;; site's def pool, cache cells, quote pool, or enclosing fn's site-call helper

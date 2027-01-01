@@ -513,6 +513,78 @@
       (emit-finally-wind emit core fin)
       core)))
 
+(defn- pop-thread-bindings-node? [node]
+  (when (map? node)
+    (let [n (if (and (= :do (:op node)) (empty? (:statements node))) (:ret node) node)]
+      (and (= :invoke (:op n))
+           (empty? (:args n))
+           (let [f (:fn n)]
+             (and (= :var (:op f))
+                  (= "clojure.core" (:ns f))
+                  (= "pop-thread-bindings" (:name f))))))))
+
+(defn- push-binding-kind [node]
+  (when (and (map? node) (= :invoke (:op node)))
+    (let [f (:fn node)
+          args (:args node)]
+      (when (= :var (:op f))
+        (cond
+          (and (= "jolt.host" (:ns f)) (= "push-binding1!" (:name f)) (= 2 (count args)))
+          [:single args]
+          (and (= "clojure.core" (:ns f)) (= "push-thread-bindings" (:name f)) (= 1 (count args)))
+          [:frame args]
+          :else nil)))))
+
+;; Emit a (:do [..., (push-binding1! cell val)|(push-thread-bindings frame)]
+;;             (try BODY (finally (pop-thread-bindings)))) on Chez with vreg 7
+;; raised across both the push->winder edge and the pop, keeping BODY inline
+;; with no extra fn* or frame change. Returns nil when NODE is not that shape.
+(defn emit-masked-binding-do [emit node]
+  (when (not= :gambit (target))
+    (let [stmts (:statements node)
+          ret   (:ret node)]
+      (when (and (seq stmts)
+                 (= :try (:op ret))
+                 (nil? (:catch-sym ret))
+                 (pop-thread-bindings-node? (:finally ret)))
+        (let [sv (vec stmts)]
+          (when-let [[kind args] (push-binding-kind (peek sv))]
+            (let [pre    (pop sv)
+                  pre-s  (when (seq pre)
+                           (binding [*tail?* false] (str/join " " (mapv emit pre))))
+                  lv     (fresh-label "_wl$")
+                  slot   (entry-site)
+                  r      (fresh-label "_wr$")
+                  core   (emit-try-body emit ret)
+                  after  (emit-finally-thunk
+                           (str (if slot (str "(if (not (fx> (virtual-register 7) " lv ")) (set-virtual-register! 2 " slot ")) ") "")
+                                "(jolt-pop-thread-bindings/masked! " lv ")"))
+                  wind   (str "(jolt-wind-inline jolt-finally-in (begin"
+                              " (set-virtual-register! 7 (fx- (virtual-register 7) 1))"
+                              " (let ((" r " " core ")) (set-virtual-register! 7 (fx+ (virtual-register 7) 1)) " r "))"
+                              " " after ")")
+                  block  (if (= kind :single)
+                           (let [c  (fresh-label "_bc$")
+                                 v  (fresh-label "_bv$")
+                                 cs (binding [*tail?* false] (emit (nth args 0)))
+                                 vs (binding [*tail?* false] (emit (nth args 1)))]
+                             (str "(let* ((" c " " cs ") (" v " " vs "))"
+                                  " (dyn-check-push " c " " v ")"
+                                  " (let ((" lv " (virtual-register 7)))"
+                                  " (set-virtual-register! 7 (fx+ " lv " 1))"
+                                  " (dyn-push-frame! (list (cons " c " " v ")))"
+                                  " " wind "))"))
+                           (let [bp (fresh-label "_bp$")
+                                 fs (binding [*tail?* false] (emit (nth args 0)))]
+                             (str "(let ((" bp " (thread-binding-pairs " fs ")))"
+                                  " (let ((" lv " (virtual-register 7)))"
+                                  " (set-virtual-register! 7 (fx+ " lv " 1))"
+                                  " (dyn-push-frame! " bp ")"
+                                  " " wind "))")))]
+              (if pre-s
+                (str "(begin " pre-s " " block ")")
+                block))))))))
+
 (defn emit-try-node [emit node]
   (if-let [sc-match (match-sentinel-catch node)]
     (let [sk (:sentinel-key sc-match)

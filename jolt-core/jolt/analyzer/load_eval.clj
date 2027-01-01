@@ -25,7 +25,6 @@
 ;; and in place there is none.
 (def ^:private keeps-eval-names
   #{"*ns*" "in-ns" "ns" "binding" "push-thread-bindings" "with-bindings" "with-bindings*"
-    "with-binding1" "with-thread-bindings"
     "the-ns" "create-ns" "remove-ns" "require" "use" "alias" "refer" "import"
     "load" "load-file" "load-string" "load-reader" "try"})
 ;; A symbol naming a def* form: Compiler.eval's startsWith("def") test.

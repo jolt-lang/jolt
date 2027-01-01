@@ -420,10 +420,8 @@ var-redefined?
 var-root-callable?
 volatile-deref
 wall-nanos
-with-binding1
 with-entry-vars
 with-monitor
-with-thread-bindings
 write-loader-sidecar!
 zip-archive?
 zip-entry-names

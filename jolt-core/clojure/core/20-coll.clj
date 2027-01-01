@@ -399,7 +399,10 @@
 
 ;; Run f with a frame of dynamic bindings installed; restore on exit.
 (defn with-bindings* [binding-map f & args]
-  (jolt.host/with-thread-bindings binding-map (fn* [] (apply f args))))
+  (push-thread-bindings binding-map)
+  (try
+    (apply f args)
+    (finally (pop-thread-bindings))))
 
 ;; Capture the CURRENT thread bindings; the returned fn re-installs them
 ;; around every call (binding conveyance — Clojure's bound-fn*).
