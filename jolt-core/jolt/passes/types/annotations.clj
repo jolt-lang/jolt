@@ -7,10 +7,9 @@
 (defn annotate-numeric-read
   "NODE, a read or call of type RT, marked with what the numeric pass takes from
   it: :num-read :double for a flonum, and :num-nilable beside it for a flonum or
-  nil. MAYBE-DBL is arithmetic, which that pass types on its own."
-  [node rt maybe-dbl]
+  nil."
+  [node rt]
   (cond
-    maybe-dbl node
     ;; an earlier pass may have proven less
     (= rt :double) (ann-ir (if (get node :num-nilable) (dissoc node :num-nilable) node)
                            :num-read :double)
@@ -20,8 +19,7 @@
 
 ;; The Chez primitive a clojure.core call over PROVEN-string operands lowers to,
 ;; or nil for "keep the generic call". This is the collection lattice reaching an
-;; emit site: until now :str/:vec/:phm were computed and then read by nothing but
-;; the checker, and only :struct ever changed what was emitted.
+;; emit site.
 ;;
 ;; count on a string: jolt-count runs four failed type tests (pvec/pmap/pset)
 ;; before it reaches its string? arm. str on strings: a var-deref, a jolt-invoke

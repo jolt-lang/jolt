@@ -417,3 +417,30 @@
 (defn mk-reify [x] (reify Tiered (tiered-x [_] x)))
 (println "reify-class" (count (into #{} (map #(class (mk-reify %)) (range 200))))
          (reduce + (map #(tiered-x (mk-reify %)) (range 200))))
+
+;; 15. Source-selected JVM overloads stay preserved across on-demand and tier-up
+(defn od-rm-obj [^java.util.ArrayList xs x] (.remove xs x))
+(defn od-rm-idx [^java.util.ArrayList xs x] (.remove xs (int x)))
+(defn od-sb-obj [x] (str (.append (StringBuilder.) x)))
+(defn od-sb-chars [^chars x] (str (.append (StringBuilder.) x)))
+(defn od-sv-obj [x] (String/valueOf x))
+(defn od-sv-chars [^chars x] (String/valueOf x))
+(defn od-get-arr ^chars [] (char-array "ok"))
+(let [cs (char-array "ok")
+      arr? #(boolean (re-matches #"\[C@[0-9a-f]+" %))
+      rm (fn [f] (let [xs (java.util.ArrayList.)] (.add xs (int 1)) (.add xs (int 8)) [(f xs (int 1)) (vec xs)]))]
+  (dotimes [_ 80]
+    (od-sb-obj cs)
+    (od-sv-obj cs))
+  (println "overload-parity"
+           (rm od-rm-obj) (rm od-rm-idx)
+           (arr? (od-sb-obj cs)) (od-sb-chars cs)
+           (arr? (od-sv-obj cs)) (od-sv-chars cs)
+           (od-sv-obj nil)
+           (try (od-sv-chars nil) (catch NullPointerException _ :npe))
+           (try (od-sb-chars nil) (catch NullPointerException _ :npe))
+           (let [a (java.util.ArrayList. [1 8]) b a i 1]
+             (if true [(.remove b i) (vec a)] nil))
+           (let [n nil n2 n c cs c2 c]
+             (if true [(try (String/valueOf n2) (catch NullPointerException _ :npe)) (String/valueOf c2)] nil))
+           [(String/valueOf (od-get-arr)) (str (.append (StringBuilder.) (od-get-arr)))]))

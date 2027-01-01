@@ -167,21 +167,26 @@
 ;; tests truthiness — but only to copy a hint from an inlined call onto the local
 ;; it was bound to, which is propagation, not interpretation, and is what a :str
 ;; or :kw hint wants anyway.
+(defn- simple-tag-name [t]
+  (cond (form-sym? t) (when-not (form-sym-ns t) (form-sym-name t))
+        (symbol? t) (when-not (namespace t) (name t))
+        (string? t) t
+        :else nil))
 (defn- str-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "String") (= s "java.lang.String"))))
 (defn- kw-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "Keyword") (= s "clojure.lang.Keyword"))))
 ;; :sb is StringBuilder and :sbuf StringBuffer. Both take the direct-emit path,
 ;; but a StringBuffer is synchronized, as on the JDK, so its direct forms are the
 ;; locking primitives (sb-append*! / sb-str* ...) where a StringBuilder's are the
 ;; unsynchronized ones.
 (defn- sb-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "StringBuilder") (= s "java.lang.StringBuilder"))))
 (defn- sbuf-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "StringBuffer") (= s "java.lang.StringBuffer"))))
 (defn hint-of [ctx sym]
   (let [m (form-sym-meta sym)]
@@ -223,17 +228,53 @@
 ;; tagged with a class), a catch binding's class. A tag naming no class jolt
 ;; knows, or a primitive, gives nil (never resolve-class-hint's false, which
 ;; reads as a type to a caller that asks nil?).
+(def ^:private array-tag-classes
+  {"chars" "[C" "bytes" "[B" "shorts" "[S" "ints" "[I"
+   "longs" "[J" "floats" "[F" "doubles" "[D" "booleans" "[Z"
+   "objects" "[Ljava.lang.Object;"})
+(def ^:private array-prim-letters
+  {"boolean" "Z" "byte" "B" "char" "C" "short" "S" "int" "I" "long" "J"
+   "float" "F" "double" "D"})
+(def ^:private array-desc-prims #{"B" "C" "D" "F" "I" "J" "S" "Z"})
+(defn- array-descriptor? [s]
+  (let [n (count s)]
+    (when (and (> n 1) (= "[" (subs s 0 1)))
+      (loop [i 1]
+        (if (and (< i n) (= "[" (subs s i (inc i))))
+          (recur (inc i))
+          (and (< i n)
+               (or (and (= i (dec n)) (contains? array-desc-prims (subs s i n)))
+                   (and (>= (- n i) 3)
+                        (= "L" (subs s i (inc i)))
+                        (= ";" (subs s (dec n) n))))))))))
+(declare tag-class)
+(defn- array-class-tag [ctx cname nm]
+  (when (and (= 1 (count nm)) (contains? #{"1" "2" "3" "4" "5" "6" "7" "8" "9"} nm))
+    (let [prefix (apply str (repeat (parse-long nm) "["))
+          letter (get array-prim-letters cname)]
+      (if letter
+        (str prefix letter)
+        (when-let [fqn (tag-class ctx cname)]
+          (when-not (= "[" (subs fqn 0 1))
+            (str prefix "L" fqn ";")))))))
 (defn tag-class [ctx tag]
-  (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
+  (let [sym-ns (cond (form-sym? tag) (form-sym-ns tag)
+                     (symbol? tag) (namespace tag)
+                     :else nil)
+        nm (cond (form-sym? tag) (form-sym-name tag)
+                 (symbol? tag) (name tag)
                  (string? tag) tag
                  :else nil)]
-    (when nm
-      (let [r (resolve-global ctx (symbol nm))]
-        (cond (= :class (:kind r)) (:name r)
-              ;; a deftype's name is a var here, and so is an import of it
-              (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
-                                     (resolve-class-hint nm) nil)
-              :else (or (resolve-class-hint nm) nil))))))
+    (cond
+      sym-ns (when nm (array-class-tag ctx sym-ns nm))
+      nm (or (get array-tag-classes nm)
+             (when (array-descriptor? nm) nm)
+             (let [r (resolve-global ctx (symbol nm))]
+               (cond (= :class (:kind r)) (:name r)
+                     ;; a deftype's name is a var here, and so is an import of it
+                     (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
+                                            (resolve-class-hint nm) nil)
+                     :else (or (resolve-class-hint nm) nil)))))))
 (defn sym-tag-class [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
 (declare node-jclass reflect-arg-classes var-ref-jtype tag-jtype)
@@ -268,6 +309,14 @@
   (when cls
     (let [r (method-return-class cls method static? (mapv #(arg-jclass ctx % env) args))]
       (when (and (string? r) (not (jvm-prims r))) r))))
+;; Attach a let*'s body class and JVM type so callers outside its scope see them.
+(defn attach-let-types [ctx node body env]
+  (let [jc (node-jclass ctx body env)
+        jt (jvm-type ctx body env)]
+    (cond-> node
+      jc (assoc :let-jclass jc)
+      (string? jt) (assoc :let-jtype jt))))
+
 ;; The parameter classes a resolved call (receiver class cls) casts its
 ;; arguments to, or nil when the call is not resolved to one method — the
 ;; runtime's signature table picks the method as the JVM compiler does, and
@@ -397,27 +446,29 @@
              (if (<= (count (:pairs node)) 8)
                "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
              "clojure.lang.IPersistentMap"))))
-(defn node-jclass [ctx node env]
-  (case (:op node)
-    :local (get (:jclasses env) (:name node))
-    :host-new (tag-class ctx (:class node))
-    :var (let [t (var-ref-jtype ctx node)] (when (string? t) t))
-    :const (if (nil? (:val node)) "null" (const-jclass (:val node)))
-    ;; LetExpr is its body's class; the let's own locals are left untyped
-    ;; rather than read from the outer env, where the same names may mean others
-    :let (node-jclass ctx (:body node)
-                      (update env :jclasses #(apply dissoc % (map first (:bindings node)))))
-    :if (if-jclass (arg-jclass ctx (:then node) env) (arg-jclass ctx (:else node) env))
-    (:vector :set :map) (coll-literal-jclass node)
-    ;; a fn is its AFunction, which 1.12 adapts to a functional interface
-    :fn "clojure.lang.AFunction"
-    :quote (when (form-list? (:form node)) "clojure.lang.PersistentList")
-    :bigdec "java.math.BigDecimal"
-    :do (node-jclass ctx (:ret node) env)
-    :host-call (memo :nj node #(call-return-class ctx (:target-class node) (:method node) false
-                                                (:args node) env))
-    :invoke (memo :nj node #(invoke-jclass ctx node env))
-    nil))
+(defn- node-jclass [ctx node env]
+  (or (:jtag-class node)
+      (case (:op node)
+        :local (get (:jclasses env) (:name node))
+        :host-new (tag-class ctx (:class node))
+        :var (let [t (var-ref-jtype ctx node)] (when (string? t) t))
+        :const (if (nil? (:val node)) "null" (const-jclass (:val node)))
+        ;; LetExpr is its body's class; analyze-let* stamps :let-jclass under the
+        ;; let's own binding env so hinted or ctor-typed locals stay visible.
+        :let (or (:let-jclass node)
+                 (node-jclass ctx (:body node)
+                              (update env :jclasses #(apply dissoc % (map first (:bindings node))))))
+        :if (if-jclass (arg-jclass ctx (:then node) env) (arg-jclass ctx (:else node) env))
+        (:vector :set :map) (coll-literal-jclass node)
+        ;; a fn is its AFunction, which 1.12 adapts to a functional interface
+        :fn "clojure.lang.AFunction"
+        :quote (when (form-list? (:form node)) "clojure.lang.PersistentList")
+        :bigdec "java.math.BigDecimal"
+        :do (node-jclass ctx (:ret node) env)
+        :host-call (memo :nj node #(call-return-class ctx (:target-class node) (:method node) false
+                                                    (:args node) env))
+        :invoke (memo :nj node #(invoke-jclass ctx node env))
+        nil)))
 ;; The class a (.method target ...) call's target has: its ^Tag, else what the
 ;; analyzed target node is known to be.
 (defn host-call-target-class [ctx raw target env]
@@ -505,9 +556,8 @@
 (defn- some-unknown? [ts] (some keyword? ts))
 ;; A ^tag: a primitive's name, a class jolt resolves, or :unknown.
 (defn- tag-jtype [ctx tag]
-  (let [s (cond (form-sym? tag) (form-sym-name tag) (symbol? tag) (name tag) (string? tag) tag)]
-    (cond (jvm-prims s) s
-          :else (or (tag-class ctx tag) :unknown))))
+  (let [s (simple-tag-name tag)]
+    (if (jvm-prims s) s (or (tag-class ctx tag) :unknown))))
 ;; Numbers.<m> at these argument types, as getMatchingParams picks it; no
 ;; overload fitting is a reflective call, an Object.
 (defn- numbers-jtype [m ts]
@@ -621,9 +671,24 @@
 (defn- const-jtype [v]
   (let [c (const-jvm-class v)]
     (cond (= :null c) "null" (string? c) c :else (const-jclass v))))
-(defn jvm-type [ctx node env]
-  (if (:jtag node)
-    :unknown
+(defn- let-jtype [ctx node env]
+  (or (:let-jtype node)
+      (jvm-type ctx (:body node)
+                (reduce (fn [e [nm init]]
+                          (add-jlocal (update e :jclasses dissoc nm) nm
+                                      {:init init :env e :memo (volatile! nil)}))
+                        env (:bindings node)))))
+(defn- coerce-jtype [ctx node env]
+  (if-let [c (:cast-fn node)] (get cast-jtypes c :unknown) (jvm-type ctx (:expr node) env)))
+(defn- invoke-node-jtype [ctx node env]
+  (if (jvm-boolean-prim? node env)
+    "boolean"
+    (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
+(defn- jvm-type [ctx node env]
+  (cond
+    (:jtag-class node) (:jtag-class node)
+    (:jtag node) :unknown
+    :else
     (case (:op node)
       :local (or (get (:jclasses env) (:name node)) (local-jtype ctx (:name node) env))
       ;; VarExpr: an Object, or the var's class :tag. Never a primitive: a var
@@ -632,16 +697,10 @@
       :const (const-jtype (:val node))
       :if (if-jtype (jvm-type ctx (:then node) env) (jvm-type ctx (:else node) env))
       :do (jvm-type ctx (:ret node) env)
-      :let (jvm-type ctx (:body node)
-                     (reduce (fn [e [nm init]]
-                               (add-jlocal (update e :jclasses dissoc nm) nm
-                                           {:init init :env e :memo (volatile! nil)}))
-                             env (:bindings node)))
-      :coerce (if-let [c (:cast-fn node)] (get cast-jtypes c :unknown) (jvm-type ctx (:expr node) env))
+      :let (let-jtype ctx node env)
+      :coerce (coerce-jtype ctx node env)
       ;; an inline to a primitive boolean ahead of its var's ^Boolean tag
-      :invoke (memo :jt node #(if (jvm-boolean-prim? node env)
-                                "boolean"
-                                (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
+      :invoke (memo :jt node #(invoke-node-jtype ctx node env))
       :host-call (memo :jt node #(host-call-jtype ctx node env))
       :recur :recur
       ;; a loop or try as an argument compiles as a call to a fn: an Object
@@ -726,7 +785,7 @@
 ;; A ^long / ^double tag -> :long / :double, else nil. The tag is a string on the
 ;; data reader; tolerate a symbol from macroexpansion too.
 (defn tag->nkind [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (cond (= s "double") :double (= s "long") :long :else nil)))
 
 ;; A primitive numeric hint on a BINDING symbol. Drives the fl*/fx* fast path
@@ -746,7 +805,7 @@
 ;; Here it range-checks (and refuses a char, per RT.longCast(Object)). Recorded in
 ;; test/conformance/known-divergences.edn.
 (defn- tag->pnkind [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (if (= s "int") :long (tag->nkind t))))
 (defn- nhint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->pnkind (get m :tag)))))
@@ -795,7 +854,7 @@
     (let [t (get (form-sym-meta bsym) :tag)
           jt (when (and (some? t) (not (boxed-hinted-local? init env))) (jvm-type ctx init env))]
       (when (contains? jvm-prims jt)
-        (let [k (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))]
+        (let [k (get prim-tag-kinds (simple-tag-name t))]
           (if (and k (= k (get prim-tag-kinds jt))) k :refuse))))))
 
 ;; (long v) / (double v) of a primitive init: the cast's own value when the init
@@ -849,8 +908,7 @@
    "chars" :chars "[C" :chars "shorts" :shorts "[S" :shorts
    "booleans" :booleans "[Z" :booleans})
 (defn- tag->akind [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
-    (when s (get akind-of-tag s))))
+  (when-let [s (simple-tag-name t)] (get akind-of-tag s)))
 (defn ahint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->akind (get m :tag)))))
 
@@ -869,8 +927,7 @@
     "chars" "booleans" "shorts"})
 (defn- dead-hint-of [ctx sym]
   (let [m (form-sym-meta sym)
-        t (when m (get m :tag))
-        s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+        s (when m (simple-tag-name (get m :tag)))]
     (when (and s (contains? inert-prim-tags s)) s)))
 
 ;; Push a numeric return hint (from ^double/^long on a defn's name) onto each arity
@@ -999,9 +1056,9 @@
 (defn- conj-hint [acc k nm h]
   (if h (update acc k conj [nm h]) acc))
 
-;; One fixed parameter: its name, and each hint it carries filed under its kind.
-(defn- add-param [ctx acc p]
-  (let [nm (form-sym-name p) h (hint-of ctx p) ph (phint-of ctx p)
+;; One fixed parameter: its uniquified name, and each hint it carries filed under its kind.
+(defn- add-param [ctx acc nm p]
+  (let [h (hint-of ctx p) ph (phint-of ctx p)
         nh (nhint-of ctx p) ah (ahint-of ctx p) dh (dead-hint-of ctx p)
         proven? (and ph (phint-proven? p))]
     (-> (update acc :fixed conj nm)
@@ -1021,24 +1078,35 @@
                     "Bad rest parameter, expected symbol"))
   (form-sym-name r))
 
-(defn parse-params [ctx pvec]
+(defn parse-params
   ;; :hints is a vector of [name hint] pairs (vector, not a map, so the caller
   ;; folds it with a plain reduce — no reduce-over-map in the kernel subset).
   ;; :phints is the parallel vector of [name ctor-key] for PROVEN record param
   ;; hints, carrying the specific type for the inference to seed; :uphints is the
   ;; same for the hints a program wrote, which the optimizing passes turn into a
   ;; type test on the param (jolt.passes.types guard-declared-records).
-  (loop [i 0 acc {:fixed [] :rest nil :hints [] :phints [] :uphints [] :nhints []
-                  :ahints [] :dhints [] :jclasses [] :jlocals []}]
-    (if (< i (count pvec))
-      (let [p (nth pvec i)]
-        (when-not (form-sym? p)
-          (analysis-error :analyze/invalid-fn-parameters
-                          "Bad parameter, expected symbol"))
-        (if (= "&" (form-sym-name p))
-          (recur (+ i 2) (assoc acc :rest (rest-param-name (nth pvec (inc i)))))
-          (recur (inc i) (add-param ctx acc p))))
-      acc)))
+  ;; When uniquify-fn is given, duplicate parameter names are renamed BEFORE
+  ;; filing hints so a hint on a shadowed slot (e.g. [^double _ _]) stays on
+  ;; that slot instead of leaking onto the shadowing parameter.
+  ([ctx pvec] (parse-params ctx pvec nil))
+  ([ctx pvec uniquify-fn]
+   (let [[psyms rst]
+         (loop [i 0 ps [] r nil]
+           (if (< i (count pvec))
+             (let [p (nth pvec i)]
+               (when-not (form-sym? p)
+                 (analysis-error :analyze/invalid-fn-parameters
+                                 "Bad parameter, expected symbol"))
+               (if (= "&" (form-sym-name p))
+                 (recur (+ i 2) ps (rest-param-name (nth pvec (inc i))))
+                 (recur (inc i) (conj ps p) r)))
+             [ps r]))
+         raw-names (mapv form-sym-name psyms)
+         fixed (if uniquify-fn (uniquify-fn raw-names rst) raw-names)]
+     (reduce-kv (fn [acc i p] (add-param ctx acc (nth fixed i) p))
+                {:fixed [] :rest rst :hints [] :phints [] :uphints [] :nhints []
+                 :ahints [] :dhints [] :jclasses [] :jlocals []}
+                psyms))))
 
 ;; A reader that lowers ^meta on a collection to a runtime (with-meta <coll> <meta>)
 ;; form (the Chez data reader) wraps an arglist vector carrying a return-type hint
@@ -1162,13 +1230,17 @@
     (str "-" member)
     member))
 ;; The :host-call node for (.m target args*), before stamp-prim-ret types it.
-(defn host-call-node [hname raw target cls args casts]
-  (cond-> {:op :host-call
-           :method (subs hname 1)
-           :target target
-           :args args}
-    (str-target-type raw target) (assoc :target-type :str)
-    (kw-target-type raw target) (assoc :target-type :kw)
-    (sb-target-type raw target) (assoc :target-type (sb-target-type raw target))
-    cls (assoc :target-class cls)
-    casts (assoc :arg-casts casts)))
+(defn host-call-node
+  ([hname raw target cls args casts]
+   (host-call-node hname raw target cls args casts nil))
+  ([hname raw target cls args casts entry]
+   (cond-> {:op :host-call
+            :method (subs hname 1)
+            :target target
+            :args args}
+     (str-target-type raw target) (assoc :target-type :str)
+     (kw-target-type raw target) (assoc :target-type :kw)
+     (sb-target-type raw target) (assoc :target-type (sb-target-type raw target))
+     cls (assoc :target-class cls)
+     casts (assoc :arg-casts casts)
+     entry (assoc :entry entry))))

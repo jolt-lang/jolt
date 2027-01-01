@@ -105,4 +105,31 @@
     ;; the warmed cell must re-resolve -> 700, not the stale 7
     (gate-check "re-ext: re-resolves to new impl after extend-type" (jolt-invoke (var-deref "user" "usearea2") (var-deref "user" "c")) 700)))
 
+;; The inference finds the type of the receiver itself. A program that may give the
+;; method's var another fn (jolt.passes.types.program held-vars) calls through the var.
+(define U ((var-deref "jolt.passes.types" "new-unit")))
+((var-deref "jolt.backend-scheme" "set-emit-unit!") U)
+((var-deref "jolt.passes.types" "set-record-shapes!") U (chez-record-shapes-map))
+((var-deref "jolt.passes.types" "set-protocol-methods!") U (chez-protocol-methods-map))
+(define (inferred-emit held src)
+  (let ((ctx (make-analyze-ctx "user")))
+    (set-optimize! #t)
+    (let ((e (emit ((var-deref "jolt.passes" "run-passes")
+                    ((var-deref "jolt.passes.types.program" "mark-held") held (analyze ctx (jolt-ce-read src)))
+                    ctx U))))
+      (set-optimize! #f)
+      e)))
+(let ((e (inferred-emit (jolt-hash-set) "(def free-area (fn [] (area (->Square 5))))")))
+  (gate-check "a call on a proven record is devirtualized" (gate-sub? e "devirt-resolve") #t)
+  (run-emit e)
+  (gate-check "...and answers" (jolt-invoke (var-deref "user" "free-area")) 25))
+(let ((e (inferred-emit (jolt-hash-set "user/area") "(def held-area (fn [] (area (->Square 5))))"))
+      (own (var-deref "user" "area")))
+  (gate-check "one through a var the program holds is not" (gate-sub? e "devirt-resolve") #f)
+  (run-emit e)
+  (gate-check "...and answers too" (jolt-invoke (var-deref "user" "held-area")) 25)
+  (jolt-alter-var-root (jolt-var "user" "area") (lambda (_) (lambda (s) 'replaced)))
+  (gate-check "...what the var holds by then" (jolt-invoke (var-deref "user" "held-area")) 'replaced)
+  (jolt-alter-var-root (jolt-var "user" "area") (lambda (_) own)))
+
 (gate-summary "devirt")

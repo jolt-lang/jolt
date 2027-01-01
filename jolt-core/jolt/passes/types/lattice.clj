@@ -1,8 +1,10 @@
 (ns jolt.passes.types.lattice
-  "Structural type lattice for jolt.passes.types: scalar/struct/vec/set/union
-  types, join, depth-cap, shape, and the numeric/vector return-fn name sets. Pure
-  (no inference state) — the inference + checker in jolt.passes.types build on it."
-  (:require [jolt.op-registry :as op-registry]))
+  "Structural type lattice for jolt.passes.types: scalar, struct, vector, set and
+  kind-mask types, join, depth-cap, shape, and the numeric/vector return-fn name
+  sets. Pure (no inference state) — the inference + checker in jolt.passes.types
+  build on it."
+  (:require [jolt.op-registry :as op-registry]
+            [jolt.passes.types.kinds :as k]))
 
 ;; ---------------------------------------------------------------------------
 ;; Collection-type inference, intra-procedural. A forward,
@@ -15,12 +17,13 @@
 ;; only when proven, so a wrong bare get is impossible.
 ;;
 ;; Recursive STRUCTURAL types (RFC 0005). A type mirrors the data tree:
-;;   compound: {:struct {field -> T}}  (raw-get-safe map, field types)
-;;             {:vec T}                (vector of T)
+;;   compound: {:struct {field -> T}}  (a map or record, field types)
+;;             {:vec T}                (vector of T; with :kinds, a seq of T too)
 ;;             {:set T}                (set of T)
 ;;   scalar:   :num :str :kw :truthy   (all provably non-nil/non-false)
-;;             :phm                    (persistent hash map; NOT raw-get-safe)
-;;   :any (top), nil (bottom, identity for join).
+;;   {:kinds m} a value of one of the kinds in mask m (jolt.passes.types.kinds)
+;;   :any (top), nil (nothing known yet, identity for join).
+;;   :throws, :never         (no value at all: code that does not answer; below)
 ;; Compound types are small jolt maps, so they compare by value on both the
 ;; Clojure and the host (orchestrator) side. struct/vec/set use distinct keys so
 ;; a type is recognised by which key it carries.
@@ -46,57 +49,21 @@
   (if (nilable? t)
     (if (contains? t :nilable-base) (get t :nilable-base) (dissoc t :nilable))
     t))
-(defn- nilable-wrappable? [t]
-  (or (= t :num) (= t :double) (= t :str) (= t :kw) (= t :phm) (= t :truthy)
-      (vec-type? t) (set-type? t)))
-
-;; Bounded union types (RFC 0006). A union {:union #{T...}} records
-;; that a value is provably one of a small, fixed set of SCALAR types — what
-;; differing if-branches used to collapse to :any. It exists so the success
-;; checker can reject a use where EVERY member is in the op's error domain
-;; ((inc (if c "a" :k))) while still accepting one where any member is valid
-;; ((inc (if c 1 "x"))). Scalars only, capped cardinality: the member space is
-;; the five scalar tags, so the lattice stays finite and the inter-procedural
-;; fixpoint terminates. A union is opaque to every STRUCTURAL predicate
-;; (struct-type?/vec-type?/set-type? key on :struct/:vec/:set, which a union
-;; lacks), so specialization treats it exactly like :any — codegen is
-;; unchanged; only the checker reads inside it.
-(def union-cap 4)
-(defn scalar-t? [t] (or (= t :num) (= t :str) (= t :kw) (= t :truthy) (= t :phm)))
-(defn union-type? [t] (some? (get t :union)))
-(defn umembers [t] (get t :union))
-(defn union-of
-  "Normalize a seq of member types into a lattice value: flatten nested unions,
-  keep only scalars (any non-scalar member collapses the whole thing to :any,
-  the conservative top), then return the lone member if one, {:union #{...}}
-  for 2..cap distinct scalars, or :any past the cap."
-  [ts]
-  (let [flat (reduce (fn [acc t]
-                       (if (union-type? t)
-                         (reduce conj acc (umembers t))
-                         (conj acc t)))
-                     #{} ts)]
-    (cond
-      (not (every? scalar-t? flat)) :any
-      (= 0 (count flat)) :any
-      (= 1 (count flat)) (first flat)
-      (> (count flat) union-cap) :any
-      :else {:union flat})))
-
-(defn subtract-type
-  "T where a type predicate whose proven type is EXCLUDED came out false: a
-  bounded union loses that member (and :double with :num). A branch that leaves
-  nothing is dead, and T is answered unchanged: an empty type would read as a
-  proof about code that never runs."
-  [t excluded]
-  (letfn [(matches? [member]
-            (or (= member excluded)
-                (and (= excluded :num) (= member :double))))]
-    (if (union-type? t)
-      (let [remaining (reduce (fn [s member] (if (matches? member) s (conj s member)))
-                              #{} (umembers t))]
-        (if (empty? remaining) t (union-of remaining)))
-      t)))
+;; Code that answers nothing has a type too, the empty one, and it is the identity
+;; of a join: in (if ok 1 (throw e)) the value can only be the 1. There are two,
+;; which differ in what may be concluded from the arms beside them:
+;;
+;;   :throws  the expression always ends in a throw
+;;   :never   it does not return, and need not throw either: a recur, which hands
+;;            over to the next iteration, or a loop with no exit
+;;
+;; A call, literal or let that has to evaluate such an expression first does not
+;; answer either.
+(defn bottom? [t] (or (= t :throws) (= t :never)))
+(defn- join-bottom [a b]
+  (cond (not (bottom? a)) a
+        (not (bottom? b)) b
+        :else :never))
 
 ;; Declared scalars. A ^String or ^Keyword hint, on a binding or a record field,
 ;; is a contract for interop, not a proof of the value: Clojure dispatches a
@@ -110,31 +77,161 @@
 ;; callee isn't bound by its caller's hint.
 (defn decl [t] {:decl t})
 (defn decl-of [t] (get t :decl))
-(declare join-with-nil)
-(defn- map-nilable-base
-  "Apply f to a wrapped nilable base and restore its nil arm; pass other types through."
-  [t f]
-  (if (and (nilable? t) (contains? t :nilable-base))
-    (join-with-nil (f (get t :nilable-base)))
-    (f t)))
+
+;; --- types and kinds -----------------------------------------------------------
+;; kinds-of answers the kinds a value of a type can be, for every type: all of them
+;; where the type says nothing (:any, a hint, a type variable, a type not known
+;; yet). It is what the checker, the predicate folds and the narrowing read.
+;; from-kinds is its inverse: the one type each mask is written as, so that two
+;; joins that reach the same kinds compare equal. A mask type is opaque to every
+;; structural predicate, so specialization treats it as it does :any.
+(def ^:private scalar-kinds
+  {:any k/all :truthy k/truthy :nil k/nil-kind :throws 0 :never 0
+   :double (k/mask :double) :num k/numbers :str (k/mask :string) :kw (k/mask :keyword)})
+(def ^:private vector-kind (k/mask :vector))
+(def ^:private set-kind (k/mask :set))
+(def ^:private map-kind (k/mask :map))
+(def ^:private record-kind (k/mask :record))
+;; a map of any sort, for a struct type that does not say which
+(def ^:private struct-kinds (k/mask :map :record :object))
+(defn kinds-of
+  "The mask of the kinds a value of type T can be."
+  [t]
+  (cond
+    (nil? t) k/all
+    (keyword? t) (get scalar-kinds t k/all)
+    (nilable? t) (bit-or k/nil-kind (if (contains? t :nilable-base)
+                                      (kinds-of (get t :nilable-base))
+                                      (kinds-of (dissoc t :nilable))))
+    (some? (get t :kinds)) (get t :kinds)
+    (vec-type? t) vector-kind
+    (set-type? t) set-kind
+    (struct-type? t) (cond (some? (get t :shape)) record-kind
+                           (get t :closed) map-kind
+                           :else struct-kinds)
+    :else k/all))
+
+;; the types a mask is written as, but for {:kinds m} itself
+(def ^:private kind-types
+  (let [plain {k/all :any k/truthy :truthy k/numbers :num (k/mask :double) :double
+               (k/mask :string) :str (k/mask :keyword) :kw
+               vector-kind (mk-vec :any) set-kind (mk-set :any)}]
+    (into {k/nil-kind :nil 0 :never}
+          (concat (for [[m t] plain :when (not= t :any)]
+                    [(bit-or m k/nil-kind) {:nilable true :nilable-base t}])
+                  plain))))
+(defn from-kinds
+  "The type of a value that is one of the kinds in mask M."
+  [m]
+  (let [t (get kind-types m)] (if (some? t) t {:kinds m})))
+
+(defn kinds-only?
+  "Is T a choice of kinds that nothing but the checker, the folds and the narrowing
+  read?"
+  [t]
+  (and (map? t) (= 1 (count t)) (some? (get t :kinds))))
+
+(defn mk-items
+  "An ordered collection of T whose kinds are those of mask KS: a vector, a seq or
+  either."
+  [t ks]
+  (cond (= ks vector-kind) (mk-vec t)
+        (or (nil? t) (= :any t)) (from-kinds ks)
+        :else {:vec t :kinds ks}))
+(defn mk-seq [t] (mk-items t (k/mask :seq)))
+
+(defn within-kinds?
+  "Is every value of type T of a kind in mask M? False when T has no value."
+  [t m]
+  (k/within? (kinds-of t) m))
+
+(defn number-t? [t] (within-kinds? t k/numbers))
+
+;; the types that say no more than one kind
+(def boolean-t (from-kinds k/bools))
+(def char-t (from-kinds (k/mask :char)))
+(def symbol-t (from-kinds (k/mask :symbol)))
+(def map-t (from-kinds map-kind))
+(def fn-t (from-kinds (k/mask :fn)))
+(def object-t (from-kinds (k/mask :object)))
+
+;; A struct type lists its fields one by one, and each join of two walks them all, so
+;; a map of more keys than this (a table of data) is just a map.
+(def ^:private max-fields 64)
+(defn- bounded [t]
+  (if (and (nil? (get t :shape)) (> (count (sfields t)) max-fields))
+    (from-kinds (kinds-of t))
+    t))
+;; A map whose keys are all known: the fields, and no others. Reading any other
+;; key answers nil, and so may one whose type includes nil: it need not be there.
+(defn mk-map [fs] (bounded {:struct fs :closed true}))
+(defn with-field
+  "Struct type T with a V under the key F."
+  [t f v]
+  (bounded (assoc-in t [:struct f] v)))
+
+;; :nil is the type of a literal nil. With a struct it forms a NILABLE struct —
+;; field reads still bare-index (jrec-field-at falls back to jolt-get on nil), but
+;; some?/nil? won't fold and a guard narrows it back to non-nil. With a vector or a
+;; set it forms a nilable wrapper whose base type flows through joins and a guard
+;; narrows back to the base, and with a scalar the type of its kinds and nil.
+(defn or-nil [t]
+  (cond (= t :nil) :nil
+        (nilable? t) t
+        (struct-type? t) (assoc t :nilable true)
+        (or (vec-type? t) (set-type? t)) {:nilable true :nilable-base t}
+        :else (from-kinds (bit-or k/nil-kind (kinds-of t)))))
+
+(defn- restrict-value
+  "restrict of a type that says more than its kinds, to R, some of them."
+  [t r]
+  (cond
+    (some? (decl-of t)) (if (k/within? r (kinds-of (decl-of t))) (from-kinds r) (assoc t :kinds r))
+    (vec-type? t) (mk-items (velem t) r)
+    (set-type? t) t
+    (struct-type? t) (if (= r (kinds-of (dissoc t :kinds))) (dissoc t :kinds) (assoc t :kinds r))
+    :else (from-kinds r)))
+(defn restrict
+  "T where the value turned out to be of a kind in mask M, or nil when no value of
+  T is: code that sees one there never runs."
+  [t m]
+  (let [ks (kinds-of t) r (bit-and ks m)]
+    (cond
+      (zero? r) nil
+      (= r ks) t
+      (= r k/nil-kind) :nil
+      (nilable? t) (let [base (restrict-value (strip-nilable t) (k/without r k/nil-kind))]
+                     (if (k/overlap? r k/nil-kind) (or-nil base) base))
+      :else (restrict-value t r))))
+(defn map-parts
+  "T with F applied to each type it is made of: a collection's elements, a struct's
+  fields, what a nilable wrapper holds."
+  [f t]
+  (cond
+    (not (map? t)) t
+    (contains? t :nilable-base) (or-nil (f (get t :nilable-base)))
+    (vec-type? t) (mk-items (f (velem t)) (kinds-of t))
+    (set-type? t) (mk-set (f (selem t)))
+    (struct-type? t) (assoc t :struct (reduce-kv (fn [m k v] (assoc m k (f v))) {} (sfields t)))
+    :else t))
 (defn erase-decl
   "`t` with a declared type, at the top or as a collection's elements, widened
-  to :any. A record's declared field types are its own and stay."
+  to what is proven of it. A record's declared field types are its own and stay."
   [t]
-  (map-nilable-base
-    t
-    (fn [base]
-      (cond (some? (decl-of base)) :any
-            (vec-type? base) (mk-vec (erase-decl (velem base)))
-            (set-type? base) (mk-set (erase-decl (selem base)))
-            :else base))))
+  (cond (some? (decl-of t)) (from-kinds (kinds-of t))
+        (struct-type? t) t
+        :else (map-parts erase-decl t)))
 
 (declare join-t)
-(defn merge-fields
-  "Per-field join of two field maps (a key in only one side joins with :any)."
-  [fa fb]
-  (let [m1 (reduce (fn [m k] (assoc m k (join-t (get fa k :any) (get fb k :any)))) {} (keys fa))]
-    (reduce (fn [m k] (if (get m k) m (assoc m k (join-t (get fa k :any) (get fb k :any))))) m1 (keys fb))))
+(defn- merge-fields
+  "Per-field join of struct types A and B. A key one side does not list is nil there
+  when that side lists them all, and may be anything otherwise."
+  [a b]
+  (let [fa (sfields a) da (if (get a :closed) :nil :any)
+        fb (sfields b) db (if (get b :closed) :nil :any)
+        join-key (fn [m f] (assoc m f (join-t (get fa f da) (get fb f db))))]
+    (reduce (fn [m f] (if (contains? fa f) m (join-key m f)))
+            (reduce join-key {} (keys fa)) (keys fb))))
 (defn merge-fields-same-record
   "Per-field join of two views of the SAME record type. A key present on only one
   side is a TRUNCATED VIEW, not a widened value — both sides describe the same
@@ -146,24 +243,17 @@
   [fa fb]
   (reduce (fn [m k] (assoc m k (join-t (get fa k) (get fb k))))
           {} (distinct (concat (keys fa) (keys fb)))))
-;; :nil is the type of a literal nil. With a struct it forms a NILABLE struct —
-;; field reads still bare-index (jrec-field-at falls back to jolt-get on nil), but
-;; some?/nil? won't fold and a guard narrows it back to non-nil. With a concrete
-;; scalar/string/vector it forms a nilable wrapper whose base type flows through
-;; joins and a guard narrows back to the base; anything else still widens to :any.
-;; `o` is the other (non-:nil) side of the join.
-(defn- join-with-nil [o]
-  (cond (= o :nil) :nil
-        (nilable? o) o
-        (struct-type? o) (assoc o :nilable true)
-        (nilable-wrappable? o) {:nilable true :nilable-base o}
-        :else :any))
+;; T, joined from A and B, whose kinds are theirs and no more.
+(defn- with-joined-kinds [t a b]
+  (let [ks (bit-or (kinds-of a) (kinds-of b))]
+    (if (= ks (kinds-of t)) t (assoc t :kinds ks))))
 (defn- join-structs [a b]
   (let [same-rec? (and (get a :type) (= (get a :type) (get b :type))
                        (= (get a :shape) (get b :shape)))
         merged (mk-struct (if same-rec?
                             (merge-fields-same-record (sfields a) (sfields b))
-                            (merge-fields (sfields a) (sfields b))))
+                            (merge-fields a b)))
+        merged (if (and (get a :closed) (get b :closed)) (assoc merged :closed true) merged)
         ;; joining two values of the SAME complete shape / record type preserves
         ;; it — the merged struct has the same key set. Different shapes/types
         ;; (or an incomplete side) drop it, as the layout is no longer proven.
@@ -171,81 +261,61 @@
                  (assoc merged :shape (get a :shape)) merged)
         merged (if (and (get a :type) (= (get a :type) (get b :type)))
                  (assoc merged :type (get a :type)) merged)
-        ;; nilability is contagious: a nilable side makes the join nilable.
-        merged (if (or (get a :nilable) (get b :nilable))
-                 (assoc merged :nilable true) merged)]
-    merged))
-;; differing kinds: form a scalar union when both sides reduce to scalars
-;; (or scalar unions); anything compound on either side stays :any
-(defn- scalar-members [t]
-  (cond (union-type? t) (umembers t) (scalar-t? t) #{t} :else nil))
-(defn- join-scalars [a b]
-  (let [ma (scalar-members a)
-        mb (scalar-members b)]
-    (if (and ma mb) (union-of (reduce conj ma mb)) :any)))
-;; A nilable side joins its base with the other side's base, then keeps the nil arm
-;; if the joined base is concrete. Joining through the wrapper preserves
-;; "double-or-nil" across if joins and repeated ctor sites.
-(defn- join-nilable [a b]
-  (let [j (join-t (strip-nilable a) (strip-nilable b))]
-    (if (or (= j :any) (= j :nil) (nilable? j)) j (join-with-nil j))))
+        merged (bounded (with-joined-kinds merged (dissoc a :nilable) (dissoc b :nilable)))]
+    ;; nilability is contagious: a nilable side makes the join nilable.
+    (if (or (get a :nilable) (get b :nilable)) (or-nil merged) merged)))
+;; Two types join structure by structure while they have the same one, and to the
+;; type of their kinds otherwise. A :double is a flonum, so a param is :double only
+;; when EVERY contributing value is one, which is what makes the hintless fl-op
+;; sound: joined with any other number it is :num. A nilable side joins its base
+;; with the other side's, which keeps "double-or-nil" across if joins and repeated
+;; ctor sites.
 (defn join-t [a b]
   (cond
     (= a b) a
     (nil? a) b
     (nil? b) a
-    (or (= a :nil) (= b :nil)) (join-with-nil (if (= a :nil) b a))
-    (or (nilable? a) (nilable? b)) (join-nilable a b)
-    ;; :double is a flonum refinement of :num: two doubles stay :double (caught by
-    ;; = above), but a double joined with anything else loses the flonum guarantee
-    ;; and widens to :num before joining — so a param is :double only when EVERY
-    ;; contributing value is a flonum, which is what makes the hintless fl-op sound.
-    (or (= a :double) (= b :double))
-      (join-t (if (= a :double) :num a) (if (= b :double) :num b))
+    (or (bottom? a) (bottom? b)) (join-bottom a b)
+    (or (= a :nil) (= b :nil)) (or-nil (if (= a :nil) b a))
+    (or (nilable? a) (nilable? b)) (or-nil (join-t (strip-nilable a) (strip-nilable b)))
     (and (struct-type? a) (struct-type? b)) (join-structs a b)
-    (and (vec-type? a) (vec-type? b)) (mk-vec (join-t (velem a) (velem b)))
+    (and (vec-type? a) (vec-type? b))
+    (mk-items (join-t (velem a) (velem b)) (bit-or (kinds-of a) (kinds-of b)))
     (and (set-type? a) (set-type? b)) (mk-set (join-t (selem a) (selem b)))
-    :else (join-scalars a b)))
+    ;; one type variable, known in A and B to be of some kinds (constraint/bounded)
+    (and (some? (get a :var)) (= (get a :var) (get b :var)))
+    (let [ks (bit-or (kinds-of a) (kinds-of b))]
+      (if (= ks k/all) (dissoc a :kinds) (assoc a :kinds ks)))
+    :else (from-kinds (bit-or (kinds-of a) (kinds-of b)))))
 (defn join [a b] (join-t a b))
+(def type-depth 4)
 ;; depth cap (RFC 0005): truncate a type below depth d to :any, so recursive data
 ;; can't make an infinite type and the inter-procedural fixpoint stays finite.
-(def type-depth 4)
+;;
+;; Capping truncates VALUES below depth d; the key set is unchanged, so what else a
+;; struct type says (:shape, the record :type, :closed) stands. A record read from a
+;; deep container keeps its identity, so devirtualization, record? folding and the
+;; record fast path still fire on it, and a nested shaped value (a vec3 inside a
+;; hit-info) keeps its own :shape too. A nilable wrapper is no level of its own.
 (defn cap [t d]
-  (map-nilable-base
-    t
-    (fn [base]
-      (cond
-        (<= d 0) (if (or (struct-type? base) (vec-type? base) (set-type? base)) :any base)
-        (struct-type? base)
-          ;; capping truncates VALUES below depth d, but the KEY SET is unchanged, so
-          ;; a complete :shape survives — keep it so nested/container field reads can
-          ;; still bare-index. cap recurses into fields, so a nested
-          ;; shaped value (a vec3 inside a hit-info) keeps its own :shape too.
-          (let [capped (mk-struct (reduce (fn [m k] (assoc m k (cap (get (sfields base) k) (dec d))))
-                                          {} (keys (sfields base))))
-                ;; the record :type tag (and :shape) are independent of field-value
-                ;; depth, so they survive truncation — a record read from a deep
-                ;; container keeps its identity, so devirtualization, record? folding,
-                ;; and the record fast path still fire on it.
-                capped (if (get base :shape) (assoc capped :shape (get base :shape)) capped)
-                capped (if (get base :type) (assoc capped :type (get base :type)) capped)
-                capped (if (nilable? base) (assoc capped :nilable true) capped)]
-            capped)
-        (vec-type? base) (mk-vec (cap (velem base) (dec d)))
-        (set-type? base) (mk-set (cap (selem base) (dec d)))
-        :else base))))
-;; raw-get-safe (a struct / record): a struct type. The field type of key
-;; k, if known, else :any.
-(defn struct-safe? [t] (struct-type? t))
+  (cond
+    (and (map? t) (contains? t :nilable-base)) (map-parts (fn [base] (cap base d)) t)
+    (or (struct-type? t) (vec-type? t) (set-type? t))
+    (if (<= d 0) :any (map-parts (fn [part] (cap part (dec d))) t))
+    :else t))
+;; Is a value of type T a map or a record with some fields known, or nil? A struct
+;; type may also be a deftype instance's, whose own methods answer a lookup.
+(def ^:private lookup-kinds (k/mask :nil :map :record))
+(defn struct-safe? [t] (and (struct-type? t) (within-kinds? t lookup-kinds)))
 ;; A field read off a NILABLE struct may yield nil (the receiver itself might be
 ;; nil), so the field's own type is joined with :nil. Concrete scalar/container
 ;; fields keep a nilable wrapper; a RECORD field likewise stays a nilable record,
 ;; which is what lets a recursive walker over a record-or-nil child (a tree walk)
 ;; keep proving its layout instead of falling off to :any. A guard narrows the
 ;; receiver to non-nil first (strip-nilable), after which the real field types flow.
-(defn field-type [t k]
+(defn field-type [t f]
   (if (struct-type? t)
-    (let [ft (get (sfields t) k :any)]
+    (let [ft (get (sfields t) f (if (get t :closed) :nil :any))]
       (if (get t :nilable) (join-t :nil ft) ft))
     :any))
 ;; Shape (hidden class). A struct type for a RECORD carries its complete layout
@@ -272,14 +342,6 @@
       (let [n (assoc node :hint :struct)
             n (if shape (assoc n :shape shape) n)]
         (if (nilable? t) (assoc n :nilable true) n)))))
-;; a value provably neither nil nor false — the back end only builds a struct
-;; (vs a phm) when every value is non-nil/non-false, so a map literal is a struct
-;; only when all its values have such a type. Collections are non-nil.
-(defn truthy-type? [t]
-  (or (= t :num) (= t :double) (= t :str) (= t :kw) (= t :truthy) (= t :phm)
-      (and (struct-type? t) (not (get t :nilable)))   ; a nilable struct may be nil
-      (vec-type? t) (set-type? t)))
-
 ;; core fns whose result is a number (so it is non-nil/non-false and, for the
 ;; success-type checker, provably numeric) — the registry's :num-result? set.
 (def num-ret-fns op-registry/num-result-ops)
@@ -300,16 +362,16 @@
 ;;
 ;; Two omissions are deliberate, and both would be bugs:
 ;;
-;;   Predicates are NOT here. :truthy means "provably neither nil nor false", and
-;;   (.isEmpty s) is exactly the expression that returns false — mapping a
-;;   boolean-returning method to :truthy would let some?/if-folding treat a false
-;;   as a value. They stay :any.
+;;   Predicates are NOT here. The registry's return categories (op-registry
+;;   ret-categories) have none for a boolean, and :truthy would be wrong: it means
+;;   "provably neither nil nor false", and (.isEmpty s) is exactly the expression
+;;   that answers false. They stay :any.
 ;;
 ;;   .getNamespace is NOT here. It answers nil for an unqualified keyword (the
 ;;   keyword arm emits (or (keyword-t-ns t) jolt-nil)), and :str claims non-nil.
 ;;
 ;; Methods answering a char, an array or a builder are absent for the plainer
-;; reason that the lattice has no type for them.
+;; reason that there is no return category for them.
 (def str-method-ret op-registry/str-method-ret)
 (def kw-method-ret op-registry/kw-method-ret)
 (def sb-method-ret op-registry/sb-method-ret)

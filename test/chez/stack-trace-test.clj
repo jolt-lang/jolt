@@ -448,6 +448,39 @@
 (defmethod mm :a [_] (throw (Exception. "x")))
 (ok= (nth (top-line #(mm :a)) 2) (inc (line-of #'mm)) "a defmethod's body has its line")
 
+;; --- a fn bound with def, and nth -------------------------------------------------
+(def ^:private def-fn
+  (fn []
+    (throw (Exception. "x"))))
+(def ^:private def-short #(throw (ex-info "x" {:a %&})))
+(def ^:private def-arities (fn ([] (throw (ex-info "x" {}))) ([a & _] a)))
+(def ^:private def-tail-call (fn [] (def-fn)))
+(ok= (top-line def-fn) ["stack_trace_test$def_fn" "stack-trace-test.clj" (+ 2 (line-of #'def-fn))]
+     "a fn bound with def has a frame named by its var")
+(ok= (top-line def-short) ["stack_trace_test$def_short" "stack-trace-test.clj" (line-of #'def-short)]
+     "...and a variadic #() one")
+(ok= (top-line def-arities) ["stack_trace_test$def_arities" "stack-trace-test.clj" (line-of #'def-arities)]
+     "...and one with several arities")
+(ok= (top-line def-tail-call) ["stack_trace_test$def_fn" "stack-trace-test.clj" (+ 2 (line-of #'def-fn))]
+     "...and one another calls last")
+(defn- nth-bound [v]
+  (count v)
+  (let [x (nth v 3)]
+    [x]))
+(defn- nth-index [v i]
+  (count v)
+  [(nth v i)])
+(defn- nth-arg [v]
+  [(nth v
+        (+ 1
+           (count v)))])
+(ok= (top-line #(nth-bound [1])) ["stack_trace_test$nth_bound" "stack-trace-test.clj" (+ 2 (line-of #'nth-bound))]
+     "nth past the end has its own line")
+(ok= (top-line #(nth-index [1] 5)) ["stack_trace_test$nth_index" "stack-trace-test.clj" (+ 2 (line-of #'nth-index))]
+     "...with an index that is not a literal")
+(ok= (top-line #(nth-arg [1])) ["stack_trace_test$nth_arg" "stack-trace-test.clj" (inc (line-of #'nth-arg))]
+     "...and not that of its last argument")
+
 (let [n @passes f @fails]
   (doseq [m f] (println "stack-trace FAIL " m))
   (println "STACK-TRACE-RESULT pass" n "fail" (count f))

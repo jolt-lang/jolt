@@ -485,9 +485,11 @@
        (if (:file pos) (chez-str-lit (:file pos)) "jolt-nil") " "
        (if-let [l (:line pos)] (line-text l) 0) ")")))
 (defn trace-source-reg [node]
-  (let [init (:init node) pos (:pos node)]
-    (if (and (or (trace-frames?) (source-reg?)) (= :fn (:op init)) (:name init) pos)
-      (let [nm (munge-name (:name init))]
+  (let [init (:init node) pos (:pos node)
+        ;; an anonymous init is bound under its var's name (lambda.clj fn-frame-info)
+        nm (or (:name init) (when *qualifying-ns* (:name node)))]
+    (if (and (or (trace-frames?) (source-reg?)) (= :fn (:op init)) nm pos)
+      (let [nm (munge-name nm)]
         (source-reg-text (if *qualifying-ns* (str (munge-name *qualifying-ns*) "/" nm) nm) node))
       "")))
 

@@ -568,6 +568,15 @@
     (do ((k (fx+ nh i) (fx+ k 1)) (l xs (cdr l))) ((null? l)) (vector-set! nv k (car l)))
     (unless room? (vector-set! (jhost-state self) 0 nv) (al-head! self 0))
     (al-cnt! self (fx+ n m))))
+(define (al-remove-index self i)
+  (let* ((idx (if (fixnum? i) i (jnum->exact i)))
+         (old (begin (al-check-index! self idx) (al-ref self idx))))
+    (al-remove-at! self idx) old))
+(define (al-remove-object self x)
+  (let loop ((k 0))
+    (cond ((fx=? k (al-cnt self)) #f)
+          ((objects-equals? x (al-ref self k)) (al-remove-at! self k) #t)
+          (else (loop (fx+ k 1))))))
 (define arraylist-methods
   (list
     (cons "forEach" al-for-each)
@@ -593,18 +602,10 @@
                     (al-set! self idx x) old)))
     (cons "size" (lambda (self) (->num (al-cnt self))))
     (cons "isEmpty" (lambda (self) (fx=? 0 (al-cnt self))))
-    ;; remove(int) for an integer, remove(Object) — the first equal element,
-    ;; answering whether there was one — for anything else, the overload
-    ;; Clojure's reflector picks for a long and for any other argument
-    (cons "remove" (lambda (self i)
-                     (if (or (fixnum? i) (and (number? i) (exact? i) (integer? i)))
-                         (let* ((idx (if (fixnum? i) i (jnum->exact i)))
-                                (old (begin (al-check-index! self idx) (al-ref self idx))))
-                           (al-remove-at! self idx) old)
-                         (let loop ((k 0))
-                           (cond ((fx=? k (al-cnt self)) #f)
-                                 ((objects-equals? i (al-ref self k)) (al-remove-at! self k) #t)
-                                 (else (loop (fx+ k 1))))))))
+    ;; Reflective remove(Object): Clojure's Reflector picks remove(Object) over
+    ;; remove(int) even for boxed integers because Object subsumes int. Resolved
+    ;; calls dispatch through jolt-coll-remove-object / jolt-list-remove-index.
+    (cons "remove" al-remove-object)
     (cons "clear" (lambda (self) (al-clear! self) jolt-nil))
     (cons "contains" (lambda (self x) (and (memp (lambda (e) (objects-equals? x e)) (al->list self)) #t)))
     (cons "toArray" (lambda (self . args) (jcoll-to-array (al->list self) args)))
@@ -640,6 +641,8 @@
           (list (cons "clone" (lambda (self) (make-arraylist (al->list self)))))))
 (register-modcount! "arraylist" al-mc)
 (register-modcount! "linkedlist" al-mc)
+(register-list-removers! "arraylist" al-remove-object al-remove-index)
+(register-list-removers! "linkedlist" al-remove-object al-remove-index)
 
 ;; java.util.LinkedList: the ArrayList backing plus the Deque surface. Its
 ;; iterator is a ListItr (cursor < size), and its bulk operations are the

@@ -1,11 +1,9 @@
 (ns jolt.passes.transducers
-  "Recognize explicit core transducer stages while their resolved calls are intact.")
+  "Recognize explicit core transducer stages while their resolved calls are intact."
+  (:require [jolt.ir :refer [core-callee]]))
 
 (defn- core-call? [node nm arity]
-  (let [f (:fn node)]
-    (and (= :invoke (:op node)) (= :var (:op f))
-         (= "clojure.core" (:ns f)) (= nm (:name f))
-         (= arity (count (:args node))))))
+  (and (= :invoke (:op node)) (= nm (core-callee (:fn node))) (= arity (count (:args node)))))
 
 (defn filter-map-operands [node]
   (when (core-call? node "into" 3)

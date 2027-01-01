@@ -44,16 +44,13 @@
 
 ;; AbstractCollection.remove(Object): the first element equal to X, through the
 ;; iterator, so a collection whose iterator refuses has nothing refused for an
-;; element it does not hold. On a List an integer is remove(int), the overload the
-;; Reflector picks for one, which AbstractList refuses.
+;; element it does not hold.
 (define (cd-remove self x)
-  (if (and (number? x) (exact? x) (integer? x) (rd-instance-of? "java.util.List" self))
-      (throw-jvm 'UnsupportedOperationException jolt-nil)
-      (let ((it (cd-call self "iterator")))
-        (let loop ()
-          (cond ((not (cd-truthy? (cd-call it "hasNext"))) #f)
-                ((objects-equals? x (cd-call it "next")) (cd-call it "remove") #t)
-                (else (loop)))))))
+  (let ((it (cd-call self "iterator")))
+    (let loop ()
+      (cond ((not (cd-truthy? (cd-call it "hasNext"))) #f)
+            ((objects-equals? x (cd-call it "next")) (cd-call it "remove") #t)
+            (else (loop))))))
 
 ;; AbstractCollection.removeAll walks the receiver; AbstractSet's, of a larger
 ;; receiver, removes each element C gives (so a Hashtable's key set refuses a nil
@@ -124,8 +121,8 @@
     (list "getLast" 0 cd-last)
     (list "addFirst" 1 (lambda (self x) (cd-call self "add" (->num 0) x) jolt-nil))
     (list "addLast" 1 (lambda (self x) (cd-call self "add" (->num (cd-size self)) x) jolt-nil))
-    (list "removeFirst" 0 (lambda (self) (cd-first self) (cd-call self "remove" (->num 0))))
-    (list "removeLast" 0 (lambda (self) (cd-last self) (cd-call self "remove" (->num (fx- (cd-size self) 1)))))
+    (list "removeFirst" 0 (lambda (self) (cd-first self) (jolt-list-remove-index self (->num 0))))
+    (list "removeLast" 0 (lambda (self) (cd-last self) (jolt-list-remove-index self (->num (fx- (cd-size self) 1)))))
     (list "addAll" 2 (lambda (self i c)
                        (let ((i (jnum->exact i)) (n (cd-size self)))
                          (unless (and (fx>=? i 0) (fx<=? i n))
@@ -180,7 +177,7 @@
     (cons "remove" (lambda (self)
                      (cdi-need-last self)
                      (cdi-check! self)
-                     (cd-call (cdi-list self) "remove" (->num (cdi-last self)))
+                     (jolt-list-remove-index (cdi-list self) (->num (cdi-last self)))
                      (when (fx<? (cdi-last self) (cdi-cursor self)) (cdi-cursor! self (fx- (cdi-cursor self) 1)))
                      (cdi-last! self -1)
                      (cdi-resync! self)
@@ -282,6 +279,17 @@
            (cd-call (cds-parent s) "addAll" (->num (fx+ (cds-off s) i)) (list->cseq xs))
            (cds-moved! s (length xs))
            #t))))
+(define (cds-remove-index self i)
+  (let ((i (if (fixnum? i) i (jnum->exact i))))
+    (cd-index-check! i (cds-n self))
+    (cds-check! self)
+    (let ((old (jolt-list-remove-index (cds-parent self) (->num (fx+ (cds-off self) i)))))
+      (cds-moved! self -1) old)))
+(define (cds-remove-object self x)
+  (let ((i (begin (cds-check! self) (cd-index-of self x))))
+    (if (fx<? i 0) #f
+        (begin (jolt-list-remove-index (cds-parent self) (->num (fx+ (cds-off self) i)))
+               (cds-moved! self -1) #t))))
 (define (cds-range-remover lst)
   (let ((r (and (jhost? lst) (assoc (jhost-tag lst) cds-range-removers)))) (and r (cdr r))))
 (define cd-sublist-methods
@@ -305,17 +313,7 @@
                      (cd-call (cds-parent self) "add" (->num (fx+ (cds-off self) i)) x)
                      (cds-moved! self 1)
                      jolt-nil))))
-    (cons "remove" (lambda (self x)
-                     ;; remove(int) by position (the index is checked before the
-                     ;; count, as SubList checks it); remove(Object) is the first equal
-                     (if (and (fixnum? x) (not (jfloat? x)))
-                         (let ((i x)) (cd-index-check! i (cds-n self)) (cds-check! self)
-                           (let ((old (cd-call (cds-parent self) "remove" (->num (fx+ (cds-off self) i)))))
-                             (cds-moved! self -1) old))
-                         (let ((i (begin (cds-check! self) (cd-index-of self x))))
-                           (if (fx<? i 0) #f
-                               (begin (cd-call (cds-parent self) "remove" (->num (fx+ (cds-off self) i)))
-                                      (cds-moved! self -1) #t))))))
+    (cons "remove" cds-remove-object)
     (cons "addAll" (case-lambda ((self c) (cds-add-all! self (cds-n self) c))
                                 ((self i c) (cds-add-all! self (jnum->exact i) c))))
     (cons "clear" (lambda (self)
@@ -325,7 +323,7 @@
                             ((cds-range-remover (cds-parent self))
                              => (lambda (remove!) (remove! (cds-parent self) (cds-off self) n)))
                             (else (do ((k 0 (fx+ k 1))) ((fx=? k n))
-                                    (cd-call (cds-parent self) "remove" (->num (cds-off self))))))
+                                    (jolt-list-remove-index (cds-parent self) (->num (cds-off self))))))
                       (cds-moved! self (fx- 0 n)))
                     jolt-nil))
     ;; made without a check: the window inside reports a change on first use
@@ -337,6 +335,7 @@
 (for-each (lambda (p)
             (hashtable-set! jhost-tag->fqn (car p) (cadr p))
             (register-host-methods! (car p) cd-sublist-methods)
+            (register-list-removers! (car p) cds-remove-object cds-remove-index)
             (register-jutil-coll! (car p) (caddr p) cds-elems))
           '(("cd-arraylist-sublist" "java.util.ArrayList$SubList" ralist)
             ("cd-ra-sublist" "java.util.AbstractList$RandomAccessSubList" ralist)
