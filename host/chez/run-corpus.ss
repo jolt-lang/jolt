@@ -14,6 +14,11 @@
 ;;   JOLT_CHEZ_ZJ_FLOOR=N   override the regression floor (default 4590)
 ;;   JOLT_CORPUS_LIMIT=N    every-Nth stride (fast iteration; floor drops to 0)
 ;;   JOLT_DUMP_CRASH_LABELS=1   list crash + allowlisted labels
+;;   JOLT_CORPUS_BUILT=1    each row answers what it would in a release binary
+;;                          (corpus-built.ss): typed as a whole, direct-linked, inlined
+;;   JOLT_CORPUS_READS=1    with JOLT_ON_DEMAND=1: check only that no read of a local
+;;                          finds the slot its last use emptied (ondemand.ss); what a
+;;                          row answers there is the ondemand gate's
 (import (chezscheme))
 
 (load "host/chez/run-gate-harness.ss")
@@ -59,10 +64,13 @@
   ;; a var-table mutation, so it takes var-table-mu like every other one (rt.ss).
   ;; This harness is single-threaded, but the invariant is easier to keep if it
   ;; has no exceptions.
-  (jolt-with-mutex var-table-mu
-    (vector-for-each (lambda (k) (unless (hashtable-ref zj-base k #f) (hashtable-delete! var-table k)))
-                     (hashtable-keys var-table)))
-  (rebuild-ns-cells-index!)   ; the prune bypassed the ns->cells buckets (rt.ss)
+  (let ((pruned? #f))
+    (jolt-with-mutex var-table-mu
+      (vector-for-each (lambda (k) (unless (hashtable-ref zj-base k #f)
+                                     (set! pruned? #t)
+                                     (hashtable-delete! var-table k)))
+                       (hashtable-keys var-table)))
+    (when pruned? (rebuild-ns-cells-index!)))   ; the prune bypassed the ns->cells buckets (rt.ss)
   (for-each (lambda (cr) (unless (eq? (var-cell-root (car cr)) (cdr cr))
                            (var-root-set! (car cr) (cdr cr)))) zj-roots)   ; through the linked setter (rt.ss), or a core fn a case altered stays patched for direct callers
   (jolt-with-mutex ns-registry-mu (zj-prune! ns-registry zj-ns-base))  ; same rule as var-table (ns.ss)
@@ -102,10 +110,7 @@
     "reader conditional" "reader cond :jolt" "reader cond no match"
     "reader cond splice" "reader cond splice no match"
     "nil nested" "bool nested"
-    ;; jolt's numeric casts accept a char for the FLOAT widths too; the reference
-    ;; only does for the integer ones. See known-divergences.edn (:permissive).
-    "double and float reject a char; the integer casts take its code point"
-        "no param vector"))
+    "no param vector"))
 (define known-fail (make-hashtable string-hash string=?))
 (for-each (lambda (l) (hashtable-set! known-fail l #t)) known-fail-labels)
 
@@ -144,6 +149,8 @@
         ((has? "not seqable") "runtime: not seqable")
         (else (substring m 0 (min 56 (string-length m))))))
 
+(define built? (equal? (getenv "JOLT_CORPUS_BUILT") "1"))
+(when built? (load "host/chez/corpus-built.ss"))
 
 ;; --- run ------------------------------------------------------------------------
 (define limit (let ((s (getenv "JOLT_CORPUS_LIMIT")))
@@ -157,6 +164,19 @@
 (define crash-keys (make-hashtable string-hash string=?))
 (define (bucket! ht k) (hashtable-set! ht k (+ 1 (hashtable-ref ht k 0))))
 
+;; A case's own stdout (a (println ...) side effect) is discarded, so it can't
+;; pollute the gate report — as if the case ran in its own process.
+(define (corpus-eval src)
+  (parameterize ((current-output-port (open-output-string))) (jolt-compile-eval src "user")))
+
+(define (row-eval src) (if built? (cb-eval src) (corpus-eval src)))
+
+(define reads? (equal? (getenv "JOLT_CORPUS_READS") "1"))
+(define emptied '())       ; (label . local)
+(define row-label #f)
+(when reads?
+  (set! od-emptied-read! (lambda (name) (set! emptied (cons (cons row-label name) emptied)))))
+
 (define t0 (current-time))
 (let loop ((i 0))
   (when (< i (pvec-count corpus))
@@ -164,19 +184,20 @@
            (label (jolt-get row kw-label))
            (ev-src (jolt-get row kw-expected))
            (av-src (jolt-get row kw-actual)))
+      (set! row-label label)
       (cond
         ((hashtable-ref skip-blocking label #f)
          (set! throws (+ throws 1)))
+        ((and built? (member label cb-other-in-binary))
+         (set! known-hit (cons label known-hit)))
         ;; a :throws row asserts jolt RAISES evaluating :actual — a returned
         ;; value is a divergence. (These rows were previously skipped on the
         ;; jolt side and only certify checked the JVM half, so a jolt-side
         ;; behavioral regression on a :throws row was invisible.)
         ((eq? ev-src kw-throws)
-         (let* ((sink (open-output-string))
-                (outcome (guard (e (#t 'raised))
-                           (parameterize ((current-output-port sink))
-                             (jolt-compile-eval av-src "user"))
-                           'returned)))
+         (let ((outcome (guard (e (#t 'raised))
+                          (jolt-with-entry-vars (lambda () (row-eval av-src)))
+                          'returned)))
            (if (eq? outcome 'raised)
                (set! throws (+ throws 1))
                (cond
@@ -189,17 +210,26 @@
          (guard (e (#t (let ((r (crash-reason (zj-clean (zj-err->str e)))))
                          (bucket! crash-keys r)
                          (set! crashes (cons (cons label r) crashes)))))
-           ;; discard a case's own stdout (a (println ...) side effect) so it can't
-           ;; pollute the gate report — as if the case ran in its own process.
-           (let* ((sink (open-output-string))
-                  (av (parameterize ((current-output-port sink)) (jolt-compile-eval av-src "user")))
-                  (ev (parameterize ((current-output-port sink)) (jolt-compile-eval ev-src "user"))))
-             (cond
-               ((jolt= ev av) (set! pass (+ pass 1)))
-               ((hashtable-ref known-fail label #f) (set! known-hit (cons label known-hit)))
-               (else (set! diverged (cons (cons label (zj-clean (jolt-final-str av))) diverged))))))
+           ;; under the vars clojure.main binds, as the reference has them, and
+           ;; compared there too: = realizes what a row left lazy
+           (jolt-with-entry-vars
+             (lambda ()
+               (let* ((av (row-eval av-src)) (ev (corpus-eval ev-src)))
+                 (cond
+                   ((jolt= ev av) (set! pass (+ pass 1)))
+                   ((hashtable-ref known-fail label #f) (set! known-hit (cons label known-hit)))
+                   (else (set! diverged (cons (cons label (zj-clean (jolt-final-str av))) diverged))))))))
          (zj-reset!))))
     (loop (+ i stride))))
+
+(when reads?
+  (for-each (lambda (p) (printf "  [~a] reads ~a after its last use\n" (car p) (cdr p)))
+            (list-head emptied (min 40 (length emptied))))
+  (printf "~a: ~a reads of an emptied local in ~a rows, ~a fn arities compiled on demand\n"
+          (if (null? emptied) "ok" "FAIL") (length emptied)
+          (+ pass throws (length crashes) (length diverged) (length known-hit))
+          od-stat-arities-compiled)
+  (exit (if (and (null? emptied) (> od-stat-arities-compiled 1000)) 0 1)))
 
 (define n-eval (+ pass (length crashes) (length diverged) (length known-hit)))
 (define secs (let ((d (time-difference (current-time) t0)))
@@ -208,6 +238,13 @@
         pass n-eval (/ (round (* secs 10)) 10.0))
 (printf "  crash: ~a   NEW divergence: ~a   known: ~a   (throws verified: ~a)\n"
         (length crashes) (length diverged) (length known-hit) throws)
+
+(when built?
+  (printf "  as a release build compiles it: ~a, as a run: ~a, which make a namespace\n"
+          cb-built cb-as-run)
+  (when (< cb-built (* 9 cb-as-run))
+    (printf "FAIL: fewer than nine rows in ten were compiled as a build does\n")
+    (exit 1)))
 
 (when (> (hashtable-size crash-keys) 0)
   (printf "\ncrash reasons:\n")
@@ -276,7 +313,7 @@
 (define floor (if limit 0 base-floor))
 (define crash-gate-fails (and (not limit) (or (pair? crash-new) (pair? crash-stale))))
 (when (or (> (length diverged) 0) (< pass floor) crash-gate-fails)
-  (printf "REGRESSION: pass ~a < floor ~a, ~a new divergence(s), ~a new / ~a stale crash(es)\n"
+  (printf "REGRESSION: pass ~a (floor ~a), ~a new divergence(s), ~a new / ~a stale crash(es)\n"
           pass floor (length diverged) (length crash-new) (length crash-stale)))
 (flush-output-port)
 (exit (if (or (> (length diverged) 0) (< pass floor) crash-gate-fails) 1 0))

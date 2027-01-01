@@ -123,7 +123,7 @@
     (when (or (not (= (gzsrc-uint src) (gzin-crc g)))
               (not (= (gzsrc-uint src) (bitwise-and (inflater-bytes-written inf) #xffffffff))))
       (zip-throw "java.util.zip.ZipException" "Corrupt GZIP trailer"))
-    (let ((m (guard (e ((zip-thrown? e "IOException") #f))
+    (let ((m (jolt-catch-when (e ((zip-thrown? e "IOException") #f))
                (+ 8 (gzip-read-header src)))))
       (if (not m)
           #t
@@ -168,7 +168,7 @@
            (z (make-zin "java.util.zip.GZIPInputStream" in inf #t (na-byte-array size) 0 #f
                         zin-gzip-read zin-inflate-available zin-gzip-close
                         (make-gzin 0 #f))))
-      (guard (e ((zip-thrown? e "IOException") (inflater-end! inf) (raise e)))
+      (jolt-catch-when (e ((zip-thrown? e "IOException") (inflater-end! inf) (raise e)))
         (gzip-read-header (make-gzsrc (make-bytevector 0) 0 0 in #f)))
       (make-zin-stream z))))
 
@@ -202,9 +202,9 @@
   (let ((def (zout-codec z))
         (buf (zout-buf z)))
     (unless (deflater-finished? def)
-      (guard (e ((zip-thrown? e "IOException")
-                 (when (zout-owned z) (deflater-end! def))
-                 (raise e)))
+      (jolt-catch-when (e ((zip-thrown? e "IOException")
+                           (when (zout-owned z) (deflater-end! def))
+                           (raise e)))
         (deflater-finish! def)
         (let loop ()
           (if (deflater-finished? def)
@@ -259,7 +259,7 @@
 ;; NullPointerException even after the end. Other argument counts go to the
 ;; frame's read.
 (define gzip-prior-read
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) "read" #f))
+  (host-method-behind "in-stream" "read"))
 (define (gzip-read self . rest)
   (let ((z (zin-of self)))
     (if (and z (gzin? (zin-extra z)) (memv (length rest) '(1 3)))

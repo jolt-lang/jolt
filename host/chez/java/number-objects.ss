@@ -16,8 +16,7 @@
 ;; JVM too: an array map takes two atomics holding 5 for one key, a hash map for two,
 ;; but for the 1 time in 32 that their hashes share a slot.
 ;;
-;; Every operation reads the object once. Before float.ss, whose arms are asked
-;; first then: a Float is the one with arithmetic worth hurrying.
+;; Every operation reads the object once.
 
 ;; ---- an atomic --------------------------------------------------------------------
 (define (atomic-number-value x) (unbox (atomic-box x)))
@@ -56,21 +55,32 @@
         ((number-proxy-big-integer? x) (reify-delegate x))
         ((and (not (integer? other)) (number-proxy-big-decimal? x)) (jolt-rationalize (reify-delegate x)))
         (else #f)))
-;; the number X does arithmetic as, beside OTHER; X itself when it is no such object
-(define (number-object-operand x other)
-  (cond ((atomic-number? x) (atomic-number-value x))
-        ((not (number-proxy? x)) x)
-        ((jolt-floating? other) (number-proxy-double x))
+;; the number a proxy does arithmetic as, beside OTHER
+(define (number-proxy-operand x other)
+  (cond ((jolt-floating? other) (number-proxy-double x))
         ((number-proxy-exact x other))
         (else (number-proxy-long x))))
+;; ...and either of them; X itself when it is no such object
+(define (number-object-operand x other)
+  (cond ((atomic-number? x) (atomic-number-value x))
+        ((number-proxy? x) (number-proxy-operand x other))
+        (else x)))
 
-(register-boxed-number-arms! number-object? number-object-operand)
+(register-num-kind! (record-type-descriptor jhost) atomic-number? (lambda (x other) (atomic-number-value x)))
+(register-num-kind! (record-type-descriptor jreify) number-proxy? number-proxy-operand)
 
-;; RT.longCast reads a Number it does not know through doubleValue, so past 2^53 the
-;; JVM's (long an-atomic) rounds; the exact value is answered here, as
-;; (unchecked-long an-atomic) answers there.
 (register-num-arm! 'num-unbox
   (lambda (prev) (lambda (x) (if (atomic-number? x) (atomic-number-value x) (prev x)))))
+;; RT.longCast takes a BigInteger's own value and any other Number's double, so past 2^53
+;; the JVM's (long an-atomic) rounds; the exact value is answered here, as
+;; (unchecked-long an-atomic) answers there.
+(register-num-arm! 'long-cast-slow
+  (lambda (prev)
+    (lambda (x)
+      (cond ((jbigdec? x) (prev x))     ; the usual one here: spare it the two questions
+            ((atomic-number? x) (atomic-number-value x))
+            ((number-proxy-big-integer? x) (jolt-long-cast (reify-delegate x)))
+            (else (prev x))))))
 (register-num-arm! 'cast-truncate-slow
   (lambda (prev)
     (lambda (x)
@@ -86,6 +96,12 @@
       (cond ((atomic-number? x) (exact->inexact (atomic-number-value x)))
             ((number-proxy? x) (number-proxy-double x))
             (else (prev x))))))
+(register-num-arm! 'float-slow
+  (lambda (prev)
+    (lambda (x)
+      (cond ((atomic-number? x) (jolt-unchecked-float->flonum (atomic-number-value x)))
+            ((number-proxy? x) (number-proxy-call x "floatValue" jolt-unchecked-float->flonum))
+            (else (prev x))))))
 (register-num-arm! 'integral-value-slow
   (lambda (prev)
     (lambda (x bits)
@@ -93,27 +109,31 @@
             ((fx=? bits 64) (number-proxy-long x))
             (else (number-proxy-call x "intValue" jolt-unchecked-int))))))
 
-;; = and compare between two Numbers. = is by value and category, one of these being
+;; = between two Numbers. It is by value and category, one of these being
 ;; an integer whatever it meets, so its longValue or, beside a BigInt, a BigInteger's
 ;; own value; against anything else it is the object's own equals.
 (define (number-object-integer x other)
   (number-object-operand x (if (and (number? other) (exact? other) (integer? other)) other 0)))
 (define (number-object-pair? a b)
   (and (or (number-object? a) (number-object? b)) (jolt-number? a) (jolt-number? b)))
-(register-eq-arm! number-object-pair?
+(register-eq-arm-last! number-object-pair?
   (lambda (a b) (or (eq? a b) (jolt=2 (number-object-integer a b) (number-object-integer b a)))))
-(register-compare-arm! number-object-pair?
-  (lambda (a b) (jolt-compare (number-object-operand a b) (number-object-operand b a))))
-;; hash is Object.hashCode's, or a proxy's own, so a hash map finds an atomic it holds
+;; hash is the object's hashCode: a proxy's own, that of the value a proxy of BigInteger
+;; or BigDecimal was built with, else Object's, so a hash map finds an atomic it holds
 ;; after the value has changed. Registered because a type with an = arm no longer
 ;; hashes by identity on its own.
 (register-hash-arm! number-object?
   (lambda (x)
-    (let ((h (and (jreify? x) (reify-declared-hash x))))
-      (if h (call-declared-hash h x) (jolt-identity-hasheq x)))))
-;; print-method writes a Number as its str; an atomic's arm is by its box
-;; (host-static-classes.ss)
-(register-pr-arm! number-proxy? java-string-of)
+    (cond ((and (jreify? x) (reify-declared-hash x)) => (lambda (h) (call-declared-hash h x)))
+          ((number-proxy-big-integer? x) (big-integer-hashcode (reify-delegate x)))
+          ((number-proxy-big-decimal? x) (jbigdec-java-hashcode (reify-delegate x)))
+          (else (jolt-identity-hasheq x)))))
+;; print-method writes a Number as its str, a BigDecimal with an M behind it; an
+;; atomic's arm is by its box (host-static-classes.ss)
+(register-pr-arm! number-proxy?
+  (lambda (x)
+    (let ((s (java-string-of x)))
+      (if (number-proxy-big-decimal? x) (string-append s "M") s))))
 
 ;; ---- integer? and decimal?, which ask the class ---------------------------------------
 (set! number-object-integer? number-proxy-big-integer?)
@@ -127,7 +147,7 @@
   (lambda (tag)
     (register-host-methods! tag
       (list (cons "doubleValue" (lambda (self) (jolt-double (atomic-number-value self))))
-            (cons "floatValue" (lambda (self) (jolt-float (atomic-number-value self))))
+            (cons "floatValue" (lambda (self) (jolt-unchecked-float (atomic-number-value self))))
             (cons "shortValue" (lambda (self) (int-low-bits (atomic-number-value self) #xffff 16)))
             (cons "byteValue" (lambda (self) (int-low-bits (atomic-number-value self) #xff 8))))))
   '("atomic-long" "atomic-integer"))

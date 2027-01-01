@@ -64,7 +64,7 @@
 ;; values, recurses forever, and the JVM raises StackOverflowError for it. Here
 ;; the stack limit is sized from the heap, so the heap would fill first; instead
 ;; the nesting is checked for a cycle as it goes, with Brent's method: vreg 14
-;; holds #(saved depth power) for this thread's innermost IDeref being printed.
+;; holds #(saved depth power) for this thread's innermost one being printed.
 ;; Each level compares itself with saved, and when its depth reaches power it
 ;; becomes saved and power doubles. Printing walks one path at a time and takes
 ;; the same step from the same value, so a cycle on that path repeats and meets
@@ -81,6 +81,10 @@
           (else (loop (cdr as))))))
 (define (display-to port s) (display s port))
 (define (deref-print-to! port x state readable?)
+  (print-nested! x (lambda () (deref-print-body! port x state readable?))))
+;; Run THUNK, which prints a part of X that can lead back to X: what an IDeref holds, a
+;; var's metadata.
+(define (print-nested! x thunk)
   (let* ((st (virtual-register jolt-vreg-deref-printing))
          (saved (if (vector? st) (vector-ref st 0) #f))
          (depth (if (vector? st) (fx+ (vector-ref st 1) 1) 1))
@@ -94,7 +98,7 @@
     (jolt-locks-enter!)
     (dynamic-wind
       (lambda () (set-virtual-register! jolt-vreg-deref-printing next))
-      (jolt-masked-body (lambda () (deref-print-body! port x state readable?)))
+      (jolt-masked-body thunk)
       (jolt-masked-after lv (set-virtual-register! jolt-vreg-deref-printing st)))))
 ;; The {:status … :val …} part is a map print-method prints, so it is one more
 ;; *print-level* (# past the level, the value one deeper) and takes
@@ -110,23 +114,27 @@
         (display-to port "#")
         (with-deeper-print
           (let ((lim (jolt-print-length)))
+            (display-to port "{")
             (if (and lim (<= lim 0))
-                (display-to port "{...}")
+                (display-to port "...")
                 (begin
-                  (display-to port "{:status :")
-                  (display-to port (car sv))
+                  (display-to port ":status")
+                  (display-to port " ")
+                  (display-to port (string-append ":" (car sv)))
+                  (display-to port ", ")
                   (if (and lim (<= lim 1))
-                      (display-to port ", ...")
+                      (display-to port "...")
                       (begin
-                        (display-to port ", :val ")
+                        (display-to port ":val")
+                        (display-to port " ")
                         (let* ((v (cdr sv))
                                (user (and readable? pr-user-method-write (pr-user-method-write v port)))
                                (inner (and (not user) (deref-print-state v))))
                           (cond (user)
                                 (inner (deref-print-to! port v inner readable?))
                                 (readable? (pr-to! port v))
-                                (else (display-to port (jolt-pr-str v)))))))
-                  (display-to port "}"))))))
+                                (else (display-to port (jolt-pr-str v)))))))))
+            (display-to port "}"))))
     (display-to port "]")))
 (define (register-deref-print! pred state)
   (define (form readable?)
@@ -335,10 +343,6 @@
 (define (pr-plain-to! p x)
   (unless (and pr-user-method-write (pr-user-method-write x p))
     (pr-builtin-to! p x)))
-(define (pr-dispatch-to! p x)
-  (cond ((pr-dup-mode?) (pr-dup-write x p))
-        ((and pr-user-method-write (pr-user-method-write x p)))
-        (else (pr-own-to! p x))))
 
 ;; Run thunk with the thread's print-dup slot set to on (#t or #f), restored
 ;; after. Under print-dup a string or a char prints readably whatever
@@ -398,7 +402,9 @@
            (let ((len (pvec-count x)) (lim (jolt-print-length)))
              (let loop ((i 0))
                (cond ((fx>=? i len))
-                     ((pr-past-limit? lim i) (put-string p (if (fx=? i 0) "..." " ...")))
+                     ((pr-past-limit? lim i)
+                      (unless (fx=? i 0) (put-string p " "))
+                      (put-string p "..."))
                      (else (unless (fx=? i 0) (put-string p " "))
                            (pr-to! p (pvec-nth-d x i jolt-nil))
                            (loop (fx+ i 1))))))
@@ -413,7 +419,8 @@
                (lambda (k v)
                  (cond ((not i))
                        ((pr-past-limit? lim i)
-                        (put-string p (if (fx=? i 0) "..." " ..."))
+                        (unless (fx=? i 0) (put-string p " "))
+                        (put-string p "...")
                         (set! i #f))
                        (else (unless (fx=? i 0) (put-string p " "))
                              (pr-to! p k)
@@ -426,14 +433,13 @@
            (let ((ns (pr-ns-maps-shared-ns-of x))
                  (lim (jolt-print-length))
                  (i 0))
-             (if ns
-                 (begin (put-string p "#:") (put-string p ns) (put-string p "{"))
-                 (put-string p "{"))
+             (put-string p (if ns (string-append "#:" ns "{") "{"))
              (pr-pmap-for-each x
                (lambda (k v)
                  (cond ((not i))
                        ((pr-past-limit? lim i)
-                        (put-string p (if (fx=? i 0) "..." ", ..."))
+                        (unless (fx=? i 0) (put-string p ", "))
+                        (put-string p "...")
                         (set! i #f))
                        (else (unless (fx=? i 0) (put-string p ", "))
                              (pr-to! p (if ns (pr-strip-ns k) k))
@@ -441,19 +447,16 @@
                              (pr-to! p v)
                              (set! i (fx+ i 1))))))
              (put-string p "}")))))
-    ((empty-list-t? x) (put-string p (if (jolt-print-hash?) "#" "()")))
+    ((empty-list-t? x)
+     (if (jolt-print-hash?)
+         (put-string p "#")
+         (begin (put-string p "(") (put-string p ")"))))
     ((cseq? x)
      (if (jolt-print-hash?)
          (put-string p "#")
          (with-deeper-print
            (put-string p "(")
-           (let ((lim (jolt-print-length)))
-             (let loop ((s x) (i 0))
-               (cond ((jolt-nil? s))
-                     ((pr-past-limit? lim i) (put-string p (if (fx=? i 0) "..." " ...")))
-                     (else (unless (fx=? i 0) (put-string p " "))
-                           (pr-to! p (seq-first s))
-                           (loop (seq-step s) (fx+ i 1))))))
+           (pr-seq-body-to! p x)
            (put-string p ")"))))
     (else (put-string p (jolt-pr-readable-base x)))))
 ;; A map's entries in iteration order -- the order pmap-fold's cons-accumulation
@@ -513,25 +516,24 @@
         (if (jolt-truthy? t) t m))
       m))
 (define (pr-meta-to! p m)
-  (put-string p "^") (pr-dispatch-to! p (pr-meta-shown m)) (put-string p " "))
-;; The metadata to print before x, or jolt-nil. A var prints as #'ns/name (its
-;; {:ns :name} is derived, not user metadata) and a procedure is opaque — skip both.
-;; Empty metadata prints nothing, as print-meta's (pos? (count m)) has it.
+  (put-string p "^") (pr-to! p (pr-meta-shown m)) (put-string p " "))
+;; The metadata to print before x, or jolt-nil. Empty metadata prints nothing, as
+;; print-meta's (pos? (count m)) has it.
 (define (pr-user-meta x)
-  (if (or (var-cell? x) (procedure? x))
-      jolt-nil
-      (let ((m (jolt-meta x)))
-        (if (or (jolt-nil? m) (fx=? 0 (jolt-count m))) jolt-nil m))))
+  (let ((m (jolt-meta x)))
+    (if (or (jolt-nil? m) (fx=? 0 (jolt-count m))) jolt-nil m)))
+;; Writes the metadata of x, if any, before x is. A var can be in its own metadata.
+(define (pr-meta-of-to! p x)
+  (let ((m (pr-user-meta x)))
+    (cond ((jolt-nil? m))
+          ((var-cell? x) (print-nested! x (lambda () (pr-meta-to! p m))))
+          (else (pr-meta-to! p m)))))
 
 ;; ^meta only on the built-in path, as pr-to! above
 (define (jolt-pr-readable x)
-  (cond ((and (not (pr-metaless? x)) (pr-print-meta?))
-         (let ((m (pr-user-meta x)))
-           (if (jolt-nil? m)
-               (jolt-pr-readable-dispatch x)
-               (or (and pr-user-method-render (pr-user-method-render x))
-                   (string-append "^" (jolt-pr-readable-dispatch (pr-meta-shown m)) " "
-                                  (if (pr-fast-type? x) (jolt-pr-readable-base x) (pr-own-string x)))))))
+  (cond ((and (not (pr-metaless? x)) (pr-print-meta?) (not (jolt-nil? (pr-user-meta x))))
+         (or (and pr-user-method-render (pr-user-method-render x))
+             (pr-to-string (lambda (p x) (pr-meta-of-to! p x) (pr-own-to! p x)) x)))
         ;; a collection is written into one port rather than built level by
         ;; level; a scalar's or a host object's text is one string already
         (else (jolt-pr-readable-dispatch x))))
@@ -542,11 +544,8 @@
 ;; borrows one for its own type -- (defmethod print-method IPersistentMap ...)
 ;; calling the saved original -- does not come back to itself.
 (define (pr-builtin-to! p x)
-  (if (pr-stream-meta? x)
-      (let ((m (pr-user-meta x)))
-        (unless (jolt-nil? m) (pr-meta-to! p m))
-        (pr-own-to! p x))
-      (pr-own-to! p x)))
+  (when (pr-stream-meta? x) (pr-meta-of-to! p x))
+  (pr-own-to! p x))
 
 ;; What the JVM's built-in collection methods write: each prints the value in its
 ;; KEY's shape, over (seq x), whatever x is. IPersistentVector's writes a queue or
@@ -565,9 +564,7 @@
   (if (pr-shape-native? shape x)
       (pr-builtin-to! p x)
       (begin
-        (when (pr-stream-meta? x)
-          (let ((m (pr-user-meta x)))
-            (unless (jolt-nil? m) (pr-meta-to! p m))))
+        (when (pr-stream-meta? x) (pr-meta-of-to! p x))
         (if (jolt-print-hash?)
             (put-string p "#")
             (with-deeper-print
@@ -576,28 +573,32 @@
                   (pr-elements-to! p (jolt-seq x)
                                    (case shape ((vec) "[") ((seq) "(") (else "#{"))
                                    (case shape ((vec) "]") ((seq) ")") (else "}")))))))))
-(define (pr-elements-to! p s open close)
-  (put-string p open)
+(define (pr-seq-body-to! p s)
   (let ((lim (jolt-print-length)))
     (let loop ((s s) (i 0))
       (cond ((jolt-nil? s))
-            ((pr-past-limit? lim i) (put-string p (if (fx=? i 0) "..." " ...")))
+            ((pr-past-limit? lim i)
+             (unless (fx=? i 0) (put-string p " "))
+             (put-string p "..."))
             (else (unless (fx=? i 0) (put-string p " "))
                   (pr-to! p (seq-first s))
-                  (loop (seq-step s) (fx+ i 1))))))
+                  (loop (seq-step s) (fx+ i 1)))))))
+(define (pr-elements-to! p s open close)
+  (put-string p open)
+  (pr-seq-body-to! p s)
   (put-string p close))
 ;; print-map over a seq of entries (or [k v] pairs). lift-ns has to see every
 ;; key before the opening brace when it can lift, so the seq is walked twice;
 ;; neither walk outruns what the JVM's would.
-(define (pr-entries-to! p s)
-  (let ((ns (pr-seq-shared-ns s))
+(define (pr-entries-to!* p s lift-ns?)
+  (let ((ns (and lift-ns? (pr-seq-shared-ns s)))
         (lim (jolt-print-length)))
-    (if ns
-        (begin (put-string p "#:") (put-string p ns) (put-string p "{"))
-        (put-string p "{"))
+    (put-string p (if ns (string-append "#:" ns "{") "{"))
     (let loop ((s s) (i 0))
       (cond ((jolt-nil? s))
-            ((pr-past-limit? lim i) (put-string p (if (fx=? i 0) "..." ", ...")))
+            ((pr-past-limit? lim i)
+             (unless (fx=? i 0) (put-string p ", "))
+             (put-string p "..."))
             (else (let ((e (seq-first s)))
                     (unless (fx=? i 0) (put-string p ", "))
                     (let ((k (jolt-nth e 0)))
@@ -606,6 +607,34 @@
                     (pr-to! p (jolt-nth e 1))
                     (loop (seq-step s) (fx+ i 1))))))
     (put-string p "}")))
+(define (pr-entries-to! p s) (pr-entries-to!* p s #t))
+;; Stream a Scheme list of elements or entries with *print-length*.
+(define (pr-list-elements-to! p xs open close)
+  (put-string p open)
+  (let ((lim (jolt-print-length)))
+    (let loop ((xs xs) (i 0))
+      (cond ((null? xs))
+            ((pr-past-limit? lim i)
+             (unless (fx=? i 0) (put-string p " "))
+             (put-string p "..."))
+            (else (unless (fx=? i 0) (put-string p " "))
+                  (pr-to! p (car xs))
+                  (loop (cdr xs) (fx+ i 1))))))
+  (put-string p close))
+(define (pr-list-entries-to! p xs key-of val-of)
+  (put-string p "{")
+  (let ((lim (jolt-print-length)))
+    (let loop ((xs xs) (i 0))
+      (cond ((null? xs))
+            ((pr-past-limit? lim i)
+             (unless (fx=? i 0) (put-string p ", "))
+             (put-string p "..."))
+            (else (unless (fx=? i 0) (put-string p ", "))
+                  (pr-to! p (key-of (car xs)))
+                  (put-string p " ")
+                  (pr-to! p (val-of (car xs)))
+                  (loop (cdr xs) (fx+ i 1))))))
+  (put-string p "}"))
 
 ;; __pr-str1: render ONE value readably (the overlay's pr-str joins these).
 (define (jolt-pr-str1 x) (jolt-pr-readable x))
@@ -629,8 +658,20 @@
 (define jolt-pprint-write-hook jolt-nil)
 ;; suppressed while __with-out-str captures output to a string port: there the
 ;; redirect, not *out*, defines where text goes (pr-str / print-str rely on it).
-(define jolt-pprint-hook-suppressed (make-thread-parameter #f))
+(define jolt-pprint-hook-suppressed (sa-make-fresh-parameter #f))
 (define out-cell #f)
+;; *out*'s value. The cell is resolved once (pr-readably-cell, rt.ss); its value is read
+;; each time, as with-out-str and binding rebind it.
+(define (out-writer)
+  (unless out-cell (set! out-cell (jolt-var "clojure.core" "*out*")))
+  (var-cell-deref out-cell))
+;; Did the hook take S? clojure.pprint's pretty writer is a deftype, so no other *out* is
+;; worth the call: once the namespace is loaded this is asked for every string printed.
+(define (pprint-takes? s)
+  (and (not (jolt-nil? jolt-pprint-write-hook))
+       (not (jolt-pprint-hook-suppressed))
+       (jrec? (out-writer))
+       (jolt-truthy? (jolt-invoke jolt-pprint-write-hook s))))
 ;; What a write to the plain output port puts out. A surrogate unit (values.ss
 ;; jsurr) printed on its own is half a character ((print (char 0xD83D)), or
 ;; print over the elements of a char[] of units). The port has nowhere to hold
@@ -639,9 +680,9 @@
 ;; half. Without one, a unit is U+FFFD, what finished jolt text holds for it.
 (define jolt-port-text (lambda (key p) (if (jsurr? p) jolt-replacement-string p)))
 (define (set-jolt-port-text! f) (set! jolt-port-text f))
-;; How many sinks hold a high unit waiting for its low one (the pairing sink
-;; keeps it, host-static-classes.ss). 0 is the "nothing waits anywhere" test, so
-;; a plain string write is a fixnum compare and the port, nothing more.
+;; How many ports hold a high unit waiting for its low one (the pairing sink
+;; keeps it, host-static-classes.ss). 0 is the "no port waits" test, so a plain
+;; string write is a fixnum compare and the port, nothing more.
 (define sink-pending-live 0)
 (define-syntax port-text
   (syntax-rules ()
@@ -710,23 +751,14 @@
                               (fx> (vector-length st) 1)
                               (begin (capture-drain! (vector-ref st 1) p) #t)))))))))
 (define (jolt-write s)
-  (cond ((and (not (jolt-nil? jolt-pprint-write-hook))
-              (not (jolt-pprint-hook-suppressed))
-              (jolt-truthy? (jolt-invoke jolt-pprint-write-hook s)))
-         jolt-nil)
+  (cond ((pprint-takes? s) jolt-nil)
         ;; *out* rebound to a real writer: write through it, like the JVM's
         ;; (.write *out* s). Any value that carries a write method qualifies — a
         ;; host writer (StringWriter, PrintWriter) OR a deftype/reify/proxy one,
         ;; which is why this tests for a write METHOD rather than for jhost:
         ;; keying on the representation silently skipped every reify Writer.
         ;; The default port-writer over stdout keeps the fast port path below.
-        ;; resolved once — see pr-readably-cell (rt.ss). var-cell-deref, NOT
-        ;; var-cell-root: *out* is what with-out-str rebinds, so the read has to
-        ;; stay on the binding stack.
-        ((let ((w (begin
-                    (unless out-cell
-                      (set! out-cell (jolt-var "clojure.core" "*out*")))
-                    (var-cell-deref out-cell))))
+        ((let ((w (out-writer)))
            (and (or (iface-method w "write" #f)
                     (and (jhost? w) (not (out-port-writer? w))))
                 w))
@@ -743,15 +775,8 @@
 ;; so the capture of a with-out-str and stdout never pair with each other.
 (define (jolt-append x)
   (let ((s (if (char? x) (string x) x)))
-    (cond ((and (not (jolt-nil? jolt-pprint-write-hook))
-                (not (jolt-pprint-hook-suppressed))
-                (jolt-truthy? (jolt-invoke jolt-pprint-write-hook
-                                           (if (jsurr? s) jolt-replacement-string s))))
-           jolt-nil)
-          ((let ((w (begin
-                      (unless out-cell
-                        (set! out-cell (jolt-var "clojure.core" "*out*")))
-                      (var-cell-deref out-cell))))
+    (cond ((pprint-takes? (if (jsurr? s) jolt-replacement-string s)) jolt-nil)
+          ((let ((w (out-writer)))
              (and (or (iface-method w "write" #f)
                       (and (jhost? w) (not (out-port-writer? w))))
                   w))

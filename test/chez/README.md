@@ -23,6 +23,7 @@ answers with `regen-corpus.clj` and re-certify with `test/conformance/certify.cl
       chez --script host/chez/run-corpus.ss
       JOLT_CORPUS_LIMIT=200 …            # every-Nth stride, fast iteration
       JOLT_CHEZ_ZJ_FLOOR=N …            # override the floor (see run-corpus.ss)
+      JOLT_CORPUS_BUILT=1 …             # each row as a release build compiles it
 
 - `run-unit.ss` — host-specific unit cases (`test/chez/unit.edn`) that aren't in the
   JVM-portable corpus: dot-forms, java statics, io, reader, walk, vars/namespaces,

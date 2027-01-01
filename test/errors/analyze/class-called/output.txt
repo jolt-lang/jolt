@@ -1,0 +1,8 @@
+error[analyze/class-called]: Expecting var, but Point is mapped to class input.Point
+  --> ./test/errors/analyze/class-called/input.clj:7:3
+   |
+ 5 | ;; The name is the class: (Point. x y) or (->Point x y) makes one.
+ 6 | (defn -main []
+ 7 |   (Point 1 2))
+   |   ^^^^^^^^^^^
+exit: 1

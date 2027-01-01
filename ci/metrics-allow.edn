@@ -60,7 +60,7 @@
  :unused-public
  [{:path "jolt-core/jolt/op_registry.clj" :name "verify-op-facts"
    :why "host/chez/run-op-facts.ss calls it through jolt-compile-eval"}
-  {:path "jolt-core/jolt/passes/types.clj" :name "raise-check-errors!"
+  {:path "jolt-core/jolt/passes/types/check.clj" :name "raise-check-errors!"
    :why "var-deref'd from host/chez/compile-eval.ss as the check's raise hook"}
   {:path "jolt-core/jolt/passes/inline.clj" :name "specialize-sites"
    :why "var-deref'd from host/chez/specialize.ss by the runtime specializer's recompile"}
@@ -78,7 +78,7 @@
    :why "var-deref from host/chez/build.ss"}
   {:path "jolt-core/jolt/analyzer.clj" :name "defmacro-expansion"
    :why "var-deref from host/chez/ns.ss"}
-  {:path "jolt-core/jolt/analyzer.clj" :name "expand-1-top"
+  {:path "jolt-core/jolt/analyzer/objx.clj" :name "expand-1-top"
    :why "var-cell-lookup from host/chez/compile-eval.ss (the top-level do probe)"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "current-unit"
    :why "var-deref from host/chez (build.ss, emit-image.ss)"}
@@ -121,6 +121,8 @@
    :why "fixture: the string loop the compiler gives a builder, fed by a load-time value"}
   {:path "test/chez/scalar-capture-app/src/app/core.clj" :rule :redundant-let :count 1
    :why "fixture: a let that rebinds a local the scalar-replaced ctor args read"}
+  {:path "test/chez/ondemand/mutable-fields.clj" :rule :redundant-let :count 2
+   :why "the evaluator runs the outer let and hands the inner one, with its hint, to the compiler"}
   {:path "test/errors/macro/synthetic-expansion/input.clj" :rule :redundant-let :count 2
    :why "error-report fixture; its golden output pins these lines"}
   {:path "test/print_method_overhead_test.clj" :rule :inline-def :count 2

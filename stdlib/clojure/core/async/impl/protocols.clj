@@ -8,10 +8,10 @@
             [jolt.host :as host]))
 
 (defprotocol Handler
-  (active? [h])
-  (blockable? [h])
-  (lock-id [h])
-  (commit [h]))
+  (active? [h] "true while the handler has a callback to give, asked with or without its lock")
+  (blockable? [h] "true if the handler may wait in the port, false if it takes only what is ready")
+  (lock-id [h] "a number for the order in which handlers are locked, 0 if it has no lock")
+  (commit [h] "takes part in the transfer and returns the callback, called with the handler locked"))
 
 (defprotocol WritePort
   (put! [port val handler] "Derefable boolean if put immediately, nil if enqueued."))
@@ -23,9 +23,8 @@
   (close! [chan])
   (closed? [chan]))
 
-;; Upstream's buffer protocols, so a buffer of your own written against them
-;; loads and its own callers work. A native channel does not take one: chan
-;; accepts only the native buffer, dropping-buffer and sliding-buffer.
+;; Upstream's buffer protocols. chan keeps its values in a buffer of your own written
+;; against them; it is asked for its count too.
 (defprotocol Buffer
   (full? [b] "returns true if buffer cannot accept put")
   (remove! [b] "remove and return next item from buffer, called under chan mutex")

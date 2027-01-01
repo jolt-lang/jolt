@@ -83,22 +83,19 @@
 ;; ---- the collections ------------------------------------------------------------------
 (define jxk-coll-methods
   (append
-    (jxk-forwards '(("size" 0) ("isEmpty" 0) ("contains" 1) ("containsAll" 1) ("removeAll" 1) ("retainAll" 1)
-                    ("removeIf" 1) ("clear" 0) ("toArray" 0 1) ("forEach" 1)))
+    (jxk-forwards '(("size" 0) ("isEmpty" 0) ("contains" 1) ("containsAll" 1) ("remove" 1) ("removeAll" 1)
+                    ("retainAll" 1) ("removeIf" 1) ("clear" 0) ("toArray" 0 1) ("forEach" 1)))
     (list (cons "iterator" (lambda (self) (jxk-iter "jx-checked-iter" (jxk-fwd self "iterator") (jxk-type self))))
-          (cons "remove" (lambda (self x) (jx-remove-object (jxw-inner self) x)))
           (cons "add" (lambda (self x) (jxk-fwd self "add" (jxk-elem self x))))
           (cons "addAll" (lambda (self c) (jxk-fwd self "addAll" (jxk-elems self c)))))))
 (define jxk-queue-methods
   (append
-    (jxk-forwards '(("peek" 0) ("poll" 0) ("element" 0) ("hashCode" 0)))
+    (jxk-forwards '(("peek" 0) ("poll" 0) ("element" 0) ("remove" 0 1) ("hashCode" 0)))
     (list (cons "equals" (lambda (self x) (or (eq? self x) (jxk-fwd self "equals" x))))
-          (cons "remove" (case-lambda ((self) (jxk-fwd self "remove"))
-                                      ((self x) (jx-remove-object (jxw-inner self) x))))
           (cons "offer" (lambda (self x) (jxk-fwd self "offer" (jxk-elem self x)))))))
 (define jxk-list-methods
   (append
-    (jxk-forwards '(("get" 1) ("remove" 1) ("indexOf" 1) ("lastIndexOf" 1) ("sort" 1)))
+    (jxk-forwards '(("get" 1) ("indexOf" 1) ("lastIndexOf" 1) ("sort" 1)))
     (jx-reversed-by "jx-reverse-list")
     (jxk-wrapping jxk-same '(("subList" 2)))
     (list (cons "add" (case-lambda ((self x) (jxk-fwd self "add" (jxk-elem self x)))
@@ -106,6 +103,7 @@
           (cons "addAll" (case-lambda ((self c) (jxk-fwd self "addAll" (jxk-elems self c)))
                                       ((self i c) (jxk-fwd self "addAll" i (jxk-elems self c)))))
           (cons "set" (lambda (self i x) (jxk-fwd self "set" i (jxk-elem self x))))
+          (cons "remove(int)" (lambda (self i) (cd-remove-at (jxw-inner self) i)))
           (cons "listIterator"
                 (case-lambda
                   ((self) (jxk-iter "jx-checked-listiter" (jxk-fwd self "listIterator" 0) (jxk-type self)))
@@ -224,9 +222,14 @@
       (jx-class! tag (jxk-fqn (caddr c)) (map jxk-fqn (cadddr c)))
       (jx-register! tag kind (if (eq? kind 'map) jxk-map-elems jxw-elems) jxw-count
                     (and (memq kind '(map set)) jxw-contains) (and (eq? kind 'map) jxw-get))
+      (unless (eq? kind 'map) (register-jutil-walk! tag jxw-walk))
       ;; after the registry's own toString / equals / hashCode, which these replace
       (for-each (lambda (ms) (register-host-methods! tag ms)) (cddddr c))))
   jxk-classes)
+;; the one bare Collection with an equals and a hashCode: its queue's
+(register-jutil-own-equality! "jx-checked-queue"
+  (lambda (q x) (or (eq? q x) (jolt-truthy? (jxk-fwd q "equals" x))))
+  (lambda (q) (jxk-fwd q "hashCode")))
 (jx-register-sequenced-entries! "jx-checked-sortedmap" #t)
 (jx-register-reversed! "jx-checked-sortedset" "jx-checked-rev-sortedset" "java.util.ReverseOrderSortedSetView" "java.util.SortedSet")
 (jx-register-reversed! "jx-checked-sortedmap" "jx-checked-rev-sortedmap" "java.util.ReverseOrderSortedMapView" "java.util.SortedMap")
@@ -244,6 +247,8 @@
           (cons "addAll" jutil-refuse-add-all)
           (cons "contains" (lambda (self x) (and (jxk-entry-arg? x) (jxk-fwd self "contains" x))))
           (cons "remove" (lambda (self x) (and (jxk-entry-arg? x) (jxk-fwd self "remove" x))))
+          ;; asks C about each entry, also when C is the smaller
+          (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cd-iter-remove! self (cd-asker c))))
           (cons "iterator" (lambda (self) (jxk-iter "jx-checked-entry-iter" (jxk-fwd self "iterator") (jxk-type self)))))))
 
 ;; ---- the statics ---------------------------------------------------------------------------
@@ -274,8 +279,3 @@
         (cons "checkedMap" (jxk-map-static "java.util.Map" "jx-checked-map"))
         (cons "checkedSortedMap" (jxk-map-static "java.util.SortedMap" "jx-checked-sortedmap"))
         (cons "checkedNavigableMap" (jxk-map-static "java.util.NavigableMap" "jx-checked-navmap"))))
-(for-each (lambda (t)
-            (register-list-removers! t
-              (lambda (self x) (jolt-coll-remove-object (jxw-inner self) x))
-              (lambda (self i) (jolt-list-remove-index (jxw-inner self) i))))
-          '("jx-checked-list" "jx-checked-ralist"))

@@ -761,10 +761,7 @@
 (deftest seeded-policy-contains-only-reviewed-initial-candidates
   (let [policy (edn/read-string (slurp "tools/api-coverage-policy.edn"))
         expected-keys
-        #{["java.util.ArrayList" :method "clone" []]
-          ["java.util.ArrayList" :method "toArray"
-           ["java.util.function.IntFunction"]]
-          ["java.util.Optional" :method "map" ["java.util.function.Function"]]
+        #{["java.util.Optional" :method "map" ["java.util.function.Function"]]
           ["java.util.Optional" :method "filter" ["java.util.function.Predicate"]]
           ["java.util.Optional" :method "flatMap" ["java.util.function.Function"]]
           ["java.util.Optional" :method "ifPresentOrElse"
@@ -805,9 +802,50 @@
            (:support (coverage-row format-manifest "java.lang.String" "format"
                                    ["java.util.Locale" "java.lang.String"
                                     "java.lang.Object[]"]))))
-    (is (= :signature
-           (:support (coverage-row arrays-manifest "java.util.Arrays" "asList"
-                                   ["java.lang.Object[]"]))))))
+    (let [row (coverage-row arrays-manifest "java.util.Arrays" "asList" ["java.lang.Object[]"])]
+      (is (= :signature (:support row)))
+      (is (= #{:kind :name :static? :params :return :class :support :support-by-target :targets
+               :review :divergences}
+             (set (keys row)))))))
+
+(defn- constructor-supports [manifest class-name]
+  (into {} (comp (filter #(and (= class-name (:class %)) (= :constructor (:kind %))))
+                 (map (juxt :params :support)))
+        (:coverage manifest)))
+
+(deftest a-rest-argument-proves-no-fixed-arity-overload
+  (testing "a constructor that takes any arguments may refuse each of the JDK's"
+    (let [open (assoc (runtime-constructor []) :varargs true :varargs-min 0)
+          manifest (enriched [(assoc (runtime-class "java.nio.file.InvalidPathException" [])
+                                     :constructors [open])])]
+      (is (= {["java.lang.String" "java.lang.String" "int"] :arity
+              ["java.lang.String" "java.lang.String"] :arity}
+             (constructor-supports manifest "java.nio.file.InvalidPathException")))
+      (is (= {:precision :arity :signatures []}
+             (select-keys (first (:constructors (class-in manifest "java.nio.file.InvalidPathException")))
+                          [:precision :signatures])))))
+  (testing "nor does a method's, beside the arities it does name"
+    (let [support (fn [member params]
+                    (let [method (assoc (runtime-method member [0]) :varargs true :varargs-min 1)]
+                      (:support (coverage-row (enriched [(runtime-class "java.util.ArrayList" [method])])
+                                              "java.util.ArrayList" member params))))]
+      (is (= :signature (support "clone" [])))
+      (is (= :arity (support "ensureCapacity" ["int"])))))
+  (testing "but where the JDK's takes any number, so does each arity it lists"
+    (let [open #(assoc (runtime-method "of" true [] []) :varargs true :varargs-min 0)
+          manifest (enriched [(runtime-class "java.util.List" [(open)])
+                              (runtime-class "java.util.Map" [(open)])])
+          pair ["java.lang.Object" "java.lang.Object"]]
+      (is (= :signature (:support (coverage-row manifest "java.util.List" "of" pair))))
+      (is (= :arity (:support (coverage-row manifest "java.util.Map" "of" pair)))))))
+
+(deftest an-abstract-class-has-no-constructor-to-cover
+  (let [manifest (enriched [(runtime-class "java.io.InputStream" [])
+                            (assoc (runtime-class "java.io.StringReader" [])
+                                   :constructors [(runtime-constructor [1])])])]
+    (is (= {} (constructor-supports manifest "java.io.InputStream")))
+    (is (= {["java.lang.String"] :signature}
+           (constructor-supports manifest "java.io.StringReader")))))
 
 (deftest curated-member-divergences-carry-identity-documentation-and-links
   (let [format-method (assoc (runtime-method "format" true [] []) :varargs true :varargs-min 1)
@@ -883,6 +921,58 @@
                                           "remove" ["int"]))))
     (is (= (pr-str manifest) (pr-str (api/enrich-fragments (reverse fragments) {}))))))
 
+(deftest an-incomplete-fragment-is-refused
+  (let [core {:name "example.core" :vars [{:name "join"} {:name "split"}]}
+        extra {:name "example.extra" :vars [{:name "more"}]}
+        string (runtime-class "java.lang.String" [])
+        path (runtime-class "java.nio.file.Path" [])
+        unix (runtime-class "sun.nio.fs.UnixPath" [])
+        full (fn [target] (target-fragment target [string path] [core extra]))
+        refusal (fn [& fragments]
+                  (try (api/check-complete! fragments) nil
+                       (catch clojure.lang.ExceptionInfo e
+                         [(ex-message e) (ex-data e)])))]
+    (testing "one that lists nothing"
+      (is (= ["The runtime fragment lists no classes" {:target "b"}]
+             (refusal (full "a") (assoc (full "b") :classes []))))
+      (is (= ["The runtime fragment lists no namespaces" {:target "b"}]
+             (refusal (full "a") (assoc (full "b") :namespaces []))))
+      (is (= ["The runtime fragment lists no vars" {:target "b"}]
+             (refusal (assoc (full "b") :namespaces [{:name "example.core" :vars []}])))))
+    (testing "one short of what another target has"
+      (is (= ["The runtime fragment lacks classes other targets have: java.nio.file.Path"
+              {:target "b" :missing ["java.nio.file.Path"]}]
+             (refusal (full "a") (update (full "b") :classes pop))))
+      (is (= ["The runtime fragment lacks namespaces other targets have: example.extra"
+              {:target "a" :missing ["example.extra"]}]
+             (refusal (update (full "a") :namespaces pop) (full "b"))))
+      (is (= ["The runtime fragment lacks vars other targets have: example.core/split"
+              {:target "a" :missing ["example.core/split"]}]
+             (refusal (update-in (full "a") [:namespaces 0 :vars] pop) (full "b")))))
+    (testing "but not for the classes the JDK has per platform"
+      (is (nil? (refusal (update (full "a") :classes conj unix) (full "b")))))
+    (is (nil? (refusal (full "a") (full "b") (full "c"))))
+    (is (nil? (refusal (full "a"))))))
+
+(deftest the-command-refuses-an-incomplete-fragment
+  (let [parent (doto (io/file "target" "api-manifest-tests") .mkdirs)
+        directory (.toFile (java.nio.file.Files/createTempDirectory
+                             (.toPath parent) "incomplete-"
+                             (make-array java.nio.file.attribute.FileAttribute 0)))
+        namespaces [{:name "example.core" :vars [{:name "join"}]}]
+        files (mapv (fn [[target classes]]
+                      (doto (io/file directory (str target ".edn"))
+                        (spit (pr-str (target-fragment target classes namespaces)))))
+                    [["a" [(runtime-class "java.lang.String" [])]] ["b" []]])
+        output (io/file directory "jolt-api.edn")]
+    (try
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"lists no classes"
+                            (apply enrich/-main (.getPath output) (map #(.getPath %) files))))
+      (is (not (.exists output)))
+      (finally
+        (doseq [file (reverse (file-seq directory))]
+          (.delete file))))))
+
 (deftest duplicate-runtime-vars-and-class-members-are-rejected-with-identity
   (testing "namespace vars"
     (let [namespace {:name "example.core"
@@ -917,7 +1007,7 @@
                    :vars [{:name "zeta" :doc "Documented"}
                           {:name "alpha"}
                           {:name "middle" :doc nil}]}
-        runtime (target-fragment "test" [] [namespace])
+        runtime (target-fragment "test" [(runtime-class "java.lang.String" [])] [namespace])
         fragment-file (io/file directory "runtime.edn")
         output (io/file directory "jolt-api.edn")
         report-file (io/file directory "undocumented-api.edn")]
@@ -938,6 +1028,35 @@
       (finally
         (doseq [file (reverse (file-seq directory))]
           (.delete file))))))
+
+(deftest a-var-clojure-documents-has-its-docs
+  (let [namespaces (fn [join]
+                     [{:name "clojure.string"
+                       :vars [join {:name "own-helper"} {:name "split" :doc "D" :arglists '([s re])}]}
+                      ;; not one of Clojure's, so it has nothing to be compared with
+                      {:name "example.core" :vars [{:name "join"}]}])
+        gaps #(api/reference-gaps {:namespaces (namespaces %)})]
+    (is (= ["clojure.string/join has no :doc" "clojure.string/join has no :arglists"]
+           (gaps {:name "join"})))
+    (is (= ["clojure.string/join has no :arglists"] (gaps {:name "join" :doc "D"})))
+    (is (= [] (gaps {:name "join" :doc "D" :arglists '([coll])})))
+    (testing "the command refuses a manifest without them"
+      (let [parent (doto (io/file "target" "api-manifest-tests") .mkdirs)
+            directory (.toFile (java.nio.file.Files/createTempDirectory
+                                 (.toPath parent) "undocumented-core-"
+                                 (make-array java.nio.file.attribute.FileAttribute 0)))
+            fragment-file (io/file directory "runtime.edn")
+            output (io/file directory "jolt-api.edn")]
+        (try
+          (spit fragment-file
+                (pr-str (target-fragment "test" [(runtime-class "java.lang.String" [])]
+                                         (namespaces {:name "join" :doc "D"}))))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"clojure.string/join has no :arglists"
+                                (enrich/-main (.getPath output) (.getPath fragment-file))))
+          (is (not (.exists output)))
+          (finally
+            (doseq [file (reverse (file-seq directory))]
+              (.delete file))))))))
 
 (let [{:keys [fail error]} (run-tests 'api-manifest-test)]
   (when (pos? (+ fail error))

@@ -2,9 +2,12 @@
 ;; Run: bin/jolt run test/chez/process-test.clj (smoke.sh greps for "PROCESS-TEST OK").
 (ns process-test
   (:require [jolt.process :as p :refer [process sh check pipeline]]
+            [jolt.fibers :as fibers]
             [jolt.fs :as fs]
             [jolt.scheme :as scm]
             [clojure.string :as str]))
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 
 (def failures (atom []))
 
@@ -514,6 +517,25 @@
                                         " (println \"MAIN\") (System/exit 0)")]))]
   (check-eq "shutdown hook runs on System/exit" (str/split-lines out) ["MAIN" "HOOK"]))
 
+;; `:shutdown` registers its hook before the spawn, with a promise of the process.
+;; A fiber stopped on the way must not leave the hook waiting for a process that
+;; never comes: the exit would wait for it too.
+(doseq [[how stop!] [["killed" fibers/kill!] ["interrupted" fibers/interrupt!]]]
+  (let [hooks   #(scm/eval-string "(length (unbox jolt-shutdown-hooks))")
+        before  (hooks)
+        waiting (promise)
+        go      (promise)
+        fib     (fibers/spawn (fn [] (process {:shutdown p/destroy-tree
+                                               :pre-start-fn (fn [_] (deliver waiting true) @go)}
+                                              "true")))]
+    (stopped/stop-in-wait! stop! fib (ex-info "stopped" {}) waiting go)
+    (check-eq (str "a fiber " how " as it starts a process leaves no shutdown hook behind")
+              [(try (fibers/join fib) (catch Throwable e (ex-message e)))
+               (loop [n 200]
+                 (let [left (- (hooks) before)]
+                   (if (or (zero? left) (zero? n)) left (do (Thread/sleep 25) (recur (dec n))))))]
+              ["stopped" 0])))
+
 ;; The watcher takes only a signal from its set (HUP, INT, TERM). macOS's sigwait
 ;; answers 0 for a kernel EINTR without writing the signal number, so a handled
 ;; signal outside the set landing on the watcher thread (a profiling timer's
@@ -722,6 +744,57 @@
     (loop [n 0] (when (and (< n 60) (p/alive? p)) (Thread/sleep 50) (recur (inc n))))
     (check-eq "destroy-tree kills the direct child" (p/alive? p) false))
   (fs/delete-if-exists pidf))
+
+;; Process.children / Process.descendants and ProcessHandle.children / descendants (Java 9).
+;; A two-level tree (p -> child sh -> grandchild sleep) verifies that children
+;; answers only direct children, descendants answers both levels, all four return
+;; a java.util.stream.Stream of ProcessHandle, and a reaped Process answers empty.
+(let [childf (str (fs/create-temp-file {:prefix "jp-child-" :suffix ".pid"}))
+      grandf (str (fs/create-temp-file {:prefix "jp-grand-" :suffix ".pid"}))
+      p (process ["sh" "-c"
+                  (str "sh -c 'sleep 30 & echo $! > " grandf "; wait' & echo $! > " childf "; wait")])]
+  (try
+    (loop [n 0]
+      (when (and (< n 200) (or (str/blank? (slurp childf)) (str/blank? (slurp grandf))))
+        (Thread/sleep 50)
+        (recur (inc n))))
+    (let [cpid (str/trim (slurp childf))
+          gpid (str/trim (slurp grandf))
+          pids (fn [stream] (set (map #(str (.pid %)) (iterator-seq (.iterator stream)))))
+          proc (:proc p)
+          h (.toHandle proc)
+          s-pc (.children proc)
+          s-pd (.descendants proc)
+          s-hc (.children h)
+          s-hd (.descendants h)]
+      (check-eq "Process/ProcessHandle children and descendants return Stream"
+                (mapv #(instance? java.util.stream.Stream %) [s-pc s-pd s-hc s-hd])
+                [true true true true])
+      (let [pc (pids s-pc)
+            pd (pids s-pd)
+            hc (pids s-hc)
+            hd (pids s-hd)]
+        (check-eq "Process.children sees direct child and excludes grandchild"
+                  [(contains? pc cpid) (contains? pc gpid)] [true false])
+        (check-eq "ProcessHandle.children sees direct child and excludes grandchild"
+                  [(contains? hc cpid) (contains? hc gpid)] [true false])
+        (check-eq "Process.descendants sees both direct child and grandchild"
+                  [(contains? pd cpid) (contains? pd gpid)] [true true])
+        (check-eq "ProcessHandle.descendants sees both direct child and grandchild"
+                  [(contains? hd cpid) (contains? hd gpid)] [true true]))
+      (check-eq "Stream operations (toList, stream-seq!) work on Process.descendants"
+                (let [xs (.toList (.descendants proc))
+                      ys (vec (stream-seq! (.children proc)))]
+                  [(>= (count xs) 2) (contains? (set (map #(str (.pid %)) ys)) cpid)])
+                [true true]))
+    (finally
+      (p/destroy-tree p)
+      (.waitFor (:proc p))
+      (fs/delete-if-exists childf)
+      (fs/delete-if-exists grandf)))
+  (check-eq "reaped Process answers empty children and descendants"
+            [(.count (.children (:proc p))) (.count (.descendants (:proc p)))]
+            [0 0]))
 
 ;; A jolt sitting at a stdin prompt must still take SIGTERM, hooks and all. It
 ;; used to wait INSIDE Chez's blocking read, which holds the whole Scheme world:
@@ -1189,6 +1262,96 @@
             (.destroy killed)
             [(reaped? (.pid killed)) (reaped? (.pid exited)) (.waitFor killed) (.exitValue exited)])
           [true true 143 3])
+
+;; Its pipes are let go of then as well. A program that starts children and forgets
+;; them, or reads only what they print, kept two or three descriptors a child until a
+;; collection, and ran into the process's limit. The reaper runs behind the exit, so
+;; the count gets a while to come back.
+(defn- start [& cmd] (.start (java.lang.ProcessBuilder. (vec cmd))))
+(defn- fds-come-back? [f]
+  (f)
+  (let [before (open-fds)]
+    (dotimes [_ 20] (f))
+    (loop [n 0]
+      (cond (<= (- (open-fds) before) 4) true
+            (< n 200) (do (Thread/sleep 25) (recur (inc n)))
+            :else false))))
+(check-eq "a child nobody waits for gives its descriptors back"
+          [(fds-come-back? #(start "true"))
+           (fds-come-back? #(slurp (.getInputStream (start "echo" "x"))))
+           (fds-come-back? #(start "sh" "-c" "echo x; echo y >&2"))]
+          [true true true])
+(check-eq "what a child wrote is read after it has been reaped"
+          (let [pr (start "sh" "-c" "yes abcdefg | head -c 10000; echo oops >&2")
+                gone (reaped? (.pid pr))
+                in (.getInputStream pr)]
+            [gone (.available in) (count (slurp in)) (slurp (.getErrorStream pr)) (.waitFor pr)])
+          [true 10000 10000 "oops\n" 0])
+(check-eq "what a grandchild prints after its parent has been reaped is read too"
+          (let [pr (start "sh" "-c" "(sleep 0.5; echo late) & echo early")]
+            [(reaped? (.pid pr)) (slurp (.getInputStream pr))])
+          [true "early\nlate\n"])
+
+;; At the descriptor limit. A start that finds too few left says so and leaves the
+;; table as it was, whichever pipe of it was the first not to be had; and it is made
+;; again after a collection, which gives back the pipes of children nobody can reach.
+;; Those of the last loop outlive their child's exit, with something in them and a
+;; grandchild at the other end. A relative path is still made absolute there.
+(let [progf (str (fs/create-temp-file {:prefix "jp-limit-" :suffix ".clj"}))]
+  (spit progf
+        (pr-str
+          '(let [start (fn [& cmd] (.start (ProcessBuilder. (vec cmd))))
+                 open  (fn [] (try (java.io.FileInputStream. "/dev/null")
+                                   (catch java.io.IOException _ nil)))
+                 fill  (fn [] (vec (take-while some? (repeatedly open))))
+                 shut  (fn [streams] (run! (fn [s] (.close s)) streams))
+                 free  (fn [] (let [held (fill)] (shut held) (count held)))
+                 why   (fn [f] (try (f) :started
+                                    (catch java.io.IOException e
+                                      (if (re-find #"error=24, " (.getMessage e)) :none-left (.getMessage e)))))
+                 _      (.waitFor (start "true"))
+                 before (free)
+                 failed (vec (for [n (range 1 8)]
+                               (let [held (fill)]
+                                 (shut (take n held))
+                                 (try (why (fn [] (start "true")))
+                                      (finally (shut (drop n held)))))))
+                 after  (free)
+                 path   (fn [] (.getAbsolutePath (java.io.File. "x")))
+                 same?  (let [there (path) held (fill)]
+                          (try (= there (path)) (finally (shut held))))]
+             (prn failed (- before after) same?
+                  (why (fn [] (dotimes [_ 60]
+                                (.waitFor (start "sh" "-c" "echo x; echo y >&2; sleep 5 &")))))))))
+  (check-eq "a start at the descriptor limit fails whole, or finds the pipes of forgotten children"
+            (:out (sh ["sh" "-c" "ulimit -S -n 100; exec \"$0\" run \"$1\"" jolt-bin progf]))
+            (str (pr-str (vec (repeat 7 :none-left))) " 0 true :started\n"))
+  (fs/delete-if-exists progf))
+
+;; Between the processes of a pipeline the parent copies. When the reader is gone its
+;; writer has to hear of it, or it fills the pipe and waits for ever.
+(check-eq "the first process of a pipeline ends when the next one stops reading"
+          (let [[yes head :as all] (java.lang.ProcessBuilder/startPipeline
+                                     [(java.lang.ProcessBuilder. ["yes"])
+                                      (java.lang.ProcessBuilder. ["head" "-1"])])]
+            (try [(slurp (.getInputStream head))
+                  (.waitFor yes 10 java.util.concurrent.TimeUnit/SECONDS)]
+                 (finally (run! #(.destroyForcibly %) all))))
+          ["y\n" true])
+(check-eq "a pipeline that cannot start its last process leaves none of the others"
+          (let [f (str (fs/create-temp-file {:prefix "jp-pipe-"}))
+                r (try (java.lang.ProcessBuilder/startPipeline
+                         [(java.lang.ProcessBuilder. ["sh" "-c" "echo $$ > \"$0\"; exec sleep 60" f])
+                          (java.lang.ProcessBuilder. ["/no/such/program"])])
+                       :started
+                       (catch java.io.IOException _ :refused))
+                ;; one that was left running says who it is before long
+                pid (loop [n 0]
+                      (let [pid (str/trim (slurp f))]
+                        (if (and (= pid "") (< n 40)) (do (Thread/sleep 25) (recur (inc n))) pid)))]
+            (fs/delete-if-exists f)
+            [r (or (= pid "") (not (pid-alive? pid)))])
+          [:refused true])
 
 ;; The issue's own check (#1955), in a jolt of its own so it runs under both signal
 ;; modes: `ps -o stat=` reads Z for a zombie and nothing once the child is reaped.

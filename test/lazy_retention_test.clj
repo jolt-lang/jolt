@@ -17,10 +17,21 @@
 ;;     looping over a run (distinct, for's :when) otherwise pins the head it
 ;;     started from (backend emit-fn, :once).
 ;;
+;; The rest walk a seq a local holds, in code that jolt runs in a lambda or a thunk
+;; where the reference has it in place or in a ^:once fn, and read another local after
+;; it: a try's body, finally and handler (backend sentinel.clj), locking, delay, future.
+;;
 ;; Each case prints "<name> <answer>" and the gate compares the answers.
 (ns lazy-retention-test)
 
 (def N 3000000)
+
+;; F of a seq of M elements that nothing else holds, ~290MB of them if F does, and of 0.
+(def M (* 2 N))
+(defn- over [f] (f (map inc (take M (iterate inc 0))) 0))
+(def total (quot (* M (inc M)) 2))
+(defn- sum [s] (loop [s (seq s) n 0] (if s (recur (next s) (+ n (first s))) n)))
+(def backtrack (Exception. "backtrack"))
 
 (def cases
   {"filter"          [N #(first (filter (fn [x] (= x N)) (range (inc N))))]
@@ -41,7 +52,17 @@
    "array-take"      [[0 0 0 0] #(vec (take 4 (byte-array (* 10 N))))]
    "array-first"     [0 #(first (long-array (* 3 N)))]
    "array-map"       [[1 1] #(vec (take 2 (map inc (int-array (* 3 N)))))]
-   "cons-after-skip" [N #(let [f (fn f [xs] (lazy-seq (when-let [s (seq xs)] (if (= (first s) N) (cons (first s) nil) (f (rest s))))))] (first (f (range (inc N)))))]})
+   "cons-after-skip" [N #(let [f (fn f [xs] (lazy-seq (when-let [s (seq xs)] (if (= (first s) N) (cons (first s) nil) (f (rest s))))))] (first (f (range (inc N)))))]
+   "try"             [total #(over (fn [rows x] (try (+ (sum rows) x) (catch Exception e nil))))]
+   "try-branch"      [total #(over (fn [rows x] (try (if (zero? x) (+ (sum rows) x) (count rows)) (catch Exception e nil))))]
+   "try-catch-finally" [total #(over (fn [rows x] (try (+ (sum rows) x) (catch Exception e nil) (finally (inc x)))))]
+   "finally"         [total #(over (fn [rows x] (let [n (atom x)] (try (inc x) (finally (swap! n + (sum rows)) (swap! n + x))) @n)))]
+   "sentinel"        [total #(over (fn [rows x] (try (if (zero? x) (throw backtrack) (+ (sum rows) x))
+                                                     (catch Exception e (if (identical? e backtrack) (+ (sum rows) x) (throw e))))))]
+   "locking"         [total #(over (fn [rows x] (locking backtrack (+ (sum rows) x))))]
+   "delay"           [total #(over (fn [rows x] @(delay (+ (sum rows) x))))]
+   "future"          [total #(over (fn [rows x] (let [n @(future (+ (sum rows) x))] (shutdown-agents) n)))]
+   "with-out-str"    [(str total) #(over (fn [rows x] (with-out-str (print (sum rows)) (inc x))))]})
 
 (defn -main [& [only]]
   (if only

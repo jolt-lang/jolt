@@ -18,9 +18,9 @@
 ;; Shared by the Chez and Gambit hosts.
 
 ;; --- numeric tower -----------------------------------------------------------
-;; Arithmetic, comparison, == and the sign tests unbox to the double, which then
-;; meets whatever the other side is (a bigdec included) by the ordinary rules.
-(register-boxed-number-arms! jfloat? (lambda (x other) (jfloat-unbox x)))
+;; Arithmetic, comparison, == and the sign tests take the double, which then meets
+;; whatever the other side is (a bigdec included) by the ordinary rules.
+(register-num-kind! (sa-record-rtd (make-jfloat 0.0)) #t (lambda (x other) (jfloat-fl x)))
 ;; (long (float 2.7)) is 2: RT.longCast takes a Float through its doubleValue,
 ;; so a NaN is 0 and the narrow cast range-checks what is left.
 (register-num-arm! 'cast-truncate-slow
@@ -39,8 +39,6 @@
   (lambda (a b)
     (and (jfloat-floating? a) (jfloat-floating? b)
          (= (jfloat-unbox a) (jfloat-unbox b)))))
-(register-compare-arm! jfloat-either?
-  (lambda (a b) (jolt-compare (jfloat-unbox a) (jfloat-unbox b))))
 (define (jfloat-hasheq x)
   (let ((d (jfloat-fl x)))
     (if (= d 0.0) 0 (unsigned->signed (flt->bits d) 32))))

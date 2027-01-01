@@ -17,6 +17,7 @@
 
 ;; ---- the element universe ---------------------------------------------------------
 (define (ecoll-class-info cls)
+  (jutil-need-arg cls)
   (or (enum-class-info cls)
       (throw-jvm 'ClassCastException
                  (string-append "class " (if (jclass? cls) (jclass-jvm-name cls) (jolt-final-str cls))
@@ -102,11 +103,6 @@
 ;; a Collection method over each element, answering whether any call changed it
 (define (eset-fold! s c op)
   (fold-left (lambda (changed x) (or (op s x) changed)) #f (jutil-arg-elems c)))
-(define (eset-retain! s c)
-  (let ((keep (jutil-arg-elems c)))
-    (fold-left (lambda (changed x)
-                 (if (exists (lambda (k) (eq? k x)) keep) changed (begin (eset-remove! s x) #t)))
-               #f (eset-elems s))))
 
 ;; EnumSet.of(first, rest...) takes the rest loose or as one array.
 (define (eset-of-elements first rest)
@@ -151,8 +147,10 @@
         (cons "isEmpty" (lambda (self) (fx=? 0 (eset-count self))))
         (cons "clear" (lambda (self) (vector-fill! (eset-bits self) #f) jolt-nil))
         (cons "addAll" (lambda (self c) (eset-fold! self c eset-add!)))
-        (cons "removeAll" (lambda (self c) (eset-fold! self c (lambda (s x) (and (eset-remove! s x) #t)))))
-        (cons "retainAll" (lambda (self c) (eset-retain! self c)))
+        (cons "removeAll" (lambda (self c)
+                            (jutil-set-remove-all! (length (eset-elems self)) c (lambda (x) (and (eset-remove! self x) #t))
+                                                   (lambda () (eset-elems self)))))
+        (cons "retainAll" (lambda (self c) (jutil-retain-all! c (lambda (x) (eset-remove! self x)) (eset-elems self))))
         (cons "containsAll" (lambda (self c) (for-all (lambda (x) (eset-contains? self x)) (jutil-arg-elems c))))
         (cons "iterator" (lambda (self)
                            (make-jutil-iterator (if (string=? (jhost-tag self) "enum-set-regular")
@@ -234,7 +232,7 @@
 
 (define (emap-has-value? m v) (and (exists (lambda (p) (objects-equals? v (cdr p))) (emap-slots m)) #t))
 (register-host-methods! "enum-map"
-  (list (cons "put" (lambda (self k v) (emap-put! self k v)))
+  (jutil-fn-rows (list (cons "put" (lambda (self k v) (emap-put! self k v)))
         (cons "get" (lambda (self k) (emap-get self k)))
         (cons "getOrDefault" (lambda (self k d) (let ((v (emap-ref self k))) (if (eq? v emap-absent) d v))))
         (cons "containsKey" (lambda (self k) (not (eq? (emap-ref self k) emap-absent))))
@@ -295,7 +293,7 @@
         (cons "keySet" (lambda (self) (jutil-view self 0 (lambda () (make-jhost "enum-map-keyset" self)))))
         (cons "values" (lambda (self) (jutil-view self 1 (lambda () (make-jhost "enum-map-values" self)))))
         (cons "entrySet" (lambda (self) (jutil-view self 2 (lambda () (make-jhost "enum-map-entryset" self)))))
-        (cons "clone" (lambda (self) (emap-ctor self)))))
+        (cons "clone" (lambda (self) (emap-ctor self))))))
 (hashtable-set! jhost-tag->fqn "enum-map" "java.util.EnumMap")
 (hashtable-set! jhost-tag->fqn "enum-map-entry" "java.util.EnumMap$EntryIterator$Entry")
 (define (emap-entry-value e)
@@ -332,6 +330,7 @@
                                     ("enum-map-entryset" . "java.util.EnumMap$EntryIterator")))))
   (register-jutil-iterator! (string-append tag "-iterator"))
   (let ((m-of jhost-state)
+        (iterator-tag (string-append tag "-iterator"))
         (unsupported (lambda (self x) (throw-jvm 'UnsupportedOperationException jolt-nil))))
     (register-host-methods! tag
       (list (cons "size" (lambda (self) (emap-count (m-of self))))
@@ -343,7 +342,7 @@
             (cons "iterator"
                   (lambda (self)
                     (let ((m (m-of self)))
-                      (make-jutil-iterator (string-append tag "-iterator") (emap-slots m)
+                      (make-jutil-iterator iterator-tag (emap-slots m)
                                            (lambda (p) (vector-set! (emap-vals m) (car p) emap-absent))
                                            (lambda (p) (item m p))))))
             (cons "toArray" (case-lambda

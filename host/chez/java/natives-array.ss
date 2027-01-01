@@ -62,18 +62,17 @@
 ;; The array kind of T, the element type into-array or make-array was handed. A
 ;; reference type is its component class name (see na-kind-class-name), taken through
 ;; the interner so a simple name and a deftype's registered spelling land on the one
-;; JVM name its values report; Object is the plain 'object kind. A deftype's name
-;; holds its constructor, which stands for the class. An interface definterface makes
-;; is a map here, not a class, and any reference type will do for it. Nothing else is
-;; a type: a string is no class name. The last answer is kept, a pair replaced whole:
-;; a loop making arrays asks about one class, and a class never changes its kind.
+;; JVM name its values report; Object is the plain 'object kind. An interface
+;; definterface makes is a map here, not a class, and any reference type will do for
+;; it. Nothing else is a type: a string is no class name. The last answer is kept, a
+;; pair replaced whole: a loop making arrays asks about one class, and a class never
+;; changes its kind.
 (define na-type-memo (cons (list 'none) #f))
 (define (na-type-kind t)
   (let ((m na-type-memo))
     (if (eq? t (car m))
         (cdr m)
         (let ((k (cond ((jclass? t) (na-name-kind (jclass-name t)))
-                       ((and (procedure? t) (deftype-ctor-tag t)) => na-name-kind)
                        ((pmap? t) 'object)
                        (else (jolt-cast-throw t "java.lang.Class" jolt-nil)))))
           (let ((e (cons t k)))
@@ -116,29 +115,23 @@
     ((char) #\nul)
     (else jolt-nil)))
 
-;; An index that is not a fixnum, as RT.intCast's longCast reads it: a double
-;; truncates, NaN is 0 ((long) NaN), and one past the long range is the
-;; IllegalArgumentException "Value out of range for long: 1.0E19"; a ratio
-;; truncates. What is left past the int range is the caller's to refuse
-;; (index-int-check!, on its out-of-bounds branch). (aget a ##NaN) raised Chez's
-;; exact error and (aget a 1/2) the backing's own range condition.
+;; An index as RT.intCast(Object) reads it: ->idx (collections.ss), which takes any
+;; Number, and a Character's code. What is left past the int range is the caller's to
+;; refuse (index-int-check!, on its out-of-bounds branch).
 (define (na-idx i)
   (cond ((fixnum? i) i)
-        ((char? i) (char->integer i))      ; RT.intCast(Object) takes a Character
-        ((flonum? i)
-         (cond ((not (fl= i i)) 0)
-               ((or (fl> i 9.223372036854775807e18) (fl< i -9.223372036854775808e18))
-                (index-int-check! i))
-               (else (exact (fltruncate i)))))
-        ((and (number? i) (exact? i)) (truncate i))
-        ((and (number? i) (not (exact? i))) (exact (truncate i)))
-        ((jolt-num-slow? i) (jolt-cast-truncate-slow i))
-        ((jfloat? i) (na-idx (jfloat-fl i)))
+        ((char? i) (char->integer i))
+        ((na-number? i) (->idx i))
         (else (jolt-int-cast-throw i))))
-;; An index a primitive int parameter takes by reflection, which casts to Number
-;; and not through RT.intCast: a Character is refused too.
-(define (na-number-idx i)
-  (if (or (number? i) (jolt-num-slow? i) (jfloat? i)) (na-idx i) (jolt-nth-index-throw i)))
+;; An index of java.lang.reflect.Array's get and set and their typed siblings, which
+;; nth of an array, the vars aget and aset, and aset-int's family come to. J has been
+;; cast to an int before the call, with ->idx: reflection casts to Number, so it takes
+;; no Character. One out of range is refused with no message.
+(define (na-reflect-index a j)
+  (if (and (>= j 0) (< j (ja-len a)))
+      j
+      (begin (index-int-check! j)
+             (jolt-throw (jolt-host-throwable "java.lang.ArrayIndexOutOfBoundsException" jolt-nil)))))
 ;; A constructor's size, (double-array n) and its siblings: Numbers.T_array
 ;; reads it with Number.intValue, which keeps the low 32 bits of an integer and
 ;; saturates a double, so (double-array 4294967296) is empty and
@@ -408,9 +401,22 @@
         (else (let ((n (jnum->exact c)))
                 (if (and (fixnum? n) (fx>=? n #xD800) (fx<=? n #xDFFF)) n (integer->char n))))))
 (define (char-array->string x) (char-array-region x 0 (ja-len x)))
+;; The region for a builder or a stream, which joins a half of a pair at either end to
+;; what it is given before or after: a string, or a torn-text (values.ss).
+(define (char-array-piece x off cnt)
+  (if (or (string? (jolt-array-vec x)) (fx=? cnt 0))
+      (char-array-region x off cnt)
+      (let* ((unit (lambda (i) (let ((u (char-elem->unit (ja-ref x i)))) (and (fixnum? u) u))))
+             (first (unit off)) (last (unit (fx+ off (fx- cnt 1))))
+             (lead (and first (fx>=? first #xDC00) first))
+             (trail (and last (fx<? last #xDC00) last)))
+        (if (or lead trail)
+            (let ((from (if lead (fx+ off 1) off)) (to (fx- (fx+ off cnt) (if trail 1 0))))
+              (make-torn-text lead (char-array-region x from (fx- to from)) trail))
+            (char-array-region x off cnt)))))
 (define (char-array-chunk x off cnt who)
   (jvm-range-check who (ja-len x) off (+ off cnt))
-  (char-array-region x off cnt))
+  (char-array-piece x off cnt))
 ;; A fresh byte backing of N bytes, all FILL. From 64KB up it is one the collector
 ;; never copies (sa-make-large-bytevector): copied, a live 8MB byte array cost a
 ;; full collection ~1ms instead of ~100us, depending only on where its segments
@@ -531,8 +537,6 @@
 (define (na-kind-default kind)
   (cond ((na-fl-kind? kind) 0.0) ((eq? kind 'char) #\nul) ((eq? kind 'boolean) #f)
         ((na-ref-kind? kind) jolt-nil) (else 0)))
-(define (na-list->backing lst kind)
-  (na-fill kind #f (length lst) (na-kind-default kind) (lambda (put) (for-each put lst))))
 ;; Each element of the seqable X to PUT, until it answers #f. A vector's run is
 ;; walked in place, as seq->list does.
 (define (na-walk-seq x put)
@@ -653,7 +657,7 @@
 (define (nb-host-new-array kind n)
   (make-jolt-array (na-make-backing n kind (case kind ((float double) 0.0) ((char) #\nul) (else 0))) kind))
 
-;; A byte array's elements are signed-byte-folded by na-list->backing, the same
+;; A byte array's elements are signed-byte-folded by na-fill, the same
 ;; coercion aset applies through na-elem-of — so (into-array Byte/TYPE …) stores
 ;; bytes rather than whatever magnitude it was handed.
 ;; (T-array coll) from a vector or another array has a count and indexed
@@ -791,7 +795,7 @@
 ;; case is the mask and the fold. Worth splitting because the general case spends
 ;; three GENERIC (bignum-capable) operations to discover that — 14.5ns — and every
 ;; door into a byte array comes through here: into-array, Arrays/fill,
-;; na-list->backing, and the untyped aset.
+;; na-fill, and the untyped aset.
 (define (na-byte-of v)
   (if (fixnum? v)
       (na-u8->byte (fxand v #xff))
@@ -814,7 +818,10 @@
     ((short) (if (and (fixnum? v) (fx<=? -32768 v 32767)) v (na-integral-of kind v 16)))
     ((byte) (if (and (fixnum? v) (fx<=? -128 v 127)) v (na-byte-of v)))
     ((double) (if (flonum? v) v (na-double-of kind v)))
-    ((float) (flsingle (if (flonum? v) v (na-double-of kind v))))
+    ((float) (cond ((flonum? v) (flsingle v))
+                   ((fixnum? v) (exact->single v))
+                   ((na-number? v) (jolt-unchecked-float->flonum v))
+                   (else (na-elem-refuse kind v))))
     ((boolean) (if (boolean? v) v (na-elem-refuse kind v)))
     ((char) (if (na-char-elem? v) v (na-elem-refuse kind v)))
     (else v)))
@@ -862,6 +869,57 @@
                (if (jolt-nil? v) jolt-nil "argument type mismatch"))))
 (define (na-no-aset)
   (throw-jvm 'IllegalArgumentException "No matching method aset found taking 3 args"))
+;; Can java.lang.reflect.Array store a value of primitive type FROM in an array of
+;; kind TO, or read an element of kind FROM as a TO? As its own type, and as one it
+;; widens to.
+(define (na-widens? from to)
+  (or (eq? from to)
+      (and (memq to (case from
+                      ((byte) '(short int long float double))
+                      ((short char) '(int long float double))
+                      ((int) '(long float double))
+                      ((long) '(float double))
+                      ((float) '(double))
+                      (else '())))
+           #t)))
+(define (na-check-widens! from to)
+  (unless (na-widens? from to)
+    (throw-jvm 'IllegalArgumentException "argument type mismatch")))
+;; V widened to TO.
+(define (na-widen v to)
+  (let ((v (if (and (na-char-elem? v) (not (eq? to 'char))) (char-or-unit->integer v) v)))
+    (case to
+      ((double) (jolt-double v))
+      ((float) (jolt-float v))
+      (else v))))
+;; What java.lang.reflect.Array.set stores in a primitive array of KIND for V, where a
+;; char widens to a wider number, or its refusal.
+(define (na-reflective-elem kind v)
+  (let ((v (if (and (na-char-elem? v) (na-widens? 'char kind)) (na-widen v kind) v)))
+    (na-check-reflective! kind v)
+    v))
+;; The kind of ARR, for a member that takes a primitive array only.
+(define (na-prim-kind arr)
+  (cond ((jolt-nil? arr) (throw-jvm 'NullPointerException jolt-nil))
+        ((not (jolt-array? arr)) (throw-jvm 'IllegalArgumentException "Argument is not an array"))
+        ((na-ref-kind? (jolt-array-kind arr))
+         (throw-jvm 'IllegalArgumentException "Argument is not an array of primitive type"))
+        (else (jolt-array-kind arr))))
+;; The checked cast to primitive type KIND of a boxed value: (int v), (byte v) and
+;; the others, which aset-int's family and into-array with a type put V through.
+;; (int v) of a boxed double goes through longCast first, so one past the int range is
+;; the ArithmeticException "integer overflow", not the IllegalArgumentException a
+;; primitive (int 1e10) raises.
+(define (na-checked-cast kind)
+  (case kind
+    ((int) (lambda (v) (jolt-int-cast (if (flonum? v) (jolt-long-cast v) v))))
+    ((long) jolt-long-cast)
+    ((short) jolt-short-cast)
+    ((byte) jolt-byte-cast)
+    ((double) jolt-double)
+    ((float) jolt-float)
+    ((char) jolt-char)
+    (else jolt-boolean)))
 ;; Two's-complement BITS-wide fold of an exact integer.
 (define (na-wrap n bits)
   (let ((m (bitwise-bit-field n 0 bits)))
@@ -960,18 +1018,21 @@
 ;; (make-array len) | (make-array type len & more-dims). Each extra dimension is
 ;; an array of the inner arrays, as Array.newInstance(type, dims...) builds: the
 ;; outer kind is the inner array's class, so (make-array String 2 3) is a
-;; String[][] of two String[3]s.
+;; String[][] of two String[3]s. Every dimension is cast to an int before the first
+;; array is made.
+(define (na-dimension n)
+  (let ((n (na-idx n))) (index-int-check! n) n))
 (define (na-make-array a . rest)
   (when (and (na-number? a) (pair? rest)) (jolt-cast-throw a "java.lang.Class"))
   (let* ((typed? (not (na-number? a)))
          (_ (when (and typed? (null? rest))
               (throw-jvm 'ArityException "Wrong number of args (1) passed to: clojure.core/make-array")))
          (kind (if typed? (na-type-kind a) 'object))
-         (dims (if typed? rest (list a))))
+         (dims (map na-dimension (if typed? rest (list a)))))
     (let build ((kind kind) (dims dims))
       (if (null? (cdr dims))
-          (make-jolt-array (na-make-backing (exact (na-idx (car dims))) kind (na-zero-of kind)) kind)
-          (let* ((n (exact (na-idx (car dims)))) (v (begin (na-check-length n) (make-vector n))))
+          (make-jolt-array (na-make-backing (car dims) kind (na-zero-of kind)) kind)
+          (let* ((n (car dims)) (v (begin (na-check-length n) (make-vector n))))
             (do ((i 0 (fx+ i 1))) ((fx=? i n))
               (vector-set! v i (build kind (cdr dims))))
             (make-jolt-array v (let wrap ((k kind) (n (length (cdr dims))))
@@ -1007,7 +1068,9 @@
 ;; Each element is checked against the component class as Array.set checks it,
 ;; and one that cannot be stored is the JVM's IllegalArgumentException "array
 ;; element type mismatch". The check is na-ref-storable?'s, so it refuses only
-;; what the class model can definitely place outside the component class.
+;; what the class model can definitely place outside the component class. Into an
+;; array of int, short, byte, char or float RT.seqToTypedArray casts each element
+;; instead, so one out of range is refused by the cast.
 (define (na-check-elements! kind xs)
   (for-each (lambda (x)
               (unless (or (na-store-ok-fast? kind x) (na-ref-storable? kind x))
@@ -1038,9 +1101,13 @@
       (let ((kind (na-type-kind a)))
         (if (na-ref-kind? kind)
             (na-ref-array-of kind (car rest))
-            (let ((xs (seq->list (jolt-seq (car rest)))))
-              (for-each (lambda (x) (na-check-reflective! kind x)) xs)
-              (make-jolt-array (na-list->backing xs kind) kind))))
+            (let* ((xs (seq->list (jolt-seq (car rest))))
+                   (elem (if (memq kind '(int short byte char float))
+                             (na-checked-cast kind)
+                             (lambda (x) (na-reflective-elem kind x)))))
+              (make-jolt-array (na-fill kind #f (length xs) (na-kind-default kind)
+                                        (lambda (put) (for-each (lambda (x) (put (elem x))) xs)))
+                               kind))))
       (let* ((xs (seq->list (jolt-seq a)))
              (kind (if (null? xs) 'object (na-head-kind (car xs)))))
         ;; The rest of the seq is checked against the head's class only when that
@@ -1049,7 +1116,7 @@
         ;; more specific report than the JVM's would refuse elements the JVM takes.
         (when (and (string? kind) (na-head-checked? (car xs)))
           (na-check-elements! kind (cdr xs)))
-        ;; a reference array's backing is a plain vector (na-list->backing's else)
+        ;; a reference array's backing is a plain vector (na-fill's, with no typed buffer)
         (make-jolt-array (list->vector xs) kind))))
 (define (na-head-checked? h)
   (or (fixnum? h) (string? h) (keyword-t? h) (flonum? h) (symbol-t? h) (char? h) (boolean? h)
@@ -1078,49 +1145,40 @@
     (make-jolt-array (ja-copy a) (jolt-array-kind a))))
 
 ;; --- typed aset (return the stored value) -----------------------------------
-;; Through na-array-set! (below), so a byte array narrows what it is handed rather
-;; than storing it raw. The JVM would reject (aset bytes 0 200) outright — Array.set
-;; can see that 200 is an Integer, not a Byte — but jolt models every integer as one
-;; type, so it cannot tell (byte -1) from 255. Narrowing keeps the array's -128..127
-;; invariant intact (aget / seq / (String. bytes) all agree) where a raw store
-;; would break it.
-(define (na-aset! arr i v) (na-array-set! arr i v))
 ;; aset-int and its siblings are clojure.core's def-aset: the value goes through
 ;; the checked cast of its type ((aset-int a 0 1e10) is out of range, as (int
 ;; 1e10) is) and the call returns the value it was handed, not the stored one.
 ;; The store is java.lang.reflect.Array.setInt and its siblings, which take only
-;; a primitive array: a reference array (Object[], String[]) or no array at all is
-;; their IllegalArgumentException, raised after the index and the value are cast,
-;; in that order.
+;; a primitive array, of their own type or one it widens to: a reference array
+;; (Object[], String[]) or no array at all is their IllegalArgumentException, raised
+;; after the index and the value are cast, in that order.
 ;; More indices walk down through aget first, def-aset's second arity.
-(define (na-typed-aset cast)
-  (letrec ((store
-            (case-lambda
-              ((arr i v)
-               (let* ((k (if (fixnum? i) i (na-number-idx i))) (x (cast v)))
-                 (cond ((not (jolt-array? arr))
-                        (if (jolt-nil? arr)
-                            (throw-jvm 'NullPointerException jolt-nil)
-                            (throw-jvm 'IllegalArgumentException "Argument is not an array")))
-                       ((na-ref-kind? (jolt-array-kind arr))
-                        (throw-jvm 'IllegalArgumentException "Argument is not an array of primitive type")))
-                 (na-aset! arr k x)
-                 v))
-              ((arr i i2 . more) (apply store (jolt-nth arr i) i2 more)))))
-    store))
-;; aset-int's value arrives boxed, so the JVM casts it with RT.intCast(Object):
-;; a double goes through longCast first, and one past the int range is the
-;; ArithmeticException "integer overflow", not the IllegalArgumentException a
-;; primitive (int 1e10) raises.
-(define na-aset-int
-  (na-typed-aset (lambda (v) (jolt-int-cast (if (flonum? v) (jolt-long-cast v) v)))))
-(define na-aset-long    (na-typed-aset jolt-long-cast))
-(define na-aset-short   (na-typed-aset jolt-short-cast))
-(define na-aset-byte    (na-typed-aset jolt-byte-cast))
-(define na-aset-double  (na-typed-aset jolt-double))
-(define na-aset-float   (na-typed-aset jolt-float))
-(define na-aset-char    (na-typed-aset jolt-char))
-(define na-aset-boolean (na-typed-aset jolt-boolean))
+(define (na-typed-aset from)
+  (let ((cast (na-checked-cast from)))
+    (letrec ((store
+              (case-lambda
+                ((arr i v)
+                 (let* ((k (->idx i)) (x (cast v)) (kind (na-prim-kind arr))
+                        (j (na-reflect-index arr k)))
+                   (na-check-widens! from kind)
+                   (na-array-set! arr j (na-widen x kind))
+                   v))
+                ((arr i i2 . more) (apply store (jolt-aget arr i) i2 more)))))
+      store)))
+(define na-aset-int     (na-typed-aset 'int))
+(define na-aset-long    (na-typed-aset 'long))
+(define na-aset-short   (na-typed-aset 'short))
+(define na-aset-byte    (na-typed-aset 'byte))
+(define na-aset-double  (na-typed-aset 'double))
+(define na-aset-float   (na-typed-aset 'float))
+(define na-aset-char    (na-typed-aset 'char))
+(define na-aset-boolean (na-typed-aset 'boolean))
+;; Array.getInt and its siblings: an element widened to the type they name.
+(define (na-typed-aget to)
+  (lambda (arr i)
+    (let* ((k (->idx i)) (kind (na-prim-kind arr)) (j (na-reflect-index arr k)))
+      (na-check-widens! kind to)
+      (na-widen (ja-ref arr j) to))))
 
 ;; --- coercions (identity on arrays; byte/short are masked scalar casts) ------
 ;; (bytes nil) is nil, as the other array casts and the JVM's cast are
@@ -1206,19 +1264,13 @@
        (cond ((bytevector? v) (if (fx<? -1 i (bytevector-length v)) (bytevector-s8-ref v i) miss))
              ((fxvector? v) (if (fx<? -1 i (fxvector-length v)) (fxvector-ref v i) miss))
              (else miss))))))
-;; nth of an array goes through java.lang.reflect.Array on the JVM: the index is a
-;; Number, never a Character, and one out of range is refused with no message.
-(define (ja-nth a i)
-  (let ((j (exact (na-number-idx i))))
-    (if (and (>= j 0) (< j (ja-len a)))
-        (ja-ref a j)
-        (begin (index-int-check! j)
-               (jolt-throw (jolt-host-throwable "java.lang.ArrayIndexOutOfBoundsException" jolt-nil))))))
+;; nth of an array goes through java.lang.reflect.Array on the JVM.
+(define (ja-nth a i) (ja-ref a (na-reflect-index a (->idx i))))
 ;; (aget a i), untyped: RT.aget, whose index is RT.intCast's. A vector or a string
 ;; is read as nth reads it (known-divergences.edn).
 (define (jolt-aget a i)
   (if (jolt-array? a)
-      (if (fixnum? i) (ja-ref-fx-or a i (ja-ref a i)) (ja-ref a (exact (na-idx i))))
+      (if (fixnum? i) (ja-ref-fx-or a i (ja-ref a i)) (ja-ref a (na-idx i)))
       (jolt-nth a i)))
 (set! jolt-nth
   (case-lambda
@@ -1230,7 +1282,7 @@
     ((c i d) (if (pvec? c)
                  (pvec-ref-or c i (pvec-nth-cast-d c i d))
                  (if (string? c) (string-ref-or c i (jolt-nth-base c i d)) (if (jolt-array? c)
-                     (let ((j (exact (na-number-idx i))))
+                     (let ((j (->idx i)))
                        (if (and (>= j 0) (< j (ja-len c))) (ja-ref c j) (begin (index-int-check! j) d)))
                      (%na-nth c i d)))))))
 (def-var! "jolt.host" "array-value?" (lambda (x) (if (jolt-array? x) #t jolt-nil)))
@@ -1291,7 +1343,7 @@
 ;; neither pays more than the string? test.
 (define (na-array-set! a k v)
   (let ((kind (jolt-array-kind a))
-        (j (if (fixnum? k) k (exact (na-idx k)))))
+        (j (if (fixnum? k) k (na-idx k))))
     (if (string? kind)
         ;; A typed reference array has its own arm: no narrowing to do (its
         ;; na-elem-of is the identity, reached after six kind compares) and a
@@ -1309,19 +1361,20 @@
 ;; The same store through reflection — the aset VAR (apply aset …, the
 ;; multi-index form) and java.lang.reflect.Array/set — which the JVM routes
 ;; through Array.set, whose refusal is the IllegalArgumentException "array
-;; element type mismatch" rather than aastore's ArrayStoreException.
+;; element type mismatch" rather than aastore's ArrayStoreException. The index is
+;; cast first; then a primitive array refuses nil, the index its bounds, and the
+;; element type what it cannot hold.
 (define (na-array-set-reflective! a k v)
-  (let ((kind (jolt-array-kind a)))
-    (if (string? kind)
-        (let ((j (if (fixnum? k) k (exact (na-idx k)))))
-          (unless (na-ref-storable? kind v)
-            (ja-check (jolt-array-vec a) j)
-            (throw-jvm 'IllegalArgumentException "array element type mismatch"))
-          (ja-set! a j v)
-          v)
-        (begin
-          (na-check-reflective! kind v)
-          (na-array-set! a k v)))))
+  (let ((kind (jolt-array-kind a)) (j (->idx k)))
+    (when (jolt-nil? v) (na-check-reflective! kind v))
+    (let ((j (na-reflect-index a j)))
+      (if (string? kind)
+          (begin
+            (unless (na-ref-storable? kind v)
+              (throw-jvm 'IllegalArgumentException "array element type mismatch"))
+            (ja-set! a j v)
+            v)
+          (na-array-set! a j (na-reflective-elem kind v))))))
 
 ;; --- the component-class check of a typed reference array --------------------
 ;; Can a typed reference array whose component class is KIND (a JVM class name)
@@ -1407,9 +1460,8 @@
   (if (string? kind) kind "java.lang.Object"))
 
 (define %na-ref-put! jolt-ref-put!)
-;; A write has nothing to pun: aset on nil is the JVM's NullPointerException
-;; (it was ref-put!'s "not a host table" RuntimeException). Every aset path —
-;; the 1-dim native op, the core var's multi-dim walk, RT/aset — writes here.
+;; A write has nothing to pun: aset on nil is the JVM's NullPointerException. The
+;; core var writes an array here.
 (set! jolt-ref-put!
   (lambda (t k v)
     (cond ((jolt-array? t) (na-array-set-reflective! t k v) t)
@@ -1428,7 +1480,7 @@
 ;; skipping jolt-nth's case-lambda + jolt-array?/flvector? dispatch. Emitted only
 ;; when jolt.passes.numeric proved the array is a ^doubles/^floats (flvector) param.
 ;; The index takes a fixnum?-first fast path: a proven-:long loop counter is always
-;; a fixnum, and the (exact (na-idx i)) coercion (two procedure calls) was the
+;; a fixnum, and the (na-idx i) coercion (two procedure calls) was the
 ;; dominant per-access cost in the hot loop. Non-fixnum indices (flonum/bignum/
 ;; ratio) keep the coercing path unchanged; out-of-range still raises via
 ;; flvector-ref's range check (the array bounds contract).
@@ -1449,7 +1501,7 @@
 ;; (the back end makes a ^floats read's Float when one is wanted).
 (define (jolt-flaget a i h)
   (with-array-cast (a h 'load)
-    (flvector-ref (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))))))
+    (flvector-ref (jolt-array-vec a) (if (fixnum? i) i (na-idx i)))))
 ;; (aset ^doubles a i v) / (aset ^floats a i v) where the inline store does not
 ;; apply: the value as a double, single precision for a float[], stored and
 ;; answered (the JVM's aset answers what it stored). Same fixnum-first index.
@@ -1457,7 +1509,7 @@
   (with-array-cast (a h 'store)
     (let* ((d (cond ((flonum? v) v) ((na-number? v) (jolt-double v)) (else (na-no-aset))))
            (fv (if (eq? h 'float) (flsingle d) d)))
-      (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv)))
+      (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (na-idx i)) fv) fv)))
 
 ;; The NON-flvector counterparts, for (aget ^longs a i) / (aset ^ints a i v) /
 ;; (aget ^bytes a i) / (aget ^objects a i). What they skip is the DISPATCH: an
@@ -1494,7 +1546,7 @@
     (let ((v (jolt-array-vec a)))
       (if (and (vector? v) (fixnum? i) (fx<? -1 i (vector-length v)))
           (sa-uvector-ref v i)
-          (let ((j (if (fixnum? i) i (exact (na-idx i)))))
+          (let ((j (if (fixnum? i) i (na-idx i))))
             (cond ((fxvector? v) (fxvector-ref v j))
                   ((vector? v) (if (and (fixnum? j) (fx<? -1 j (vector-length v)))
                                    (vector-ref v j)
@@ -1528,7 +1580,7 @@
          (sa-uvector-set! bk i v) v)
         (else (jolt-vaset-coerce a bk i v))))))
 (define (jolt-vaset-coerce a bk i v)
-  (let* ((j (if (fixnum? i) i (exact (na-idx i))))
+  (let* ((j (if (fixnum? i) i (na-idx i)))
          (kind (jolt-array-kind a))
          ;; ^objects over a typed reference array checks as the untyped aset
          ;; does, and skips na-elem-of, the identity on any reference kind
@@ -1624,26 +1676,6 @@
   ;; (host-class.ss ref-kind-probes)
   (lambda () (list (make-jolt-array (make-bytevector 1 0) 'byte) (make-jhost "object" (vector)))))
 
-;; clojure.java.io/reader over a char-array reads its chars (the JVM char[] branch).
-;; Only a CHAR array: this used to take every array, so a byte[] — a
-;; ByteArrayInputStream decoded as UTF-8 on the JVM — read as the text of its
-;; element values ((line-seq (io/reader (.getBytes "a\nb"))) was ("971098")).
-;; Every other array kind goes to jolt-io-reader, whose byte[] arm decodes it and
-;; which refuses the rest the way the JVM does.
-;; A char[] is characters already, so :encoding has nothing to decode -- but the
-;; options are still checked, as io/reader checks them for any source.
-(def-var! "clojure.java.io" "reader"
-  (lambda (x . opts)
-    (if (and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
-        (begin
-          (io-opts-check! opts)
-          ;; a BufferedReader over the chars on the JVM
-          (let ((r (host-new "StringReader"
-                             (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq x)))))))
-            (vector-set! (jhost-state r) 3 #t)
-            r))
-        (apply jolt-io-reader x opts))))
-
 ;; --- bind into clojure.core -------------------------------------------------
 (for-each (lambda (p) (def-var! "clojure.core" (car p) (cdr p)))
   (list
@@ -1699,20 +1731,29 @@
 ;; selects nothing here — jolt's arrays are object-kinded unless built by a typed
 ;; constructor — so a primitive component gives an object array of that length.
 (define (na-need-array x)
-  (if (jolt-array? x)
-      x
-      (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                       "Argument is not an array"))))
+  (cond ((jolt-array? x) x)
+        ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
+        (else (throw-jvm 'IllegalArgumentException "Argument is not an array"))))
+;; Array.setInt and its siblings answer nothing.
+(define (na-static-set store)
+  (lambda (arr i v) (store arr i v) jolt-nil))
 (let ((statics
        (list
-        (cons "newInstance" (lambda (component len . dims)
-                              (if (pair? dims)
-                                  (throw-jvm (quote IllegalArgumentException)
-                                    "Array/newInstance: multi-dimensional arrays are not supported")
-                                  (na-make-array component len))))
+        ;; newInstance(Class, int) and newInstance(Class, int...)
+        (cons "newInstance" (lambda (component len)
+                              (apply na-make-array component
+                                     (if (jolt-array? len) (seq->list (jolt-seq len)) (list len)))))
         (cons "getLength" (lambda (arr) (->num (ja-len (na-need-array arr)))))
-        (cons "get" (lambda (arr i) (ja-nth (na-need-array arr) (na-idx i))))
-        (cons "set" (lambda (arr i v) (na-array-set-reflective! (na-need-array arr) (na-idx i) v) jolt-nil)))))
+        (cons "get" (lambda (arr i) (ja-nth (na-need-array arr) i)))
+        (cons "set" (lambda (arr i v) (na-array-set-reflective! (na-need-array arr) i v) jolt-nil))
+        (cons "getBoolean" (na-typed-aget 'boolean)) (cons "setBoolean" (na-static-set na-aset-boolean))
+        (cons "getByte" (na-typed-aget 'byte))       (cons "setByte" (na-static-set na-aset-byte))
+        (cons "getChar" (na-typed-aget 'char))       (cons "setChar" (na-static-set na-aset-char))
+        (cons "getShort" (na-typed-aget 'short))     (cons "setShort" (na-static-set na-aset-short))
+        (cons "getInt" (na-typed-aget 'int))         (cons "setInt" (na-static-set na-aset-int))
+        (cons "getLong" (na-typed-aget 'long))       (cons "setLong" (na-static-set na-aset-long))
+        (cons "getFloat" (na-typed-aget 'float))     (cons "setFloat" (na-static-set na-aset-float))
+        (cons "getDouble" (na-typed-aget 'double))   (cons "setDouble" (na-static-set na-aset-double)))))
   (register-class-statics! "Array" statics)
   (register-class-statics! "java.lang.reflect.Array" statics))
 
@@ -1745,28 +1786,37 @@
 ;; record raised NoSuchFieldException. One helper now answers for both, with the
 ;; class file's spelling: the field a-b is a_b.
 (define (reflect-key-name k) (class-munge-name (if (keyword? k) (keyword-t-name k) (jolt-str-piece k))))
+;; What the type declares of the field: a primitive hint is its type, any other field is an
+;; Object, and one with no mutability hint is public and final. A mutable one is
+;; package-private; which of them are volatile is not kept.
+(define (reflect-field-cls self) (vector-ref (jhost-state self) 1))
+(define (reflect-field-decl self) (chez-type-field (reflect-field-cls self) (reflect-key-name (reflect-field-name self))))
+(define (reflect-field-type self) (let ((d (reflect-field-decl self))) (or (and d (cadr d)) "java.lang.Object")))
+(define (reflect-field-public? self) (let ((d (reflect-field-decl self))) (or (not d) (cadddr d))))
+(define (reflect-field-modifiers self) (if (reflect-field-public? self) 17 0))
 (register-host-methods! "reflect-field"
   (list (cons "getName" (lambda (self) (reflect-key-name (reflect-field-name self))))
         (cons "setAccessible" (lambda (self v) jolt-nil))
         ;; the declaring class travels with the field so a caller can ask where it
         ;; came from, as clojure.reflect's field->map does
-        (cons "getDeclaringClass"
-              (lambda (self) (let ((c (vector-ref (jhost-state self) 1)))
-                               (if c (jolt-class-for c) jolt-nil))))
-        (cons "getType" (lambda (self) (jolt-class-for "java.lang.Object")))
-        (cons "getModifiers" (lambda (self) (->num 1)))
+        (cons "getDeclaringClass" (lambda (self) (jolt-class-for (reflect-field-cls self))))
+        (cons "getType" (lambda (self) (jolt-class-for (reflect-field-type self))))
+        (cons "getModifiers" (lambda (self) (->num (reflect-field-modifiers self))))
         ;; the slot itself: a deftype is no map, and get would ask a valAt it declares
         (cons "get" (lambda (self obj)
-                      (let* ((k (reflect-field-name self))
-                             (i (and (jrec? obj) (keyword? k) (jrec-field-index obj k))))
-                        (if i (jrec-field-ref obj i) (jolt-get obj k jolt-nil)))))
-        ;; the JVM's shape — "public java.lang.Object user.Foo.a". It used to be
-        ;; the bare field name, which said neither where the field lives nor that
-        ;; it is a field at all.
+                      (cond ((and (jrec? obj) (string=? (jrec-rtag obj) (reflect-field-cls self))
+                                  (jrec-field-index obj (reflect-field-name self)))
+                             => (lambda (i) (jrec-field-ref obj i)))
+                            ((jolt-nil? obj) (throw-jvm 'NullPointerException (jolt-null-invoke "Object.getClass()" "obj")))
+                            (else (throw-jvm 'IllegalArgumentException
+                                             (string-append "Can not get " (if (reflect-field-public? self) "final " "")
+                                                            (reflect-field-type self) " field " (reflect-field-cls self)
+                                                            "." (reflect-key-name (reflect-field-name self))
+                                                            " on " (jclass-jvm-name (jolt-class obj))))))))
+        ;; the JVM's shape, "public final java.lang.Object user.Foo.a"
         (cons "toString"
               (lambda (self)
-                (jreflect-member-str 1 "java.lang.Object"
-                                     (let ((c (vector-ref (jhost-state self) 1))) (or c "?"))
+                (jreflect-member-str (reflect-field-modifiers self) (reflect-field-type self) (reflect-field-cls self)
                                      (reflect-key-name (reflect-field-name self)) #f)))))
 (register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "reflect-field")))
                       (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
@@ -1866,23 +1916,20 @@
     (and h (let ((v (hashtable-ref h nm host-static-miss)))
              (and (not (eq? v host-static-miss)) (not (procedure? v)))))))
 
+;; The class CLS's fields, a program type's and the registered statics.
+(define (class-field-list cls)
+  (let ((desc (hashtable-ref chez-tag-desc cls #f)))
+    (append (if desc
+                (map (lambda (k) (make-jhost "reflect-field" (vector k cls)))
+                     (vector->list (jrdesc-fkeys desc)))
+                '())
+            (map (lambda (nm) (make-jhost "static-field" (vector cls nm (lookup-static-field cls nm))))
+                 (static-field-names-of cls))
+            (map (lambda (p) (class-static-field-obj cls (car p))) (class-static-members cls #f)))))
+(define (public-field? f) (or (not (string=? (jhost-tag f) "reflect-field")) (reflect-field-public? f)))
+(define (field-array fs) (make-jolt-array (list->vector fs) "java.lang.reflect.Field"))
 (register-host-methods! "class"
-  (list (cons "getDeclaredFields"
-              (lambda (self)
-                (let* ((cls (jclass-name self))
-                       (desc (hashtable-ref chez-tag-desc cls #f))
-                       (declared (if desc
-                                     (map (lambda (k) (make-jhost "reflect-field" (vector k cls)))
-                                          (vector->list (jrdesc-fkeys desc)))
-                                     '()))
-                       (registered (map (lambda (nm)
-                                          (make-jhost "static-field"
-                                                      (vector cls nm (lookup-static-field cls nm))))
-                                        (static-field-names-of cls)))
-                       (statics (map (lambda (p) (class-static-field-obj cls (car p)))
-                                     (class-static-members cls #f))))
-                  (make-jolt-array (list->vector (append declared registered statics))
-                                   "java.lang.reflect.Field"))))
+  (list (cons "getDeclaredFields" (lambda (self) (field-array (class-field-list (jclass-name self)))))
         (cons "getDeclaredField"
               (lambda (self name)
                 (cond ((lookup-static-field (jclass-name self) name)
@@ -1897,13 +1944,15 @@
                       ((class-static-field? (jclass-name self) name)
                        (class-static-field-obj (jclass-name self) name))
                       (else (throw-jvm 'NoSuchFieldException name)))))
-        ;; getFields / getField are the public-member spellings. jolt's member
-        ;; sets are already flat per type (there is no separate inherited set to
-        ;; add), so they answer the same as the declared pair.
+        ;; getFields / getField are the public-member spellings, so a mutable field is in
+        ;; neither. jolt's member sets are already flat per type (there is no separate
+        ;; inherited set to add).
         (cons "getFields"
-              (lambda (self) (record-method-dispatch self "getDeclaredFields" jolt-nil)))
+              (lambda (self) (field-array (filter public-field? (class-field-list (jclass-name self))))))
         (cons "getField"
-              (lambda (self name) (record-method-dispatch self "getDeclaredField" (list->cseq (list name)))))
+              (lambda (self name)
+                (let ((f (record-method-dispatch self "getDeclaredField" (list->cseq (list name)))))
+                  (if (public-field? f) f (throw-jvm 'NoSuchFieldException name)))))
         ;; --- methods ----------------------------------------------------------
         ;; Every method jolt's registries record for this class: the protocol
         ;; registry's (whichever protocol or interface declares it), the host shim
@@ -1916,46 +1965,47 @@
         (cons "getDeclaredMethods" (lambda (self) (class-method-array self)))
         (cons "getMethods" (lambda (self) (class-method-array self)))
         ;; getMethod / getDeclaredMethod: the JVM selects an overload by parameter
-        ;; TYPES; jolt has no signatures, so it selects by parameter COUNT and
-        ;; raises NoSuchMethodException when nothing matches — the exception the
-        ;; callers that ask this way are already catching.
+        ;; TYPES, which jolt knows for the methods of the program's interfaces; any
+        ;; other it selects by parameter COUNT. NoSuchMethodException when nothing
+        ;; matches — the exception the callers that ask this way are already catching.
         (cons "getDeclaredMethod" (lambda (self name . params) (class-find-method self name params)))
         (cons "getMethod" (lambda (self name . params) (class-find-method self name params)))
         (cons "getConstructor" (lambda (self . params) (class-find-ctor self params)))
         (cons "getDeclaredConstructor" (lambda (self . params) (class-find-ctor self params)))))
 
-;; How many parameters a reflective lookup was asked for. Java spells these
+;; The names of the classes a reflective lookup was asked for. Java spells these
 ;; (String, Class...) so from Clojure the types arrive as ONE array — the usual
 ;; (into-array Class [...]) — but a caller may also spell them out, and nil is the
 ;; no-argument case either way.
-(define (jreflect-arity params)
-  (cond ((null? params) 0)
-        ((and (null? (cdr params)) (jolt-nil? (car params))) 0)
-        ((and (null? (cdr params)) (jolt-array? (car params)))
-         (ja-len (car params)))
-        ((and (null? (cdr params)) (or (pvec? (car params)) (cseq? (car params))))
-         (length (seq->list (jolt-seq (car params)))))
-        (else (length params))))
+(define (jreflect-wanted params)
+  (map (lambda (c) (cond ((jclass? c) (jclass-jvm-name c)) ((jolt-nil? c) "null") (else (jolt-str-piece c))))
+       (cond ((not (and (pair? params) (null? (cdr params)))) params)
+             ((jolt-nil? (car params)) '())
+             ((jolt-array? (car params)) (ja->list (car params)))
+             ((or (pvec? (car params)) (cseq? (car params))) (seq->list (jolt-seq (car params))))
+             (else params))))
+(define (throw-no-such-method cls name want)
+  (throw-jvm 'NoSuchMethodException (string-append (jclass-name cls) "." name "(" (jreflect-param-str want) ")")))
 (define (class-find-method cls name params)
-  (let* ((want (jreflect-arity params))
+  (let* ((want (jreflect-wanted params))
          (ms (ja->list (class-method-array cls)))
-         (named (filter (lambda (m) (string=? (reflect-method-name m) name)) ms)))
-    (or (find (lambda (m) (fx=? want (reflect-method-arity m))) named)
+         (named (filter (lambda (m) (string=? (reflect-method-name m) name)) ms))
+         (counted (filter (lambda (m) (not (reflect-method-declared m))) named)))
+    (or (find (lambda (m) (equal? want (cdr (reflect-method-classes m)))) named)
+        (find (lambda (m) (fx=? (length want) (reflect-method-arity m))) counted)
         ;; Parameter counts are a FLOOR, not a signature: most registered statics
         ;; are (lambda args …) and report 0, so an exact-count miss is far more
-        ;; often jolt not knowing the arity than the method not existing. A name
-        ;; that IS registered therefore answers with its member rather than
-        ;; raising — the caller gets the method it asked for, with the parameter
-        ;; types jolt has for everything (Object). Only an unknown NAME raises.
-        (and (pair? named) (car named))
-        (throw-jvm 'NoSuchMethodException
-                   (string-append (jclass-name cls) "." name "(" (jreflect-param-str want) ")")))))
+        ;; often jolt not knowing the arity than the method not existing. Such a
+        ;; name therefore answers with its member rather than raising — the caller
+        ;; gets the method it asked for, with the parameter types jolt has for
+        ;; everything (Object).
+        (and (pair? counted) (car counted))
+        (throw-no-such-method cls name want))))
 (define (class-find-ctor cls params)
-  (let ((want (jreflect-arity params))
+  (let ((want (jreflect-wanted params))
         (cs (seq->list (jolt-seq (class-constructors cls)))))
-    (or (find (lambda (c) (= want (jnum->exact (vector-ref (jhost-state c) 1)))) cs)
-        (throw-jvm 'NoSuchMethodException
-                   (string-append (jclass-name cls) ".<init>(" (jreflect-param-str want) ")")))))
+    (or (find (lambda (c) (= (length want) (jnum->exact (vector-ref (jhost-state c) 1)))) cs)
+        (throw-no-such-method cls "<init>" want))))
 
 ;; java.lang.reflect.Method, enough of one to name it, say where it was declared,
 ;; and call it.
@@ -1978,15 +2028,26 @@
                 ((bitwise-bit-set? mask k) (fx- k drop))
                 (else (loop (fx+ k 1))))))
       0))
+;; The names of the classes an interface of the program's declares for its method, (result
+;; param ...), or #f: jolt's registries carry no signature for any other.
+(define (reflect-method-declared self) (vector-ref (jhost-state self) 4))
 (define (reflect-method-arity self)
-  (let ((st (jhost-state self)))
-    ;; A method built from a dispatch rule rather than a proc cannot report its
-    ;; parameter count off an arity mask (the rule accepts anything), so it
-    ;; pins the count in a fifth slot. The members jolt enumerates keep four
-    ;; slots and derive the count from the proc, as before.
-    (if (and (fx>? (vector-length st) 4) (not (eq? #f (vector-ref st 4))))
-        (vector-ref st 4)
+  (let ((classes (reflect-method-declared self)))
+    (if classes
+        (fx- (length classes) 1)
         (reflect-method-param-count (reflect-method-fn self) (reflect-method-static? self)))))
+;; The names of any method's classes: one that declares none takes Objects, as many as its
+;; proc does, and answers one.
+(define (reflect-method-classes self)
+  (or (reflect-method-declared self) (object-classes (fx+ (reflect-method-arity self) 1))))
+;; The classes of these names. Most are Object, which is looked up once.
+(define (reflect-named-classes names)
+  (let ((object (jolt-class-for object-class-name)))
+    (map (lambda (n) (if (eq? n object-class-name) object (jolt-class-for n))) names)))
+;; public, plus static for a class-statics entry (the bit clojure.reflect renders as :static
+;; and every "is this a static method" filter reads) and abstract for an interface's.
+(define (reflect-method-modifiers self)
+  (cond ((reflect-method-static? self) 9) ((reflect-method-fn self) 1) (else 1025)))
 (register-host-methods! "reflect-method"
   (list (cons "getName" (lambda (self) (reflect-method-name self)))
         (cons "getDeclaringClass" (lambda (self) (jolt-class-for (reflect-method-cls self))))
@@ -1994,17 +2055,15 @@
         (cons "getParameterCount" (lambda (self) (->num (reflect-method-arity self))))
         (cons "getParameterTypes"
               (lambda (self)
-                (make-jolt-array
-                 (make-vector (reflect-method-arity self) (jolt-class-for "java.lang.Object"))
-                 "java.lang.Class")))
-        ;; jolt's registries carry no return or throws signature; Object and empty
-        ;; are the honest answers, and they are what the JVM reports for an
-        ;; Object-returning method with no checked exceptions anyway.
-        (cons "getReturnType" (lambda (self) (jolt-class-for "java.lang.Object")))
+                (make-jolt-array (list->vector (reflect-named-classes (cdr (reflect-method-classes self))))
+                                 "java.lang.Class")))
+        (cons "getReturnType"
+              (lambda (self)
+                (let ((classes (reflect-method-declared self)))
+                  (jolt-class-for (if classes (car classes) object-class-name)))))
+        ;; no throws clause is known
         (cons "getExceptionTypes" (lambda (self) (make-jolt-array (vector) "java.lang.Class")))
-        ;; public, plus static for a class-statics entry — the bit clojure.reflect
-        ;; renders as :static and every "is this a static method" filter reads.
-        (cons "getModifiers" (lambda (self) (->num (if (reflect-method-static? self) 9 1))))
+        (cons "getModifiers" (lambda (self) (->num (reflect-method-modifiers self))))
         ;; Method.invoke(obj, Object... args) — from Clojure the varargs arrive as
         ;; one array, so a lone trailing array IS the argument list and gets
         ;; splatted. A lone nil is the EMPTY argument list: sci.impl.reflector's
@@ -2013,20 +2072,20 @@
         ;; caller spelling out arguments passes them straight through.
         (cons "invoke"
               (lambda (self target . args)
-                (let ((as (reflect-varargs args)))
-                  (if (reflect-method-static? self)
-                      (apply (reflect-method-fn self) as)
-                      (apply (reflect-method-fn self) target as)))))
+                (let ((as (reflect-varargs args)) (f (reflect-method-fn self)))
+                  (cond ((not f) (record-method-dispatch target (reflect-method-name self) (list->cseq as)))
+                        ((reflect-method-static? self) (apply f as))
+                        (else (apply f target as))))))
         ;; AccessibleObject.canAccess: jolt's members carry no accessibility
         ;; state, and every method it reports is public, so a reflective caller
         ;; that asks (SCI's interpreter is one) is allowed through.
         (cons "canAccess" (lambda (self target) #t))
         (cons "toString"
               (lambda (self)
-                (jreflect-member-str (if (reflect-method-static? self) 9 1)
-                                     "java.lang.Object"
-                                     (reflect-method-cls self) (reflect-method-name self)
-                                     (jreflect-param-str (reflect-method-arity self)))))))
+                (let ((types (map jclass-type-name (reflect-named-classes (reflect-method-classes self)))))
+                  (jreflect-member-str (reflect-method-modifiers self) (car types)
+                                       (reflect-method-cls self) (reflect-method-name self)
+                                       (jreflect-param-str (cdr types))))))))
 (register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "reflect-method")))
                       (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
 ;; The type's registered methods as a Method[]. type-registry is
@@ -2040,9 +2099,13 @@
          (ti (or (hashtable-ref type-registry nm #f)
                  (hashtable-ref type-registry fqn #f)))
          (acc '()))
-    (define (add! owner name f static?)
-      (set! acc (cons (make-jhost "reflect-method" (vector owner name f static?)) acc)))
-    ;; The protocol registry's methods — but only the ones the type DECLARES.
+    ;; not a row of another overload, NAME(parameters) (host-static.ss
+    ;; host-overload-name): NAME has one of its own
+    (define (add! owner name f static? classes)
+      (unless (overload-row-name? name)
+        (set! acc (cons (make-jhost "reflect-method" (vector owner name f static? classes)) acc))))
+    ;; The protocol registry's methods — but only the ones the type DECLARES, and one
+    ;; of an interface of the program's once for each count of arguments it has there.
     ;; An extend/extend-type/extend-protocol implementation is filed in the same
     ;; registry and is not a member of the class: the JVM's extend writes the
     ;; protocol's method table and leaves the class alone, so reflection over a
@@ -2053,13 +2116,23 @@
         (vector-for-each
          (lambda (proto pi)
            (unless (extend-impl-table? pi)
-             (let-values (((names fns) (hashtable-entries pi)))
+             (let-values (((declared) (program-iface-methods proto))
+                          ((names fns) (hashtable-entries pi)))
                (vector-for-each
                 (lambda (n f)
-                  (unless (or (string=? n extend-mark) (string=? n inline-mark))
-                    (add! nm n f #f)))
+                  (let ((m (class-munge-name n)))
+                    (unless (or (string=? n extend-mark) (string=? n inline-mark)
+                                ;; written munged, and filed in the protocol's spelling too
+                                (and (not (string=? m n)) (hashtable-contains? pi m)))
+                      (let ((ms (filter (lambda (d) (string=? (car d) m)) declared)))
+                        (if (null? ms)
+                            (add! nm n f #f #f)
+                            (for-each (lambda (d) (add! nm m f #f (cdr d))) ms))))))
                 names fns))))
          protos impls)))
+    ;; the methods an interface of the program's declares, a definterface's or a protocol's:
+    ;; they have no code, and a call of one is a call of its name
+    (for-each (lambda (m) (add! nm (car m) #f #f (cdr m))) (program-iface-methods nm))
     ;; the shim's instance methods, for a class a jhost tag models. Two tags can
     ;; name one class, so both are walked; a name registered under both surfaces
     ;; twice, as an interface method inherited twice does on the JVM. A tag's
@@ -2067,9 +2140,9 @@
     ;; as getMethods lists a superclass's public methods on the JVM.
     (for-each
      (lambda (tag)
-       (for-each (lambda (e) (add! nm (car e) (cdr e) #f)) (host-method-entries tag)))
+       (for-each (lambda (e) (add! nm (car e) (cdr e) #f #f)) (host-method-entries tag)))
      (jhost-tags-for-fqn fqn))
-    (for-each (lambda (p) (add! nm (car p) (cdr p) #t)) (class-static-members nm #t))
+    (for-each (lambda (p) (add! nm (car p) (cdr p) #t #f)) (class-static-members nm #t))
     (make-jolt-array (list->vector (reverse acc)) "java.lang.reflect.Method")))
 
 ;; ---- Reflector/getMethods (SCI's reflective lookup) -------------------------
@@ -2081,7 +2154,7 @@
 ;; cond over the receiver, so nothing enumerates them: those (and any name the
 ;; class does not have, which dispatch reports at the call the way every other
 ;; jolt interop miss does) answer with a stand-in that carries the dispatch
-;; RULE instead of a proc. Its arity cannot come off a proc, so it pins one.
+;; RULE instead of a proc. The rule takes any count, so the one asked for is given.
 (define (make-dispatch-method cls-name method-name arity static?)
   (make-jhost
    "reflect-method"
@@ -2090,7 +2163,7 @@
                (lambda args (apply host-static-call cls-name method-name args))
                (lambda (self . args)
                  (record-method-dispatch self method-name (list->cseq args))))
-           static? arity)))
+           static? (object-classes (fx+ arity 1)))))
 
 (define (reflect-get-methods cls arity method-name static?)
   (let* ((want (jnum->exact arity))
@@ -2397,6 +2470,11 @@
                                               (else jolt-nil)))))
                    (jolt-native-region-names)))))
 
-;; records-interop.ss jolt-checkcast-kind: an array's element kind, for the
-;; cast a resolved call emits on a primitive array parameter.
-(set! jolt-array-kind-of (lambda (x) (and (jolt-array? x) (jolt-array-kind x))))
+;; The cast a resolved call emits on an array parameter (records-interop.ss). An array of
+;; any reference type is an Object[].
+(set! jolt-checkcast-kind
+  (lambda (kind to x)
+    (if (and (jolt-array? x)
+             (let ((k (jolt-array-kind x))) (or (eq? k kind) (and (eq? kind 'object) (string? k)))))
+        x
+        (jolt-checkcast to x))))

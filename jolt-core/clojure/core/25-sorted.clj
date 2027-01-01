@@ -225,20 +225,27 @@
 ;;
 ;; clojure.core's own definitions, over Sorted.seqFrom: jolt.host/sorted-seq-from
 ;; seeks the bound in O(log n) and hands back the same lazy stack walk seq uses,
-;; so walking on costs amortized O(1) per entry in either direction.
+;; so walking on costs amortized O(1) per entry in either direction. A type or reify
+;; of clojure.lang.Sorted answers through its own methods.
 
 (defn- sc-mode [sc] (if (sorted-map? sc) 0 1))
 
 ;; clojure.core/mk-bound-fn
 (defn- mk-bound-fn [sc test k]
-  (let [cmp (the-cmp sc) map? (sorted-map? sc)]
-    (fn [e] (test (cmp (if map? (key e) e) k) 0))))
+  (if (jolt.host/sorted-kind sc)
+    (let [cmp (the-cmp sc) map? (sorted-map? sc)]
+      (fn [e] (test (cmp (if map? (key e) e) k) 0)))
+    (fn [e] (test (.compare (.comparator sc) (.entryKey sc e) k) 0))))
 
 (defn- seq-from [sc k asc?]
-  (jolt.host/sorted-seq-from (jolt.host/sorted-tree sc) asc? (sc-mode sc) (the-cmp sc) k))
+  (if (jolt.host/sorted-kind sc)
+    (jolt.host/sorted-seq-from (jolt.host/sorted-tree sc) asc? (sc-mode sc) (the-cmp sc) k)
+    (.seqFrom sc k asc?)))
 
 (defn- sc-seq [sc asc?]
-  (jolt.host/sorted-seq (jolt.host/sorted-tree sc) asc? (sc-mode sc)))
+  (if (jolt.host/sorted-kind sc)
+    (jolt.host/sorted-seq (jolt.host/sorted-tree sc) asc? (sc-mode sc))
+    (.seq sc asc?)))
 
 (defn- assert-sorted [sc]
   (when-not (sorted? sc)

@@ -749,7 +749,7 @@
   (let ((c json-dw-cache) (ep jolt-proto-epoch))
     (if (and (fx=? (car c) ep) (eq? (cadr c) guard-pvec))
         (cddr c)
-        (let* ((cnt (pvec-cnt guard-pvec))
+        (let* ((cnt (begin (epoch-read-fence) (pvec-cnt guard-pvec)))
                (ok (let loop ((i 0))
                      (if (sa-ufx>=? i cnt)
                          (protocol-resolve "clojure.data.json/JSONWriter" "-write" empty-pvec)

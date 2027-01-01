@@ -98,8 +98,6 @@
       "dev"))
 
 ;; --- rt arithmetic / logic shims (named in the emitter's native-ops) ----------
-(define (jolt-inc x) (+ (jolt-need-num x) 1))
-(define (jolt-dec x) (- (jolt-need-num x) 1))
 ;; longCast/doubleCast coerce a primitive-hinted parameter or return: ^long
 ;; truncates a flonum toward zero and passes an exact integer through, ^double
 ;; widens any number. The hint is a promise the body's fx*/fl* ops rely on, so a
@@ -119,8 +117,7 @@
 (define (jolt->fl x)
   (cond ((flonum? x) x)
         ((number? x) (exact->inexact x))
-        ((jfloat? x) (jfloat-fl x))
-        (else (jolt-double-slow x))))
+        (else (jolt-double x))))
 ;; jolt `not`: only nil and false are falsey.
 ;; Mirrors rt.ss's spliced jolt-not (see values.ss jolt-nil? for why these are
 ;; macros); rt-core.ss is the Gambit port of rt.ss's kernel, so the shape has to
@@ -164,12 +161,12 @@
 ;; thrown value) so an uncaught error can walk the native frames back to a Clojure
 ;; stack trace (source-registry.ss). call/cc is paid only on a throw, never per
 ;; call; the captured k is walked, never invoked.
-(define jolt-throw-cont (make-thread-parameter #f))
+(define jolt-throw-cont (sa-make-fresh-parameter #f))
 ;; The site vreg's ('ns/fn' . line) pair as it stood AT the raise (R2, bead
 ;; jolt-knn8). Only tail sites write the vreg, so its live value can be a
 ;; returned call's residue — the reporter must see the throw-time snapshot,
 ;; validated against the callsite tables, never the live slot.
-(define jolt-throw-sitep (make-thread-parameter #f))
+(define jolt-throw-sitep (sa-make-fresh-parameter #f))
 
 ;; Cleared after a catch handler completes normally so the parked continuation
 ;; (and its captured frames) does not root live data until the next throw.
@@ -439,7 +436,7 @@
 ;; Mirrors of rt.ss's Compiler.load wrap state (compile-eval.ss
 ;; jolt-load-run-form): the load about to start, and wrapper -> the raise it
 ;; wraps, which the uncaught report and the position record follow.
-(define jolt-load-wrap (make-thread-parameter #f))
+(define jolt-load-wrap (sa-make-fresh-parameter #f))
 (define jolt-load-wrap-origins (make-weak-eq-hashtable))
 (define jolt-load-wrap-mutex (make-mutex))
 (define (jolt-load-wrap-origin raw)
@@ -641,7 +638,7 @@
   (set! var-table-unbound-miss-hook f))
 ;; Chez binds this to suppress lazy host-shim autoloading while attaching
 ;; declaration metadata. Gambit has no lazy host shims, but keeps the same seam.
-(define var-table-lazy-shim-autoload? (make-parameter #t))
+(define var-table-lazy-shim-autoload? (sa-make-process-parameter #t "nothing binds it on this target"))
 ;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
 ;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
 ;; Hooks chain, newest first: a miss stops at the first that loads, a listing
@@ -668,10 +665,28 @@
   (let ((k (string-append ns "/" name)))
     (or (var-table-live-or-miss! ns k)
         (jolt-with-mutex var-table-mu
+          (or (hashtable-ref var-table k #f) (var-table-add! ns name k))))))
+(define (var-table-add! ns name k)       ; caller holds var-table-mu
+  (let ((c (or (hashtable-ref documented-cells k #f) (make-unbound-cell ns name))))
+    (hashtable-delete! documented-cells k)
+    (hashtable-set! var-table k c)
+    (ns-cells-add! c)
+    c))
+(define (make-unbound-cell ns name)
+  (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f))
+;; The var clojure.core's docs name (9N-docs.clj). They load before the files that define
+;; eval, load and a few others, and name some that a host or a binary with no compiler
+;; never has, so one that is not there yet waits outside var-table until something refers
+;; to it or defines it. Neither touches the metadata it finds.
+(define documented-cells (make-hashtable string-hash string=?))
+(define (documented-var ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (var-table-live-or-miss! ns k)
+        (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
-              (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
-                (hashtable-set! var-table k c)
-                (ns-cells-add! c)
+              (hashtable-ref documented-cells k #f)
+              (let ((c (make-unbound-cell ns name)))
+                (hashtable-set! documented-cells k c)
                 c))))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
@@ -692,15 +707,6 @@
 ;; (class a-fn) — both shared files, both unbound here until this mirror.
 (define proc-name-mu (make-mutex))
 (define (proc-name-of v) (jolt-with-mutex proc-name-mu (hashtable-ref proc-name-tbl v #f)))
-;; Chez's console ports are the process streams, whatever current-output-port
-;; has been rebound to. lazy-bridge.ss resets a forked thread's current ports to
-;; them, so a thread forked inside a with-out-str does not keep the capture's
-;; port. Gambit has no such builtins: the ports current when the boot loads are
-;; the process's stdout and stderr, and they stand in for them.
-(define jolt-boot-output-port (current-output-port))
-(define jolt-boot-error-port (current-error-port))
-(define (console-output-port) jolt-boot-output-port)
-(define (console-error-port) jolt-boot-error-port)
 (define var-redefined-set (make-hashtable string-hash string=?))
 (define (var-redefined? ns name)
   (hashtable-contains? var-redefined-set (string-append ns "/" name)))
@@ -741,6 +747,10 @@
 (define (jolt-dl-mark-of c) #f)
 (define var-linked-tbl (make-eq-hashtable))
 (define var-linked-mu (make-mutex))      ; ns.ss's remove-ns sweep takes it
+(define (var-linked-row c)
+  (if jolt-mt?
+      (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f))
+      (hashtable-ref var-linked-tbl c #f)))
 ;; the root-write hook host-contract.ss installs (chez rt.ss var-root-write-hook)
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
@@ -779,11 +789,11 @@
 (define (var-root-set! c v)
   (if var-root-write-hook (var-root-write-hook c))
   (var-cell-root-set! c v)
-  (let ((l (hashtable-ref var-linked-tbl c #f)))
+  (let ((l (var-linked-row c)))
     ;; a #f setter is a Chez build's top-level binding (rt.ss); none arrives here
     (when (and l (cdr l)) ((cdr l) v))))
 (define (var-linked-symbol c)
-  (let ((l (hashtable-ref var-linked-tbl c #f)))
+  (let ((l (var-linked-row c)))
     (and l (car l))))
 (define (def-var-linked! ns name sym v setter m)
   (let ((c (if m (def-var-with-meta! ns name v m) (def-var-plain! ns name v))))
@@ -791,7 +801,10 @@
     c))
 ;; A def whose form declared NO metadata — see host/chez/rt.ss def-var-plain!.
 (define (def-var-plain! ns name v)
-  (let ((c (def-var! ns name v))) (var-cell-dynamic?-set! c #f) c))
+  (let ((c (def-var! ns name v)))
+    (var-cell-dynamic?-set! c #f)
+    (var-def-macro! c #f)
+    c))
 ;; Value-position comparison references compile to the seq.ss chain singletons
 ;; (jolt-lt/gt/le/ge), not to the clojure.core var roots — the roots were later
 ;; re-bound by the checked numeric layer, so def-var! never saw these procs.
@@ -868,11 +881,15 @@
   (let ((c (def-var! ns name v)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))
+    (var-def-macro! c (var-meta-macro? m))
     c))
 (define kw-dynamic (keyword #f "dynamic"))
 (define (var-meta-dynamic? m)
   (and m (not (jolt-nil? m))
        (jolt-truthy? (jolt-get m kw-dynamic))))
+(define (var-meta-macro? m)
+  (and m (not (jolt-nil? m))
+       (jolt-truthy? (jolt-get m jolt-kw-var-macro))))
 ;; A runtime-defined DYNAMIC var (the *earmuffed* core vars): tagged :dynamic so
 ;; push-thread-bindings accepts it — with no meta entry a var is non-dynamic and
 ;; binding throws, like the JVM.
@@ -886,17 +903,19 @@
   (let ((c (parameterize ((var-table-lazy-shim-autoload? #f))
              (jolt-var ns name))))
     (var-cell-meta-set! c m)
-    (var-cell-dynamic?-set! c (var-meta-dynamic? m))))
+    (var-cell-dynamic?-set! c (var-meta-dynamic? m))
+    (var-def-macro! c (var-meta-macro? m))))
 ;; runtime-macro flag: a var whose root holds a macro expander fn, so the
 ;; analyzer's form-macro?/form-expand-1 (host-contract.ss) expand it. The
 ;; prelude emits each core/stdlib defmacro as a def-var! of its expander
 ;; followed by (mark-macro! ns name). The flag is the cell's macro? FIELD —
 ;; shared ns.ss (alter-meta! :macro sync) writes it directly, so a side table
-;; here would miss those writes. The field survives a later (def name ...) that
-;; replaces the expander but keeps the same cell; the JVM's bindRoot clears it
-;; there instead (jolt-sn8l).
+;; here would miss those writes.
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name))) (var-cell-macro-flag! c #t) c))
+  (let ((c (jolt-var ns name))) (var-def-macro! c #t) c))
+;; A def says anew whether its var is a macro (host/chez/rt.ss).
+(define (var-def-macro! c on?)
+  (when (or on? (var-cell-macro? c)) (var-cell-macro-flag! c on?)))
 ;; chez rt.ss's one writer of the flag, which moves the resolve epoch when a var
 ;; that held a value turns into a macro or back; Gambit has no recompile from
 ;; source to protect, so here it only writes the flag
@@ -916,13 +935,9 @@
         ;; miss it in an AOT build. The existing root is left intact.
         (begin (var-cell-defined?-set! c #t) c)
         (jolt-with-mutex var-table-mu
-          (let ((c (hashtable-ref var-table k #f)))
-            (if c
-                (begin (var-cell-defined?-set! c #t) c)
-                (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #t #f #f #f #f)))  ; declared => interned/resolvable
-                  (hashtable-set! var-table k c)
-                  (ns-cells-add! c)
-                  c)))))))
+          (let ((c (or (hashtable-ref var-table k #f) (var-table-add! ns name k))))
+            (var-cell-defined?-set! c #t)   ; declared => interned/resolvable
+            c)))))
 
 ;; regex: defines regex-t + the re-* fns (def-var!'d into
 ;; clojure.core), so it loads after def-var! and before the printer below (which
@@ -992,16 +1007,31 @@
 ;; limited-string walkers never truncate.
 (define plevel-cell #f)
 (define plength-cell #f)
-;; Neither limits a print under *print-dup*, which has to read back whole.
+;; Each answers a count, a fixnum from 0, or #f for no limit. Neither limits a print
+;; under *print-dup*, which has to read back whole.
 (define (jolt-print-level)
   (unless plevel-cell (set! plevel-cell (jolt-var "clojure.core" "*print-level*")))
   (let ((v (jolt-var-get plevel-cell)))
-    (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
+    (and (not (jolt-nil? v)) (jolt-print-limit v (lambda (n) #t) 0))))
 (define (jolt-print-length)
   (unless plength-cell (set! plength-cell (jolt-var "clojure.core" "*print-length*")))
   (let ((v (jolt-var-get plength-cell)))
-    (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
-(define jolt-print-depth (make-thread-parameter 0))
+    (and (not (jolt-nil? v)) (jolt-print-limit v (lambda (n) (jolt-num-equiv2 n v)) #f))))
+;; The count that V, a number of any kind, comes to. core_print counts a length down and
+;; stops at zero itself, which a negative one, and one with a fraction, pass by; a level it
+;; counts down until it is below zero, so there the whole part counts. (COUNTS? n) says
+;; whether V's whole part N will do, and BELOW is what a negative number is.
+(define (jolt-print-limit v counts? below)
+  (cond
+    ((or (eq? v #f) (eq? (virtual-register jolt-vreg-print-dup) #t)) #f)
+    ((fixnum? v) (if (fx>=? v 0) v below))
+    ((and (flonum? v) (not (finite? v))) (and (fl<? v 0.0) below))
+    (else
+     (let ((n (jolt-bigint (jolt-inc v))))   ; inc refuses what is no number
+       (cond ((not (counts? (- n 1))) #f)
+             ((< n 1) below)
+             (else (and (fixnum? n) (fx- n 1))))))))
+(define jolt-print-depth (sa-make-fresh-parameter 0))
 ;; A collection at depth >= *print-level* renders as "#". The top-level collection
 ;; is depth 0, so *print-level* 0 collapses any collection, 1 keeps the outermost.
 (define (jolt-print-hash?)
@@ -1225,9 +1255,10 @@
 ;; GAMBIT ADAPTATION (see port-log): no lazy clock-seed. Gambit's default
 ;; random source is already seeded from time+pid at process start, so the
 ;; Chez seeding machinery (random-seeded?/random-seed-counter/seed-random!)
-;; is deleted; every jolt-level draw is (random-integer n), same [0, n) contract
-;; as Chez's (random n).
-(define (jolt-random n) (random-integer n))
+;; is deleted. The contract is Chez's (random n): an integer in [0, n) for an exact
+;; n, a double in [0, n) for a double, which Gambit draws with another procedure.
+(define (jolt-random n)
+  (if (flonum? n) (fl* n (random-real)) (random-integer n)))
 
 ;; GAMBIT ADAPTATION (see port-log): no OS CSPRNG on this target — the whole
 ;; entropy-source region (/dev/urandom, BCryptGenRandom, the warn-once
@@ -1352,9 +1383,9 @@
 ;; ZonedDateTime/OffsetDateTime, localized formatting, java.util.Locale) is the
 ;; jolt-lang/time library — one implementation of each, not carried in core.
 
-;; Chez-side data reader: read-string / __parse-next /
-;; __read-tagged. Loads after inst-time.ss — __read-tagged reuses its #uuid/#inst
-;; constructors, and the reader needs the full value/collection layer above.
+;; Chez-side data reader: read-string, and the reader *in* is over. Loads after
+;; inst-time.ss, whose #uuid/#inst constructors it uses; it needs the full
+;; value/collection layer above.
 
 ;; clojure.math: native flonum-math shims def-var!'d into the
 ;; clojure.math ns. Self-contained (only def-var! + Chez math), order-independent.
@@ -1471,6 +1502,7 @@
     ((string=? method "isEmpty") (fx=? (string-length s) 0))
     ((string=? method "contains") (fx>=? (str-index-of s (str-needle (arg 0)) 0) 0))
     ((string=? method "concat") (string-append s (jolt-need-str (arg 0))))
+    ((string=? method "repeat") (jolt-str-repeat s (arg 0)))   ; converters.ss, shared
     ((string=? method "equals") (let ((o (arg 0))) (and (string? o) (string=? s o))))
     ;; the JDK signature table's String methods (records-interop.ss): compareTo
     ;; refuses another class with Class.cast's wording, as natives-str.ss does
@@ -1643,7 +1675,7 @@
 ;; gate stays #f and every var reads the unstamped 0, which is what Chez
 ;; answers outside a walk too. The parameter exists so the shared file's read
 ;; is a read, not an unbound global on the first `defn`.
-(define jolt-form-ordinal (make-parameter #f))
+(define jolt-form-ordinal (sa-make-process-parameter #f "nothing binds it on this target"))
 (define (var-def-ordinal ns name) 0)
 (define (var-def-visible-in-outer-frames? ns name) #t)
 ;; The macro half (host/chez/rt.ss jolt-macro-log): no build walk, so a macro's
@@ -1694,9 +1726,10 @@
     (throw-jvm 'NullPointerException "Cannot enter synchronized block because the value is null"))
   (jolt-with-mutex %monitor-mu
     (or (hashtable-ref %monitor-tbl obj #f)
-        (let ((m (make-mutex)))
+        (let ((m (make-lazy-monitor)))
           (hashtable-set! %monitor-tbl obj m)
           m))))
+(define (make-lazy-monitor) (make-mutex))
 (define (jolt-call-with-monitor m thunk) (jwm-call m thunk))
 (define (jolt-with-monitor obj thunk) (jolt-call-with-monitor (object-monitor obj) thunk))
 (def-var! "jolt.host" "with-monitor" jolt-with-monitor)
@@ -1716,7 +1749,7 @@
 ;; by on this target, so fns keep the AFunction stand-in)
 (define (image-register-fn-class! . _) #f)
 ;; ...so whether an eval's literals register weakly is no question here
-(define fn-forms-transient? (make-thread-parameter #f))
+(define fn-forms-transient? (sa-make-fresh-parameter #f))
 (define (jolt-with-fn-forms-transient on? thunk) (thunk))
 ;; the source text a registration carries is (image-fn-form-src "..."): a
 ;; bytevector constant on chez, an inert argument here
@@ -1806,10 +1839,12 @@
 ;; deftype/defrecord registration calls: recorded in minimal tables (nothing on
 ;; this boot reads them back — no host interop), so definitions succeed.
 (define class-ctors-tbl (make-hashtable string-hash string=?))
-(define (register-class-ctor! tag ctor) (hashtable-set! class-ctors-tbl tag ctor))
+(define (register-class-ctor! tag ctor)
+  (short-class-owner! tag)
+  (hashtable-set! class-ctors-tbl tag ctor))
 ;; The analyzer's two class questions (host-contract.ss): a bare Capitalized
-;; name is a host class when a constructor is registered under it (a deftype,
-;; or the throwable ctors host-vars.ss derives); nothing here has statics.
+;; name is a host class when a constructor is registered under it (the throwable
+;; ctors host-statics.ss derives); nothing here has statics.
 (define (host-class-registered? nm) (and (hashtable-ref class-ctors-tbl nm #f) #t))
 (define (host-class-has-statics? nm) #f)
 ;; The Chez host autoloads a lazy class shim or library provider here
@@ -1819,7 +1854,7 @@
 ;; ...and a library's claim on a member of a runtime class (records-gambit.ss
 ;; dispatch-miss), so a missing member stays missing.
 (define (lib-method-autoload-key obj method-name) #f)
-(define lib-member-retrying (make-parameter #f))
+(define lib-member-retrying (sa-make-process-parameter #f "nothing binds it on this target"))
 ;; On Chez the two differ in whether the class is also recorded as one the host
 ;; provides (java/host-static.ss); there is no such registry here, so a deftype's
 ;; ctor takes the same write under the name protocols.ss calls.

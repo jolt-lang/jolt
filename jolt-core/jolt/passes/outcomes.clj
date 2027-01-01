@@ -15,7 +15,7 @@
             is nil for a call of the local itself, and DOMAIN is what it takes
             (jolt.passes.types.signatures). [] when that took more than one
     :thrown the kinds of value that went to a throw the program writes instead (let-by)"
-  (:require [jolt.host :refer [var-redefined?]]
+  (:require [jolt.host :refer [var-redefined? form-sym? form-sym-name form-sym-ns]]
             [jolt.ir :refer [letrec? written-at]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.types.kinds :as k]
@@ -133,6 +133,7 @@
     known
     (assoc known
            :same (reduce-kv (fn [m a r] (if (or (= a nm) (= r nm)) m (assoc m a r))) {} (get known :same))
+           :classes (reduce-kv (fn [m a r] (if (or (= a nm) (= r nm)) m (assoc m a r))) {} (get known :classes))
            :tests (reduce-kv (fn [m a [t f]] (if (= a nm) m (assoc m a [(dissoc t nm) (dissoc f nm)])))
                              {} (get known :tests))
            :fns (dissoc (get known :fns) nm)
@@ -161,6 +162,13 @@
             (and (contains? op-registry/native-ops nm) (or (nil? arity?) (arity? n)))))))
 (def ^:private condp-tests #{"=" "identical?" "contains?" "instance-check"})
 
+(defn- class-of-arg [node known]
+  (when (= :invoke (get node :op))
+    (let [f (get node :fn) args (get node :args)]
+      (when (and (= 1 (count args)) (= "class" (core-name f)) (believed? known f 1)
+                 (= :local (get (nth args 0) :op)))
+        (root known (get (nth args 0) :name))))))
+
 (declare outcomes)
 (defn- learn
   "KNOWN where the local NM is bound to what the node INIT answers, or to a value
@@ -179,8 +187,10 @@
                       (contains? op-registry/core-value-procs f)))
              (keep-of :fns nm f nil)))
     (:invoke :if :let :do)
-    (let [[t f] (outcomes init known) t (dissoc t nm) f (dissoc f nm)]
+    (let [[t f] (outcomes init known) t (dissoc t nm) f (dissoc f nm)
+          of (class-of-arg init known)]
       (cond-> (forget known nm)
+        of (keep-of :classes nm of [of])
         ;; what holds however it comes out is known without asking it
         (not= t f) (keep-of :tests nm [t f] (concat (keys t) (keys f)))))
     (forget known nm)))
@@ -306,12 +316,17 @@
 
 (defn class-name
   "The full name of the class the node C is, or nil when it is computed or k/classes has
-  no row for it. A host class is a var of clojure.core."
+  no row for it. A host class is a var of clojure.core, a jolt-class-for invoke, or a
+  quoted class-name symbol (as instance? emits for an interface)."
   [c]
   (let [nm (get c :name)]
     (case (get c :op)
       :var (when (and (not (get c :held)) (not (var-redefined? nil (get c :ns) nm)))
              (if (= "clojure.core" (get c :ns)) (k/class-named nm) (str (get c :ns) "." nm)))
+      :quote (let [f (get c :form)]
+               (when (and (form-sym? f) (nil? (form-sym-ns f)))
+                 (let [s (form-sym-name f)]
+                   (or (k/class-named s) (when (pos? (.indexOf ^String s ".")) s)))))
       :invoke (let [f (get c :fn) args (get c :args)]
                 (when (and (= :var (get f :op)) (= "jolt.host" (get f :ns))
                            (= "jolt-class-for" (get f :name)) (not (get f :held))
@@ -330,6 +345,14 @@
   (let [{[yes no] :row class :class} (class-test c)
         [t f] (about known x yes no)]
     [(if (and class (seq t)) (assoc-in t [(root known (get x :name)) :class] class) t) f]))
+(defn- class-target [node known]
+  (or (class-of-arg node known)
+      (when (= :local (get node :op)) (get (get known :classes) (root known (get node :name))))))
+(defn- class-eq [c x known]
+  (when-let [nm (and (class-name c) (class-target x known))]
+    (let [{[yes _] :row class :class} (class-test c)
+          [t _] (about known {:op :local :name nm} yes k/all)]
+      [(if (and class (seq t)) (assoc-in t [nm :class] class) t) {}])))
 
 ;; (jolt.host/rec-type? p tag ..), the test of a declared ^Record (narrow
 ;; guard-declared-records).
@@ -359,7 +382,8 @@
     (if-let [[yes no] (get k/predicates nm)] (about known a yes no) nothing)))
 (defn- binary [nm a b known]
   (case nm
-    ("=" "identical?") (if (= :local (get a :op)) (comparison nm a b known) (comparison nm b a known))
+    ("=" "identical?") (or (class-eq a b known) (class-eq b a known)
+                           (if (= :local (get a :op)) (comparison nm a b known) (comparison nm b a known)))
     "instance-check" (instance a b known)
     "contains?" (if (= :set (get a :op)) (membership a b known) nothing)
     "get" (lookup a b known)

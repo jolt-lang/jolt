@@ -6,6 +6,7 @@
   inferencer (jolt.passes.types), which calls these during its walk, and these rules
   can't perturb each other."
   (:require [clojure.string :as str]
+            [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.ir :refer [written-at]]
             [jolt.passes.outcomes :refer [taken-by]]
             [jolt.passes.types.kinds :as k]
@@ -236,3 +237,21 @@
                  :msg (str "cannot call " (type-name callee-t)
                            (let [d (arg-desc fnode)] (if d (str " " d) "")) (whence fnode node tenv)
                            " as a function, so this call always throws")})))
+;; A check's :error diagnostics are a compile error. The first one is the
+;; message and names the position; the rest are listed under it, so one compile
+;; reports every call in the form that can never succeed.
+(defn- pos-str [pos]
+  (if (and pos (:line pos)) (str (:line pos) ":" (or (:column pos) "?") ": ") ""))
+
+(defn raise-check-errors!
+  "Throw the positioned :analyze/type-error for the :error-level entries of
+  `diags` (a check-form result), if there are any; else nil."
+  [diags]
+  (let [errs (filterv (fn [d] (= :error (:level d))) diags)]
+    (when (seq errs)
+      (let [d (first errs)
+            msg (apply str (:msg d)
+                       (map (fn [e] (str "\n  also at " (pos-str (:pos e)) (:msg e))) (rest errs)))]
+        (throw (ex-info msg (diagnostic-data :analyze/type-error (:pos d)
+                                             {:jolt.error/errors
+                                              (mapv (fn [e] (select-keys e [:op :argpos :type :msg :pos])) errs)})))))))

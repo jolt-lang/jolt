@@ -49,11 +49,9 @@
 ;; Pack four 16-bit unsigned chunks (most-significant first) into a signed 64-bit
 ;; exact integer in [-2^63, 2^63 - 1]. Portable across 30-bit and 61-bit fixnums.
 (define (uuid-pack-s64 w0 w1 w2 w3)
-  (let ((hi (if (fx>=? w0 #x8000) (fx- w0 #x10000) w0)))
-    (bitwise-ior (bitwise-arithmetic-shift-left hi 48)
-                 (bitwise-arithmetic-shift-left w1 32)
-                 (bitwise-arithmetic-shift-left w2 16)
-                 w3)))
+  (let ((hi (+ (* (if (fx>=? w0 #x8000) (fx- w0 #x10000) w0) #x10000) w1))
+        (lo (+ (* w2 #x10000) w3)))
+    (+ (* hi #x100000000) lo)))
 
 ;; v4 from 16 bytes of OS entropy (jolt-random-bytes), NOT from the seeded PRNG:
 ;; v4 UUIDs get used as session ids and reset tokens, where a guessable value is a
@@ -77,14 +75,6 @@
                 (fxior (fxarithmetic-shift-left (bytevector-u8-ref b 14) 8) (bytevector-u8-ref b 15)))))
     (make-juuid msb lsb #f)))
 
-(define (hex-char? c) (or (and (char>=? c #\0) (char<=? c #\9))
-                          (and (char>=? c #\a) (char<=? c #\f))
-                          (and (char>=? c #\A) (char<=? c #\F))))
-(define (uuid-hexv c)
-  (cond ((and (char>=? c #\0) (char<=? c #\9)) (fx- (char->integer c) 48))
-        ((and (char>=? c #\a) (char<=? c #\f)) (fx- (char->integer c) 87))
-        (else (fx- (char->integer c) 55))))
-
 ;; ASCII 0..127 -> hex nibble 0..15, with bit 4 (#x10) set for uppercase A..F; -1 otherwise.
 (define uuid-hex-lut
   (let ((v (make-vector 128 -1)))
@@ -99,25 +89,27 @@
         (loop (fx+ i 1))))
     v))
 
-(define (uuid-hex-at s i)
-  (let ((cp (char->integer (string-ref s i))))
-    (if (fx<? cp 128) (vector-ref uuid-hex-lut cp) -1)))
+;; Unchecked, like the reads of S's digits below: S is a string and I an index of it.
+(define-syntax uuid-hex-at
+  (syntax-rules ()
+    ((_ lut s i) (let ((cp (char->integer (sa-ustring-ref s i))))
+                   (if (sa-ufx<? cp 128) (sa-uvector-ref lut cp) -1)))))
 
-;; Parse 4 hex chars at p..p+3 in one pass; returns -1 on any non-hex char,
-;; else a fixnum with bits 0..15 = 16-bit value and bit 16 = uppercase seen.
+;; Parse 4 hex chars at p..p+3, which the string S has, in one pass; returns -1 on any
+;; non-hex char, else a fixnum with bits 0..15 = 16-bit value and bit 16 = uppercase seen.
 (define (uuid-hex4-tagged s p)
-  (let* ((d0 (uuid-hex-at s p))
-         (d1 (uuid-hex-at s (fx+ p 1)))
-         (d2 (uuid-hex-at s (fx+ p 2)))
-         (d3 (uuid-hex-at s (fx+ p 3)))
-         (fl (fxior d0 d1 d2 d3)))
-    (if (fx<? fl 0)
+  (let* ((lut uuid-hex-lut)
+         (d0 (uuid-hex-at lut s p))
+         (d1 (uuid-hex-at lut s (sa-ufx+ p 1)))
+         (d2 (uuid-hex-at lut s (sa-ufx+ p 2)))
+         (d3 (uuid-hex-at lut s (sa-ufx+ p 3)))
+         (fl (sa-ufxior (sa-ufxior d0 d1) (sa-ufxior d2 d3))))
+    (if (sa-ufx<? fl 0)
         -1
-        (fxior (if (fx=? (fxand fl 16) 0) 0 #x10000)
-               (fxarithmetic-shift-left (fxand d0 15) 12)
-               (fxarithmetic-shift-left (fxand d1 15) 8)
-               (fxarithmetic-shift-left (fxand d2 15) 4)
-               (fxand d3 15)))))
+        (sa-ufxior (sa-ufxsll (sa-ufxand fl 16) 12)
+                   (sa-ufxior
+                     (sa-ufxior (sa-ufxsll (sa-ufxand d0 15) 12) (sa-ufxsll (sa-ufxand d1 15) 8))
+                     (sa-ufxior (sa-ufxsll (sa-ufxand d2 15) 4) (sa-ufxand d3 15)))))))
 
 ;; Validate canonical 8-4-4-4-12 shape and build juuid in one pass, or #f.
 ;; Already-lowercase inputs reuse s as the cached string slot (zero extra string
@@ -149,9 +141,9 @@
 ;; parse-uuid: UUID/fromString, with nil for a string it refuses and an error on a
 ;; non-string.
 (define (jolt-parse-uuid s)
-  (cond ((jolt-nil? s) (throw-jvm (quote NullPointerException) jolt-nil))   ; parse-uuid's (.length s)
-        ((not (string? s)) (throw-jvm (quote ClassCastException) (string-append (jolt-final-str s) " cannot be cast to java.lang.String")))
-        (else (let ((u (uuid-parse s))) (if (string? u) jolt-nil u)))))
+  (if (string? s)
+      (uuid-parse s (lambda (class msg) jolt-nil))
+      (jolt-cast-throw s "java.lang.String" (jolt-null-invoke "String.length()" "name"))))
 
 ;; uuid? / random-uuid / parse-uuid are OVERLAY fns (they read :jolt/type), so
 ;; the prelude would clobber a def-var! here — they're asserted in post-prelude.ss.
@@ -169,45 +161,39 @@
 ;; a uuid is Comparable — compare / sort / sorted colls agree with .compareTo.
 ;; java.util.UUID's own parse and 2-long construction (UUID/fromString, (UUID.
 ;; msb lsb)), here so both hosts register the statics over one definition.
-(define (uuid-split-dashes s)
-  (let ((len (string-length s)))
-    (let loop ((i 0) (start 0) (acc '()))
-      (cond ((fx=? i len) (reverse (cons (substring s start len) acc)))
-            ((char=? (string-ref s i) #\-)
-             (loop (fx+ i 1) (fx+ i 1) (cons (substring s start i) acc)))
-            (else (loop (fx+ i 1) start acc))))))
-;; UUID.fromString's grammar past the canonical shape: at most 36 characters, five
-;; groups of hex digits, each a non-negative long masked to its width. The uuid,
-;; or the message of the JDK's IllegalArgumentException.
-(define (uuid-parse s)
-  (define (part-u p)                    ; a group's value, or #f
-    (let ((n (string-length p)))
-      (and (fx<=? 1 n 36)
-           (let loop ((i 0) (acc 0))
-             (if (fx=? i n)
-                 (and (<= acc #x7FFFFFFFFFFFFFFF) acc)
-                 (let ((c (string-ref p i)))
-                   (and (hex-char? c)
-                        (loop (fx+ i 1) (+ (* acc 16) (uuid-hexv c))))))))))
-  (or (uuid-try-parse-canonical s)
-      (if (fx>? (string-length s) 36)
-          "UUID string too large"
-          (let ((ps (map part-u (uuid-split-dashes s))))
-            (if (and (= (length ps) 5) (for-all values ps))
-                (apply (lambda (p0 p1 p2 p3 p4)
-                         (uuid-from-halves
-                          (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p0 #xFFFFFFFF) 32)
-                                       (bitwise-arithmetic-shift-left (bitwise-and p1 #xFFFF) 16)
-                                       (bitwise-and p2 #xFFFF))
-                          (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p3 #xFFFF) 48)
-                                       (bitwise-and p4 #xFFFFFFFFFFFF))))
-                       ps)
-                (string-append "Invalid UUID string: " s))))))
+;;
+;; UUID.fromString of the string S, or what FAIL makes of the class and message of the
+;; exception it throws.
+(define (uuid-parse s fail)
+  (cond ((uuid-try-parse-canonical s))
+        ((fx>? (string-length s) 36) (fail 'IllegalArgumentException "UUID string too large"))
+        (else (uuid-parse-groups s fail))))
+;; Any other text is five groups that Long.parseLong reads, sign and all, each masked to
+;; its width.
+(define (uuid-parse-groups s fail)
+  (define dashes
+    (let loop ((i (fx- (string-length s) 1)) (acc '()))
+      (if (fx<? i 0) acc (loop (fx- i 1) (if (char=? (string-ref s i) #\-) (cons i acc) acc)))))
+  (define (uuid-of p0 p1 p2 p3 p4)
+    (uuid-from-halves
+      (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p0 #xFFFFFFFF) 32)
+                   (bitwise-arithmetic-shift-left (bitwise-and p1 #xFFFF) 16)
+                   (bitwise-and p2 #xFFFF))
+      (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p3 #xFFFF) 48)
+                   (bitwise-and p4 #xFFFFFFFFFFFF))))
+  (if (fx=? (length dashes) 4)
+      (let loop ((b 0) (ends (append dashes (list (string-length s)))) (groups '()))
+        (if (null? ends)
+            (apply uuid-of (reverse groups))
+            (let ((v (java-int-parse-range s b (car ends) 16 ->int-long-min ->int-long-max)))
+              (if (string? v)
+                  (fail 'NumberFormatException v)
+                  (loop (fx+ (car ends) 1) (cdr ends) (cons v groups))))))
+      (fail 'IllegalArgumentException (string-append "Invalid UUID string: " s))))
 (define (uuid-from-string-jvm s0)
   (when (jolt-nil? s0)
     (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"name\" is null"))
-  (let ((u (uuid-parse (jolt-str-render-one s0))))
-    (if (string? u) (throw-jvm (quote IllegalArgumentException) u) u)))
+  (uuid-parse (jolt-str-render-one s0) throw-jvm))
 (define (uuid-norm-s64 n)
   (if (fixnum? n)
       n
@@ -304,6 +290,7 @@
 ;; records-dispatch.ss jolt-dot-equals (no deftype can stand in for one).
 (define (objects-equals? a b)
   (cond ((eq? a b) #t)
+        ((fixnum? a) #f)                ; an equal one is the same object
         ((jolt-nil? a) #f)
         ((number? a) (java-number-equals? a b))
         ((string? a) (and (string? b) (string=? a b)))
@@ -336,32 +323,33 @@
 (define (jolt-u32 x) (bitwise-and x #xFFFFFFFF))
 (define (jolt-s32 x) (let ((m (jolt-u32 x))) (if (>= m #x80000000) (- m #x100000000) m)))
 ;; String.hashCode is over UTF-16 units, so an astral char adds both halves.
-(define (java-string-hash s)
-  (let ((n (string-length s)))
-    (let loop ((i 0) (h 0))
-      (if (fx<? i n)
-          (let ((cp (char->integer (string-ref s i))))
-            (loop (fx+ i 1)
-                  (if (fx<? cp #x10000)
-                      (jolt-s32 (+ (* 31 h) cp))
-                      (jolt-s32 (+ (* 31 (jolt-s32 (+ (* 31 h) (astral-high-unit cp))))
-                                   (astral-low-unit cp))))))
-          (jolt-s32 h)))))
+(define (java-string-hash s) (java-string-hashcode s))   ; hasheq.ss
+;; in fixnums where they hold the sum, whose terms are below 2^38
 (define (java-hash-combine seed hash)
-  (let* ((su (jolt-u32 seed))
-         (sl (bitwise-arithmetic-shift-left su 6))
-         (sr (bitwise-arithmetic-shift-right (jolt-s32 su) 2))
-         (add (+ (jolt-u32 hash) #x9e3779b9 sl sr)))
-    (jolt-s32 (bitwise-xor su (jolt-u32 add)))))
+  (if (fixnum? #xFFFFFFFFFF)
+      (let* ((su (fxand seed #xFFFFFFFF))
+             (signed (fx- (fxxor su #x80000000) #x80000000))
+             (add (fx+ (fx+ (fxand hash #xFFFFFFFF) #x9e3779b9) (fx+ (fx* su 64) (fxsra signed 2)))))
+        (fx- (fxxor (fxxor su (fxand add #xFFFFFFFF)) #x80000000) #x80000000))
+      (let* ((su (jolt-u32 seed))
+             (sl (bitwise-arithmetic-shift-left su 6))
+             (sr (bitwise-arithmetic-shift-right (jolt-s32 su) 2))
+             (add (+ (jolt-u32 hash) #x9e3779b9 sl sr)))
+        (jolt-s32 (bitwise-xor su (jolt-u32 add))))))
 (define (java-symbol-hash name ns)
   (java-hash-combine (java-string-hash name) (if ns (java-string-hash ns) 0)))
+;; Keyword.hashCode() is sym.hashCode() + 0x9e3779b9: the JAVA hash of the symbol, not
+;; the hasheq a keyword holds.
+(define (java-keyword-hash k)
+  (jolt-s32 (+ (java-symbol-hash (keyword-t-name k) (keyword-t-ns k)) #x9e3779b9)))
 
 ;; Number.hashCode: Long's (int)(v ^ v>>>32) inside long range (BigInt's too —
 ;; it hashes its long part the same way), the BigInteger hash outside it,
 ;; Double's over doubleToLongBits (one canonical NaN), Ratio's numerator ^
 ;; denominator. Not the hasheq clojure.core/hash answers for a number.
 (define (jolt-java-number-hashcode n)
-  (cond ((flonum? n)
+  (cond ((and (fixnum? n) (<= 0 n 2147483647)) n)
+        ((flonum? n)
          (let ((bits (if (= n n) (double-to-raw-bits n) #x7ff8000000000000)))
            (i32 (bitwise-xor bits (bitwise-arithmetic-shift-right bits 32)))))
         ((and (exact? n) (integer? n))
@@ -379,16 +367,30 @@
 ;; summing element .hashCodes) must agree with jolt's builtins, so map/set/vector
 ;; .hashCode go here. Recursive: a nested collection element hashes the same way; a
 ;; scalar routes to its own .hashCode. Every fold accumulates in a 32-bit int, as
-;; APersistentMap.mapHash / APersistentSet.hashCode / List.hashCode do.
+;; APersistentMap.mapHash / APersistentSet.hashCode / List.hashCode do. A vector, map,
+;; set or record keeps the answer beside its hasheq, as the reference's _hash does.
+(define-syntax java-hash-kept
+  (syntax-rules ()
+    ((_ x slot slot-set! compute)
+     (or (hash-slot-hashcode (slot x))
+         (let ((h compute))
+           (slot-set! x (hash-slot-with-hashcode (slot x) h))
+           h)))))
 (define (jolt-java-hashcode x)
   (cond
     ((jolt-nil? x) 0)
+    ((string? x) (java-string-hashcode x))
     ((number? x) (jolt-java-number-hashcode x))
+    ((keyword-t? x) (java-keyword-hash x))
+    ((symbol-t? x) (java-symbol-hash (symbol-t-name x) (symbol-t-ns x)))
+    ((pvec? x) (java-hash-kept x pvec-hasheq pvec-hasheq-set! (pvec-java-hash x)))
     ((pmap? x)
-     (pmap-fold x (lambda (k v a)
-                    (i32 (+ a (bitwise-xor (jolt-java-hashcode k) (jolt-java-hashcode v))))) 0))
+     (java-hash-kept x pmap-hasheq pmap-hasheq-set!
+       (pmap-fold x (lambda (k v a)
+                      (i32 (+ a (bitwise-xor (jolt-java-hashcode k) (jolt-java-hashcode v))))) 0)))
     ((pset? x)
-     (pset-fold x (lambda (e a) (if (jolt-nil? e) a (i32 (+ a (jolt-java-hashcode e))))) 0))
+     (java-hash-kept x pset-hasheq pset-hasheq-set!
+       (pset-fold x (lambda (e a) (if (jolt-nil? e) a (i32 (+ a (jolt-java-hashcode e))))) 0)))
     ;; a sorted coll is a Map / Set too. Without this arm it fell to the else
     ;; clause, whose record-method-dispatch "hashCode" comes straight back here.
     ((htable-sorted-map? x)
@@ -398,36 +400,51 @@
     ((htable-sorted-set? x)
      (sc-tree-fold-kv (scoll-tree x)
                       (lambda (k v a) (i32 (+ a (jolt-java-hashcode k)))) 0))
-    ((pvec? x)
-     (let ((n (pvec-count x)))
-       (let loop ((i 0) (h 1))
-         (if (fx>=? i n) h
-             (loop (fx+ i 1) (i32 (+ (* 31 h) (jolt-java-hashcode (pvec-nth-d x i jolt-nil)))))))))
     ((or (cseq? x) (empty-list-t? x) (jolt-lazyseq? x))
      (seq-hash-refuse-unbounded! (jolt-seq x))
-     (let loop ((s (jolt-seq x)) (h 1))
-       (if (jolt-nil? s) h
-           (loop (seq-step s) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s))))))))
+     ;; a long one's is remembered for it; a short one's costs less than looking it up
+     (let loop ((s (jolt-seq x)) (i 0) (h 1))
+       (cond ((jolt-nil? s) h)
+             ((fx=? i 16) (seq-hashcode-cached x (lambda () (seq-java-hash s h))))
+             (else (loop (seq-step s) (fx+ i 1)
+                         (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s)))))))))
     ;; a jrec is jolt-map? (so dot-coll?) — route it here directly, NOT through
     ;; record-method-dispatch, which would re-enter the .hashCode arm and loop. A
     ;; declared hashCode governs (flatland's types via APersistentMap/mapHash);
     ;; else a record's is APersistentMap.mapHash over its entries, as defrecord's
     ;; hashCode is, and a deftype's is Object.hashCode, its identity. Both used
     ;; to answer the record hasheq.
-    ((jrec? x) (let ((m (jrec-method-arity x "hashCode" 1)))
-                 (cond (m (call-declared-hash m x))
-                       ((jrec-record? x)
-                        (fold-left (lambda (a e)
-                                     (i32 (+ a (bitwise-xor (jolt-java-hashcode (car e))
-                                                            (jolt-java-hashcode (cdr e))))))
-                                   0 (jrec-entry-pairs x)))
-                       (else (jolt-identity-hasheq x)))))
+    ;; One whose slot holds a hashCode has declared none.
+    ((jrec? x) (or (hash-slot-hashcode (jrec-hasheq x))
+                   (let ((m (jrec-method-arity x "hashCode" 1)))
+                     (if m
+                         (call-declared-hash m x)
+                         (java-hash-kept x jrec-hasheq jrec-hasheq-set!
+                           (if (jrec-record? x)
+                               (fold-left (lambda (a e)
+                                            (i32 (+ a (bitwise-xor (jolt-java-hashcode (car e))
+                                                                   (jolt-java-hashcode (cdr e))))))
+                                          0 (jrec-entry-pairs x))
+                               (jolt-identity-hasheq x)))))))
     ;; any other sequential coll (a PersistentQueue) is a java.util.List
-    ((jolt-sequential? x)
-     (let loop ((s (jolt-seq x)) (h 1))
-       (if (jolt-nil? s) h
-           (loop (seq-step s) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s))))))))
+    ((jolt-sequential? x) (seq-java-hash (jolt-seq x) 1))
     (else (record-method-dispatch x "hashCode" jolt-nil))))
+;; List.hashCode from H on, over what is left of a seq
+(define (seq-java-hash s h)
+  (if (jolt-nil? s) h
+      (seq-java-hash (seq-step s) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s)))))))
+(define (pvec-java-hash p)
+  (let ((n (pvec-cnt p)))
+    (define (over leaf from to h)
+      (if (fx=? from to) h
+          (over leaf (fx+ from 1) to (i32 (+ (* 31 h) (jolt-java-hashcode (vector-ref leaf from)))))))
+    (if (fx=? n (vector-length (pvec-tail p)))
+        (over (pvec-tail p) 0 n 1)
+        (let loop ((i 0) (h 1))
+          (if (fx=? i n) h
+              (let-values (((leaf off) (pv-leaf-for p i)))
+                (let ((run (fxmin (fx- (vector-length leaf) off) (fx- n i))))
+                  (loop (fx+ i run) (over leaf off (fx+ off run) h)))))))))
 (def-var! "jolt.host" "java-hashcode" jolt-java-hashcode)
 
 ;; Replaces the old 24-bit masked hash with JVM Murmur3 hasheq.

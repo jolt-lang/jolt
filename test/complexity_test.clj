@@ -532,6 +532,101 @@
              #(churn-map l4 k4)
              "LinkedHashMap.remove is linear in the map (java/linked-hash.ss)"))
 
+    ;; A seq or an iterator over a java.util collection begins without reading the
+    ;; rest of it. Each made a list of every element first, so a loop that asks a
+    ;; queue or a map for its first element each time round, a cache dropping its
+    ;; eldest entry or a worklist of a TreeSet, was quadratic. Every arm begins one
+    ;; walk of each collection; the last keeps their sizes, taking the first element
+    ;; out and putting it back.
+    (let [colls (fn [n]
+                  (let [xs (range n) kvs (zipmap xs xs)]
+                    [(java.util.HashSet. xs) (java.util.LinkedHashSet. xs) (java.util.TreeSet. xs)
+                     (.descendingSet (java.util.TreeSet. xs)) (java.util.ArrayDeque. xs) (java.util.PriorityQueue. xs)
+                     (java.util.Vector. xs) (java.util.concurrent.ConcurrentLinkedQueue. xs)
+                     (java.util.concurrent.ConcurrentSkipListSet. xs) (java.util.concurrent.CopyOnWriteArrayList. xs)
+                     (java.util.Collections/unmodifiableSet (java.util.HashSet. xs))
+                     (java.util.Collections/synchronizedSet (java.util.LinkedHashSet. xs))
+                     (.keySet (java.util.HashMap. kvs)) (.values (java.util.LinkedHashMap. kvs))
+                     (.keySet (java.util.TreeMap. kvs)) (.values (java.util.concurrent.ConcurrentHashMap. kvs))]))
+          maps (fn [n]
+                 (let [kvs (zipmap (range n) (range n))]
+                   [(java.util.HashMap. kvs) (java.util.LinkedHashMap. kvs) (java.util.TreeMap. kvs)
+                    (java.util.concurrent.ConcurrentHashMap. kvs) (java.util.concurrent.ConcurrentSkipListMap. kvs)]))
+          c1 (colls n1) c4 (colls n2) m1 (maps n1) m4 (maps n2)
+          firsts (fn [cs] (run! first cs))
+          nexts (fn [cs] (run! (fn [c] (.next (.iterator c))) cs))
+          empties (fn [cs] (run! empty? cs))
+          churn (fn [cs] (doseq [c (take 6 cs)] (let [it (.iterator c) x (.next it)] (.remove it) (.add c x))))]
+      (when-not (and (= n1 (count (seq (first c1))))
+                     (every? #(= (range n1) (sort (seq %))) c1)
+                     (every? #(= n1 (count (seq %))) m1)
+                     (do (churn c1) (every? #(= (range n1) (sort (seq %))) c1))
+                     (not-any? empty? c1))
+        (println "FAIL complexity java-walk: wrong values before timing")
+        (System/exit 1))
+      (judge "first of java colls"
+             #(firsts c1)
+             #(firsts c4)
+             "(seq coll) of a java.util collection reads every element to begin (register-jutil-walk!, java/jutil-colls.ss)")
+      (judge "first of java maps"
+             #(firsts m1)
+             #(firsts m4)
+             "(seq m) of a java.util.Map makes every entry to begin (register-jutil-walk!, java/jutil-colls.ss)")
+      (judge "next of java colls"
+             #(nexts c1)
+             #(nexts c4)
+             "an iterator over a java.util collection reads every element to begin (make-jutil-iterator, java/jutil-colls.ss)")
+      (judge "empty? of java colls"
+             #(empties c1)
+             #(empties c4)
+             "empty? of a java.util collection reads its elements")
+      (judge "churn of java colls"
+             #(churn c1)
+             #(churn c4)
+             "taking the first element out of a java.util collection through its iterator is linear in it (hm-order-drop!, java/host-static-classes.ss)"))
+
+    ;; Collections/nCopies keeps its element once: to make one and look at a few of its
+    ;; copies costs the same however many there are. A program that asks for
+    ;; Integer/MAX_VALUE of them had them all in a list, 16 bytes each.
+    (let [looks (fn [n]
+                  (let [l (java.util.Collections/nCopies n :x) seen (atom 0)]
+                    [(.get l (dec n)) (first l) (count (.subList l 1 3)) (.get (.findFirst (.stream l)))
+                     (try (.forEach l (fn [_] (when (= 3 (swap! seen inc)) (throw (IllegalStateException.)))))
+                          (catch IllegalStateException _ @seen))]))]
+      (when-not (= [:x :x 2 :x 3] (looks n1))
+        (println "FAIL complexity java-copies: wrong values before timing")
+        (System/exit 1))
+      (judge "a few of nCopies"
+             #(looks n1)
+             #(looks n2)
+             "nCopies, or a walk of it, lists its copies (jx-copies-list, java/jutil-views.ss)"))
+
+    ;; removeAll and retainAll ask the collection they are given about each element,
+    ;; which costs a hash set one lookup and a list a search through it. Neither may
+    ;; make the call quadratic: a list is asked through a table of its elements. Nothing
+    ;; is removed, so every arm finds the collection as it was; the arm over the small
+    ;; ones makes four calls, as many elements as the other's one.
+    (let [bulk (fn [n]
+                 (let [xs (vec (range n)) others (vec (range n (* 2 n)))]
+                   {:colls [(java.util.HashSet. xs) (java.util.LinkedHashSet. xs) (java.util.TreeSet. xs) (java.util.ArrayList. xs)
+                            (java.util.ArrayDeque. xs) (java.util.Vector. xs) (java.util.concurrent.CopyOnWriteArrayList. xs)
+                            (.keySet (java.util.HashMap. (zipmap xs xs)))]
+                    :same [xs (java.util.HashSet. xs) (java.util.ArrayList. xs)]
+                    :other [others (java.util.HashSet. others) (java.util.ArrayList. others)]}))
+          k1 (quot n1 25) b1 (bulk k1) b4 (bulk (quot n2 25))
+          calls (fn [{:keys [colls same other]} times]
+                  (dotimes [_ times]
+                    (doseq [c colls s same] (.retainAll c s))
+                    (doseq [c colls o other] (.removeAll c o))))]
+      (calls b1 1)
+      (when-not (every? #(= (range k1) (sort (seq %))) (:colls b1))
+        (println "FAIL complexity java-bulk: wrong values before timing")
+        (System/exit 1))
+      (judge "retainAll of java colls"
+             #(calls b1 4)
+             #(calls b4 1)
+             "removeAll or retainAll looks through the whole of its argument for each element (cd-asker, java/jutil-colls.ss)"))
+
     (if (pos? @failures)
       (do (println (str "complexity: " @failures " section(s) failed"))
           (System/exit 1))

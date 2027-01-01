@@ -179,13 +179,20 @@
 ;; A field read that answers #f rather than escaping: an opaque or uninitialized
 ;; field must not abort a dump that is only trying to find what is in it.
 (define (image-record-field-ref f x)
-  ;; A delay's lock belongs to the current process. An image taken inside
-  ;; locking must not capture the owner's thread or the wait queue.
-  (if (and (eq? (car f) 'monitor) (eq? (record-type-uid (record-rtd x)) 'jolt-monitored-delay-v1))
-      (make-lazy-monitor)
-      (call/cc (lambda (k)
-                 (with-exception-handler (lambda (e) (k #f))
-                   (lambda () ((cdr f) x)))))))
+  (call/cc (lambda (k)
+             (with-exception-handler (lambda (e) (k #f))
+               (lambda () ((cdr f) x))))))
+;; The throwable in a &jolt-throw condition another build wrote, or #f. A delay or future
+;; that failed before v0.8.38 is saved with the condition its throw raised, whose type
+;; was a new one in every build.
+(define (image-foreign-throw x)
+  (and (condition? x)
+       (let loop ((cs (simple-conditions x)))
+         (and (pair? cs)
+              (if (eq? (record-type-name (record-rtd (car cs))) '&jolt-throw)
+                  (let ((fs (image-record-fields (record-rtd (car cs)))))
+                    (box ((cdr (vector-ref fs (fx- (vector-length fs) 1))) (car cs))))
+                  (loop (cdr cs)))))))
 ;; A jrec's descriptor is its TYPE, not its value: every instance of the type
 ;; shares one, and it rides raw in the fasl (which is why its layout is frozen —
 ;; see make-jrdesc). Walking it would copy it per instance, giving each restored
@@ -618,13 +625,17 @@
 ;; has restored them (walk-pmap / walk-pset consult this table); a rebuild
 ;; before the walk would hash keys that may themselves still be legacy records.
 (define image-legacy-rehash (make-weak-eq-hashtable))
+(define image-legacy-mu (make-mutex))
+(define (image-legacy-rehash? m)
+  (and (fx>? (hashtable-size image-legacy-rehash) 0)
+       (jolt-with-mutex image-legacy-mu (hashtable-contains? image-legacy-rehash m))))
 (define (legacy-root->root r) (if (hnode-v1? r) (hnode-v1->hnode r) r))
 (define (legacy-pmap->pmap x)
   (let ((m (legacy-pmap->pmap* x)))
     ;; a v4 array map carried a v1 trie beside its order list, but comes back
     ;; as slots: only a map still in hash mode is rebuilt
     (when (and (hnode-v1? ((record-accessor (record-rtd x) 0) x)) (hnode? (pmap-root m)))
-      (hashtable-set! image-legacy-rehash m #t))
+      (jolt-with-mutex image-legacy-mu (hashtable-set! image-legacy-rehash m #t)))
     m))
 (define (legacy-pmap->pmap* x)
   (let* ((rtd (record-rtd x))
@@ -1152,7 +1163,9 @@
                                                            (image-fnsrc-ns x) ": "
                                                            (image-condition-text e))
                                             empty-pmap))))
-                  (ce wrapper (image-fnsrc-ns x)))))
+                  ;; the compile makes the fn's ns the current one, as a load loop wants it;
+                  ;; the program reading the image keeps the ns it is in
+                  (jolt-with-ns-bound (lambda () (ce wrapper (image-fnsrc-ns x)))))))
       (apply jolt-invoke wfn tfvs))))
 
 ;; Restore fns are tried in registration order; the first that accepts wins —
@@ -1285,6 +1298,13 @@
                      ;; (image-encode-external); restored, it is the live one
                      ((enum-constant? x)
                       (if rebuild? (begin (hashtable-set! memo x x) x) #t))
+                     ;; a class is written as it is, and the copy read back stands for
+                     ;; the one Class of that name. The name of a class that a
+                     ;; redefinition retired finds another, so that copy stays.
+                     ((and restore? (jclass? x) (not (jclass-retired? x)))
+                      (let ((c (jolt-class-for (jclass-name x))))
+                        (hashtable-set! memo x c)
+                        c))
                      ;; R3 read side: image-owned records rebuild first, before
                      ;; user handlers could claim them. A stored fn source record
                      ;; becomes a live closure; a stored handler payload is handed
@@ -1307,6 +1327,9 @@
                         (else (make-mutex))))
                      ((and restore? (image-ref? x))
                       (walk-ref-restore (image-ref-val x) x path))
+                     ((jolt-delay? x) (walk-delay x path))
+                     ((and restore? (image-foreign-throw x))
+                      => (lambda (b) (walk (unbox b) path)))
                      ((and restore? (image-legacy-ref? x))
                       (walk-ref-restore (legacy-ref-val x) x path))
                      ((and restore? (image-legacy-jrec? x))
@@ -1717,7 +1740,7 @@
                             ;; on the read side a rekey verdict means the
                             ;; placement is stale: rebuild in this process
                             (if (or dirty rekey (not (eq? wm m))
-                                    (hashtable-contains? image-legacy-rehash x))
+                                    (image-legacy-rehash? x))
                                 (let ((nx (coll-unshared
                                             (image-map-in-mode (pmap-array? x) (reverse entries)))))
                                   (hashtable-set! memo x nx)
@@ -1766,7 +1789,7 @@
                                   (image-carry-meta! r wm)
                                   r)
                             (if (or dirty rekey (not (eq? wm m))
-                                    (hashtable-contains? image-legacy-rehash (pset-m x)))
+                                    (image-legacy-rehash? (pset-m x)))
                                 (let ((nx (coll-unshared (pset-from-pairs pairs))))
                                   (hashtable-set! memo x nx)
                                   (image-carry-meta! nx wm)
@@ -2114,6 +2137,32 @@
                                      (else (walk-record c path)))))
                       (hashtable-set! memo x nx)
                       nx))))
+             ;; A delay travels as a plain jolt-delay, which every release reads: the
+             ;; body it has yet to run, or its answer. A forcer stores the answer and then
+             ;; lets go of the body, so where neither is to be seen the answer is on its way.
+             (walk-delay
+              (lambda (x path)
+                (define (part v name) (walk v (cons name path)))
+                (define (body)
+                  (and (not (jolt-delay-realized? x))
+                       (or (if (live-delay? x) (live-delay-body x) (jolt-delay-thunk x)) (body))))
+                (or (hashtable-ref memo x #f)
+                    (let ((thunk (part (body) "thunk")))
+                      ;; the body can lead back to this delay, through an atom it closes over
+                      (or (hashtable-ref memo x #f)
+                          (let ((nx (cond ((not rebuild?) #t)
+                                          (restore? (new-live-delay thunk #f jolt-nil #f))
+                                          (else (make-jolt-delay thunk #f jolt-nil #f)))))
+                            (hashtable-set! memo x nx)      ; the answer can hold this delay
+                            (unless thunk
+                              (let ((word (part (jolt-delay-realized? x) "realized?"))
+                                    (value (part (jolt-delay-value x) "value"))
+                                    (exn (part (jolt-delay-exn x) "exn")))
+                                (when rebuild?
+                                  (jolt-delay-value-set! nx value)
+                                  (jolt-delay-exn-set! nx exn)
+                                  (jolt-delay-realized?-set! nx word))))
+                            nx))))))
              (walk-record
               (lambda (x path)
                 (let* ((rtd (record-rtd x))
@@ -2668,7 +2717,7 @@
     (image-world-name-vars (jolt-image-scan (vector 'jolt-world pairs)) pairs)))
 
 (define (jolt-image-restore-world! path)
-  (hashtable-clear! image-restore-stub-tbl)
+  (jolt-with-mutex image-restore-stub-mu (hashtable-clear! image-restore-stub-tbl))
   (let ((w (jolt-image-read path)))
     (unless (and (vector? w) (fx=? (vector-length w) 2) (eq? (vector-ref w 0) 'jolt-world))
       (jolt-throw (jolt-ex-info
@@ -2697,10 +2746,9 @@
               ;; rebuilt closure, still names the first.
               (image-walk v (lambda (o pth)
                               (when (image-stub? o)
-                                (hashtable-set! image-restore-stub-tbl
-                                                (image-stub-id o)
-                                                (cons o (or (image-world-path-var pv (image-stub-path o))
-                                                            k))))))
+                                (let ((entry (cons o (or (image-world-path-var pv (image-stub-path o)) k))))
+                                  (jolt-with-mutex image-restore-stub-mu
+                                    (hashtable-set! image-restore-stub-tbl (image-stub-id o) entry))))))
               (var-root-set! cell v)
               (var-cell-defined?-set! cell #t)
               (set! n (fx+ n 1)))))
@@ -2713,9 +2761,10 @@
 ;; be reached after the fact (the caller holds the graph), so resolvers must be
 ;; registered before read-image for those; this table is the WORLD workflow.
 (define image-restore-stub-tbl (make-eqv-hashtable))
+(define image-restore-stub-mu (make-mutex))
 
 (define (jolt-image-stubs)
-  (let-values (((ks vs) (hashtable-entries image-restore-stub-tbl)))
+  (let-values (((ks vs) (jolt-with-mutex image-restore-stub-mu (hashtable-entries image-restore-stub-tbl))))
     (let loop ((i 0) (acc '()))
       (if (fx>=? i (vector-length ks))
           (apply jolt-vector
@@ -2811,7 +2860,7 @@
       (values r count))))
 
 (define (jolt-image-resolve-stub! id value)
-  (let ((e (hashtable-ref image-restore-stub-tbl id #f)))
+  (let ((e (jolt-with-mutex image-restore-stub-mu (hashtable-ref image-restore-stub-tbl id #f))))
     (unless e
       (jolt-throw (jolt-ex-info
                     (string-append "image: no unresolved stub #"
@@ -2826,7 +2875,7 @@
                            (substring k (fx+ slash 1) (string-length k)))))
       (let-values (((nr cnt) (image-replace-stub (var-cell-root cell) (car e) value)))
         (var-root-set! cell nr)
-        (hashtable-delete! image-restore-stub-tbl id)
+        (jolt-with-mutex image-restore-stub-mu (hashtable-delete! image-restore-stub-tbl id))
         cnt))))
 
 (def-var! "jolt.host" "image-dump-world!" jolt-image-dump-world!)

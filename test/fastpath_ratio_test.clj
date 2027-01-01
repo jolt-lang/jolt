@@ -34,6 +34,8 @@
 ;;                      always took the index scan. If the literal recognizer
 ;;                      stops recognising, the regex arm falls back to the engine
 ;;                      and the ratio jumps.
+;;   class-replace      The same for a literal written as a class or in a group:
+;;                      #"[a]", and #"[.]" for a dot.
 ;;
 ;;   small-file-drain   the regression that ACTUALLY SHIPPED during this work.
 ;;                      A block-reading drain that sizes its scratch to the BLOCK
@@ -369,15 +371,80 @@
 ;;                      reduce resolved its own source's class against the protocol,
 ;;                      3.5x a small list's whole reduce.
 ;;
+;;   inc-value          a number fn called as a value (map inc, every? pos?) asked
+;;   pos-value          of its operand whether it is a Float, a BigDecimal, an
+;;   number-value       atomic or a proxy of Number, one call per kind, before it
+;;   fn-value           looked at the fixnum. The kinds are one table now, read
+;;                      only for what is no Scheme number (seq.ss jolt-num-kind).
+;;                      Each row's reference is a fn as cheap called the same way:
+;;                      1.0, 1.0, 1.7 and 1.1 after, 1.8, 1.9, 3.4 and 2.7 before.
+;;
+;;   get-in-path        get-in of a vector path went through reduce, a closure and
+;;                      a seq of the path. It is a loop over the vector: 1.9x the
+;;                      nested gets after, 5.3x before.
+;;
+;;   jutil-map-eq       = of two java.util maps or sets asked the class graph whether
+;;   jutil-set-eq       each is one, and once more for every key it looked up. What a
+;;                      host collection is comes from the kind its tag is registered
+;;                      under. Against = of two persistent ones that hold the same: 20
+;;                      and 5.3 after, 124 and 52 before.
+;;
+;;   bigdec-abs         a BigDecimal's abs subtracted it from 0, int and long divided a
+;;   bigdec-int         Ratio, and each op multiplied out 10^n to bring two values to
+;;   bigdec-add         one scale and looked *math-context* up by its name. Against the
+;;                      same op on doubles: 1.6, 1.3 and 2.1 after, 5.8, 3.0 and 6.9
+;;                      before.
+;;
+;;   stream-count       count described the whole pipeline to learn whether its size is
+;;                      known, and made a spliterator, which lists the collection, to
+;;                      describe a source. Against anyMatch over the same three elements:
+;;                      2.0 after, 5.9 before.
+;;
+;;   static-no-args     whether (Collectors/joining) reads a field or calls a method is
+;;                      decided as it runs, and each time looked the class up by two
+;;                      spellings of its name. Against the call with one argument, whose
+;;                      procedure its site keeps: 1.5 after, 18 before.
+;;
 ;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
 ;;                      class name and walked the class graph on every call,
 ;;                      ~4x a String hit. The site reads a primitive array's kind
 ;;                      inline, as it does a String's, so the two cost the same
 ;;                      (~1.3).
 ;;
+;;   some-chunk         `some` walks its source's seq, and reads a chunk (a range,
+;;   some-array         a realized lazy seq) or an array in place, by index
+;;                      (natives-seq.ss core-some), so each costs what a vector
+;;                      of the same elements does; a first and a next for each
+;;                      element cost twice that and more. some-alloc counts the
+;;                      bytes: a set, a map and an array give it no cell that
+;;                      their reduce does not make.
+;;
+;;   instant-now        Instant/now with no argument reads the clock and makes the
+;;   local-now          Instant; a local class's `now` adds the default zone's
+;;                      offset, from the one TimeZone the date layer keeps. Asking
+;;                      whether no argument is a program's own Clock looks the
+;;                      class up by name, and a TimeZone made for the call looks
+;;                      its offset up again: 2 and 3 times the cost.
+;;
+;;   symbol-token       whether a character ends a symbol was a test against each of
+;;                      thirteen, for every character of every token. It is a look into
+;;                      a table. Against a string of the same length.
+;;
+;;   uuid-parse         a UUID's text was split into lists of digits and put together
+;;                      as a bignum. Its halves are made in place. Against parseLong of
+;;                      fifteen hex digits.
+;;
+;;   shared-read        a stream has a lock once a second thread has started. A read or
+;;   shared-line        a write that stays within the buffer takes it for that moment
+;;   shared-write       alone (stream-lock.ss stream-call), not under an unwind of its
+;;                      own, which cost four times what the call does. Against a call
+;;                      that takes no lock, markSupported: 1.8, 4.5 and 3.3 after, 10, 12
+;;                      and 13 before.
+;;
 (ns fastpath-ratio-test
   (:require [clojure.core.protocols :as p]
             [clojure.data.json :as json]
+            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (def ^:private samples 3)
@@ -589,6 +656,15 @@
 (defn- read-form-from-string []
   (first (read-string (slurp src-path))))
 
+(def ^:private small-forms (apply str (repeat 20000 "1\n")))
+(defn- read-small-from-stream []
+  (let [r (java.io.PushbackReader. (java.io.StringReader. small-forms))]
+    (dotimes [_ 20000] (edn/read r))))
+(defn- read-small-from-string []
+  (dotimes [_ 20000] (read-string "1")))
+(def ^:private long-symbol-text (apply str "n" (repeat 15 "ame-of-it")))
+(def ^:private long-string-text (str "\"" long-symbol-text "\""))
+
 (defn- drain-chunked []
   (with-open [r (java.io.InputStreamReader. (java.io.FileInputStream. data-path) "UTF-8")]
     (let [cbuf (char-array 65536)]
@@ -769,8 +845,110 @@
 (def ^:private gate-inst-n 1)
 (def ^:private gate-inst-bytes (byte-array 1))
 
+;; Numbers and maps keyed by them, called the way library code calls them: as values,
+;; so no site of the compiler's own can answer. In a fn of its own, as
+;; judge-library-steps! is.
+(def ^:private gate-longs (vec (range 1 101)))
+(def ^:private gate-a-fn (fn [x] x))
+(def ^:private gate-nested {:a {:b {:c 1}}})
+(def ^:private gate-path [:a :b :c])
+(def ^:private gate-decimals [1.5M 2.25M 123456789.123456789M 42M])
+(def ^:private gate-doubles [1.5 2.25 123456789.123456789 42.0])
+(defn- judge-number-steps! []
+  (judge! "inc-value"
+          #(dotimes [_ 6000] (mapv identity gate-longs))
+          #(dotimes [_ 6000] (mapv inc gate-longs))
+          1.5)
+  (judge! "pos-value"
+          #(dotimes [_ 6000] (every? some? gate-longs))
+          #(dotimes [_ 6000] (every? pos? gate-longs))
+          1.5)
+  (let [f gate-a-fn string? string? fn? fn? number? number?]
+    (judge! "number-value"
+            #(dotimes [_ 600000] (string? nil))
+            #(dotimes [_ 600000] (number? nil))
+            2.8)
+    (judge! "fn-value"
+            #(dotimes [_ 600000] (string? f))
+            #(dotimes [_ 600000] (fn? f))
+            1.8))
+  (judge! "get-in-path"
+          #(let [m gate-nested] (dotimes [_ 200000] (get (get (get m :a) :b) :c)))
+          #(let [m gate-nested p gate-path] (dotimes [_ 200000] (get-in m p)))
+          3.0)
+  (let [ds gate-decimals fs gate-doubles]
+    (judge! "bigdec-abs" #(dotimes [_ 60000] (mapv abs fs)) #(dotimes [_ 60000] (mapv abs ds)) 3.2)
+    (judge! "bigdec-int" #(dotimes [_ 60000] (mapv int fs)) #(dotimes [_ 60000] (mapv int ds)) 2.2)
+    (judge! "bigdec-add" #(dotimes [_ 60000] (reduce + fs)) #(dotimes [_ 60000] (reduce + ds)) 4.0)))
+
+;; = of two java.util collections against = of two persistent ones holding the same.
+(defn- judge-java-equality! []
+  (let [equal (fn [a b] #(dotimes [_ 60000] (= a b)))
+        m {:a 1 :b 2} s #{1 2 3}]
+    (judge! "jutil-map-eq"
+            (equal m (into {} [[:b 2] [:a 1]]))
+            (equal (java.util.HashMap. ^java.util.Map m) (java.util.HashMap. ^java.util.Map m))
+            45.0)
+    (judge! "jutil-set-eq"
+            (equal s (into #{} [3 2 1]))
+            (equal (java.util.HashSet. ^java.util.Collection s) (java.util.HashSet. ^java.util.Collection s))
+            16.0)))
+
+(defn- judge-java-calls! []
+  (judge! "static-no-args"
+          #(dotimes [_ 200000] (java.util.stream.Collectors/joining ","))
+          #(dotimes [_ 200000] (java.util.stream.Collectors/joining))
+          6.0)
+  (let [l (java.util.ArrayList. [1 2 3])]
+    (judge! "stream-count"
+            #(dotimes [_ 40000] (.anyMatch (.stream l) even?))
+            #(dotimes [_ 40000] (.count (.filter (.stream l) even?)))
+            4.0)))
+
+;; Last of all: the second thread stays started for the rest of the process.
+(defn- judge-shared-streams! []
+  (when (some judged? ["shared-read" "shared-line" "shared-write"])
+    @(future nil))
+  (let [free (java.io.StringReader. "x")
+        text (apply str (repeat 100000 "x"))
+        lines (apply str (repeat 20000 "ab\n"))]
+    (judge! "shared-read"
+            #(dotimes [_ 100000] (.markSupported free))
+            #(let [r (java.io.StringReader. text)] (dotimes [_ 100000] (.read r)))
+            5.5)
+    (judge! "shared-line"
+            #(dotimes [_ 20000] (.markSupported free))
+            #(let [r (java.io.BufferedReader. (java.io.StringReader. lines))] (dotimes [_ 20000] (.readLine r)))
+            8.5)
+    (judge! "shared-write"
+            #(dotimes [_ 100000] (.markSupported free))
+            #(let [w (java.io.BufferedWriter. (java.io.StringWriter.))] (dotimes [_ 100000] (.write w "x")))
+            7.5)))
+
 ;; In a fn of its own: try-deep's reading depends on how much stack -main's frame
 ;; takes above it (1.74 -> 2.95 on x86 CI with these rows written there).
+(defn- judge-bindings! []
+  ;; A `binding` of one var pushes a frame and pops it: two stores into a box of the
+  ;; thread's own. As writes of a thread parameter each took Chez's tc mutex.
+  (judge! "binding-push"
+          #(dotimes [i 200000] (try (vector i) (finally (vector i))))
+          #(dotimes [i 200000] (binding [*gate-top* i] nil))
+          ;; 1.6 after, 3.8 to 5.9 before
+          2.7)
+  ;; A program's entry binds sixteen vars or so, and bound-fn* keeps them as a map.
+  ;; Hashing each of them was nine tenths of it.
+  (let [kvs (into [] (mapcat (fn [i] [(keyword (str "k" i)) i])) (range 16))]
+    (judge! "bound-fn"
+            #(dotimes [_ 20000] (apply array-map kvs))
+            #(dotimes [_ 20000] (bound-fn* identity))
+            ;; 2.6 after, 25 before
+            6.0))
+  ;; @ of a ref asks whether a transaction runs and reads a field. It is the same call as
+  ;; @ of an atom, and went through the questions for every other reference first.
+  (let [reads (fn [x] #(dotimes [_ 400000] (deref x)))]
+    ;; 2.9 after, 6.1 to 7.1 before
+    (judge! "ref-deref" (reads (atom 1)) (reads (ref 1)) 4.3)))
+
 (defn- judge-library-steps! []
   ;; The rest of what reading a CSV, writing JSON with a value-fn and a
   ;; core.match backtrack do per character, per entry and per level.
@@ -856,6 +1034,23 @@
   ;; costs. Was ~70x when the drain went per-character through method dispatch.
   (judge! "reader-vs-string" read-form-from-string read-form-from-stream 8.0)
 
+  ;; One small form after another: most of the cost is what stands around each read of a
+  ;; stream. 2.7 after on macOS/x86_64 and 4.3 on Android arm64, 5+ before.
+  (judge! "small-reads" read-small-from-string read-small-from-stream 5.0)
+
+  ;; A symbol's characters are looked up in a table, a string's compared with two: 1.3 to
+  ;; 1.6 after, 2.3 to 2.8 before.
+  (judge! "symbol-token"
+          #(dotimes [_ 20000] (read-string long-string-text))
+          #(dotimes [_ 20000] (read-string long-symbol-text))
+          1.9)
+
+  ;; 0.8 after, 2.6 before
+  (judge! "uuid-parse"
+          #(dotimes [_ 20000] (Long/parseLong "f81d4fae7dec11d" 16))
+          #(dotimes [_ 20000] (parse-uuid "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"))
+          1.5)
+
   ;; The memory-bounded read must not be slower than reading the whole file.
   ;; Was 2.7x when the fill loop went through the checked generic array setter.
   (judge! "chunked-vs-slurp" slurp-whole drain-chunked 2.0)
@@ -878,6 +1073,10 @@
   (judge! "literal-replace"
           #(count (str/replace payload "abc" "xyz"))
           #(count (str/replace payload #"abc" "xyz"))
+          3.0)
+  (judge! "class-replace"
+          #(count (str/replace payload "a" "x"))
+          #(count (str/replace payload #"[a]" "x"))
           3.0)
 
   ;; Reading N small files must not cost wildly more than reading their bytes
@@ -1398,12 +1597,46 @@
             8.0))
 
   (judge-library-steps!)
+  (judge-number-steps!)
+  (judge-java-equality!)
+  (judge-java-calls!)
+  (judge-bindings!)
 
   (judge! "aget-untyped"
           #(dotimes [_ 2000] (gate-scan-hinted gate-scan-bytes))
           #(dotimes [_ 2000] (gate-scan-unhinted gate-scan-untyped))
           ;; 1.24 after, 2.1-2.45 before
           1.8)
+
+  (let [miss #(= % :zz)
+        by-reduce (fn [src] (reduce (fn [_ x] (let [v (miss x)] (if v (reduced v) nil))) nil src))
+        r (range 1000) v (vec r) a (object-array r)]
+    (judge! "some-chunk"
+            #(dotimes [_ 2000] (some miss v))
+            #(dotimes [_ 2000] (some miss (range 1000)))
+            1.5)
+    (judge! "some-array"
+            #(dotimes [_ 2000] (some miss v))
+            #(dotimes [_ 2000] (some miss a))
+            1.5)
+    (let [per (fn [f src] (quot (reduce min (repeatedly 5 #(bytes-of (fn [] (f src))))) 1000))
+          srcs [(set r) (zipmap r r) (into (sorted-set) r) a (long-array 1000)]
+          by-some (mapv #(per (fn [s] (some miss s)) %) srcs)
+          by-red (mapv #(per by-reduce %) srcs)]
+      (check! "some-alloc" (every? true? (map #(<= %1 (+ %2 8)) by-some by-red))
+              (format "bytes an element over a set, a map, a sorted set, an object and a long array: some %s, reduce %s (want no more)"
+                      by-some by-red))))
+
+  (judge! "instant-now"
+          #(dotimes [_ 40000] (java.time.Instant/ofEpochMilli (System/currentTimeMillis)))
+          #(dotimes [_ 40000] (java.time.Instant/now))
+          ;; reads 1.66, and 4.0 with the class lookup
+          2.3)
+  (judge! "local-now"
+          #(dotimes [_ 40000] (java.time.Instant/ofEpochMilli (System/currentTimeMillis)))
+          #(dotimes [_ 40000] (java.time.LocalDateTime/now))
+          ;; reads 1.9, and 7.5 with both lookups
+          3.0)
 
   ;; These two last, since what they register stays for the rest of the process.
   ;; Once a program extends CollReduce to any class of the host's, a reduce asks
@@ -1430,6 +1663,7 @@
           #(dotimes [_ 200000] (instance? java.io.Serializable gate-inst-bytes))
           ;; ~1.3 after, ~4 before
           2.5)
+  (judge-shared-streams!)
 
   (.delete (java.io.File. src-path))
   (.delete (java.io.File. data-path))

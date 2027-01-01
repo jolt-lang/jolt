@@ -28,15 +28,12 @@
   (let ((a (assoc name jxc-arities)))
     (unless a (error 'jxc-arity-of "no arity for" name))
     (host-arity-of (cdr a) #t f)))
-(define (jxc-npe-if-nil! . xs) (for-each (lambda (x) (when (jolt-nil? x) (jx-npe))) xs))
+(define-syntax jxc-npe-if-nil!
+  (syntax-rules () ((_ x ...) (begin (when (jolt-nil? x) (jx-npe)) ...))))
 (define (jxc-elems c) (seq->list (jolt-seq c)))
 (define (jxc-to-array elems)
   (case-lambda ((self) (cd-to-array (elems self) '())) ((self a) (cd-to-array (elems self) (list a)))))
 
-;; a Vector / CopyOnWriteArrayList's reversed() view, state #(list)
-(define (rev-list r) (vector-ref (jhost-state r) 0))
-(define (rev-n r) (cd-size (rev-list r)))
-(define (rev-elems r) (reverse (jxc-elems (rev-list r))))
 (define (jx-isa? x cls) (let ((c (guard (e (#t #f)) (jolt-class-name x)))) (and (string? c) (jch-isa? c cls))))
 
 ;; ======================================================================================
@@ -85,6 +82,7 @@
   (list (cons "sequencedKeySet" (lambda (self) (make-jhost "jx-seq-keyset" (vector self))))
         (cons "sequencedValues" (lambda (self) (make-jhost "jx-seq-values" (vector self))))
         (cons "sequencedEntrySet" (lambda (self) (make-jhost "jx-seq-entryset" (vector self))))))
+(iface-defaults! "java.util.SequencedMap" (map (lambda (m) (list (car m) 0 (cdr m))) seq-view-methods))
 ;; ConcurrentSkipListMap's three map tags take the same views, registered at the
 ;; end of jutil-concurrent.ss: they override the class's own there, after it.
 (for-each (lambda (t) (register-host-methods! t seq-view-methods)) tm-map-tags)
@@ -92,35 +90,136 @@
 ;; ======================================================================================
 ;; reversed() views
 ;; ======================================================================================
-;; List.reversed(): ReverseOrderListView, a live view through the list's own get /
-;; set / add / remove at mirrored indexes. State #(list). An ArrayList's, an
-;; unmodifiable list's (jutil-views.ss) and a Vector's all answer through it.
-(define (rev-remove-index self i)
-  (let ((i (if (fixnum? i) i (jnum->exact i))))
-    (cd-index-check! i (rev-n self))
-    (jolt-list-remove-index (rev-list self) (->num (fx- (fx- (rev-n self) 1) i)))))
-(define (rev-remove-object self x)
-  (let ((k (cd-last-index-of (rev-list self) x)))
-    (if (fx<? k 0) #f (begin (jolt-list-remove-index (rev-list self) (->num k)) #t))))
-(jx-class! "jx-reverse-list" "java.util.ReverseOrderListView$Rand" '("java.util.ReverseOrderListView" "java.util.RandomAccess"))
-(jch-register-supers! "java.util.ReverseOrderListView" '("java.util.List"))
-(register-host-methods! "jx-reverse-list"
-  (list (cons "size" (lambda (self) (->num (rev-n self))))
-        (cons "get" (lambda (self i) (let ((i (jnum->exact i))) (cd-index-check! i (rev-n self))
-                                       (cd-get (rev-list self) (fx- (fx- (rev-n self) 1) i)))))
-        (cons "set" (lambda (self i x) (let ((i (jnum->exact i))) (cd-index-check! i (rev-n self))
-                                         (cd-call (rev-list self) "set" (->num (fx- (fx- (rev-n self) 1) i)) x))))
-        (cons "add" (case-lambda
-                      ((self x) (cd-call (rev-list self) "add" (->num 0) x) #t)
-                      ((self i x) (cd-call (rev-list self) "add" (->num (fx- (rev-n self) (jnum->exact i))) x) jolt-nil)))
-        (cons "remove" rev-remove-object)
-        (cons "iterator" (lambda (self) (make-jutil-iterator "jx-reverse-list-itr" (rev-elems self) (lambda (x) (jx-uoe)))))
-        (cons "reversed" (lambda (self) (rev-list self)))))
-(jx-class! "jx-reverse-list-itr" "java.util.ReverseOrderListView$DescendingIterator" '("java.util.Iterator"))
-(register-jutil-iterator! "jx-reverse-list-itr")
-(jx-register! "jx-reverse-list" 'ralist rev-elems rev-n #f #f)
-(register-list-removers! "jx-reverse-list" rev-remove-object rev-remove-index)
-;; Deque.reversed(): ReverseOrderDequeView, each end swapped for the other.
+;; List.reversed(): ReverseOrderListView, a live view of any java.util.List, a shim or
+;; a program's own, through its get / set / add / remove at mirrored indexes and its
+;; listIterator from the end. A change goes to the list as the view's method says,
+;; so clear and removeIf are the list's own, and an iterator is as fail-fast as the
+;; list's is. State #(list writable?): a view of an immutable list refuses every write
+;; before it looks at its arguments.
+(define (rev-list r) (vector-ref (jhost-state r) 0))
+(define (rev-writable! r) (unless (vector-ref (jhost-state r) 1) (jx-uoe)))
+(define (rev-n r) (cd-size (rev-list r)))
+(define (rev-elems r) (reverse (jxc-elems (rev-list r))))
+;; index I of the view as the list's; only an index in range has one
+(define (rev-index r i) (let ((n (rev-n r)) (i (jnum->exact i))) (cd-index-check! i n) (->num (fx- (fx- n 1) i))))
+(define (rev-position r i)
+  (let ((n (rev-n r)) (i (jnum->exact i)))
+    (unless (and (fx>=? i 0) (fx<=? i n))
+      (throw-jvm 'IndexOutOfBoundsException
+                 (string-append "Index: " (number->string i) ", Size: " (number->string n))))
+    (->num (fx- n i))))
+(define (rev-found r i) (let ((i (jnum->exact i))) (->num (if (fx<? i 0) -1 (fx- (fx- (rev-n r) 1) i)))))
+(define (rev-remove-object r x)
+  (let ((it (jx-call r "iterator" '())))
+    (let loop ()
+      (cond ((not (jolt-truthy? (jx-call it "hasNext" '()))) #f)
+            ((objects-equals? x (jx-call it "next" '())) (jx-call it "remove" '()) #t)
+            (else (loop))))))
+;; addAll(c) and addAll(i, c), into the list at the position AT answers for the view
+(define (rev-add-all! r at c)
+  (let ((xs (jutil-arg-elems c)))
+    (if (null? xs) #f (jx-call (rev-list r) "addAll" (list (at) (list->cseq (reverse xs)))))))
+(define rev-list-methods
+  (append
+    (map (lambda (m) (cons m (jxc-arity-of m (lambda (self . args) (jx-call (rev-list self) m args)))))
+         '("isEmpty" "contains" "containsAll"))
+    (list
+      (cons "size" (lambda (self) (->num (rev-n self))))
+      (cons "get" (lambda (self i) (jx-call (rev-list self) "get" (list (rev-index self i)))))
+      (cons "indexOf" (lambda (self x) (rev-found self (jx-call (rev-list self) "lastIndexOf" (list x)))))
+      (cons "lastIndexOf" (lambda (self x) (rev-found self (jx-call (rev-list self) "indexOf" (list x)))))
+      (cons "set" (lambda (self i x) (rev-writable! self) (jx-call (rev-list self) "set" (list (rev-index self i) x))))
+      (cons "add" (case-lambda
+                    ((self x) (rev-writable! self) (jx-call (rev-list self) "add" (list (->num 0) x)) #t)
+                    ((self i x) (rev-writable! self) (jx-call (rev-list self) "add" (list (rev-position self i) x)) jolt-nil)))
+      (cons "addAll" (case-lambda
+                       ((self c) (rev-writable! self) (rev-add-all! self (lambda () (->num 0)) c))
+                       ((self i c) (rev-writable! self)
+                                   (let ((at (rev-position self i))) (rev-add-all! self (lambda () at) c)))))
+      (cons "remove" (lambda (self x) (rev-writable! self) (rev-remove-object self x)))
+      (cons "remove(int)" (lambda (self i) (rev-writable! self) (cd-remove-at (rev-list self) (rev-index self i))))
+      (cons "removeAll" (lambda (self c) (rev-writable! self) (jutil-need-coll c) (cd-iter-remove! self (cd-asker c))))
+      (cons "retainAll" (lambda (self c) (rev-writable! self) (jutil-need-coll c)
+                          (cd-iter-remove! self (cd-lacks c))))
+      (cons "removeIf" (lambda (self p) (rev-writable! self) (jx-call (rev-list self) "removeIf" (list p))))
+      (cons "clear" (lambda (self) (rev-writable! self) (jx-call (rev-list self) "clear" '())))
+      (cons "replaceAll" (lambda (self f) (rev-writable! self) (jx-call (rev-list self) "replaceAll" (list f))))
+      (cons "sort" (lambda (self c) (rev-writable! self) (jx-call (rev-list self) "sort" (list (tm-reverse-of c)))))
+      (cons "iterator" (lambda (self) (rev-iterator self #t (->num (rev-n self)))))
+      (cons "listIterator" (case-lambda ((self) (rev-iterator self #f (->num (rev-n self))))
+                                        ((self i) (rev-iterator self #f (rev-position self i)))))
+      (cons "subList" (lambda (self from to)
+                        (let ((from (jnum->exact from)) (to (jnum->exact to)) (n (rev-n self)))
+                          (unless (and (fx<=? 0 from) (fx<=? from to) (fx<=? to n))
+                            (throw-jvm 'IndexOutOfBoundsException
+                                       (string-append "Range [" (number->string from) ", " (number->string to)
+                                                      ") out of bounds for length " (number->string n))))
+                          (rev-sub-list self "jx-reverse-seqlist" n from to))))
+      ;; the list's own array reversed, as the JDK's view asks for it
+      (cons "toArray" (case-lambda ((self) (cd-to-array (rev-array self) '()))
+                                   ((self a) (cd-to-array (rev-array self) (list a)))))
+      (cons "spliterator" (lambda (self) ((spl-iter-of "java.util.Spliterators$IteratorSpliterator" spl-OSS) self)))
+      (cons "reversed" (lambda (self) (rev-list self))))))
+(define (rev-array r) (reverse (seq->list (jolt-seq (jx-call (rev-list r) "toArray" '())))))
+(define (rev-sub-list r tag n from to)
+  (make-jhost tag (vector (jx-call (rev-list r) "subList" (list (->num (fx- n to)) (->num (fx- n from))))
+                          (vector-ref (jhost-state r) 1))))
+;; The view's iterators: the list's own list iterator, from POSITION, walked
+;; backwards. State #(list-iterator view steps), STEPS the rvi-steps of the list iterator.
+(define rvi-site (jolt-host-site-make))
+(define (rev-iterator r itr? position)
+  (let ((it (jolt-host-site-call1 rvi-site (rev-list r) "listIterator" position)))
+    (make-jhost (if (string=? (jhost-tag r) "jx-cow-reversed")
+                    (if itr? "jx-cow-reversed-itr" "jx-cow-reversed-listitr")
+                    (if itr? "jx-reverse-list-itr" "jx-reverse-list-listitr"))
+                (vector it r (rvi-steps-of it)))))
+;; #(tag epoch hasPrevious previous): the two methods a walk calls of the last kind of list
+;; iterator walked, TAG #f for one that is no host object
+(define rvi-steps (vector #f -1 #f #f))
+(define (rvi-steps-of it)
+  (let ((s rvi-steps) (t (and (jhost? it) (jhost-tag it))))
+    (if (and (eq? (vector-ref s 0) t) (fx=? (vector-ref s 1) host-methods-epoch))
+        s
+        (let ((s (vector t host-methods-epoch
+                         (iterator-seq-method it "hasPrevious") (iterator-seq-method it "previous"))))
+          (set! rvi-steps s)
+          s))))
+(define (rvi-step i) (lambda (self) (let ((st (jhost-state self))) ((vector-ref (vector-ref st 2) i) (vector-ref st 0)))))
+(define (rvi-call self m . args) (jx-call (vector-ref (jhost-state self) 0) m args))
+(define (rvi-write self m . args)
+  (rev-writable! (vector-ref (jhost-state self) 1))
+  (apply rvi-call self m args)
+  jolt-nil)
+(define (rvi-next-index self)
+  (fx- (rev-n (vector-ref (jhost-state self) 1)) (jnum->exact (rvi-call self "nextIndex"))))
+;; what is left of the walk: the list's elements before the list iterator's cursor
+(define (rvi-rest self)
+  (let ((xs (jxc-elems (rev-list (vector-ref (jhost-state self) 1)))))
+    (reverse (list-head xs (fxmin (length xs) (jnum->exact (rvi-call self "nextIndex")))))))
+(define rev-iterator-methods
+  (list (cons "hasNext" (rvi-step 2))
+        (cons "next" (rvi-step 3))
+        (cons "remove" (lambda (self) (rvi-write self "remove")))))
+(define rev-list-iterator-methods
+  (append rev-iterator-methods
+    (list (cons "hasPrevious" (lambda (self) (rvi-call self "hasNext")))
+          (cons "previous" (lambda (self) (rvi-call self "next")))
+          (cons "nextIndex" (lambda (self) (->num (rvi-next-index self))))
+          (cons "previousIndex" (lambda (self) (->num (fx- (rvi-next-index self) 1))))
+          (cons "set" (lambda (self x) (rvi-write self "set" x)))
+          (cons "add" (lambda (self x) (rvi-write self "add" x) (rvi-call self "previous") jolt-nil)))))
+(for-each
+  (lambda (r)
+    (jx-class! (car r) (cadr r) (list (caddr r)))
+    (register-host-methods! (car r) (cadddr r))
+    (jx-register! (car r) 'iter rvi-rest #f #f #f))
+  (list (list "jx-reverse-list-itr" "java.util.ReverseOrderListView$DescendingIterator" "java.util.Iterator" rev-iterator-methods)
+        (list "jx-reverse-list-listitr" "java.util.ReverseOrderListView$DescendingListIterator" "java.util.ListIterator" rev-list-iterator-methods)
+        (list "jx-cow-reversed-itr" "java.util.concurrent.CopyOnWriteArrayList$Reversed$DescendingIterator" "java.util.Iterator" rev-iterator-methods)
+        (list "jx-cow-reversed-listitr" "java.util.concurrent.CopyOnWriteArrayList$Reversed$DescendingListIterator" "java.util.ListIterator" rev-list-iterator-methods)))
+
+;; Deque.reversed(): ReverseOrderDequeView, each end swapped for the other. State
+;; #(deque).
 (define (rvd-d r) (vector-ref (jhost-state r) 0))
 (define rvd-swaps
   '(("addFirst" . "addLast") ("addLast" . "addFirst") ("offerFirst" . "offerLast") ("offerLast" . "offerFirst")
@@ -128,39 +227,83 @@
     ("getFirst" . "getLast") ("getLast" . "getFirst") ("removeFirst" . "removeLast") ("removeLast" . "removeFirst")
     ("removeFirstOccurrence" . "removeLastOccurrence") ("removeLastOccurrence" . "removeFirstOccurrence")
     ("push" . "addLast") ("pop" . "removeLast") ("poll" . "pollLast") ("peek" . "peekLast") ("element" . "getLast")
-    ("offer" . "offerFirst") ("add" . "addFirst") ("iterator" . "descendingIterator") ("descendingIterator" . "iterator")))
+    ("offer" . "offerFirst") ("descendingIterator" . "iterator")))
+(define rvd-swapped-methods
+  (map (lambda (s) (cons (car s) (jxc-arity-of (car s) (lambda (self . args) (jx-call (rvd-d self) (cdr s) args)))))
+       rvd-swaps))
 (jx-class! "jx-reverse-deque" "java.util.ReverseOrderDequeView" '("java.util.Deque"))
 (register-host-methods! "jx-reverse-deque"
   (append
-    (map (lambda (s)
-           (cons (car s) (jxc-arity-of (car s)
-                           (lambda (self . args)
-                             (let ((r (jx-call (rvd-d self) (cdr s) args)))
-                               (if (string=? (car s) "add") #t r))))))
-         rvd-swaps)
-    (list (cons "size" (lambda (self) (jx-call (rvd-d self) "size" '())))
-          (cons "isEmpty" (lambda (self) (jx-call (rvd-d self) "isEmpty" '())))
-          (cons "contains" (lambda (self x) (jx-call (rvd-d self) "contains" (list x))))
+    rvd-swapped-methods
+    (map (lambda (m) (cons m (jxc-arity-of m (lambda (self . args) (jx-call (rvd-d self) m args)))))
+         '("size" "isEmpty" "contains" "containsAll" "clear"))
+    (list (cons "iterator" (lambda (self) (jx-call (rvd-d self) "descendingIterator" '())))
+          (cons "add" (lambda (self x) (jx-call (rvd-d self) "addFirst" (list x)) #t))
           (cons "remove" (case-lambda ((self) (jx-call (rvd-d self) "removeLast" '()))
-                                      ((self x) (jx-call (rvd-d self) "removeLastOccurrence" (list x)))))
+                                      ((self x) (rev-remove-object self x))))
+          (cons "spliterator" (lambda (self) ((spl-iter-of "java.util.Spliterators$IteratorSpliterator" spl-OSS) self)))
           (cons "reversed" (lambda (self) (rvd-d self))))))
 (jx-register! "jx-reverse-deque" 'coll (lambda (r) (reverse (jxc-elems (rvd-d r)))) (lambda (r) (jolt-count (rvd-d r))) #f #f)
-;; List.reversed is ReverseOrderListView over the list (jx-reverse-list above),
-;; except where a class overrides it: LinkedList's own view, CopyOnWriteArrayList's
-;; Reversed. Deque.reversed is ReverseOrderDequeView. Each reads and writes the
-;; list it reverses, so an unmodifiable or immutable list refuses the writes.
+;; The list views by tag. A RandomAccess list's is RandomAccess too, its sub-lists'
+;; and any other list's not. A LinkedList's is a LinkedList: the list view, with the
+;; Deque view's methods for what a List has not.
 (for-each (lambda (r)
             (jx-class! (car r) (cadr r) (caddr r))
-            (register-host-methods! (car r) (host-method-entries "jx-reverse-list"))
-            (register-list-removers! (car r) rev-remove-object rev-remove-index)
-            (jx-register! (car r) (cadddr r) rev-elems rev-n #f #f))
-          '(("jx-reverse-linkedlist" "java.util.LinkedList$ReverseOrderLinkedListView" ("java.util.LinkedList") list)
+            (register-host-methods! (car r) rev-list-methods)
+            (jx-register! (car r) (cadddr r) rev-elems rev-n #f #f)
+            (register-modcount! (car r) (lambda (v) (jutil-modcount (rev-list v)))))
+          '(("jx-reverse-list" "java.util.ReverseOrderListView$Rand" ("java.util.ReverseOrderListView" "java.util.RandomAccess") ralist)
+            ("jx-reverse-seqlist" "java.util.ReverseOrderListView" ("java.util.List") list)
+            ("jx-reverse-linkedlist" "java.util.LinkedList$ReverseOrderLinkedListView" ("java.util.LinkedList") list)
             ("jx-cow-reversed" "java.util.concurrent.CopyOnWriteArrayList$Reversed" ("java.util.List" "java.util.RandomAccess") ralist)))
-(define (jx-reversed-by tag) (list (cons "reversed" (lambda (self) (make-jhost tag (vector self))))))
+(register-host-methods! "jx-reverse-linkedlist"
+  (append rvd-swapped-methods
+          (list (cons "remove" (case-lambda ((self) (jx-call (rvd-d self) "removeLast" '()))
+                                            ((self x) (rev-remove-object self x)))))))
+;; CopyOnWriteArrayList's asks the list at the mirrored index without a check of its
+;; own, and removes through the list, whose iterators refuse to.
+(define (cwr-mirror r i) (->num (fx- (rev-n r) (jnum->exact i))))
+(define (cwr-index r i) (->num (fx- (fx- (rev-n r) 1) (jnum->exact i))))
+(register-host-methods! "jx-cow-reversed"
+  (append
+    (map (lambda (m) (cons m (lambda (self c) (jx-call (rev-list self) m (list c))))) '("removeAll" "retainAll"))
+    (list
+      (cons "get" (lambda (self i) (jx-call (rev-list self) "get" (list (cwr-index self i)))))
+      (cons "set" (lambda (self i x) (jx-call (rev-list self) "set" (list (cwr-index self i) x))))
+      (cons "add" (case-lambda ((self x) (jx-call (rev-list self) "add" (list (->num 0) x)) #t)
+                               ((self i x) (jx-call (rev-list self) "add" (list (cwr-mirror self i) x)) jolt-nil)))
+      (cons "addAll" (case-lambda ((self c) (rev-add-all! self (lambda () (->num 0)) c))
+                                  ((self i c) (rev-add-all! self (lambda () (cwr-mirror self i)) c))))
+      (cons "remove" (lambda (self x)
+                       (let ((i (jnum->exact (jx-call (rev-list self) "lastIndexOf" (list x)))))
+                         (and (fx>=? i 0) (begin (cd-remove-at (rev-list self) i) #t)))))
+      (cons "remove(int)" (lambda (self i) (cd-remove-at (rev-list self) (cwr-index self i))))
+      ;; toArray(T[]) fills no array it is given, only takes its class
+      (cons "toArray" (case-lambda ((self) (cd-to-array (rev-array self) '()))
+                                   ((self a) (cd-to-array (rev-array self)
+                                                          (list (if (jolt-array? a) (make-jolt-array (vector) (jolt-array-kind a)) a))))))
+      (cons "listIterator" (case-lambda ((self) (rev-iterator self #f (->num (rev-n self))))
+                                        ((self i) (let ((at (cwr-mirror self i)))
+                                                    (unless (fx<=? 0 (jnum->exact at) (rev-n self))
+                                                      (throw-jvm 'IndexOutOfBoundsException jolt-nil))
+                                                    (rev-iterator self #f at)))))
+      (cons "subList" (lambda (self from to) (rev-sub-list self "jx-cow-reversed" (rev-n self) (jnum->exact from) (jnum->exact to)))))))
+;; reversed for the lists and the deque that answer with their tag's own row; any other
+;; list gets its view from List's row, and any other deque from Deque's.
+(define (jx-reversed-by tag) (list (cons "reversed" (lambda (self) (make-jhost tag (vector self #t))))))
 (for-each (lambda (t) (register-host-methods! t (jx-reversed-by "jx-reverse-list")))
-          '("arraylist" "arrays-aslist" "immutable-list" "jx-unmod-list" "jx-unmod-ralist" "jx-sync-list" "jx-sync-ralist"))
+          '("arraylist" "arrays-aslist" "jx-vector" "jx-stack" "jx-unmod-ralist" "jx-sync-ralist"))
+(for-each (lambda (t) (register-host-methods! t (jx-reversed-by "jx-reverse-seqlist"))) '("jx-unmod-list" "jx-sync-list"))
+(register-host-methods! "immutable-list"
+  (list (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self #f))))))
 (register-host-methods! "linkedlist" (jx-reversed-by "jx-reverse-linkedlist"))
-(register-host-methods! "arraydeque" (jx-reversed-by "jx-reverse-deque"))
+(iface-defaults! "java.util.List"
+  (list (list "reversed" 0
+              (lambda (self)
+                (make-jhost (if (jx-isa? self "java.util.RandomAccess") "jx-reverse-list" "jx-reverse-seqlist") (vector self #t))))))
+(define (jx-deque-reversed self) (make-jhost "jx-reverse-deque" (vector self)))
+(register-host-methods! "arraydeque" (list (cons "reversed" jx-deque-reversed)))
+(iface-defaults! "java.util.Deque" (list (list "reversed" 0 jx-deque-reversed)))
 ;; an unmodifiable navigable map or set reverses to its unmodifiable descending
 ;; view; a merely sorted wrapper to a ReverseOrderSortedMapView or SetView
 ;; (jutil-views.ss jx-register-reversed!)
@@ -182,7 +325,7 @@
 ;; the map, a later put shows through, and an entry is a HashMap$Node whose
 ;; getValue reads the map and whose setValue writes it. Their iterators are
 ;; fail-fast: the map replaces its key-order list on every structural change
-;; (host-static-classes.ss hm-note-key! / hm-drop-key!), so an iterator holds the
+;; (host-static-classes.ss hm-put-new! / hm-drop-key!), so an iterator holds the
 ;; list it started from and throws ConcurrentModificationException when the
 ;; map's is another. State #(map); an iterator's #(map remaining last kind expected).
 (define (hmv-map v) (vector-ref (jhost-state v) 0))
@@ -227,9 +370,9 @@
 ;; every entry of m in its order, as its entrySet's iterator hands them out: the
 ;; seq of a HashMap (host-static-classes.ss hm-seq-entries), which skips making
 ;; the view and picks the node class once
-(define (hm-node-list m)
+(define (hm-node-walk m)
   (let ((g (hmn-track! m)) (tag (hm-node-tag m)) (t (hm-tbl m)))
-    (hm-keys-ordered-map m (lambda (k) (make-jhost tag (vector m k (hashtable-ref t k jolt-nil) (hmn-gen* g k) g))))))
+    (hm-keys-walk-map m (lambda (k) (make-jhost tag (vector m k (hashtable-ref t k jolt-nil) (hmn-gen* g k) g))))))
 (define hmn-absent (list 'absent))
 (define (hmn-attached? st) (= (vector-ref st 3) (hmn-gen* (vector-ref st 4) (vector-ref st 1))))
 (define (hmn-value n)
@@ -261,14 +404,22 @@
                            (hm-keys-ordered-map (hmv-map v) (lambda (k) (hashtable-ref t k jolt-nil))))))
     (else (lambda (v) (let* ((m (hmv-map v)) (g (hmn-track! m)))
                         (hm-keys-ordered-map m (lambda (k) (hm-node* m k g))))))))
+;; the same as a walk (jutil-colls.ss walk-on), for seq
+(define (hmv-walk kind)
+  (case kind
+    ((key) (lambda (v) (hm-keys-walk (hmv-map v))))
+    ((value) (lambda (v) (let ((t (hm-tbl (hmv-map v))))
+                           (hm-keys-walk-map (hmv-map v) (lambda (k) (hashtable-ref t k jolt-nil))))))
+    (else (lambda (v) (hm-node-walk (hmv-map v))))))
 (define (hmv-has-entry? m e)
   (let ((kv (map-entry-kv e)))
     (and kv (hashtable-contains? (hm-tbl m) (car kv)) (hm-veq? m (cdr kv) (hmv-ref m (car kv))) #t)))
 (define (hmv-remove-key! m k) (jx-call m "remove" (list k)))
-;; HashMap$HashIterator: the key order is the walk, slot 4 the modCount it
-;; expects; next checks it before the end, remove after the IllegalStateException
+;; HashMap$HashIterator: slot 1 is what is left of a walk of the keys, its front read,
+;; slot 4 the modCount it expects; next checks it before the end, remove after the
+;; IllegalStateException
 (define (hmv-iterator kind tag)
-  (lambda (self) (let ((m (hmv-map self))) (make-jhost tag (vector m (hm-keys-ordered m) jutil-iterator-none kind (hm-mc m))))))
+  (lambda (self) (let ((m (hmv-map self))) (make-jhost tag (vector m (walk-on (hm-keys-walk m)) jutil-iterator-none kind (hm-mc m))))))
 (define (hmi-comod! it)
   (let ((st (jhost-state it)))
     (unless (fx=? (vector-ref st 4) (hm-mc (vector-ref st 0))) (jutil-cme!))))
@@ -278,7 +429,7 @@
                        (hmi-comod! self)
                        (let* ((st (jhost-state self)) (ks (vector-ref st 1)))
                          (when (null? ks) (throw-jvm 'NoSuchElementException jolt-nil))
-                         (vector-set! st 1 (cdr ks))
+                         (vector-set! st 1 (walk-rest ks))
                          (vector-set! st 2 (car ks))
                          (hmv-project (vector-ref st 3) (vector-ref st 0) (car ks)))))
         (cons "remove" (lambda (self)
@@ -297,11 +448,11 @@
             (jx-class! (car r) (cadr r) '("java.util.Iterator"))
             (register-host-methods! (car r) hm-iterator-methods)
             (jx-register! (car r) 'iter
-                          (lambda (it) (let ((st (jhost-state it)))
+                          (lambda (it) (let* ((st (jhost-state it)) (ks (walk->list (vector-ref st 1))))
                                          (if (eq? (vector-ref st 3) 'entry)
                                              (let* ((m (vector-ref st 0)) (g (hmn-track! m)))
-                                               (map (lambda (k) (hm-node* m k g)) (vector-ref st 1)))
-                                             (map (lambda (k) (hmv-project (vector-ref st 3) (vector-ref st 0) k)) (vector-ref st 1)))))
+                                               (map-flat (lambda (k) (hm-node* m k g)) ks))
+                                             (map-flat (lambda (k) (hmv-project (vector-ref st 3) (vector-ref st 0) k)) ks))))
                           #f #f #f))
           (apply append
                  (map (lambda (f)
@@ -364,34 +515,40 @@
 ;; the tag OBJECTS seen are few: each is remembered by identity the first time
 ;; the table names it, and after that the arm answers with an assq rather than
 ;; a string hash. Bounded, since a tag read back from an image is a fresh string.
-(define hmv-seq-elems (make-hashtable string-hash string=?))
+(define hmv-seq-walks (make-hashtable string-hash string=?))
 (for-each (lambda (f)
-            (for-each (lambda (k) (hashtable-set! hmv-seq-elems (string-append (car f) (car k)) (hmv-elems (cdr k))))
+            (for-each (lambda (k)
+                        (let ((tag (string-append (car f) (car k))) (walk (hmv-walk (cdr k))))
+                          (register-jutil-walk! tag walk)
+                          (hashtable-set! hmv-seq-walks tag walk)))
                       '(("-keyset" . key) ("-values" . value) ("-entryset" . entry))))
           hm-families)
-(define hmv-seq-seen '())               ; ((tag-object . elems) ...), written under the mutex
+(define hmv-seq-seen '())               ; ((tag-object . walk) ...), written under the mutex
 (define hmv-seq-mu (make-mutex))
-(define (hmv-view-elems x)
+(define (hmv-view-walk x)
   (and (jhost? x)
        (let ((t (jhost-tag x)))
          (and (jx-tag? t)
               (let ((hit (assq t hmv-seq-seen)))
                 (if hit
                     (cdr hit)
-                    (let ((e (hashtable-ref hmv-seq-elems t #f)))
+                    (let ((e (hashtable-ref hmv-seq-walks t #f)))
                       (when (and e (fx<? (length hmv-seq-seen) 16))
                         (jolt-with-mutex hmv-seq-mu (set! hmv-seq-seen (cons (cons t e) hmv-seq-seen))))
                       e)))))))
 (define (hmv-view-mc v) (hm-mc (hmv-map v)))
-(register-seq-arm! hmv-view-elems (lambda (v) (jutil-ff-seq/mc v ((hmv-view-elems v) v) hmv-view-mc)))
-;; IdentityHashMap compares by reference wherever the JDK's uses ==: replace's
-;; old value, and equals, which holds a map whose mappings are the same objects
-;; (an IdentityHashMap's, or any map's entries matched by identity on both key
-;; and value); hashCode sums identityHashCode(key) ^ identityHashCode(value).
-;; Clojure's = asks the left operand, so a persistent or HashMap on the left
-;; compares as they do, through the identity map's own get.
+;; a view with a seq of its own: TAG's is (PART view), a pair in the table
+(define (register-view-seq! tag part) (hashtable-set! hmv-seq-walks tag (cons 'seq part)))
+(register-seq-arm! hmv-view-walk
+  (lambda (v)
+    (let ((e (hmv-view-walk v)))
+      (if (pair? e) ((cdr e) v) (jutil-ff-seq/mc v (e v) hmv-view-mc)))))
+;; IdentityHashMap compares by reference wherever the JDK's uses ==: replace's old
+;; value, what its views hold, and the equals and hashCode of the map, its views and
+;; its entries (identityHashCode(key) ^ identityHashCode(value), summed). Another map
+;; compared with one looks its keys up there, so by reference too, and compares the
+;; values its own way.
 (define-jhost-tag-pred (ihm? t) (string=? t "jx-identity-hashmap"))
-(set! jutil-identity-map? ihm?)
 (define (ihm-contains-mapping? m k v)
   (let ((t (hm-tbl m))) (and (hashtable-contains? t k) (eq? v (hashtable-ref t k jolt-nil)))))
 (define (map-entries-of x)
@@ -406,27 +563,46 @@
            (let ((es (map-entries-of o)))
              (and (fx=? (length es) (hashtable-size (hm-tbl m)))
                   (for-all (lambda (e) (ihm-contains-mapping? m (car e) (cdr e))) es))))))
-(define (ihm-hash m)
-  (fold-left (lambda (h k)
-               (+ h (bitwise-xor (if (jolt-nil? k) 0 (jolt-identity-hasheq k))
-                                 (let ((v (hashtable-ref (hm-tbl m) k jolt-nil))) (if (jolt-nil? v) 0 (jolt-identity-hasheq v))))))
-             0 (hm-keys-ordered m)))
+(define (ihm-id-hash x) (if (jolt-nil? x) 0 (jolt-identity-hasheq x)))
+(define (ihm-kv-hash k v) (bitwise-xor (ihm-id-hash k) (ihm-id-hash v)))
+(define (ihm-sum-hash m of-entry)
+  (int32-low (fold-left (lambda (h kv) (+ h (of-entry (car kv) (cdr kv)))) 0 (hm-pairs-ordered m))))
+(define (ihm-hash m) (ihm-sum-hash m ihm-kv-hash))
+;; AbstractSet.equals over a view whose contains is HAS?
+(define (ihm-view-equals has?)
+  (lambda (v o)
+    (or (eq? v o)
+        (and (rd-java-set? o)
+             (let ((xs (jxc-elems o)))
+               (and (fx=? (length xs) (hashtable-size (hm-tbl (hmv-map v))))
+                    (for-all (lambda (x) (has? (hmv-map v) x)) xs)))))))
+(define (ihm-has-entry? m e)
+  (let ((kv (map-entry-kv e))) (and kv (ihm-contains-mapping? m (car kv) (cdr kv)))))
+(register-jutil-own-equality! "jx-identity-hashmap" ihm-equals? ihm-hash)
+(register-jutil-own-equality! "jx-ihm-keyset"
+  (ihm-view-equals (lambda (m k) (hashtable-contains? (hm-tbl m) k)))
+  (lambda (v) (ihm-sum-hash (hmv-map v) (lambda (k x) (ihm-id-hash k)))))
+(register-jutil-own-equality! "jx-ihm-entryset" (ihm-view-equals ihm-has-entry?) (lambda (v) (ihm-hash (hmv-map v))))
+(register-jutil-own-equality! "jx-ihm-node"
+  (lambda (n o)
+    (let ((kv (map-entry-kv o)))
+      (and kv (eq? (car kv) (vector-ref (jhost-state n) 1)) (eq? (cdr kv) (hmn-value n)))))
+  (lambda (n) (int32-low (ihm-kv-hash (vector-ref (jhost-state n) 1) (hmn-value n)))))
 (register-host-methods! "jx-identity-hashmap"
   (list (cons "replace" (case-lambda
                           ((self k v) ((cdr (assoc "replace" hashmap-methods)) self k v))
-                          ((self k old v) (if (ihm-contains-mapping? self k old) (begin (hashtable-set! (hm-tbl self) k v) #t) #f))))
-        (cons "equals" ihm-equals?)
-        (cons "hashCode" (lambda (self) (->num (int32-low (ihm-hash self)))))))
-(register-eq-arm! (lambda (a b) (or (ihm? a) (ihm? b)))
-  (lambda (a b)
-    (cond ((ihm? a) (ihm-equals? a b))
-          ;; another map on the left: its entries, looked up in the identity map
-          ((map-value? a)
-           (let ((es (map-entries-of a)) (t (hm-tbl b)))
-             (and (fx=? (length es) (hashtable-size t))
-                  (for-all (lambda (e) (and (hashtable-contains? t (car e)) (jolt=2 (cdr e) (hashtable-ref t (car e) jolt-nil)))) es))))
-          (else #f))))
-(register-hash-arm! ihm? (lambda (m) (int32-low (ihm-hash m))))
+                          ((self k old v) (if (ihm-contains-mapping? self k old) (begin (hashtable-set! (hm-tbl self) k v) #t) #f))))))
+;; AbstractSet.removeAll of a smaller collection removes each element it is given, which
+;; these views would look for by reference. They walk themselves, and ask the argument.
+(for-each (lambda (t)
+            (register-host-methods! t
+              (list (cons "removeAll" (lambda (self c)
+                                        (jutil-need-coll c)
+                                        (cd-iter-remove! self (cd-asker c)))))))
+          '("jx-ihm-keyset" "jx-ihm-entryset"))
+;; the arm of every java.util collection ahead of the ones the files loaded since
+;; jutil-colls.ss add, a score of them
+(eq-arm-first! jutil-equals?)
 ;; the weak and identity maps' own views
 (for-each (lambda (r)
             (register-host-methods! (car r)
@@ -464,7 +640,7 @@
           (let ((ks (vector-ref st 1)))
             (and (pair? ks)
                  (let ((v (hashtable-ref t (car ks) wv-absent)))
-                   (vector-set! st 1 (cdr ks))
+                   (vector-set! st 1 (walk-rest ks))
                    (if (eq? v wv-absent)
                        (loop)
                        (let ((kv (cons (car ks) v))) (vector-set! st 4 kv) kv)))))))))
@@ -477,6 +653,17 @@
   (case kind
     ((entry) (lambda (v) (let ((m (hmv-map v))) (map (lambda (kv) (wv-node m (car kv) (cdr kv))) (hm-pairs-ordered m)))))
     (else (hmv-elems kind))))
+;; the same as a walk (jutil-colls.ss walk-on), for seq: each key's value as it is when
+;; its run is read, a key removed by then left out
+(define (wv-walk kind)
+  (lambda (v)
+    (let* ((m (hmv-map v)) (t (hm-tbl m)))
+      (cond ((hm-reads-whole? m) ((wv-elems kind) v))
+            ((eq? kind 'key) (hm-keys-walk m))
+            (else (walk-project (lambda (k)
+                              (let ((x (hashtable-ref t k wv-absent)))
+                                (if (eq? x wv-absent) walk-skip (wv-project kind m k x))))
+                            (hm-keys-walk m)))))))
 (define wv-iterator-methods
   (list (cons "hasNext" (lambda (self) (if (wv-advance! (jhost-state self)) #t #f)))
         (cons "next" (lambda (self)
@@ -496,8 +683,13 @@
                                                   (jolt-fi-call f "accept" (jx-call self "next" '())) (loop)))
                                    jolt-nil))))
 (for-each (lambda (r)
-            (jx-class! (car r) (cadr r) '("java.util.Iterator"))
+            (jx-class! (car r) (cadr r) (cons "java.util.Iterator" (cddr r)))
             (register-host-methods! (car r) wv-iterator-methods)
+            ;; keys() and elements() answer the keys' and the values' iterator
+            (when (pair? (cddr r))
+              (register-host-methods! (car r)
+                (list (cons "hasMoreElements" (host-method-ref (car r) "hasNext"))
+                      (cons "nextElement" (host-method-ref (car r) "next")))))
             (jx-register! (car r) 'iter
                           ;; what is left: the pending entry, then the rest as they stand now
                           (lambda (it) (let* ((st (jhost-state it)) (t (hm-tbl (vector-ref st 0)))
@@ -506,11 +698,11 @@
                                          (let ((rest (fold-right (lambda (k acc)
                                                                    (let ((v (hashtable-ref t k wv-absent)))
                                                                      (if (eq? v wv-absent) acc (cons (cons k v) acc))))
-                                                                 '() (vector-ref st 1))))
+                                                                 '() (walk->list (vector-ref st 1)))))
                                            (map project (if pending (cons pending rest) rest)))))
                           #f #f #f))
-          '(("jx-chm-key-itr" "java.util.concurrent.ConcurrentHashMap$KeyIterator")
-            ("jx-chm-value-itr" "java.util.concurrent.ConcurrentHashMap$ValueIterator")
+          '(("jx-chm-key-itr" "java.util.concurrent.ConcurrentHashMap$KeyIterator" "java.util.Enumeration")
+            ("jx-chm-value-itr" "java.util.concurrent.ConcurrentHashMap$ValueIterator" "java.util.Enumeration")
             ("jx-chm-entry-itr" "java.util.concurrent.ConcurrentHashMap$EntryIterator")))
 (jx-class! "jx-chm-entry" "java.util.concurrent.ConcurrentHashMap$MapEntry" '("java.util.Map$Entry"))
 ;; a ConcurrentHashMap$MapEntry holds the value it was read with (setValue
@@ -524,13 +716,16 @@
                              (vector-set! st 2 v)
                              old)))))
 (define (wv-iterator kind tag)
-  (lambda (self) (let ((m (hmv-map self))) (make-jhost tag (vector m (hm-keys-ordered m) jutil-iterator-none kind #f)))))
+  (lambda (self) (let ((m (hmv-map self))) (make-jhost tag (vector m (walk-on (hm-keys-walk m)) jutil-iterator-none kind #f)))))
 (define (wv-common kind itr-tag has? remove!)
   ;; hmv-common's view methods over a weakly consistent iterator (later wins)
   (append (hmv-common kind itr-tag has? remove!)
           (list (cons "iterator" (wv-iterator kind itr-tag))
                 (cons "toArray" (jxc-to-array (wv-elems kind)))
-                (cons "forEach" (lambda (self f) (for-each (lambda (x) (jolt-fi-call f "accept" x)) ((wv-elems kind) self)) jolt-nil)))))
+                (cons "forEach" (lambda (self f)
+                                  (jutil-need-arg f)
+                                  (for-each (lambda (x) (jolt-fi-call f "accept" x)) ((wv-elems kind) self))
+                                  jolt-nil)))))
 (define (wv-keyset-add self k)
   (let ((d (vector-ref (jhost-state self) 1)))
     (if (jolt-nil? d) (jx-uoe)
@@ -547,6 +742,11 @@
 ;; touched, and a null element is one the view doesn't have. KeySetView's and
 ;; EntrySetView's removeAll removes each element C gives, unless C is a set with
 ;; more in it than the map; ValuesView's walks the view.
+;; how long the JDK's table is for N mappings put one by one: with a Set of more elements
+;; than that, removeAll asks the Set about each of the map's, and otherwise takes out each
+;; element it is given
+(define (chm-table-length n)
+  (let loop ((t 16)) (if (fx>? (fx* 4 n) (fx* 3 t)) (loop (fx* 2 t)) t)))
 (define (wv-bulk kind has? remove!)
   (define (walk self drop?) (cd-iter-remove! self drop?))
   (list (cons "addAll" jutil-refuse-add-all)
@@ -558,13 +758,14 @@
               (lambda (self c)
                 (jutil-need-coll c)
                 (let* ((m (hmv-map self)) (n (hashtable-size (hm-tbl m))))
-                  (if (or (eq? kind 'value) (fx=? n 0) (and (apm-instance? "java.util.Set" c) (fx>? (cd-size c) n)))
-                      (walk self (lambda (x) (cd-has? c x)))
+                  (if (or (eq? kind 'value) (fx=? n 0)
+                          (and (apm-instance? "java.util.Set" c) (fx>? (cd-size c) (chm-table-length n))))
+                      (walk self (cd-asker c))
                       (fold-left (lambda (gone? x) (or (remove! m x) gone?)) #f (jxc-elems c))))))
         (cons "retainAll"
               (lambda (self c)
                 (jutil-need-coll c)
-                (walk self (lambda (x) (not (cd-has? c x))))))))
+                (walk self (cd-lacks c))))))
 ;; each removal is one call of the map's, so a racing write cannot slip between
 ;; finding the mapping and removing it
 (define wv-key-remove (lambda (m k) (jxc-npe-if-nil! k) (not (jolt-nil? (hmv-remove-key! m k)))))
@@ -596,6 +797,7 @@
                       ((entry) (lambda (v e) (hmv-has-entry? (hmv-map v) e)))
                       (else #f))
                     #f)
+      (register-jutil-walk! tag (wv-walk kind))
       (register-image-refusal! (list tag) "a view is a window onto a map this process holds; write the map instead")))
   '(("jx-chm-keyset" "java.util.concurrent.ConcurrentHashMap$KeySetView" key ("java.util.Set" "java.io.Serializable"))
     ("jx-chm-values" "java.util.concurrent.ConcurrentHashMap$ValuesView" value ("java.util.Collection" "java.io.Serializable"))
@@ -611,7 +813,9 @@
                          ((self d) (when (jolt-nil? d) (throw-jvm 'NullPointerException jolt-nil))
                                    (make-jhost "jx-chm-keyset" (vector self d)))))
         (cons "values" (lambda (self) (make-jhost "jx-chm-values" (vector self))))
-        (cons "entrySet" (lambda (self) (make-jhost "jx-chm-entryset" (vector self))))))
+        (cons "entrySet" (lambda (self) (make-jhost "jx-chm-entryset" (vector self))))
+        (cons "keys" (lambda (self) (jx-call (jx-call self "keySet" '()) "iterator" '())))
+        (cons "elements" (lambda (self) (jx-call (jx-call self "values" '()) "iterator" '())))))
 (register-host-methods! "jx-chm-keyset" (list (cons "getMap" hmv-map)))
 ;; EntrySetView's add puts the entry in the map, and answers whether its key is new
 (define (wv-entryset-add self e)
@@ -688,14 +892,6 @@
   (let loop ((xs (abs-elems self)) (acc '()))
     (if (null? xs) (string-append "[" (strings-append (reverse acc)) "]")
         (loop (cdr xs) (cons (string-append (if (null? acc) "" ", ") (abs-elem-str self (car xs) #f)) acc)))))
-(define (abs-remove-first! self x)
-  (let ((it (record-method-dispatch self "iterator" jolt-nil)))
-    (let loop ()
-      (if (jolt-truthy? (record-method-dispatch it "hasNext" jolt-nil))
-          (if (objects-equals? x (record-method-dispatch it "next" jolt-nil))
-              (begin (record-method-dispatch it "remove" jolt-nil) #t)
-              (loop))
-          #f))))
 ;; the persistent collection a proxy equals, by kind
 (define (abs-as-list self) (apply jolt-vector (abs-elems self)))
 (define (abs-as-set self) (apply jolt-hash-set (abs-elems self)))
@@ -703,25 +899,39 @@
 (define (abs-as-map self)
   (fold-left (lambda (m e) (jolt-assoc m (jolt-nth e 0) (jolt-nth e 1))) (jolt-hash-map) (abs-map-entries self)))
 (define abs-collection-rows
-  (append cd-collection-defaults
-          (list (abs-stub "iterator" 0) (abs-stub "size" 0)
-                ;; Collection's defaults over the iterator
-                (list "stream" 0 (lambda (self) (make-stream 'ref (list->cseq (abs-elems self)))))
-                (list "parallelStream" 0 (lambda (self) (make-stream 'ref (list->cseq (abs-elems self)))))
-                (list "spliterator" 0 (lambda (self) (spl-default self)))
-                (list "remove" 1 (lambda (self x) (abs-remove-first! self x)))
-                (list "toString" 0 abs-coll-string))))
+  (append (iface-default-rows "java.util.Collection")
+          (list (abs-stub "iterator" 0) (abs-stub "size" 0) (list "toString" 0 abs-coll-string))))
 (define abs-list-rows
-  (append (filter (lambda (r) (not (and (string=? (car r) "add") (fx=? (cadr r) 1)))) cd-list-defaults)
+  (append (iface-default-rows "java.util.List")
           (list (abs-stub "get" 1)
-                (list "add" 1 (lambda (self x) (record-method-dispatch self "add" (list->cseq (list (->num (cd-size self)) x))) #t))
-                (list "add" 2 (lambda (self i x) (throw-jvm 'UnsupportedOperationException jolt-nil)))
-                (list "set" 2 (lambda (self i x) (throw-jvm 'UnsupportedOperationException jolt-nil)))
-                (list "equals" 1 (lambda (self o) (or (eq? self o) (jolt-dot-equals (abs-as-list self) o))))
+                (list "add" 2 cd-refuse)
+                (list "set" 2 cd-refuse)
+                (list "equals" 1 (lambda (self o) (or (eq? self o) (abstract-list-equals? (abs-as-list self) o))))
                 (list "hashCode" 0 (lambda (self) (->num (jolt-java-hashcode (abs-as-list self))))))
           abs-collection-rows))
+;; AbstractSequentialList has AbstractList's random access, each over a listIterator
+;; at the index, which past the end has no next element
+(define (abs-at self i f)
+  (jolt-catch-when (e ((rd-instance-of? "java.util.NoSuchElementException" (jolt-unwrap-throw e))
+                       (throw-jvm 'IndexOutOfBoundsException (string-append "Index: " (number->string (jnum->exact i))))))
+    (f (jx-call self "listIterator" (list i)))))
+(define abs-sequential-list-rows
+  (append
+    (list (abs-stub "listIterator" 1)
+          (list "listIterator" 0 (lambda (self) (jx-call self "listIterator" (list (->num 0)))))
+          (list "iterator" 0 (lambda (self) (jx-call self "listIterator" '())))
+          (list "get" 1 (lambda (self i) (abs-at self i (lambda (it) (jx-call it "next" '())))))
+          (list "set" 2 (lambda (self i x)
+                          (abs-at self i (lambda (it) (let ((old (jx-call it "next" '()))) (jx-call it "set" (list x)) old)))))
+          (list "add" 2 (lambda (self i x) (abs-at self i (lambda (it) (jx-call it "add" (list x)) jolt-nil))))
+          (list "remove(int)" 1 (lambda (self i)
+                                  (abs-at self i (lambda (it) (let ((old (jx-call it "next" '()))) (jx-call it "remove" '()) old)))))
+          (list "addAll" 2 (lambda (self i c)
+                             (abs-at self i (lambda (it)
+                                              (fold-left (lambda (_ x) (jx-call it "add" (list x)) #t) #f (jutil-arg-elems c)))))))
+    abs-list-rows))
 (define abs-set-rows
-  (append (list (list "equals" 1 (lambda (self o) (or (eq? self o) (jolt-dot-equals (abs-as-set self) o))))
+  (append (list (list "equals" 1 (lambda (self o) (or (eq? self o) (abstract-coll-equals? (abs-as-set self) o))))
                 (list "hashCode" 0 (lambda (self) (->num (jolt-java-hashcode (abs-as-set self))))))
           abs-collection-rows))
 (define abs-map-rows
@@ -746,7 +956,7 @@
           ;; snapshots of the keys and values (AbstractMap's are live views over entrySet)
           (list "keySet" 0 (lambda (self) (apply jolt-hash-set (map (lambda (e) (jolt-nth e 0)) (abs-map-entries self)))))
           (list "values" 0 (lambda (self) (list->cseq (map (lambda (e) (jolt-nth e 1)) (abs-map-entries self)))))
-          (list "equals" 1 (lambda (self o) (or (eq? self o) (jolt-dot-equals (abs-as-map self) o))))
+          (list "equals" 1 (lambda (self o) (or (eq? self o) (abstract-coll-equals? (abs-as-map self) o))))
           (list "hashCode" 0 (lambda (self) (->num (jolt-java-hashcode (abs-as-map self)))))
           (list "toString" 0 (lambda (self)
                                (let loop ((es (abs-map-entries self)) (acc '()))
@@ -755,11 +965,12 @@
                                                                          (abs-elem-str self (jolt-nth (car es) 0) #t) "="
                                                                          (abs-elem-str self (jolt-nth (car es) 1) #t))
                                                           acc)))))))
-    cd-map-defaults))
+    (iface-default-rows "java.util.Map")))
 (register-abstract-methods! "java.util.AbstractCollection" (abs-by-arity abs-collection-rows))
 (register-abstract-methods! "java.util.AbstractList" (abs-by-arity abs-list-rows))
 (register-abstract-methods! "java.util.AbstractSet" (abs-by-arity abs-set-rows))
-(register-abstract-methods! "java.util.AbstractQueue" (abs-by-arity (append cd-queue-defaults abs-collection-rows)))
+(register-abstract-methods! "java.util.AbstractSequentialList" (abs-by-arity abs-sequential-list-rows))
+(register-abstract-methods! "java.util.AbstractQueue" (abs-by-arity (append (iface-default-rows "java.util.Queue") abs-collection-rows)))
 (register-abstract-methods! "java.util.AbstractMap" (abs-by-arity abs-map-rows))
 ;; …and such a proxy is that collection to count, seq, get, contains?, =, hash,
 ;; str and pr, by the kind its declared class gives (a proxy with a delegate is
@@ -791,24 +1002,31 @@
                   (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))
                   (jolt-seq (iterator-cursor->seq (record-method-dispatch x "iterator" jolt-nil))))))
 (register-get-arm-last! (lambda (x) (eq? (abs-proxy-kind x) 'map))
-  (lambda (x k d) (if (jolt-truthy? (record-method-dispatch x "containsKey" (list->cseq (list k))))
+  (lambda (x k d) (if (or (jolt-nil? d) (jolt-truthy? (record-method-dispatch x "containsKey" (list->cseq (list k)))))
                       (record-method-dispatch x "get" (list->cseq (list k))) d)))
 (register-contains-arm-last! (lambda (x) (memq (abs-proxy-kind x) '(map set)))
   (lambda (x k) (jolt-truthy? (record-method-dispatch x (if (eq? (abs-proxy-kind x) 'map) "containsKey" "contains")
                                                       (list->cseq (list k))))))
 (define (abs-equiv-kind x) (let ((k (abs-proxy-kind x))) (and k (not (eq? k 'coll)) k)))
 (register-eq-arm-last! (lambda (a b) (or (abs-equiv-kind a) (abs-equiv-kind b)))
-  (lambda (a b) (jolt=2 (abs-plain a) (abs-plain b))))
+  (lambda (a b)
+    (cond ((not (abs-equiv-kind a)) (persistent-equiv-contents? a (lambda () (abs-plain b))))
+          ((jutil-persistent? b) (persistent-equiv-contents? b (lambda () (abs-plain a))))
+          (else (jolt-truthy? (record-method-dispatch a "equals" (list->cseq (list b))))))))
 (register-hash-arm-last! abs-equiv-kind (lambda (x) (jnum->exact (record-method-dispatch x "hashCode" jolt-nil))))
 (register-str-render! abs-proxy-kind (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
 ;; print-method's java.util arms: a List as (…), a RandomAccess one as […], a Set
 ;; as #{…}, a Map as {…}; any other Collection as #object
-(register-pr-readable-arm! abs-equiv-kind
-  (lambda (x) (if (jolt-pr-readable?)
-                  (jolt-pr-readable (case (abs-proxy-kind x)
-                                      ((list) (list->cseq (abs-elems x)))
-                                      (else (abs-plain x))))
-                  (jolt-object-repr x #f))))
+(define (abs-pr-to! p x)
+  (if (jolt-pr-readable?)
+      (if (eq? (abs-proxy-kind x) 'list)
+          (if (jolt-print-hash?)
+              (put-string p "#")
+              (with-deeper-print (pr-list-elements-to! p (abs-elems x) "(" ")")))
+          (pr-to! p (abs-plain x)))
+      (put-string p (jolt-object-repr x #f))))
+(register-pr-readable-arm! abs-equiv-kind (lambda (x) (pr-to-string abs-pr-to! x)))
+(register-pr-stream-arm! abs-equiv-kind abs-pr-to!)
 ;; ======================================================================================
 ;; java.util.Spliterator
 ;; ======================================================================================
@@ -830,7 +1048,7 @@
 (define spl-classes
   '("java.util.ArrayList$ArrayListSpliterator" "java.util.LinkedList$LLSpliterator" "java.util.ArrayDeque$DeqSpliterator"
     "java.util.HashMap$KeySpliterator" "java.util.HashMap$ValueSpliterator" "java.util.HashMap$EntrySpliterator"
-    "java.util.Spliterators$IteratorSpliterator" "java.util.Spliterators$ArraySpliterator"
+    "java.util.Spliterators$IteratorSpliterator" "java.util.Spliterators$ArraySpliterator" "java.util.SortedSet$1"
     "java.util.TreeMap$KeySpliterator" "java.util.TreeMap$ValueSpliterator" "java.util.TreeMap$EntrySpliterator"
     "java.util.AbstractList$RandomAccessSpliterator" "java.util.concurrent.ConcurrentLinkedQueue$CLQSpliterator"
     "java.util.concurrent.ConcurrentLinkedDeque$CLDSpliterator" "java.util.concurrent.ConcurrentSkipListMap$KeySpliterator"
@@ -915,6 +1133,18 @@
                   v)
                 spl-none)))))
 (define spl-none (list 'spl-none))
+;; the same of any Spliterator: a program's own is asked through tryAdvance
+(define-jhost-tag-pred (spl-shim? t) (and (fx>? (string-length t) 7) (string=? (substring t 0 7) "jx-spl:")))
+(define (spl-next! x)
+  (if (spl-shim? x)
+      (spl-advance! x)
+      (let ((v spl-none))
+        (jx-call x "tryAdvance" (list (lambda (e) (set! v e) jolt-nil)))
+        v)))
+(define (spl->stream spl)
+  (make-stream 'ref (let loop ()
+                      (jolt-make-lazy-seq
+                        (lambda () (let ((v (spl-next! spl))) (if (eq? v spl-none) jolt-nil (jolt-cons v (loop)))))))))
 (define (spl-split! x)
   (spl-force! x)
   (case (if (member (spl-ref x 7) '("java.util.stream.StreamSpliterators$WrappingSpliterator" "java.util.stream.StreamSpliterators$IntWrappingSpliterator"
@@ -1036,6 +1266,7 @@
 ;; at first use
 (define (spl-iter-of cls chars) (lambda (self) (make-spl cls 'iterc self 0 0 chars jolt-nil)))
 (define spl-OSS (fxior spl-ORDERED spl-SIZED spl-SUBSIZED))                    ; 16464
+(define spl-hash-key-flags (fxior spl-SIZED spl-DISTINCT))
 (define (spl-entry-cmp cmp)
   ;; TreeMap's EntrySpliterator orders entries by key, under the map's comparator
   (let ((kc (if (jolt-nil? cmp) tm-natural-compare (tm-comparator->cmpf cmp))))
@@ -1045,8 +1276,8 @@
     (cons "arraylist" (lambda (self) (make-live-spl "java.util.ArrayList$ArrayListSpliterator" spl-OSS self)))
     (cons "cd-arraylist-sublist" (spl-vec-of "java.util.ArrayList$SubList$2" spl-OSS))
     (cons "linkedlist" (lambda (self) (make-live-spl "java.util.LinkedList$LLSpliterator" spl-OSS self)))
-    (cons "hashset" (spl-vec-of "java.util.HashMap$KeySpliterator" (fxior spl-SIZED spl-DISTINCT)))
-    (cons "jx-hm-keyset" (spl-vec-of "java.util.HashMap$KeySpliterator" (fxior spl-SIZED spl-DISTINCT)))
+    (cons "hashset" (spl-vec-of "java.util.HashMap$KeySpliterator" spl-hash-key-flags))
+    (cons "jx-hm-keyset" (spl-vec-of "java.util.HashMap$KeySpliterator" spl-hash-key-flags))
     (cons "jx-chm-keyset" (spl-vec-of "java.util.concurrent.ConcurrentHashMap$KeySpliterator" (fxior spl-DISTINCT spl-NONNULL spl-CONCURRENT)))
     (cons "jx-chm-values" (spl-vec-of "java.util.concurrent.ConcurrentHashMap$ValueSpliterator" (fxior spl-NONNULL spl-CONCURRENT)))
     (cons "jx-chm-entryset" (spl-vec-of "java.util.concurrent.ConcurrentHashMap$EntrySpliterator" (fxior spl-DISTINCT spl-NONNULL spl-CONCURRENT)))
@@ -1095,18 +1326,233 @@
 ;; and DISTINCT for a Set
 (define (spl-default self)
   (cond ((and (jx-isa? self "java.util.List") (jx-isa? self "java.util.RandomAccess"))
-         (make-vec-spl "java.util.AbstractList$RandomAccessSpliterator" spl-OSS (jxc-elems self)))
+         (spl-lazy-of "java.util.AbstractList$RandomAccessSpliterator" spl-OSS self jolt-nil))
         ((jx-isa? self "java.util.List") ((spl-iter-of "java.util.Spliterators$IteratorSpliterator" spl-OSS) self))
         ((jx-isa? self "java.util.Set") ((spl-iter-of "java.util.Spliterators$IteratorSpliterator" (fxior spl-SIZED spl-SUBSIZED spl-DISTINCT)) self))
         (else ((spl-iter-of "java.util.Spliterators$IteratorSpliterator" (fxior spl-SIZED spl-SUBSIZED)) self))))
-(hashtable-set! cd-default-tbl "java.util.Collection"
-                (append (hashtable-ref cd-default-tbl "java.util.Collection" '()) (list (list "spliterator" 0 spl-default))))
+(define (spl-stream self) (spl->stream (jx-call self "spliterator" '())))
+(iface-defaults! "java.util.Collection"
+  (list (list "spliterator" 0 spl-default)
+        (list "stream" 0 spl-stream)
+        (list "parallelStream" 0 spl-stream)))
+;; a SortedSet's knows its order
+(iface-defaults! "java.util.SortedSet"
+  (list (list "spliterator" 0
+              (lambda (self)
+                (let ((s ((spl-iter-of "java.util.SortedSet$1" (fxior spl-OSS spl-DISTINCT spl-SORTED)) self)))
+                  (spl-set! s 5 (jx-call self "comparator" '()))
+                  s)))))
+;; ======================================================================================
+;; reversed() of a SortedSet or SortedMap that is not navigable
+;; ======================================================================================
+;; ReverseOrderSortedSetView and ReverseOrderSortedMapView, for a type of the program:
+;; they know the collection by the interface's own methods only, walk it down from its
+;; last element, and change it directly. State #(collection comparator head tail),
+;; HEAD and TAIL the ends of a sub-set or sub-map of the view, nil for an open one.
+(define (rso-base v) (vector-ref (jhost-state v) 0))
+(define (rso-cmp v) (vector-ref (jhost-state v) 1))
+(define (rso-head v) (vector-ref (jhost-state v) 2))
+(define (rso-tail v) (vector-ref (jhost-state v) 3))
+(define-jhost-tag-pred (rso-sub? t) (and (member t '("jx-rso-subset" "jx-rso-submap")) #t))
+(define-jhost-tag-pred (rso-map? t) (and (member t '("jx-rso-map" "jx-rso-submap")) #t))
+(define (make-rso tag base)
+  (make-jhost tag (vector base (tm-reverse-of (jx-call base "comparator" '())) jolt-nil jolt-nil)))
+(define (rso-order v a b) ((tm-comparator->cmpf (rso-cmp v)) a b))
+(define (rso-from-head? v x) (or (jolt-nil? (rso-head v)) (<= (rso-order v (rso-head v) x) 0)))
+(define (rso-to-tail? v x) (or (jolt-nil? (rso-tail v)) (< (rso-order v x (rso-tail v)) 0)))
+(define (rso-in? v x) (and (rso-from-head? v x) (rso-to-tail? v x)))
+(define (rso-refuse) (throw-jvm 'IllegalArgumentException jolt-nil))
+;; An iterator over the view's elements, a map's as KIND says: 'key, 'value or 'entry.
+;; State #(view kind rest last): REST is what is left of the collection, each headSet
+;; (headMap) giving the next, and LAST what remove takes out.
+(define (make-rso-iterator v kind)
+  (make-jhost (if (rso-sub? v) "jx-rso-sub-itr" "jx-rso-itr") (vector v kind (rso-base v) jolt-nil)))
+(define rso-end (list 'end))
+(define (rso-peek! it)
+  (let* ((st (jhost-state it)) (v (vector-ref st 0)) (map? (rso-map? v)))
+    (let loop ()
+      (let ((rest (vector-ref st 2)))
+        (if (or (eq? rest rso-end) (jolt-truthy? (jx-call rest "isEmpty" '())))
+            rso-end
+            (let ((x (jx-call rest (if map? "lastKey" "last") '())))
+              (cond ((not (rso-from-head? v x)) (rso-below! st map? x) (loop))
+                    ((not (rso-to-tail? v x)) (vector-set! st 2 rso-end) rso-end)
+                    (else x))))))))
+(define (rso-below! st map? x)
+  (vector-set! st 2 (jx-call (rso-base (vector-ref st 0)) (if map? "headMap" "headSet") (list x))))
+(define (rso-project v kind x)
+  (case kind
+    ((key) x)
+    ((value) (jx-call (rso-base v) "get" (list x)))
+    (else (make-jhost "jx-rso-entry" (vector (rso-base v) x (jx-call (rso-base v) "get" (list x)))))))
+(define (rso-next! it)
+  (let ((x (rso-peek! it)) (st (jhost-state it)))
+    (when (eq? x rso-end) (throw-jvm 'NoSuchElementException jolt-nil))
+    (vector-set! st 3 x)
+    (rso-below! st (rso-map? (vector-ref st 0)) x)
+    (rso-project (vector-ref st 0) (vector-ref st 1) x)))
+(define (rso-remove-last! it)
+  (let* ((st (jhost-state it)) (x (vector-ref st 3)))
+    (when (jolt-nil? x) (throw-jvm 'IllegalStateException jolt-nil))
+    (jx-call (rso-base (vector-ref st 0)) "remove" (list x))
+    (vector-set! st 3 jolt-nil)
+    jolt-nil))
+(define (rso-rest it)
+  (let ((it (make-jhost (jhost-tag it) (vector-copy (jhost-state it)))))
+    (let loop ((acc '())) (if (eq? (rso-peek! it) rso-end) (reverse acc) (loop (cons (rso-next! it) acc))))))
+(define (rso-list v kind) (rso-rest (make-rso-iterator v kind)))
+(define rso-iterator-methods
+  (list (cons "hasNext" (lambda (self) (not (eq? (rso-peek! self) rso-end)))) (cons "next" rso-next!)))
+(for-each (lambda (r)
+            (jx-class! (car r) (cadr r) '("java.util.Iterator"))
+            (register-host-methods! (car r) (caddr r))
+            (jx-register! (car r) 'iter rso-rest #f #f #f))
+  (list (list "jx-rso-itr" "java.util.ReverseOrderSortedSetView$1"
+              (append rso-iterator-methods (list (cons "remove" rso-remove-last!))))
+        ;; a sub-set's has Iterator's own remove, which refuses
+        (list "jx-rso-sub-itr" "java.util.ReverseOrderSortedSetView$Subset$1"
+              (append rso-iterator-methods
+                      (list (cons "remove" (lambda (self)
+                                             (if (rso-map? (vector-ref (jhost-state self) 0))
+                                                 (rso-remove-last! self)
+                                                 (throw-jvm 'UnsupportedOperationException "remove")))))))))
+(define (rso-on-base names)
+  (map (lambda (n)
+         (cons (car n) (host-arity-of (cdr n) #t (lambda (self . args) (jx-call (rso-base self) (car n) args)))))
+       names))
+;; the three ways to a part of the view: SUB answers TAG over (FROM, TO)
+(define (rso-range-methods tag sub to-end from-start)
+  (define (part self head tail) (make-jhost tag (vector (rso-base self) (rso-cmp self) head tail)))
+  (define (check! self x) (unless (rso-in? self x) (rso-refuse)))
+  (list (cons "comparator" rso-cmp)
+        (cons sub (lambda (self from to)
+                    (check! self from) (check! self to)
+                    (when (and (or (rso-map? self) (rso-sub? self)) (> (rso-order self from to) 0)) (rso-refuse))
+                    (part self from to)))
+        (cons to-end (lambda (self to) (check! self to) (part self (rso-head self) to)))
+        ;; ReverseOrderSortedSetView's Subset takes the head for open here
+        (cons from-start (lambda (self from)
+                           (check! self from)
+                           (part self (if (string=? (jhost-tag self) "jx-rso-subset") jolt-nil from) (rso-tail self))))))
+(define (rso-size v kind) (->num (length (rso-list v kind))))
+(define (rso-first v) (rso-next! (make-rso-iterator v 'key)))
+(define (rso-end-of v) (let ((xs (rso-list v 'key))) (if (null? xs) (throw-jvm 'NoSuchElementException jolt-nil) (list-ref xs (fx- (length xs) 1)))))
+(define rso-set-methods
+  (append (rso-range-methods "jx-rso-subset" "subSet" "headSet" "tailSet")
+          (rso-on-base '(("size" 0) ("isEmpty" 0) ("clear" 0) ("contains" 1) ("containsAll" 1) ("addAll" 1) ("remove" 1)
+                         ("removeAll" 1) ("retainAll" 1)))
+          (list (cons "iterator" (lambda (self) (make-rso-iterator self 'key)))
+                (cons "spliterator" (spl-iter-of "java.util.Spliterators$IteratorSpliterator" spl-OSS))
+                (cons "add" (lambda (self x) (jx-call (rso-base self) "add" (list x)) #t))
+                (cons "first" (lambda (self) (jx-call (rso-base self) "last" '())))
+                (cons "last" (lambda (self) (jx-call (rso-base self) "first" '())))
+                (cons "reversed" rso-base))))
+(define rso-subset-methods
+  (append (rso-range-methods "jx-rso-subset" "subSet" "headSet" "tailSet")
+          (list (cons "iterator" (lambda (self) (make-rso-iterator self 'key)))
+                (cons "size" (lambda (self) (rso-size self 'key)))
+                (cons "add" (lambda (self x) (unless (rso-in? self x) (rso-refuse)) (jx-call (rso-base self) "add" (list x))))
+                (cons "remove" (lambda (self x) (and (rso-in? self x) (jx-call (rso-base self) "remove" (list x)))))
+                (cons "first" rso-first)
+                (cons "last" rso-end-of))))
+;; A map view's own views, over it: AbstractMap's of a sub-map look for a key or a value
+;; by walking, the whole view's ask the map's. State #(view kind).
+(define (rsv-view s) (vector-ref (jhost-state s) 0))
+(define (rsv-kind s) (vector-ref (jhost-state s) 1))
+(define (rsv-elems s) (rso-list (rsv-view s) (rsv-kind s)))
+(define (rsv-base-view s)
+  (jx-call (rso-base (rsv-view s)) (case (rsv-kind s) ((key) "keySet") ((value) "values") (else "entrySet")) '()))
+(define (rsv-or-walk m walk)
+  (lambda (self . args) (if (rso-sub? (rsv-view self)) (apply walk self args) (jx-call (rsv-base-view self) m args))))
+(define rsv-methods
+  (list (cons "iterator" (lambda (self) (make-rso-iterator (rsv-view self) (rsv-kind self))))
+        (cons "size" (lambda (self) (jx-call (rsv-view self) "size" '())))
+        (cons "clear" (host-arity-of '(0) #t (rsv-or-walk "clear" (lambda (self) (cd-iter-remove! self (lambda (x) #t)) jolt-nil))))
+        (cons "contains" (host-arity-of '(1) #t (rsv-or-walk "contains" (lambda (self x) (and (cd-some (lambda (y) (objects-equals? x y)) self) #t)))))
+        (cons "remove" (host-arity-of '(1) #t (rsv-or-walk "remove" cd-remove)))))
+(define (rsv-views keys vals entries)
+  (map (lambda (n tag kind) (cons n (lambda (self) (make-jhost tag (vector self kind)))))
+       '("keySet" "values" "entrySet") (list keys vals entries) '(key value entry)))
+(define rso-map-methods
+  (append (rso-range-methods "jx-rso-submap" "subMap" "headMap" "tailMap")
+          (rsv-views "jx-rso-keyset" "jx-rso-values" "jx-rso-entryset")
+          (rso-on-base '(("size" 0) ("isEmpty" 0) ("clear" 0) ("containsKey" 1) ("containsValue" 1) ("get" 1) ("put" 2)
+                         ("putAll" 1) ("remove" 1)))
+          (map (lambda (p) (cons (car p) (host-arity-of (list (caddr p)) #t (lambda (self . args) (jx-call (rso-base self) (cadr p) args)))))
+               '(("firstKey" "lastKey" 0) ("lastKey" "firstKey" 0) ("firstEntry" "lastEntry" 0) ("lastEntry" "firstEntry" 0)
+                 ("pollFirstEntry" "pollLastEntry" 0) ("pollLastEntry" "pollFirstEntry" 0)
+                 ("putFirst" "putLast" 2) ("putLast" "putFirst" 2)))
+          (list (cons "reversed" rso-base))))
+(define (rso-get v k) (if (rso-in? v k) (jx-call (rso-base v) "get" (list k)) jolt-nil))
+(define (rso-has-key? v k) (and (rso-in? v k) (jolt-truthy? (jx-call (rso-base v) "containsKey" (list k)))))
+(define rso-submap-methods
+  (append (rso-range-methods "jx-rso-submap" "subMap" "headMap" "tailMap")
+          (rsv-views "jx-rso-sub-keyset" "jx-rso-sub-values" "jx-rso-sub-entryset")
+          (list (cons "size" (lambda (self) (rso-size self 'key)))
+                (cons "containsKey" rso-has-key?)
+                (cons "get" rso-get)
+                (cons "put" (lambda (self k v) (unless (rso-in? self k) (rso-refuse)) (jx-call (rso-base self) "put" (list k v))))
+                (cons "remove" (lambda (self k) (if (rso-in? self k) (jx-call (rso-base self) "remove" (list k)) jolt-nil)))
+                (cons "clear" (lambda (self) (jx-call (jx-call self "entrySet" '()) "clear" '())))
+                (cons "firstKey" rso-first)
+                (cons "lastKey" rso-end-of))))
+(jx-class! "jx-rso-entry" "java.util.ReverseOrderSortedMapView$ViewEntry" '("java.util.Map$Entry"))
+(register-jutil-entry! "jx-rso-entry" (lambda (e) (cons (vector-ref (jhost-state e) 1) (vector-ref (jhost-state e) 2))))
+(register-host-methods! "jx-rso-entry"
+  (list (cons "setValue" (lambda (self x) (let ((st (jhost-state self))) (jx-call (vector-ref st 0) "put" (list (vector-ref st 1) x)))))))
+(define (rso-asks m) (lambda (v x) (jolt-truthy? (jx-call v m (list x)))))
+(define (rso-count v) (jnum->exact (jx-call v "size" '())))
+(for-each
+  (lambda (r)
+    (jx-class! (car r) (cadr r) (caddr r))
+    (register-host-methods! (car r) (cadddr r))
+    (jx-register! (car r) (list-ref r 4) (list-ref r 5) rso-count
+                  (case (list-ref r 4) ((map) (rso-asks "containsKey")) ((coll) #f) (else (rso-asks "contains")))
+                  (and (eq? (list-ref r 4) 'map)
+                       (lambda (v k d) (if (jolt-truthy? (jx-call v "containsKey" (list k))) (jx-call v "get" (list k)) d)))))
+  (let ((keys (lambda (v) (rso-list v 'key))) (entries (lambda (v) (rso-list v 'entry)))
+        (sorted-set '("java.util.SortedSet")) (sorted-map '("java.util.AbstractMap" "java.util.SortedMap"))
+        (a-set '("java.util.AbstractSet")) (a-coll '("java.util.AbstractCollection")))
+    (list (list "jx-rso-set" "java.util.ReverseOrderSortedSetView" sorted-set rso-set-methods 'set keys)
+          (list "jx-rso-subset" "java.util.ReverseOrderSortedSetView$Subset" (append a-set sorted-set) rso-subset-methods 'set keys)
+          (list "jx-rso-map" "java.util.ReverseOrderSortedMapView" sorted-map rso-map-methods 'map entries)
+          (list "jx-rso-submap" "java.util.ReverseOrderSortedMapView$Submap" sorted-map rso-submap-methods 'map entries)
+          (list "jx-rso-keyset" "java.util.ReverseOrderSortedMapView$1" a-set rsv-methods 'set rsv-elems)
+          (list "jx-rso-values" "java.util.ReverseOrderSortedMapView$2" a-coll rsv-methods 'coll rsv-elems)
+          (list "jx-rso-entryset" "java.util.ReverseOrderSortedMapView$3" a-set rsv-methods 'entries rsv-elems)
+          (list "jx-rso-sub-keyset" "java.util.AbstractMap$1" a-set rsv-methods 'set rsv-elems)
+          (list "jx-rso-sub-values" "java.util.AbstractMap$2" a-coll rsv-methods 'coll rsv-elems)
+          (list "jx-rso-sub-entryset" "java.util.ReverseOrderSortedMapView$Submap$2" a-set rsv-methods 'entries rsv-elems))))
+(iface-defaults! "java.util.SortedSet" (list (list "reversed" 0 (lambda (self) (make-rso "jx-rso-set" self)))))
+(iface-defaults! "java.util.SortedMap" (list (list "reversed" 0 (lambda (self) (make-rso "jx-rso-map" self)))))
+
+;; Iterable's spliterator has no size and no characteristics
+(iface-defaults! "java.lang.Iterable"
+  (list (list "spliterator" 0
+              (lambda (self)
+                (make-iter-spl "java.util.Spliterators$IteratorSpliterator" 0 (spl-it self) spl-long-max)))))
+;; Spliterator's own defaults, for one a program writes
+(iface-defaults! "java.util.Spliterator"
+  (list (list "forEachRemaining" 1
+              (lambda (self f)
+                (let loop () (when (jolt-truthy? (jx-call self "tryAdvance" (list f))) (loop)))
+                jolt-nil))
+        (list "getExactSizeIfKnown" 0
+              (lambda (self)
+                (if (fx=? 0 (fxand (jnum->exact (jx-call self "characteristics" '())) spl-SIZED))
+                    (->num -1)
+                    (jx-call self "estimateSize" '()))))
+        (list "hasCharacteristics" 1
+              (lambda (self c)
+                (let ((c (jnum->exact c))) (fx=? c (fxand c (jnum->exact (jx-call self "characteristics" '())))))))
+        (list "getComparator" 0 (lambda (self) (throw-jvm 'IllegalStateException jolt-nil)))))
 ;; a persistent collection: a vector's own (PersistentVector$3), a map's
 ;; Iterable default (no size, no characteristics), a set's and any seq's the
 ;; Collection one
+(define spl-vector-flags (fxior spl-OSS spl-IMMUTABLE))
 (set! persistent-spliterator-hook
   (lambda (obj)
-    (cond ((pvec? obj) (make-vec-spl "clojure.lang.PersistentVector$3" (fxior spl-OSS spl-IMMUTABLE) (seq->list (jolt-seq obj))))
+    (cond ((pvec? obj) (make-vec-spl "clojure.lang.PersistentVector$3" spl-vector-flags (seq->list (jolt-seq obj))))
           ((jolt-map? obj) (make-iter-spl "java.util.Spliterators$IteratorSpliterator" 0 (make-jiterator (jolt-seq obj)) spl-long-max))
           ((jolt-set? obj) (make-iter-spl "java.util.Spliterators$IteratorSpliterator" (fxior spl-SIZED spl-SUBSIZED spl-DISTINCT)
                                           (make-jiterator (jolt-seq obj)) (jolt-count obj)))
@@ -1122,33 +1568,47 @@
 (define (spl-pipeline-base origin)
   ;; (characteristics . estimate) of what the pipeline started from
   (case (and (pair? origin) (car origin))
-    ((coll) (let ((sp (jx-call (cdr origin) "spliterator" '())))
-              (cons (jnum->exact (jx-call sp "characteristics" '())) (jnum->exact (jx-call sp "estimateSize" '())))))
+    ((coll) (let ((c (cdr origin)))
+              (cond ((pvec? c) (cons spl-vector-flags (jolt-count c)))
+                    ((al-family? c) (cons spl-OSS (al-cnt c)))
+                    ((hs-hashset? c) (cons spl-hash-key-flags (jutil-size c)))
+                    (else
+                     (let* ((sp (jx-call c "spliterator" '())) (f (jnum->exact (jx-call sp "characteristics" '()))))
+                       ;; a spliterator lists a java collection's elements to say how many
+                       (cons f (if (and (spl-sized-flags? f) (jutil-coll-kind c))
+                                   (jutil-size c)
+                                   (jnum->exact (jx-call sp "estimateSize" '())))))))))
+    ((concat)
+     (let ((a (spl-pipeline-shape (caadr origin) (cdadr origin)))
+           (b (spl-pipeline-shape (caddr origin) (cdddr origin))))
+       (cons (fxand (car a) (car b) (fxnot (fxior spl-DISTINCT spl-SORTED)))
+             (min spl-long-max (+ (cdr a) (cdr b))))))
     ((array) (cons (fxior spl-ORDERED spl-SIZED spl-SUBSIZED) (cdr origin)))
     ((range) (cons (fxior spl-ORDERED spl-DISTINCT spl-SORTED spl-SIZED spl-SUBSIZED) (cdr origin)))
     ((generate) (cons 0 spl-long-max))
     ((empty) (cons (fxior spl-SIZED spl-SUBSIZED) 0))
     (else (cons spl-ORDERED spl-long-max))))
+(define (spl-sized-flags? f) (not (fx=? 0 (fxand f spl-SIZED))))
+;; does an operation leave a size that only reading tells?
+(define (spl-op-name op) (if (pair? op) (car op) op))
+(define (spl-unsizes? op) (and (memq (spl-op-name op) '(filter flat distinct)) #t))
+(define (stream-shape s) (spl-pipeline-shape (stream-origin s) (stream-ops s)))
 (define (spl-pipeline-shape origin ops)
   (let ((keep (fxior spl-ORDERED spl-DISTINCT spl-SORTED spl-SIZED spl-SUBSIZED))
-        (unsized (lambda (f) (fxand f (fxnot (fxior spl-SIZED spl-SUBSIZED)))))
-        (sized? (lambda (f) (not (fx=? 0 (fxand f spl-SIZED))))))
-    (let loop ((ops (reverse ops))
-               (f (fxand (car (spl-pipeline-base origin)) keep))
-               (n (cdr (spl-pipeline-base origin))))
+        (base (spl-pipeline-base origin)))
+    (let loop ((ops (reverse ops)) (f (fxand (car base) keep)) (n (cdr base)))
       (if (null? ops)
           (cons f n)
-          (let ((op (car ops)))
-            (case (if (pair? op) (car op) op)
-              ((map) (loop (cdr ops) (fxand f (fxnot (fxior spl-DISTINCT spl-SORTED))) n))
-              ((filter) (loop (cdr ops) (unsized f) n))
-              ((flat) (loop (cdr ops) (unsized (fxand f (fxnot (fxior spl-DISTINCT spl-SORTED)))) n))
+          (let* ((op (car ops))
+                 (f (if (spl-unsizes? op) (fxand f (fxnot (fxior spl-SIZED spl-SUBSIZED))) f)))
+            (case (spl-op-name op)
+              ((map flat) (loop (cdr ops) (fxand f (fxnot (fxior spl-DISTINCT spl-SORTED))) n))
               ((sorted) (loop (cdr ops) (fxior f spl-SORTED spl-ORDERED) n))
               ((sorted-by) (loop (cdr ops) (fxior (fxand f (fxnot spl-SORTED)) spl-ORDERED) n))
-              ((distinct) (loop (cdr ops) (unsized (fxior f spl-DISTINCT)) n))
+              ((distinct) (loop (cdr ops) (fxior f spl-DISTINCT) n))
               ((unordered) (loop (cdr ops) (fxand f (fxnot spl-ORDERED)) n))
-              ((limit) (loop (cdr ops) f (if (sized? f) (min n (cdr op)) n)))
-              ((skip) (loop (cdr ops) f (if (sized? f) (max 0 (- n (cdr op))) n)))
+              ((limit) (loop (cdr ops) f (if (spl-sized-flags? f) (min n (cdr op)) n)))
+              ((skip) (loop (cdr ops) f (if (spl-sized-flags? f) (max 0 (- n (cdr op))) n)))
               (else (loop (cdr ops) f n))))))))
 (define (stream-spliterator self)
   (let* ((src (stream-source self)) (ops (stream-ops self)) (origin (stream-origin self))
@@ -1195,7 +1655,7 @@
 ;; Spliterators.iterator(spliterator): Spliterators$1Adapter, a one-element lookahead
 (define (spla-fill! a)
   (let ((st (jhost-state a)))
-    (when (eq? (vector-ref st 1) spl-none) (vector-set! st 1 (spl-advance! (vector-ref st 0))))))
+    (when (eq? (vector-ref st 1) spl-none) (vector-set! st 1 (spl-next! (vector-ref st 0))))))
 (jx-class! "jx-spl-adapter" "java.util.Spliterators$1Adapter" '("java.util.Iterator"))
 (register-host-methods! "jx-spl-adapter"
   (list (cons "hasNext" (lambda (self) (spla-fill! self) (not (eq? (vector-ref (jhost-state self) 1) spl-none))))
@@ -1208,7 +1668,4 @@
   #f #f #f)
 (register-image-refusal! '("jx-spl-adapter") "an iterator is a position in a walk this process is making; write the collection instead")
 (register-class-statics! "java.util.stream.StreamSupport"
-  (list (cons "stream" (lambda (spl parallel?)
-                         (make-stream 'ref (let loop ()
-                                             (jolt-make-lazy-seq
-                                               (lambda () (let ((v (spl-advance! spl))) (if (eq? v spl-none) jolt-nil (jolt-cons v (loop))))))))))))
+  (list (cons "stream" (lambda (spl parallel?) (cmp-need! spl) (spl->stream spl)))))

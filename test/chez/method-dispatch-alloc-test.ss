@@ -60,5 +60,33 @@
 (ok "an unknown Matcher method still misses"
     (string? (failure (lambda () (record-method-dispatch m "nope" jolt-nil)))))
 
+;; A fn is no collection: its methods answer with none of a collection's tests asked,
+;; which made (.run f) a third dearer.
+(define coll-tests 0)
+(define coll-test dot-coll?)
+(set! dot-coll? (lambda (x) (set! coll-tests (fx+ coll-tests 1)) (coll-test x)))
+(define fn2 (lambda args (length args)))
+(ok "a fn's own methods answer"
+    (equal? (list (record-method-dispatch fn2 "invoke" args2)
+                  (record-method-dispatch fn2 "applyTo" (jolt-vector args2))
+                  (record-method-dispatch fn2 "compare" args2)
+                  (record-method-dispatch fn2 "call" jolt-nil)
+                  (record-method-dispatch fn2 "run" jolt-nil))
+            (list 2 2 2 0 jolt-nil)))
+(ok "a fn's own methods ask no collection test" (= coll-tests 0))
+(set! dot-coll? coll-test)
+
+;; A resolved call casts an argument for an array parameter by the array's kind. The general
+;; cast builds the name of the array's class first, which cost more than Arrays/copyOf did.
+(define longs (make-jolt-array (fxvector 1 2) 'long))
+(define (cast-bytes kind to x) (bytes-per (lambda () (jolt-checkcast-kind kind to x))))
+(ok "the cast to an array parameter allocates nothing, for a String[] as an Object[] too"
+    (equal? '(0 0 0)
+            (list (cast-bytes 'long "[J" longs)
+                  (cast-bytes 'object "[Ljava.lang.Object;" (make-jolt-array (vector 1) 'object))
+                  (cast-bytes 'object "[Ljava.lang.Object;" (make-jolt-array (vector "a") "java.lang.String")))))
+(ok "...and refuses an array of primitives for an Object[]"
+    (string? (failure (lambda () (jolt-checkcast-kind 'object "[Ljava.lang.Object;" longs)))))
+
 (printf "method-dispatch-alloc: ~a/~a passed\n" (- total fails) total)
 (exit (if (= fails 0) 0 1))

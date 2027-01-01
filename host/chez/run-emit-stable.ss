@@ -89,18 +89,26 @@
 (orders! #t)
 ((var-deref "jolt.backend-scheme" "set-trace-frames!") #f)
 
-;; 2. two threads at once
+;; 2. two threads at once. A new thread is in clojure.core, so each goes to the
+;;    forms' namespace first, as a load does. One that fails answers what it met: the
+;;    wait below is for both.
 (let* ((m (make-mutex)) (res '()))
   (define (worker srcs)
     (fork-thread
      (lambda ()
-       (let ((r (emit-all srcs)))
+       (let ((r (guard (e (#t (call-with-string-output-port (lambda (p) (jolt-render-throwable e p)))))
+                  (set-chez-ns! "es.t")
+                  (emit-all srcs))))
          (jolt-with-mutex m (set! res (cons r res)))))))
   (define (done) (jolt-with-mutex m (length res)))
   (worker corpus)
   (worker (reverse corpus))
   (let loop () (when (< (done) 2) (sleep (make-time 'time-duration 10000000 0)) (loop)))
-  (for-each (lambda (r) (compare! "2. threads" base r)) res))
+  (for-each (lambda (r)
+              (if (string? r)
+                  (check! "2. threads: a compile failed" #f r)
+                  (compare! "2. threads" base r)))
+            res))
 
 ;; 3. a read that mints names reads again to the same names
 (define (read-pr src)

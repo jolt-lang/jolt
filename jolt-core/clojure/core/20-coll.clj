@@ -62,7 +62,7 @@
 ;; Each argument is its own write, and the space between two is an
 ;; (.append *out* \space) — the calls the reference's pr makes, which a Writer
 ;; bound to *out* sees one by one. The newline is an append too.
-(defn pr [& xs]
+(defn ^:dynamic pr [& xs]
   (loop [s (seq xs)]
     (when s
       (__pr-out (first s))
@@ -371,14 +371,6 @@
   ([f] (completing f identity))
   ([f cf] (fn ([] (f)) ([x] (cf x)) ([x y] (f x y)))))
 
-;; A double or float is Math/abs of its double value, as the reference's
-;; DoubleOps answers: positive zero for -0.0, and a Double for a Float. The + makes
-;; an AtomicLong the number it holds.
-(defn abs [x]
-  (if (float? x)
-    (Math/abs (double x))
-    (if (neg? x) (- 0 x) (+ x 0))))
-
 ;; The ^double parameter of NaN? and infinite?: a Number's double value, and the
 ;; cast's refusal of anything else. (double \a) is a number here, so it can't be asked.
 (defn- double-arg [x]
@@ -464,14 +456,15 @@
         ;; JVM class assignability (Object root + modeled clojure.lang/java.* ancestry),
         ;; so a class-keyed multimethod / (isa? (class x) C) dispatches like the JVM.
         (jolt.host/class-isa? child parent)
-        (contains? (get anc child #{}) parent)
-        ;; a hierarchy relationship established on one of a class's supers. None
-        ;; can be when the hierarchy derives nothing, as the global one usually
-        ;; doesn't: print-method's lookup asks this of every class it sees.
-        (and (seq anc)
-             (class-tag? child)
-             (some (fn [s] (contains? (get anc s #{}) parent))
-                   (jolt.host/class-supers child)))
+        ;; a relationship of the hierarchy, established on the child or on one of a
+        ;; class's supers. None can be when the hierarchy derives nothing, as the
+        ;; global one usually doesn't: print-method's lookup asks this of every
+        ;; class it sees.
+        (and (pos? (count anc))
+             (or (contains? (get anc child #{}) parent)
+                 (and (class-tag? child)
+                      (some (fn [s] (contains? (get anc s #{}) parent))
+                            (jolt.host/class-supers child)))))
         (and (vector? parent) (vector? child)
              (= (count parent) (count child))
              (loop [ret true i 0]

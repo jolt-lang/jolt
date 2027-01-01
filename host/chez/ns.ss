@@ -74,7 +74,8 @@
 ;; (pr-str (resolve 'clojure.core.async/chan)) used to publish the
 ;; three-quarters-empty namespace into all-ns, which is exactly the snapshot
 ;; this is meant to prevent. Materializing the object is not a declaration.
-(define (ns-undefer! nm) (hashtable-delete! ns-deferred nm))
+(define (ns-undefer! nm)
+  (when (ns-deferred? nm) (jolt-with-mutex ns-registry-mu (hashtable-delete! ns-deferred nm))))
 ;; The lock covers only the snapshot; callers walk the returned vector outside it.
 (define (ns-registry-names)
   (jolt-with-mutex ns-registry-mu (hashtable-keys ns-registry)))
@@ -527,9 +528,13 @@
 ;; a condition with no jolt class and no message at all, printing as
 ;; #object[:object]. (ns-name nil) is a plausible slip in any macro that reads a
 ;; :ns out of metadata, and it said nothing whatsoever about what went wrong.
+;; A namespace is found by the whole symbol, so 'x/user names one called x/user and
+;; never user.
 (define (ns-desig->name d)
   (cond ((jns? d) (jns-name d))
-        ((symbol-t? d) (symbol-t-name d))
+        ((symbol-t? d)
+         (let ((ns (jolt-namespace d)))
+           (if (jolt-nil? ns) (symbol-t-name d) (string-append ns "/" (symbol-t-name d)))))
         ((jolt-nil? d)
          (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
                                           (jolt-null-invoke "Object.hashCode()" "key"))))
@@ -590,14 +595,12 @@
                         (display n (current-error-port))
                         (newline (current-error-port)))
                       (frames))))))
-    (let ((saved (chez-current-ns)))
-      (dynamic-wind
-        (lambda () (set-chez-ns! (vector-ref u 3)))
+    (jolt-with-ns-bound
+      (lambda ()
+        (set-chez-ns! (vector-ref u 3))
         ;; compiled code: its literals register strongly (fn-form-registry.ss)
-        (lambda ()
-          (jolt-with-fn-forms-transient #f
-            (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv)))))
-        (lambda () (set-chez-ns! saved))))))
+        (jolt-with-fn-forms-transient #f
+          (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv))))))))
 ;; Load U's code if it is not in. Another thread's load holds the mutex until it
 ;; is done, so taking it waits for that load; this thread's own (a trigger from
 ;; inside the unit's top level) re-enters the recursive mutex, finds it loading
@@ -892,30 +895,32 @@
         (list (jolt-symbol #f (substring nm 0 i))
               (jolt-symbol #f (substring nm (fx+ i 1) (string-length nm))))
         '())))
+;; Answers the class it bound last, nil for none.
 (define (chez-runtime-import . specs)
-  (for-each
-    (lambda (spec)
-      (let ((items (cond ((pvec? spec) (seq->list spec))
-                         ((or (cseq? spec) (empty-list-t? spec)) (seq->list spec))
-                         ((symbol-t? spec) (import-spec-of-fqn (symbol-t-name spec)))
-                         (else '()))))
-        (when (and (pair? items) (symbol-t? (car items)))
-          (let ((from (symbol-t-name (car items))))
-            (for-each
-              (lambda (tn)
-                (when (symbol-t? tn)
-                  ;; bind the short name to the interned CLASS value (java.lang.Class
-                  ;; token) for its fully-qualified name — the same self-evaluating
-                  ;; pattern the core Long/Integer/String tokens use. For a deftype/
-                  ;; defrecord this is its "ns.Name" class, equal to (type inst) /
-                  ;; (class inst), so (= SomeType (type inst)) and (instance? SomeType
-                  ;; x) work; (SomeType. …) construction resolves through the ctor
-                  ;; registry (host-new), not this binding.
-                  (def-var! (chez-current-ns) (symbol-t-name tn)
-                            (jolt-class-for (string-append from "." (symbol-t-name tn))))))
-              (cdr items))))))
-    specs)
-  jolt-nil)
+  (let ((bound jolt-nil))
+    (for-each
+      (lambda (spec)
+        (let ((items (cond ((pvec? spec) (seq->list spec))
+                           ((or (cseq? spec) (empty-list-t? spec)) (seq->list spec))
+                           ((symbol-t? spec) (import-spec-of-fqn (symbol-t-name spec)))
+                           (else '()))))
+          (when (and (pair? items) (symbol-t? (car items)))
+            (let ((from (symbol-t-name (car items))))
+              (for-each
+                (lambda (tn)
+                  (when (symbol-t? tn)
+                    ;; bind the short name to the interned CLASS value (java.lang.Class
+                    ;; token) for its fully-qualified name — the same self-evaluating
+                    ;; pattern the core Long/Integer/String tokens use. For a deftype/
+                    ;; defrecord this is its "ns.Name" class, equal to (type inst) /
+                    ;; (class inst), so (= SomeType (type inst)) and (instance? SomeType
+                    ;; x) work; (SomeType. …) construction resolves through the ctor
+                    ;; registry (host-new), not this binding.
+                    (set! bound (jolt-class-for (string-append from "." (symbol-t-name tn))))
+                    (def-var! (chez-current-ns) (symbol-t-name tn) bound)))
+                (cdr items))))))
+      specs)
+    bound))
 ;; clojure.core/import is a macro (00-syntax.clj) expanding to this runtime fn.
 (def-var! "clojure.core" "__import" chez-runtime-import)
 ;; The base is the auto-imports alone; host-static-classes.ss extends it with the
@@ -988,14 +993,22 @@
           ((not (chez-ns-exists? sns))
            (throw-jvm (quote IllegalArgumentException) (string-append "No such namespace: " sns)))
           (else
-           (ns-answer-var (var-cell-lookup sns nm))))))
+           (let ((c (var-cell-lookup sns nm)))
+             (if (and c (ns-cell-class-mapping? c)) jolt-nil (ns-answer-var c)))))))
 
+;; The name of a symbol a namespace is to VERB (intern, unintern): its own, so one with
+;; a namespace is refused, as Namespace.intern and Namespace.unmap refuse it.
+(define (ns-own-name sym verb)
+  (when (string? (symbol-t-ns sym))
+    (throw-jvm 'IllegalArgumentException
+               (string-append "Can't " verb " namespace-qualified symbol")))
+  (symbol-t-name sym))
 ;; ns-unmap: clear the mapping — drop defined? and reset the root to unbound, so a
 ;; later resolve returns nil. Also records an 'unmapped tombstone in the refer table
 ;; so the name won't resolve through a refer/all mapping.
 (define (jolt-ns-unmap ns-desig sym)
   (let* ((cns (jns-name (jolt-the-ns ns-desig)))   ; the-ns throws if the ns is missing (JVM parity)
-         (nm  (symbol-t-name sym))
+         (nm  (ns-own-name sym "unintern"))
          (c   (var-cell-lookup cns nm)))
     (when c (var-cell-defined?-set! c #f)
             (var-root-set! c (make-jolt-var-unbound (var-cell-ns c) (var-cell-name c))))
@@ -1264,17 +1277,18 @@
 ;; The symbol's metadata becomes the var's metadata (Var.setMeta), and a truthy
 ;; :macro marks the var as a macro so later-compiled forms expand it.
 (define (jolt-intern ns-desig sym . vopt)
-  (let ((nm (ns-desig->name ns-desig)) (s (symbol-t-name sym)))
+  (let ((nm (ns-desig->name ns-desig)))
     ;; the namespace must exist (the-ns), like the JVM's intern -- found the way
     ;; find-ns finds it, so a required image namespace counts before anything
     ;; has materialized its jns. The JVM's throw is a plain Exception.
     (unless (ns-lookup nm)
       (throw-jvm (quote Exception) (string-append "No namespace: " nm " found")))
-    (ns-check-replacement! nm s)
-    (let ((cell (if (pair? vopt) (def-var! nm s (car vopt)) (declare-var! nm s)))
-          (m (jolt-meta sym)))
-      (unless (jolt-nil? m) (jolt-reset-meta! cell m))
-      cell)))
+    (let ((s (ns-own-name sym "intern")))
+      (ns-check-replacement! nm s)
+      (let ((cell (if (pair? vopt) (def-var! nm s (car vopt)) (declare-var! nm s)))
+            (m (jolt-meta sym)))
+        (unless (jolt-nil? m) (jolt-reset-meta! cell m))
+        cell))))
 
 ;; alias / ns-unalias: register/drop an :as alias under the current (or given) ns.
 ;; A runtime alias is registered into the SAME table the analyzer consults, so a
@@ -1292,7 +1306,7 @@
     (chez-register-alias! cns alias target)
     jolt-nil))
 (define (jolt-ns-unalias ns-desig alias-sym)
-  (let ((cns (ns-desig->name ns-desig)))
+  (let ((cns (jns-name (jolt-the-ns ns-desig))))
     (jolt-with-mutex ns-map-mu
       (let ((t (hashtable-ref ns-alias-table cns #f)))
         (when t (hashtable-delete! t (symbol-t-name alias-sym))))))
@@ -1304,6 +1318,8 @@
 (define (jolt-refer ns-sym . filters)
   (let ((target (ns-desig->name ns-sym)) (cns (chez-current-ns))
         (only #f) (excl '()) (rename #f))
+    (unless (ns-lookup target)
+      (throw-jvm (quote Exception) (string-append "No namespace: " target)))
     ;; parse :only / :exclude name lists and the :rename map
     (let loop ((a filters))
       (when (and (pair? a) (pair? (cdr a)))
@@ -1489,8 +1505,9 @@
                                (append excl (map (lambda (p) (symbol-t-name (car p))) renames))
                                only)
     ;; the JVM's refer maps core's publics OVER what the ns referred before, so a
-    ;; name an earlier :require or use referred is core's now (with a WARNING);
-    ;; an interned var keeps its name (refer-replacement-ok?)
+    ;; name an earlier :require or use referred is core's now (with a WARNING), and
+    ;; so is one an ns-unmap took out; an interned var keeps its name
+    ;; (refer-replacement-ok?)
     (let ((core-public? (lambda (nm)
                           (let ((c (var-cell-lookup "clojure.core" nm)))
                             (and c (var-cell-defined? c) (not (var-private? c))))))
@@ -1502,7 +1519,8 @@
                                acc
                                (let ((v (vector-ref (cdr e) i)))
                                  (loop (fx+ i 1)
-                                       (if (and (pair? v) (not (string=? (car v) "clojure.core")))
+                                       (if (or (eq? v 'unmapped)
+                                               (and (pair? v) (not (string=? (car v) "clojure.core"))))
                                            (cons (vector-ref (car e) i) acc)
                                            acc)))))
                          '())
@@ -1699,6 +1717,7 @@
       (if (and c (var-cell-defined? c)
                (not (jolt-var-unbound? (var-cell-root c))))
           c jolt-nil))))
+(def-var! "jolt.host" "documented-var" documented-var)
 ;; The analyzer's lookup: the var, bound or not, else nil.
 (def-var! "jolt.host" "var-of"
   (lambda (ns name)

@@ -176,18 +176,17 @@
 
 (define (embedded-nio-directory-stream path . filter-arg)
   (let ((keep? (nio-child-filter #f filter-arg)))
-    (make-dir-stream (filter keep? (embedded-nio-children path)))))
+    (make-dir-stream (embedded-nio-children path) keep?)))
 
 ;; Files.walkFileTree over a filesystem that answers KIND-OF (directory, file,
 ;; or a NoSuchFileException), CHILDREN-OF and ATTRS-OF. Shared with zipfs.ss.
 (define (nio-walk-tree start args kind-of children-of attrs-of)
   (let* ((visitor (list-ref args (- (length args) 1)))
-         (max-depth (if (= (length args) 3) (cadr args) 2147483647))
-         (md (if (number? max-depth) (exact (truncate max-depth)) 2147483647)))
+         (md (nio-walk-tree-depth args)))
     (call/cc
      (lambda (stop)
        (define (walk path depth)
-         (let ((kind (nio-or-io-exception (lambda () (kind-of path)))))
+         (let ((kind (or-io-exception (lambda () (kind-of path)))))
            (cond
             ((not (symbol? kind))               ; the start names nothing
              (let ((result (nio-call-visitor visitor "visitFileFailed" path kind)))

@@ -42,7 +42,6 @@
           (= (get t :type) (get ct :type)) (when-not (nilable? t) true)
           (or (some? (get t :type)) (not (k/overlap? ks (kinds-of ct)))) false
           :else nil)))
-
 ;; Side-effect-free node whose evaluation can be dropped when its predicate
 ;; folds away (a wider purity analysis can broaden this later).
 (defn pure-node? [n] (let [op (get n :op)] (or (= op :const) (= op :local))))
@@ -146,3 +145,4 @@
                                      :else (strip-uphints (get oa :body))}))))))
                    (get node :arities) (get orig :arities)))
       node)))
+

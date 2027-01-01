@@ -64,6 +64,9 @@
 ;; So neither half is sufficient and the pair is: this one rejects the shape
 ;; before it runs, and the other one catches what a static reading cannot see.
 ;;
+;; A MONITOR-QUICK (locks.ss) is a region of its own, with a rule of its own, checked
+;; over the same call graph: see "quick sections" below.
+;;
 ;; It also checks its own teeth. If jolt-locks-assert-none! ever stops being
 ;; called from a switch point, the runtime half is gone and every gate still
 ;; passes — so the switch points are checked BY NAME for that call, and losing it
@@ -447,6 +450,99 @@
           (loop (cdr gs) (if ok? bad (cons (symbol->string (car gs)) bad)))))))
 
 ;; ---------------------------------------------------------------------------
+;; quick sections
+;; ---------------------------------------------------------------------------
+;; What runs in a monitor-quick (locks.ss) holds a monitor that nothing lets go of on a
+;; way out. So it may not raise, park, take a lock or call the program's code, at any
+;; depth: one raise there, and every later call on that stream waits for ever. The places
+;; are the HELD argument of stream-call and stream-held, the body of a monitor-quick, and
+;; the procedures that register-held-method! names (java/stream-lock.ss). There is no
+;; allowlist. What a primitive refuses (a closed port, an index out of range) is not seen
+;; here: a held procedure asks before it calls one.
+
+(define quick-heads '(stream-call stream-held monitor-quick))
+(define quick-forbidden
+  '(raise raise-continuable error errorf assertion-violation
+    jolt-with-mutex with-mutex mutex-acquire jolt-lock!
+    jolt-invoke))
+
+(define (operators forms)
+  (let ((acc '()))
+    (walk-forms forms #f (lambda (sym in-lock? operator?) (when operator? (set! acc (cons sym acc)))))
+    acc))
+
+(define (formals-list x)
+  (cond ((pair? x) (cons (car x) (formals-list (cdr x))))
+        ((symbol? x) (list x))
+        (else '())))
+
+;; (file definition root ...) for each quick section in the datum D, and for each
+;; procedure registered to run in one. A root is a symbol the section calls, but for an
+;; argument of the definition's own: that is a registered procedure, read where it is.
+(define (quick-sections file d)
+  (let* ((name (or (definition-name d) '|toplevel|))
+         (given (if (and (definition-name d) (pair? (cadr d))) (formals-list (cdadr d)) '()))
+         (acc '()))
+    (define (add! roots)
+      (set! acc (cons (cons* file name (filter (lambda (r) (not (memq r given))) roots)) acc)))
+    (let look ((x d))
+      (when (pair? x)
+        (cond
+          ((eq? (car x) 'quote) (void))
+          ((and (memq (car x) quick-heads) (list? x) (fx>=? (length x) 3) (caddr x))
+           (add! (operators (list (caddr x)))))
+          ((and (eq? (car x) 'register-held-method!) (list? x) (fx=? (length x) 4))
+           (add! (list (cadddr x)))))
+        (look (car x))
+        (look (cdr x))))
+    acc))
+
+;; What each definition calls, a macro's being what its templates do.
+(define (call-table datums)
+  (let ((t (make-eq-hashtable)))
+    (for-each
+      (lambda (d)
+        (when (and (pair? d) (memq (car d) '(define define-syntax)) (pair? (cdr d)))
+          (let ((name (if (pair? (cadr d)) (caadr d) (cadr d))))
+            (when (symbol? name)
+              (hashtable-update! t name (lambda (calls) (append (operators (cddr d)) calls)) '())))))
+      datums)
+    t))
+
+;; The first way from one of ROOTS to a name that is forbidden, as the list of names, or #f.
+(define (way-to-forbidden roots calls parks)
+  (let ((seen (make-eq-hashtable)))
+    (let loop ((queue (map list roots)))
+      (if (null? queue)
+          #f
+          (let* ((way (car queue)) (name (car way)))
+            (cond
+              ((hashtable-ref seen name #f) (loop (cdr queue)))
+              ((or (memq name quick-forbidden) (hashtable-ref parks name #f)) (reverse way))
+              (else
+               (hashtable-set! seen name #t)
+               (loop (append (cdr queue) (map (lambda (n) (cons n way)) (hashtable-ref calls name '())))))))))))
+
+;; A line for each quick section that could do what it may not.
+(define (quick-problems files parks)
+  (let* ((datums (map read-datums files))
+         (calls (call-table (apply append datums)))
+         (sections (apply append
+                     (map (lambda (file ds) (apply append (map (lambda (d) (quick-sections file d)) ds)))
+                          files datums))))
+    (if (null? sections)
+        '("  NO QUICK SECTIONS: the names this check looks for are not those in java/stream-lock.ss")
+        (fold-right
+          (lambda (s out)
+            (let ((way (way-to-forbidden (cddr s) calls parks)))
+              (if way
+                  (cons (format "  QUICK SECTION: ~a ~a may not reach ~a, by ~a (host/chez/locks.ss monitor-quick)"
+                                (car s) (cadr s) (car (reverse way)) way)
+                        out)
+                  out)))
+          '() sections))))
+
+;; ---------------------------------------------------------------------------
 ;; allowlist
 ;; ---------------------------------------------------------------------------
 
@@ -566,6 +662,7 @@
                                     " jolt-locks-held before it parks, or it is an"
                                     " ordinary park and belongs in the closure")))
              unguarded)
+           (for-each add! (quick-problems files parks))
            (for-each
              (lambda (g)
                (let ((w (find-line (line-key g) want)))

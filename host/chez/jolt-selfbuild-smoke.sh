@@ -82,7 +82,8 @@ sum: 10
 greet-default: greet:default
 greet-loud: greet:loud
 greet-soft: greet:soft
-boot-threads: :ran :ran'
+boot-threads: :ran :ran
+once: 3 1'
 rm -rf "$(dirname "$app")"
 if [ "$got" != "$want" ]; then
   echo "  FAIL: produced app output mismatch"

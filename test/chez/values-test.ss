@@ -720,5 +720,30 @@
   (ok "empty pop fails before committing" (and (raises? (lambda () (jolt-swap! a jolt-pop)))
                                                (eq? empty-pvec (jolt-deref a)))))
 
+;; jolt-catch-when: what a clause takes unwinds to it once, and what none takes
+;; passes the frames in between once, on its way to the handler outside
+(let ((log '()))
+  (define (note x) (set! log (cons x log)))
+  (define (run raised)
+    (set! log '())
+    (let ((v (guard (e (#t (note 'outer) (list 'outer e)))
+               (jolt-catch-when (e ((eq? e 'a) (note 'clause) (list 'caught e))
+                                   ((memq e '(a b)) 'second))
+                 (dynamic-wind (lambda () (note 'in))
+                               (lambda () (if raised (raise raised) 'fine))
+                               (lambda () (note 'out)))))))
+      (cons v (reverse log))))
+  (ok "catch-when: the body's value" (equal? (run #f) '(fine in out)))
+  (ok "catch-when: a clause runs after the body unwinds" (equal? (run 'a) '((caught a) in out clause)))
+  (ok "catch-when: the first clause that holds" (equal? (run 'b) '(second in out)))
+  (ok "catch-when: a declined exception goes past once" (equal? (run 'c) '((outer c) in out outer)))
+  (ok "catch-when: past an inner one to the one that takes it"
+      (equal? (begin (set! log '())
+                     (let ((v (jolt-catch-when (e ((eq? e 'x) 'took))
+                                (jolt-catch-when (e ((eq? e 'y) 'inner))
+                                  (dynamic-wind (lambda () (note 'in)) (lambda () (raise 'x)) (lambda () (note 'out)))))))
+                       (cons v (reverse log))))
+              '(took in out))))
+
 (printf "values-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (> fails 0) 1 0))

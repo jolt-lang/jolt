@@ -319,6 +319,18 @@
 (gate-check "a var's value proves nothing"        (lv "(do (def v \"s\") (+ v 1))") "0/0/0")
 (gate-check "a loop local recur rebinds is no error"
             (lv "(loop [x \"a\" i 0] (if (< i 1) (recur 1 (inc i)) (+ x 1)))") "0/0/0")
+(gate-check "a test that proves the branch dead reports nothing"
+            (lv "(let [x 0] (if (instance? java.util.Collection x) (count x) :no))") "0/0/0")
+(gate-check "...of a local fn's call too"
+            (lv "(let [f (fn [x] (inc x)) s \"s\"] (if (instance? Number s) (f s) 0))") "0/0/0")
+(gate-check "...and through condp = (class x) too"
+            (lv "(let [x 0] (condp = (class x) String (count x) :no))") "0/0/0")
+(gate-check "a test of something else doesn't"
+            (lv "(fn [c] (let [x 5] (if c (count x) 0)))") "1/0/0")
+(gate-check "nor one that is the argument itself"
+            (lv "(let [x 5] (if x (count x) 0))") "1/0/0")
+(gate-check "nor one that gave the argument its type"
+            (lv "(fn [x] (if (and x (string? x)) (+ x 1) 0))") "1/0/0")
 (gate-check "a dead hint is lint only"            (lv "(fn [^short n] n)") "0/0/1")
 ;; A form can give a library fn's var another fn, which takes what it likes. A native op
 ;; is compiled in place, so a call of it never reads the var.

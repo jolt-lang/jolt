@@ -157,6 +157,8 @@
 ;; primitive. Installed here, after both files are loaded; no channel op can
 ;; run before the boot finishes loading, so the hook is always live in use.
 (set! jolt-fiber-wake-fn sa-fiber-resume)
+;; and how a fiber that dies closes a go block's channel (fibers.ss jolt-fiber-dead!)
+(set! jolt-fiber-chan-finish (lambda (ch err) (go-chan-finish! ch err)))
 
 ;; --- R4: go on fibers, and alts! as a wait set (epic jolt-nvpr.5) -------------
 ;;
@@ -176,18 +178,22 @@
 ;; jolt-fiber-ensure-carrier! starts it at the first :fiber go spawn.
 
 ;; (jolt-fiber-go-spawn thunk) -> buffered(1) channel. Conveys the parent's
-;; dynamic slice (sa-fiber-spawn reads the spawner's bindings; *txn* is never
-;; conveyed — a child spawned inside a dosync cannot join the parent's txn,
-;; the same rule async-go-spawn-thread enforces for threads).
-(define (jolt-fiber-go-spawn thunk)
+;; dynamic slice (sa-fiber-spawn reads the spawner's bindings, and starts the
+;; child with no *txn*: one spawned inside a dosync cannot join the parent's txn,
+;; as a thread cannot). TASK? for a go block, which on the JVM is a task on a pool's
+;; thread; an io-thread's body has its thread to itself there, and a body that throws
+;; takes the pool's thread down with it.
+(define (jolt-fiber-go-spawn thunk task?)
   (let ((w (ac-make 1 'fixed #f)))
     (go-chan-register! w)                     ; before the spawn — see async.ss
-    (sa-fiber-spawn
+    (jolt-fiber-spawn/chan
      (lambda ()
-       (*txn* #f)
-       (let ((r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))
+       ;; a kill goes by: the fiber dies of it, which closes w (fibers.ss jolt-fiber-dead!)
+       (let ((r (jolt-catch-when (e ((not (jolt-kill? e)) (cons #f e))) (cons #t (jolt-invoke thunk)))))
          (if (car r)
-             (when (not (jolt-nil? (cdr r))) (jolt-async-give w (cdr r)))
+             (begin
+               (when task? (jthread-task-over!))
+               (when (not (jolt-nil? (cdr r))) (jolt-async-give w (cdr r))))
              (begin
                (async-report-uncaught! "go/fiber body (channel closed)" (cdr r))
                ;; Record it on the FIBER as well as on the channel. This guard is
@@ -199,7 +205,8 @@
                ;; jolt-fiber-dead! instead, which sets the same field.
                (jolt-fiber-error-set! (jolt-current-fiber) (cdr r))))
          ;; closes w, after publishing the outcome to the channel's monitors
-         (go-chan-finish! w (and (not (car r)) (cdr r))))))
+         (go-chan-finish! w (and (not (car r)) (cdr r)))))
+     w)
     (jolt-fiber-ensure-carrier!)
     w))
 
@@ -332,7 +339,6 @@
   (let ((thunk (runnable->thunk r)))
     (sa-fiber-spawn
      (lambda ()
-       (*txn* #f)
        (guard (e (#t (async-report-uncaught! "fiber-execute task" e)))
          (jolt-invoke thunk))))
     ;; a carrier may not exist yet on the very first spawn (fiber-spawn's own
@@ -404,8 +410,8 @@
   (lambda (fib throwable) (if (jolt-fiber-interrupt! fib throwable) #t #f)))
 (def-var! "jolt.host" "fiber-kill!"
   (lambda (fib throwable) (if (jolt-fiber-kill! fib throwable) #t #f)))
-(def-var! "jolt.host" "fiber-masked" (lambda (f) (jolt-fiber-masked (lambda () (jolt-invoke f)))))
-(def-var! "jolt.host" "fiber-unmasked" (lambda (f) (jolt-fiber-unmasked (lambda () (jolt-invoke f)))))
+(def-var! "jolt.host" "fiber-masked" (lambda (f) (jolt-fiber-masked (lambda () (jolt-invoke0 f)))))
+(def-var! "jolt.host" "fiber-unmasked" (lambda (f) (jolt-fiber-unmasked (lambda () (jolt-invoke0 f)))))
 ;; Unguarded full collect for the R8 gate: System/gc swallows Chez's
 ;; "cannot collect when multiple threads are active" refusal (the JVM-faithful
 ;; guarded no-op), but the gate must SEE that refusal when the poller's blocking
@@ -422,7 +428,7 @@
 ;; namespace — its commit/switch discipline belongs to the poller.
 (def-var! "jolt.host" "fiber-spawn"
   (lambda (f)
-    (let ((fib (sa-fiber-spawn (lambda () (*txn* #f) (jolt-invoke f)))))
+    (let ((fib (sa-fiber-spawn (lambda () (jolt-invoke f)))))
       (jolt-fiber-ensure-carrier!)
       fib)))
 ;; Pools besides the default (fibers.ss, jolt-fiber-pool-make). A spawn into a
@@ -441,7 +447,7 @@
   (lambda (fib) (or (jolt-fiber-pool-of fib) jolt-nil)))
 (def-var! "jolt.host" "fiber-pool-spawn"
   (lambda (p f)
-    (or (jolt-fiber-pool-spawn p (lambda () (*txn* #f) (jolt-invoke f)))
+    (or (jolt-fiber-pool-spawn p (lambda () (jolt-invoke f)))
         jolt-nil)))
 (def-var! "jolt.host" "fiber-pool-shutdown!"
   (lambda (p) (jolt-fiber-pool-shutdown! p) jolt-nil))

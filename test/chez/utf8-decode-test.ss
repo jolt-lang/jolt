@@ -388,7 +388,7 @@
   (for-each
    (lambda (drip)
      (let-values (((out text) (open-string-output-port)))
-       (proc-latch-wait (proc-pump (dripping-port bytes drip) out #f))
+       (proc-latch-wait (proc-pump (dripping-port bytes drip) out #f #f))
        (ok (format "the INHERIT pump keeps characters whole, ~a bytes at a time" drip)
            (string=? (text) (utf8-bytes->string bytes)))))
    '(1 2 3 5 64)))

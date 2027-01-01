@@ -216,7 +216,7 @@
 (is "->P" "#user.P{:x 1, :y 2, :z 3}" "(->P 1 2 3)")
 (is "P." "#user.P{:x 1, :y 2, :z 3}" "(P. 1 2 3)")
 (is "P. with meta and ext" "[#user.P{:x 1, :y 2, :z 3, :w 4} {:m 1}]" "(let [r (P. 1 2 3 {:m 1} {:w 4})] [r (meta r)])")
-(is "P. wrong arity" "Wrong number of args (2) passed to: user/->P" "(try (P. 1 2) (catch Exception e (ex-message e)))")
+(is "P. wrong arity" "No matching ctor found for class user.P" "(try (P. 1 2) (catch Exception e (ex-message e)))")
 (is "->E" "#user.E{}" "(->E)")
 (is "E. wrong arity" "true" "(try (E. 1) false (catch Exception e true))")
 (is "->D widens" "[1.0 2]" "(let [r (->D 1 2)] [(:a r) (:b r)])")

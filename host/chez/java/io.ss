@@ -283,6 +283,9 @@
 (define (embedded-res-bytes r)
   (let ((c (embedded-res-content r)))
     (cond ((bytevector? c) c) ((string? c) (string->utf8 c)) (else (make-bytevector 0)))))
+;; …and what a lookup by NM on the roots finds there (resource-name-under).
+(define (embedded-resource-lookup nm)
+  (let ((nm (resource-name-under (lambda () "") nm))) (and nm (embedded-resource-url nm))))
 (define (embedded-resource-url name)
   (cond
     ((fx=? (string-length name) 0) #f)
@@ -488,6 +491,14 @@
     (dynamic-wind jolt-finally-in
                   (lambda () (let ((result (proc port))) (close-port port) (set! done? #t) result))
                   (lambda () (unless done? (guard (_ (#t #f)) (close-port port)))))))
+;; PROC's answer for the stream or reader C, which is closed however PROC is left, a
+;; killed fiber's exit too: with-open, for the host.
+(define (with-closeable c proc)
+  (let ((closed? #f))
+    (define (close!) (set! closed? #t) (jolt-close c))
+    (dynamic-wind jolt-finally-in
+                  (lambda () (let ((result (proc c))) (close!) result))
+                  (lambda () (unless closed? (close!))))))
 
 ;; --- entries of an archive as paths ------------------------------------------
 ;; A namespace source or a resource inside a jar on the roots is spelled as the
@@ -545,21 +556,23 @@
   (let-values (((d ent) (jar-path-entry p)))
     (if (not ent)
         (let ((r (embedded-jar-path-res p))) (and r (embedded-res-bytes r)))
-         (guard (e ((jolt-throw-condition? e)
-                    (let ((v (jolt-throw-condition-value e)))
-                      (if (ex-info-map? v)
-                          (jolt-throw (jolt-host-throwable
-                                       (ex-info-class v)
-                                       (string-append p ": "
-                                                      (let ((m (jolt-ex-info-record-message v)))
-                                                        (if (string? m) m "unreadable entry")))))
-                          (raise e)))))
-           (zipdir-entry-bytes d ent)))))
-;; A java.io.FileNotFoundException for a jar path with no such entry, the class
-;; a missing file raises.
+        (jolt-catch-when
+            (e ((and (jolt-throw-condition? e) (ex-info-map? (jolt-throw-condition-value e)))
+                (let ((v (jolt-throw-condition-value e)))
+                  (jolt-throw (jolt-host-throwable
+                               (ex-info-class v)
+                               (string-append p ": "
+                                              (let ((m (jolt-ex-info-record-message v)))
+                                                (if (string? m) m "unreadable entry"))))))))
+          (zipdir-entry-bytes d ent)))))
+;; Why there is nothing at jar path P, thrown: what is wrong with its archive, or the entry
+;; it does not have, in a JarURLConnection's words.
 (define (jar-path-missing p)
-  (throw-jvm (quote java.io.FileNotFoundException)
-             (string-append p " (No such file or directory)")))
+  (let* ((parts (jar-path-split p)) (jar (jolt-path-normalize (file-url->path (car parts))))
+         (entry (uri-decode-lenient (cdr parts))))
+    (when (string=? entry "") (throw-jvm 'java.io.IOException "no entry name specified"))
+    (unless (string=? (car parts) embedded-archive-name) (zipdir-read jar #f))
+    (throw-jvm 'java.io.FileNotFoundException (string-append "JAR entry " entry " not found in " jar))))
 
 ;; Read a whole file as a bytevector ("" -> empty). Used to slurp boot/stub files.
 (define (read-file-bytes path)
@@ -626,6 +639,13 @@
         ((eq? (sa-os-family) 'windows) 0)
         (else (error 'jolt-chmod-755 "chmod does not resolve in this process's libc" path))))))
 
+;; The process's working directory. A process at its descriptor limit cannot ask for it
+;; on macOS, where getcwd opens the directory: then it is where it was when last asked.
+(define process-directory-last #f)
+(define (process-directory)
+  (let ((cwd (guard (e (#t (or process-directory-last (raise e)))) (current-directory))))
+    (set! process-directory-last cwd)
+    cwd))
 ;; user.dir — the project dir every user-facing relative path resolves against.
 ;; JOLT_PWD carries it when the launcher moved away from it (bin/jolt exports the
 ;; user's cwd before cd'ing to the repo root); otherwise it is the process's own
@@ -643,7 +663,7 @@
   (let ((jp (getenv "JOLT_PWD")))
     (if (and jp (> (string-length jp) 0))
         jp
-        (let ((cwd (current-directory))
+        (let ((cwd (process-directory))
               (wd (getenv "PWD")))
           (cond ((and wd (> (string-length wd) 0) (string=? wd cwd)) wd)
                 ((> (string-length cwd) 0) cwd)
@@ -801,6 +821,10 @@
               (fold-left (lambda (acc bv) (cons (utf8-bytes->string bv) acc)) '() names))
         (reverse (directory-list p)))))
 
+;; The name S as macOS compares names: its accents composed. A name on the disk may have
+;; them apart, and java.io.File lists it composed. Elsewhere a name is only what it is.
+(define (composed-name s)
+  (if (and (eq? (sa-os-family) 'macos) (not (ascii-string? s))) (string-normalize-nfc s) s))
 ;; directory children in the OS's order (the __list-dir seed primitive). The children keep
 ;; the FORM OF THE PARENT, like File.listFiles(), which builds each child as
 ;; new File(this, name): listing a relative directory yields relative children.
@@ -817,7 +841,7 @@
                         (loop (- n 1))
                         (substring given 0 n))))
          (base (if (string=? trimmed "") p trimmed)))
-    (map (lambda (e) (string-append (if (string=? base "/") "" base) "/" e))
+    (map (lambda (e) (string-append (if (string=? base "/") "" base) "/" (composed-name e)))
          (os-directory-list p))))
 (define (jolt-dir? path) (if (file-directory? (project-relative (file-path-of path))) #t #f))
 
@@ -1072,7 +1096,7 @@
   (if c-mkdir
       (let-values (((r err) (io-call+errno (c-mkdir p mode))))
         (if (= r 0) 0 err))
-      (guard (e ((file-exists? p) io-EEXIST))
+      (jolt-catch-when (e ((file-exists? p) io-EEXIST))
         (mkdir p mode)
         0)))
 ;; O_WRONLY|O_CREAT|O_EXCL. macOS from <sys/fcntl.h>; Linux from
@@ -1093,7 +1117,7 @@
         (if (< fd 0)
             err
             (begin (c-close-fd fd) 0)))
-      (guard (e ((i/o-file-already-exists-error? e) io-EEXIST))
+      (jolt-catch-when (e ((i/o-file-already-exists-error? e) io-EEXIST))
         (close-port (open-file-output-port p (file-options)))
         0)))
 
@@ -2018,9 +2042,9 @@
   (let loop ((delays fs-retry-delays-ms))
     (if (null? delays)
         (thunk)
-        (guard (e ((retry? e)
-                   (sleep (make-time 'time-duration (* (car delays) 1000000) 0))
-                   (loop (cdr delays))))
+        (jolt-catch-when (e ((retry? e)
+                             (sleep (make-time 'time-duration (* (car delays) 1000000) 0))
+                             (loop (cdr delays))))
           (thunk)))))
 (define (rename-replace! from to)
   (if (eq? (sa-os-family) 'windows)
@@ -2134,18 +2158,20 @@
 ;; strings (Selmer stores a resource path as one), so rendering the spec verbatim
 ;; diverges on the most common shape there is — a file: URL built from a path.
 (define url-known-protocols '("http" "https" "file" "jar" "ftp" "mailto" "netdoc"))
-(define (url-canonical spec)
+(define (url-malformed! . pieces)
+  (jolt-throw (jolt-host-throwable "java.net.MalformedURLException" (apply string-append pieces))))
+;; HANDLER is the caller's own, which reads whatever protocol it is given
+(define (url-check-protocol! proto handler)
+  (unless (or handler (member proto url-known-protocols))
+    (url-malformed! "unknown protocol: " proto)))
+(define (url-canonical spec handler)
   (let* ((i (let loop ((j 0)) (cond ((>= j (string-length spec)) #f)
                                     ((char=? (string-ref spec j) #\:) j)
                                     (else (loop (+ j 1))))))
          (proto (and i (string-downcase (substring spec 0 i))))
          (rest (and i (substring spec (+ i 1) (string-length spec)))))
-    (unless (and proto (> (string-length proto) 0))
-      (jolt-throw (jolt-host-throwable "java.net.MalformedURLException"
-                                       (string-append "no protocol: " spec))))
-    (unless (member proto url-known-protocols)
-      (jolt-throw (jolt-host-throwable "java.net.MalformedURLException"
-                                       (string-append "unknown protocol: " proto))))
+    (unless (and proto (> (string-length proto) 0)) (url-malformed! "no protocol: " spec))
+    (url-check-protocol! proto handler)
     ;; An empty authority drops its "//": "file:///a/b/" renders "file:/a/b/" and
     ;; "http:///a" renders "http:/a". A FOURTH slash does not — "file:////x" stays
     ;; as written, because the path itself then begins "//" and the JVM keeps it.
@@ -2157,11 +2183,14 @@
                             (not (char=? (string-ref rest 3) #\/)))
                        (substring rest 2 (string-length rest))
                        rest))))
-;; The constructors, told apart by argument TYPE the way the JVM's overloads are:
+;; The constructors, the two of three arguments told apart by type as the JVM's
+;; overloads are:
 ;;   (URL. spec)
 ;;   (URL. context spec)             context a URL or nil
 ;;   (URL. context spec handler)
 ;;   (URL. protocol host file)       three strings
+;;   (URL. protocol host port file)
+;;   (URL. protocol host port file handler)
 ;; A relative spec resolves against the context, as the protocol's handler
 ;; parses it (URLStreamHandler.parseURL, and the jar handler's own for a jar:
 ;; context); an absolute one ignores the context, as on the JVM. The context is
@@ -2318,30 +2347,90 @@
           ;; a colon after a slash is part of the path, not a scheme
           ((char=? (string-ref spec j) #\/) #f)
           (else (loop (+ j 1))))))
-(define (jolt-make-url . args)
-  (cond
-    ((null? args) (throw-jvm (quote IllegalArgumentException) "URL: no arguments"))
-    ;; (URL. protocol host file) — first arg a string means the protocol form
-    ((and (= (length args) 3) (string? (car args)) (not (url-jhost? (car args))))
-     (let ((proto (jolt-str-piece (car args)))
-           (host (jolt-str-piece (cadr args)))
-           (file (jolt-str-piece (caddr args))))
-       (make-url (url-canonical (string-append proto "://" host file)))))
-    ((= (length args) 1)
-     (let ((spec (jolt-str-piece (car args))))
-       ;; a URL into the image's own archive is the resource it names
-       (or (embedded-jar-path-res spec)
-           (make-url (url-canonical spec)))))
-    ;; (URL. context spec [handler])
-    (else
-     (let* ((context (car args))
-            (spec (jolt-str-piece (cadr args)))
-            (handler (and (>= (length args) 3) (caddr args)))
-            (resolved (url-resolve-spec context spec)))
-       ;; a URL into the image's own archive is the resource it names, as the
-       ;; one-argument form makes it
-       (or (and (not handler) (embedded-jar-path-res resolved))
-           (make-url (url-canonical resolved) handler))))))
+(define jolt-make-url
+  (case-lambda
+    ((spec) (url-of-spec jolt-nil spec jolt-nil))
+    ((context spec) (url-of-spec context spec jolt-nil))
+    ((a b c)
+     (cond ((if (string? a) (or (jolt-nil? c) (string? c)) (and (jolt-nil? a) (string? c)))
+            (url-of-parts a b -1 c jolt-nil))
+           ((and (not (string? a))
+                 (or (jolt-nil? c) (rd-instance-of? "java.net.URLStreamHandler" c)))
+            (url-of-spec a b c))
+           (else (throw-no-ctor "java.net.URL"))))
+    ((protocol host port file) (url-of-parts protocol host port file jolt-nil))
+    ((protocol host port file handler) (url-of-parts protocol host port file handler))))
+;; a URL into the image's own archive is the resource it names
+(define (url-or-resource spec handler)
+  (or (and (not handler) (embedded-jar-path-res spec))
+      (make-url spec handler)))
+(define (url-string-param x) (if (string? x) x (jolt-checkcast "java.lang.String" x)))
+(define (url-handler-of x)
+  (let ((h (jolt-checkcast "java.net.URLStreamHandler" x))) (and (not (jolt-nil? h)) h)))
+(define (url-of-spec context spec handler)
+  (let ((context (jolt-checkcast "java.net.URL" context))
+        (spec (url-string-param spec))
+        (handler (url-handler-of handler)))
+    ;; the JDK's constructor makes any failure of its parser a MalformedURLException
+    (when (jolt-nil? spec)
+      (let ((why "Cannot invoke \"String.length()\" because \"spec\" is null"))
+        (jolt-throw (jolt-host-throwable "java.net.MalformedURLException" why
+                                         (jolt-host-throwable "java.lang.NullPointerException" why)))))
+    (url-or-resource
+      (url-canonical (if (jolt-nil? context) spec (url-resolve-spec context spec)) handler)
+      handler)))
+;; The pieces go in as they are, but for a host with a colon, which is bracketed as
+;; an IPv6 literal, and one no URL can have, which is refused unless the URL is for a
+;; handler of the caller's. A nil or empty host leaves no authority, and -1 no port.
+(define (url-of-parts protocol host port file handler)
+  (let* ((protocol (url-string-param protocol))
+         (host (url-string-param host))
+         (port (jolt-unbox-int port))
+         (file (url-string-param file))
+         (handler (url-handler-of handler))
+         (absent (lambda (method name)
+                   (throw-jvm 'NullPointerException
+                              (string-append "Cannot invoke \"String." method "\" because \"" name "\" is null"))))
+         (proto (if (jolt-nil? protocol) (absent "equals(Object)" "protocol") (string-downcase protocol)))
+         (host (cond ((jolt-nil? host) #f)
+                     ((and (url-index-of host #\: 0) (not (char=? (string-ref host 0) #\[)))
+                      (string-append "[" host "]"))
+                     (else host))))
+    (when (and host (< port -1)) (url-malformed! "Invalid port number :" (number->string port)))
+    (when (jolt-nil? file) (absent "indexOf(int)" "file"))
+    (url-check-protocol! proto handler)
+    (when (and host (not handler)) (url-check-host! host))
+    (when (and (not handler) (string=? proto "jar") (>= (string-length file) 4)
+               (string-ci=? (substring file 0 4) "jar:"))
+      (url-malformed! "Nested JAR URLs are not supported"))
+    (let ((authority (cond ((not host) "")
+                           ((= port -1) host)
+                           (else (string-append host ":" (number->string port))))))
+      (url-or-resource (string-append proto ":" (if (string=? authority "") "" "//") authority file)
+                       handler))))
+;; The JDK's check of a host it is handed (IPAddressUtil.checkHost): a bracketed one
+;; is an IPv6 address, any other has no control character, no character that ends a
+;; host or has to be escaped, and none that normalizes to one of those.
+(define (url-check-host! host)
+  (let ((n (string-length host)))
+    (if (and (> n 0) (char=? (string-ref host 0) #\[) (char=? (string-ref host (- n 1)) #\]))
+        (unless (guard (e (#t #f)) (uri-parse (string-append "x://" host) #t) #t)
+          (url-malformed! "Unrecognized IPv6 address format"))
+        (string-for-each
+          (lambda (c)
+            (let ((i (char->integer c)))
+              (when (or (< i 32) (= i 127) (memv c url-host-refused))
+                (url-malformed! "Illegal character found in host: "
+                                (cond ((= i 10) "LF")
+                                      ((= i 13) "CR")
+                                      ((or (< i 32) (= i 127))
+                                       (string-append "control char (code=" (number->string i) ")"))
+                                      (else (string #\' c #\')))))))
+          host))))
+(define url-host-refused
+  (append (string->list " \"#/<>?@[\\]^`{|}")
+          (map integer->char '(8263 8264 8265 8448 8449 8453 8454 10868 65109 65110 65119
+                               65131 65283 65295 65306 65311 65312))))
 (register-class-ctor! "URL" jolt-make-url)
 (register-class-ctor! "java.net.URL" jolt-make-url)
 ;; (str url) is the spec, like the JVM — without this it renders the opaque
@@ -2374,12 +2463,10 @@
         ;; URL.toURI: the URI its text parses to
         (cons "toURI"          (lambda (self) (uri-ctor (url-spec self))))))
 ;; openStream hands back an InputStream, like the JVM (a file: URL there is a
-;; FileInputStream behind a BufferedInputStream). It used to answer a StringReader
-;; -- content-correct, but the wrong half of the io hierarchy, so the documented
-;; composition (InputStreamReader. (.openStream u)) could not work: an ISR drives
-;; its argument's read(byte[],int,int), and a Reader answers that by writing
-;; CHARACTERS into the byte array. typedclojure reads its config through exactly
-;; that chain and the failure surfaced from tools.reader as "#\{ is not a number".
+;; FileInputStream behind a BufferedInputStream, a jar's entry the entry's own
+;; stream). (InputStreamReader. (.openStream u)) needs one: an ISR drives its
+;; argument's read(byte[],int,int), and a Reader answers that by writing
+;; CHARACTERS into the byte array.
 (define (url-open-stream u)
   (let ((spec (url-spec u)))
     (cond
@@ -2389,13 +2476,13 @@
       ;; FileInputStream resolves a relative path against user.dir and raises
       ;; java.io.FileNotFoundException for a missing one, both like the JVM.
       ((string=? (url-protocol spec) "file")
-       (host-new "FileInputStream" (file-url->path spec)))
+       (host-new "BufferedInputStream" (host-new "FileInputStream" (file-url->path spec))))
       ;; an entry of a jar on the roots streams out of the archive
       ((jar-path? spec) (jar-path-stream spec))
       (else (throw-jvm (quote java.io.IOException)
                        (string-append "protocol doesn't support input: " spec))))))
 ;; An InputStream over the entry a jar path names, as ZipFile.getInputStream
-;; opens it; a path with no such entry is java.io.FileNotFoundException.
+;; opens it.
 (define (jar-path-stream p)
   (let-values (((d ent) (jar-path-entry p)))
     (cond (ent (zipdir-entry-stream-owned d ent))
@@ -2493,7 +2580,7 @@
          (let ((all (jfile-listing fp (lambda ()
                                         (if files?
                                             (map make-jfile (jolt-list-dir p))
-                                            (os-directory-list fp))))))
+                                            (map composed-name (os-directory-list fp)))))))
            (list (if (jolt-nil? all)
                      jolt-nil
                      (jolt-ref-array
@@ -2611,7 +2698,7 @@
        ;; false: any other failure (a missing parent, no permission, a parent
        ;; that is a file) is the IOException UnixFileSystem.createFileExclusively
        ;; throws, with strerror's text as its message.
-       (list (let ((err (guard (e ((i/o-error? e) e)) (io-create-exclusive fp #o666))))
+       (list (let ((err (jolt-catch-when (e ((i/o-error? e) e)) (io-create-exclusive fp #o666))))
                (cond ((eqv? err 0) #t)
                      ((eqv? err io-EEXIST) #f)
                      (else
@@ -2665,10 +2752,11 @@
         (record-method-dispatch target method (apply jolt-vector args))
         (apply %io-host-call method target args))))
 
-;; --- the files a load READ ---------------------------------------------------
-;; Every file the io layer opens on behalf of USER code announces itself here.
+;; --- what a load read and required ---------------------------------------------
+;; The record of the load in progress, #f outside one: the AOT cache (loader.ss)
+;; binds it while it compiles a namespace, and keys the artifact on what it lists.
 ;;
-;; The AOT cache (loader.ss) binds the sink while it compiles a namespace: a
+;; Every file the io layer opens on behalf of USER code announces itself here: a
 ;; macro that slurps an external file bakes that file's CONTENTS into the
 ;; artifact exactly the way it bakes a macro expansion, so the file belongs in the
 ;; cache key. Keying on the .clj alone left an edited SQL migration serving the
@@ -2679,16 +2767,43 @@
 ;; answering nil is a compile-time answer like any other, and it stops being the
 ;; right one the moment someone adds the file.
 ;;
+;; The namespaces required (deps), and the rest the loader keeps beside them, are
+;; loader.ss's (aot-record-dep!).
+;;
 ;; It lives here rather than beside the cache because rt.ss is loaded in contexts
 ;; that never load loader.ss (bootstrap, devboot, the .ss unit tests), and the io
 ;; layer must not reference a name those don't have. Unbound (#f) in every
 ;; ordinary run — the cost off the compile path is one thread-parameter read.
-(define io-file-read-sink (make-thread-parameter #f))
+;;
+;; A load may hand part of its work to other threads, @(future (require 'dep)) at a
+;; top level. One it starts has its record; a task for a thread already running
+;; takes the record along (carry-load-record). What outlives the load does not go on
+;; writing to it: the record is closed as the load ends.
+(define-record-type load-record
+  (fields mu linkage (mutable open?) (mutable files) (mutable deps) (mutable mixed)
+          (mutable user-code?) (mutable live-edit?))
+  (nongenerative jolt-load-record-v1))
+(define (new-load-record linkage)
+  (make-load-record (make-mutex) linkage #t '() '() '() #f #f))
+(define current-load-record
+  (sa-make-inherited-parameter #f "a thread a load starts does part of the load"))
+;; Run THUNK as the load REC records. jolt-finally-in: a park inside it is not its end.
+(define (call-with-load-record rec thunk)
+  (jolt-wind* jolt-finally-in #f
+    (lambda () (parameterize ((current-load-record rec)) (thunk)))
+    (load-record-open?-set! rec #f)))
+;; F as another thread runs it: F itself outside a load, else F under the load's record.
+(define (carry-load-record f)
+  (let ((rec (current-load-record)))
+    (if (and rec (load-record-open? rec))
+        (lambda args (parameterize ((current-load-record rec)) (apply jolt-invoke f args)))
+        f)))
 (define (io-note-file-read! path)
-  (let ((sink (io-file-read-sink)))
-    (when (and (vector? sink) (string? path)
-               (not (member path (vector-ref sink 0))))
-      (vector-set! sink 0 (cons path (vector-ref sink 0))))))
+  (let ((rec (current-load-record)))
+    (when (and rec (load-record-open? rec) (string? path))
+      (jolt-with-mutex (load-record-mu rec)
+        (unless (member path (load-record-files rec))
+          (load-record-files-set! rec (cons path (load-record-files rec))))))))
 ;; An environment variable read is a compile-time answer the same way (#2178): a
 ;; macro that expands (System/getenv "MODE") bakes the value in, and the next run
 ;; with MODE set otherwise loaded the old expansion. It goes into the same list,
@@ -2697,7 +2812,7 @@
 ;; #f stands for the whole environment, (System/getenv) with no argument.
 (define io-env-read-prefix "\x0;env:")
 (define (io-note-env-read! name)
-  (when (vector? (io-file-read-sink))
+  (when (current-load-record)
     (io-note-file-read! (if name (string-append io-env-read-prefix name)
                             (string-append io-env-read-prefix "\x0;*")))))
 
@@ -2813,7 +2928,7 @@
   (when (jfile-nul? resolved)
     (throw-jvm (quote java.io.FileNotFoundException) "Invalid file path"))
   (when (file-directory? resolved) (file-open-error given resolved))
-  (guard (e ((i/o-error? e) (file-open-error given resolved e)))
+  (jolt-catch-when (e ((i/o-error? e) (file-open-error given resolved e)))
     (thunk resolved)))
 
 ;; The text of a file: read the bytes, then decode them with the one decoder
@@ -2862,8 +2977,7 @@
 ;; are string-backed, so take the remaining text in one substring when the shape
 ;; allows and keep the dispatch loop for everything else (a char-reader over a
 ;; Chez port, a library's own reader shim).
-(define (string-reader-jhost? x)
-  (and (jhost? x) (string=? (jhost-tag x) "string-reader")))
+(define (string-reader-jhost? x) (and (jhost? x) (eq? (jhost-tag x) string-reader-tag)))
 
 ;; the code units already pushed back, in the order a read would hand them out
 (define (pbr-pushed-string r)
@@ -2872,17 +2986,23 @@
         (list->string (reverse acc))
         (loop (cdr ps) (cons (integer->char (jnum->exact (car ps))) acc)))))
 
-;; What a slurp takes of a line-numbering reader's input, S being the rest of it: a
-;; bulk read hands the text over as it is, \r and all, and counts its lines but
-;; moves no column, on the JVM too.
-(define (pbr-count-drained! st s)
-  (when (vector-ref st 2)
-    (let ((col (vector-ref st 4)) (als (vector-ref st 6)) (prev (vector-ref st 7)))
-      (pbr-count! st s 0 (string-length s))
-      (pbr-end-line! st)
-      (vector-set! st 4 col)
-      (vector-set! st 6 als)
-      (vector-set! st 7 prev))))
+;; All that is left of the pushback reader R, REST being what its own reader had: what is
+;; pushed back goes before it. A line-numbering one's comes as a bulk read of it hands it
+;; over: the text as it is, \r and all, but for the \n of a line that readLine took, which
+;; went with that line; its lines counted, and no column moved.
+(define (pbr-rest! r rest)
+  (let* ((st (jhost-state r)) (pushed (pbr-pushed-string r))
+         (lf? (and (eq? (vector-ref st 5) 'line) (fx>? (string-length rest) 0)
+                   (char=? (string-ref rest 0) #\newline))))
+    (vector-set! st 1 '())
+    (when (vector-ref st 2)
+      (let ((col (vector-ref st 4)) (als (vector-ref st 6)) (prev (vector-ref st 7)))
+        (pbr-count! st rest 0 (string-length rest))
+        (pbr-end-line! st)
+        (vector-set! st 4 col)
+        (vector-set! st 6 als)
+        (vector-set! st 7 prev)))
+    (string-append pushed (if lf? (substring rest 1 (string-length rest)) rest))))
 
 ;; Advance as pbr-next and the column update do over s[a, b).
 (define (pbr-count! st s a b)
@@ -2908,9 +3028,18 @@
   (vector-set! st 4 1))
 
 ;; The numbering origin a read at index I of S starts from (reader.ss
-;; rdr-read-one): the line the reader reports, its column, and the two flags.
+;; rdr-make-origin): the line the reader reports, its column, and the two flags.
 (define (pbr-numbering-origin st s i)
   (rdr-make-origin s i (+ 1 (vector-ref st 3)) (vector-ref st 4) (vector-ref st 5) (vector-ref st 9)))
+
+;; The counters of ST after a read that began where the origin O says and took its text up
+;; to K.
+(define (pbr-count-from! st o k)
+  (vector-set! st 3 (- (vector-ref o 2) 1))
+  (vector-set! st 4 (vector-ref o 3))
+  (vector-set! st 5 (vector-ref o 4))
+  (vector-set! st 9 (vector-ref o 5))
+  (pbr-count! st (vector-ref o 0) (vector-ref o 1) k))
 
 ;; A form read that ends a token has read the character after it and pushed it
 ;; back, as LispReader does: the pushback holds it, so a one-character pushback has
@@ -2964,12 +3093,7 @@
     ;; rest
     ((and (jhost? r) (pushback-reader-tag? (jhost-tag r))
           (string-reader-jhost? (vector-ref (jhost-state r) 0)))
-     (let* ((st (jhost-state r))
-            (pushed (pbr-pushed-string r))
-            (rest (drain-reader (vector-ref st 0))))
-       (vector-set! st 1 '())
-       (pbr-count-drained! st rest)
-       (string-append pushed rest)))
+     (pbr-rest! r (drain-reader (vector-ref (jhost-state r) 0))))
     ;; a BufferedReader over one of jolt's readers: its buffered rest, then that
     ;; reader's own drain (io-streams.ss ra-drain). Over a Reader the program
     ;; wrote it drains through its own read, which drives whichever read the
@@ -2979,9 +3103,7 @@
     (else (drain-reader-by-dispatch r))))
 
 (define (reader-jhost? x)
-  (and (jhost? x)
-       (or (string=? (jhost-tag x) "string-reader")
-           (pushback-reader-tag? (jhost-tag x)))))
+  (or (string-reader-jhost? x) (pushback-reader-jhost? x)))
 
 ;; Refill a host reader so subsequent read/slurp see `s` (the unconsumed tail).
 (define (reader-refill! r s)
@@ -3029,8 +3151,8 @@
 ;; anything reading a source file form by form — and read+string and
 ;; clojure.edn/read over one.
 ;;
-;; EDN? and CB pick clojure.edn's grammar (reader.ss rdr-read-one); EOF-ERROR?
-;; raises "EOF while reading" at end of input instead of answering found? #f.
+;; EDN picks clojure.edn's grammar (reader.ss rdr-under) and EOF-ERROR? raises "EOF while
+;; reading" at end of input instead of answering found? #f.
 ;; Over a LineNumberingPushbackReader the read is numbered from the reader's own
 ;; counters, so an error escapes as the reference's ReaderException, and the
 ;; counters then move over exactly what the read consumed (reader.ss rdr-stop, for
@@ -3040,77 +3162,105 @@
 ;; drain-parse-refill fallback below re-materializes the whole remaining input per
 ;; form, which is quadratic over a file. The fallback still covers a char-reader
 ;; over a Chez port, a library's own reader shim, and a reader with pushback.
-(define (host-reader-read r edn? cb eof-error? . capture)
-  (when (and (jhost? r) (pushback-reader-tag? (jhost-tag r))) (pbr-start-read! (jhost-state r) edn?))
-  (let-values (((sr lnst) (host-reader-string-cursor r)))
-    (if sr
-        (let* ((st (and (pushback-reader-tag? (jhost-tag r)) (jhost-state r)))
-               (s (sr-s sr)) (i (sr-pos sr)) (end (string-length s)))
-          (define (consume! k peek?)
-            (when lnst (pbr-count! lnst s i k))
-            (sr-pos! sr k)
-            (when (and st peek?) (pbr-peek! st sr)))
-          (let ((pr (rdr-read-one s i (and lnst (pbr-numbering-origin lnst s i))
-                                  edn? cb eof-error? consume!)))
-            (if (not pr)
-                (begin (consume! end #t)
-                       (values jolt-nil #f (if (pair? capture) (substring s i end) "")))
-                (let ((j (cdr pr)))
-                  (consume! j (and st (rdr-token-end? s i j)))
-                  (values (car pr) #t (if (pair? capture) (substring s i j) ""))))))
-        (if (pushback-over-user-reader? r)
-            (host-reader-read-incremental r edn? cb eof-error?)
-            (host-reader-read-drained r edn? cb eof-error? (pair? capture))))))
+;; The form's text is read under the reader's lock (stream-lock.ss): what a read leaves
+;; for the next one goes back in several steps.
+(define (host-reader-read r edn eof-error? . capture)
+  (rdr-read-off (lambda (thunk) (call-with-stream r thunk))
+                (lambda () (host-reader-source r edn (pair? capture)))
+                edn eof-error?
+                (if (pair? capture)
+                    (lambda (v found? o k)
+                      (when (pushback-reader-jhost? r) (pbr-capture! (jhost-state r) #f))
+                      (values v found? (rdr-taken o k)))
+                    (lambda (v found? o k) (values v found? "")))))
+(define (pushback-reader-jhost? r) (and (jhost? r) (pushback-reader-tag? (jhost-tag r))))
+;; What R's text is, as rdr-read-off has it. TEXT? is read+string's, which captures what it
+;; reads (captureString): a read that fails leaves that much captured.
+(define (host-reader-source r edn? text?)
+  (let ((st (and (pushback-reader-jhost? r) (jhost-state r))))
+    (when st (pbr-start-read! st edn?))
+    (let-values (((o more! waits? stand! unmoved?)
+                  (let-values (((sr lnst) (host-reader-string-cursor r)))
+                    (cond
+                      (sr (host-string-source r sr lnst))
+                      ((pushback-over-user-reader? r) (host-arriving-source r))
+                      (else (host-drained-source r)))))
+                 ((captured) (and st (if text? '() (pbr-capture st)))))
+      (values o more! waits?
+              (if captured
+                  (lambda (o k peek?)
+                    (stand! o k peek?)
+                    (pbr-capture! st (append (reverse (string->list (fold-line-endings (rdr-taken o k))))
+                                             captured)))
+                  stand!)
+              unmoved?))))
+(define (host-string-source r sr lnst)
+  (let* ((st (and (pushback-reader-jhost? r) (jhost-state r)))
+         (s (sr-s sr)) (i (sr-pos sr)) (at #f) (pushed #f))
+    (define (stand! o k peek?)
+      (when lnst (pbr-count-from! lnst o k))
+      (sr-pos! sr k)
+      (when st
+        (vector-set! st 1 '())
+        (when peek? (pbr-peek! st sr))
+        (set! pushed (vector-ref st 1)))
+      (set! at (sr-pos sr)))
+    (define (unmoved?)
+      (and (eqv? (sr-pos sr) at) (eq? (vector-ref (jhost-state sr) 0) s)
+           (or (not st) (and (eq? (vector-ref st 0) sr) (eq? (vector-ref st 1) pushed)))))
+    (values (if lnst (pbr-numbering-origin lnst s i) (rdr-make-origin s i #f #f #f #f))
+            #f #f stand! unmoved?)))
 
 ;; The fallback: drain, read from the front, and put back what the read did not
-;; consume. Draining through .read counts everything it drains, so restore the
-;; counters before advancing them over only the consumed text. The
-;; drained text is already folded (no \r left in it), which is also why skip-lf
-;; starts over; characters that came out of the pushback buffer were counted when
-;; they were first read, so they move the column only.
-(define (host-reader-read-drained r edn? cb eof-error? capture?)
-  (let* ((st (and (jhost? r) (pushback-reader-tag? (jhost-tag r)) (jhost-state r)))
+;; consume. Draining through .read counts everything it drains, so the counters go back
+;; to where they were before they move over the consumed text. Characters that came out of
+;; the pushback buffer were counted when they were first read, so of those the lines are
+;; taken off first; and a \r there is one that the program put, no line's end.
+(define (host-drained-source r)
+  (let* ((st (and (pushback-reader-jhost? r) (jhost-state r)))
          (lnst (and st (vector-ref st 2) st))
          (snap (and lnst (vector-copy lnst)))
-         (npushed (if st (length (vector-ref st 1)) 0))
-         (s (let ((s (if (and st (zero? npushed)) (pbr-drain-form r st) (drain-reader r))))
-              ;; the \n after a \r already read belongs to that line ending
-              (if (and snap (vector-ref snap 5) (fx<? npushed (string-length s))
-                       (char=? (string-ref s npushed) #\newline))
-                  (string-append (substring s 0 npushed)
-                                 (substring s (fx+ npushed 1) (string-length s)))
-                  s)))
-         (end (string-length s)))
-    (define (count-through! j)
-      (when lnst
-        (let ((p (fxmin npushed j)))
-          (when (fx>? p 0)
-            (let ((line (vector-ref lnst 3)) (pending (vector-ref lnst 9)))
-              (pbr-count! lnst s 0 p)
-              (vector-set! lnst 3 line)
-              (vector-set! lnst 9 pending)))
-          (pbr-count! lnst s p j))))
-    ;; the lines pushed back are counted already
-    (define (numbering-origin)
-      (let ((o (pbr-numbering-origin lnst s 0)))
-        (do ((k 0 (fx+ k 1))) ((fx=? k npushed) o)
-          (when (char=? (string-ref s k) #\newline)
-            (vector-set! o 2 (- (vector-ref o 2) 1))))))
+         (pushed (if st (pbr-pushed-text r) ""))
+         (npushed (string-length pushed))
+         (all (if (and st (fx=? npushed 0)) (pbr-drain-form r st) (drain-reader r)))
+         ;; the \n after a \r already read belongs to that line ending
+         (from (if (and snap (vector-ref snap 5) (fx<? npushed (string-length all))
+                        (char=? (string-ref all npushed) #\newline))
+                   (fx+ npushed 1)
+                   npushed))
+         (s (cond ((fx=? from 0) all)
+                  (else (string-append pushed (substring all from (string-length all))))))
+         (left #f))
+    (define (origin)
+      (let ((o (pbr-numbering-origin snap s 0)))
+        (vector-set! o 2 (- (vector-ref o 2) (newlines-in s 0 npushed)))
+        (vector-set! o 4 #f)
+        o))
     ;; the rest goes back under R whole, for the next read to index into
-    (define (consume! j peek?)
-      (count-through! j)
-      (reader-refill! r (substring s j end))
-      (when (and st peek?) (pbr-peek! st (vector-ref st 0))))
-    (when snap
-      (for-each (lambda (k) (vector-set! lnst k (vector-ref snap k))) '(3 4 6 7 9))
-      (vector-set! lnst 5 #f))
-    (let ((pr (rdr-read-one s 0 (and lnst (numbering-origin))
-                            edn? cb eof-error? consume!)))
-      (if (not pr)
-          (begin (consume! end #t) (values jolt-nil #f (if capture? s "")))
-          (let ((j (cdr pr)))
-            (consume! j (and st (rdr-token-end? s 0 j)))
-            (values (car pr) #t (if capture? (substring s 0 j) "")))))))
+    (define (stand! o k peek?)
+      (when lnst
+        (vector-set! lnst 6 (vector-ref snap 6))
+        (vector-set! lnst 7 (vector-ref snap 7))
+        (pbr-count-from! lnst o k))
+      (reader-refill! r (substring s k (string-length s)))
+      (when (and st peek?) (pbr-peek! st (vector-ref st 0)))
+      (set! left (host-reader-place r st)))
+    (values (if lnst (origin) (rdr-make-origin s 0 #f #f #f #f))
+            #f #f stand! (lambda () (for-all eqv? left (host-reader-place r st))))))
+;; What moves when a reader that was refilled is read.
+(define (host-reader-place r st)
+  (let ((sr (if st (vector-ref st 0) r)))
+    (list sr (vector-ref (jhost-state sr) 0) (sr-pos sr) (and st (vector-ref st 1)))))
+(define (newlines-in s a b)
+  (let loop ((k a) (n 0))
+    (if (fx>=? k b) n (loop (fx+ k 1) (if (char=? (string-ref s k) #\newline) (fx+ n 1) n)))))
+;; What was pushed back on R, for a form read. A line-numbering reader takes a \n from there
+;; for the end of a line and a \r for a character like another, so that is a blank here.
+(define (pbr-pushed-text r)
+  (let ((s (pbr-pushed-string r)))
+    (if (vector-ref (jhost-state r) 2)
+        (list->string (map (lambda (c) (if (char=? c #\return) #\space c)) (string->list s)))
+        s)))
 
 ;; A pushback reader whose wrapped reader is the program's own -- a proxy/reify
 ;; java.io.Reader, or the adapter io/reader puts around one. Such a reader can
@@ -3120,14 +3270,14 @@
 ;; The string and char-reader cases stay on their drains: those end, and the
 ;; char-reader drain is the fast path loading a file depends on.
 (define (pushback-over-user-reader? r)
-  (and (jhost? r) (pushback-reader-tag? (jhost-tag r))
+  (and (pushback-reader-jhost? r)
        (let loop ((w (vector-ref (jhost-state r) 0)))
          ;; a BufferedReader is as interactive as the reader it wraps; a
          ;; PipedReader blocks for more input until its writer closes, so
          ;; draining it to EOF to parse one form would deadlock an open pipe
          (cond ((not (jhost? w)) #t)
                ((string=? (jhost-tag w) "piped-reader") #t)
-               ((string=? (jhost-tag w) "reader-adapter") (loop (reader-adapter-inner w)))
+               ((reader-adapter? w) (loop (reader-adapter-inner w)))
                ((pushback-reader-tag? (jhost-tag w)) (loop (vector-ref (jhost-state w) 0)))
                (else #f)))))
 ;; Reader W with CODES to be read before the rest of it: what W has from an earlier put
@@ -3135,9 +3285,7 @@
 (define (pbr-put-under w codes)
   (cond
     ((null? codes) w)
-    ((and (jhost? w) (string=? (jhost-tag w) "pushback-reader")
-          (fx>? (vector-length (jhost-state w)) 12)
-          (eq? (vector-ref (jhost-state w) 12) 'put-back))
+    ((pbr-put-back? w)
      (vector-set! (jhost-state w) 1 (append codes (vector-ref (jhost-state w) 1)))
      w)
     (else
@@ -3145,172 +3293,91 @@
        (vector-set! (jhost-state under) 1 codes)
        (vector-set! (jhost-state under) 12 'put-back)
        under))))
+(define (pbr-put-back? w)
+  (and (jhost? w) (string=? (jhost-tag w) "pushback-reader")
+       (fx>? (vector-length (jhost-state w)) 12)
+       (eq? (vector-ref (jhost-state w) 12) 'put-back)))
 
-;; Read ONE form from a pushback reader through its own read/unread, taking
-;; only as much input as the form needs. Characters go into a buffer while a
-;; small scanner tracks bracket depth and whether it is inside a string, regex,
-;; char literal or comment. The real parser runs only at a top-level boundary:
-;; the bracket that closes depth back to 0, the quote that closes a top-level
-;; string, whitespace or a comment after a top-level token, or a terminating
-;; macro character right after one (where the reference's token read stops). An
-;; EOF read error there means the form continues (a quote or #_ with nothing
-;; after it yet), so reading goes on. What the parser did not consume is
-;; unread, so the next read starts right after the form; a read error puts back
-;; what lies past where it stopped, as the string path leaves it unread.
-;; At end of input the buffer is parsed as it stands, so its errors are the
-;; string path's errors.
+;; A pushback reader that is read through its own read/unread, taking only as much input
+;; as the form needs: rdr-arrive asks for a character at a time. What the read did not
+;; consume goes back, so the next one starts right after the form, or, after an error,
+;; past where it stopped.
 ;;
-;; The pushback reader's own read counts lines, so a line-numbering reader's
-;; counters need no bookkeeping here; the numbering origin for a ReaderException
-;; is the counters as they stood before the first character was read.
-(define (host-reader-read-incremental r edn? cb eof-error?)
+;; The pushback reader's own read counts lines; the origin is the counters as they stood
+;; before the first character was read, and the counters are set from it afterwards.
+(define (host-arriving-source r)
   (let* ((st (jhost-state r))
          (snap (and (vector-ref st 2) (vector-copy st)))
-         (buf (open-output-string)))
-    (define (read-char!)
+         (pushed (pbr-pushed-text r))
+         (npushed (string-length pushed))
+         (end #f)                       ; ST as it was once all of the text had been read
+         (under '())                    ; ...and what a reader of pbr-put-under's still held
+         (left #f))
+    (define (more!)
       (let ((u (record-method-dispatch r "read" jolt-nil)))
-        (if (or (jolt-nil? u) (and (number? u) (< u 0)))
-            #f
-            (integer->char (exact (truncate u))))))
-    ;; what lies past a form that ends at J: the character that ended it, or more,
-    ;; the # and tag after a number say
-    (define (unread-tail! s j)
-      (case (fx- (string-length s) j)
-        ((0) (if #f #f))
-        ((1) (record-method-dispatch r "unread" (jolt-list (string-ref s j))))
-        (else (put-back! s j (rdr-token-end? s 0 j)))))
-    ;; What a read did not consume. After an error it is more than an unread has room
-    ;; for, as the collection holding the error has been read to its end, and lines the
-    ;; counters must come to again. So it goes back under them, in a pushback reader
-    ;; between R and its own; only what was R's pushback to begin with goes back on that.
-    (define npushed (length (vector-ref st 1)))
-    (define (char-codes s) (map (lambda (c) (->num (char->integer c))) (string->list s)))
-    (define (put-back! s k peek?)
-      (let* ((end (string-length s))
-             (m (fxmin npushed end))
-             (back (substring s (fxmax k m) end))
-             ;; a \r last read, as a \n, still has the \n of its \r\n to come
-             (cr? (and (vector-ref st 5) (fx>? (string-length back) 0))))
-        (when cr? (string-set! back (fx- (string-length back) 1) #\return))
-        (vector-set! st 0 (pbr-put-under (vector-ref st 0) (char-codes back)))
-        (when (fx<? k m)
-          (vector-set! st 1 (append (char-codes (substring s k m)) (vector-ref st 1))))
-        (when snap
-          (let ((o (numbering-origin s)))
-            (let-values (((line col skip-lf pending)
-                          (lnpr-advance s 0 k (vector-ref o 2) (vector-ref o 3) #f #f)))
-              ;; the lines of what went back on the pushback stay counted
-              (vector-set! st 3 (- (+ line (newlines s k m)) 1))
-              (vector-set! st 4 col)
-              (when cr? (vector-set! st 5 #f))
-              (vector-set! st 6 #f)
-              (vector-set! st 7 #f)
-              (vector-set! st 9 pending)))
-          ;; the character that ended a token was read and pushed back
-          (when (and peek? (fx>=? k m))
-            (cond ((fx=? k end) (pbr-fold-eof! st))
-                  ((char=? (string-ref s k) #\newline)
-                   (record-method-dispatch r "read" jolt-nil)
-                   (record-method-dispatch r "unread" (jolt-list #\newline))))))))
-    (define (newlines s a b)
-      (let loop ((k a) (n 0))
-        (if (fx>=? k b) n (loop (fx+ k 1) (if (char=? (string-ref s k) #\newline) (fx+ n 1) n)))))
-    ;; the lines pushed back are counted already
-    (define (numbering-origin s)
-      (let ((o (pbr-numbering-origin snap s 0)))
-        (vector-set! o 2 (- (vector-ref o 2) (newlines s 0 (fxmin npushed (string-length s)))))
-        (vector-set! o 4 #f)
-        o))
-    ;; the read at the buffer's front; ON-ERROR is given where a failed one stopped
-    (define (read-buffer s eof-err? on-error)
-      (rdr-read-one s 0 (and snap (numbering-origin s)) edn? cb eof-err? on-error))
-    (define (buffer-text)
-      ;; get-output-string resets the port, so put the text back
-      (let ((s (get-output-string buf))) (put-string buf s) s))
-    ;; -> (form . text) when a form is complete, #f when more input is needed
-    (define (attempt)
-      (let* ((s (buffer-text))
-             (stop (string-length s))
-             (stop-peek? #f)
-             (pr (guard (e ((rdr-eof-error? e) #f)
-                           ;; no clause: any other error goes on, S put back
-                           ((begin (put-back! s stop stop-peek?) #f) #f))
-                   (read-buffer s #t (lambda (k peek?) (set! stop k) (set! stop-peek? peek?))))))
-        (and pr
-             (begin (unread-tail! s (cdr pr))
-                    (cons (car pr) (substring s 0 (cdr pr)))))))
-    (define (finish)
-      (let* ((s (buffer-text))
-             (pr (read-buffer s eof-error? (lambda (k peek?) (put-back! s k peek?)))))
-        (if pr
-            (begin (unread-tail! s (cdr pr)) (values (car pr) #t (substring s 0 (cdr pr))))
-            (values jolt-nil #f s))))
-    (define (done-or got otherwise)
-      (if got (values (car got) #t (cdr got)) (otherwise)))
-    (define (step depth mode content?)
-      (let ((c (read-char!)))
-        (if (not c)
-            (finish)
-            (begin
-              (write-char c buf)
-              (case mode
-                ((code)
-                 (if (and content? (fx<=? depth 0)
-                          (memv c '(#\( #\[ #\{ #\" #\; #\\ #\@ #\^ #\` #\~)))
-                     ;; a terminating macro character ends a pending token
-                     (done-or (attempt) (lambda () (code-char depth c content?)))
-                     (code-char depth c content?)))
-                ((char-escape) (step depth 'code #t))
-                ((string)
-                 (cond
-                   ((char=? c #\\) (step depth 'string-escape #t))
-                   ((char=? c #\")
-                    (if (fx<=? depth 0)
-                        (done-or (attempt) (lambda () (step depth 'code #t)))
-                        (step depth 'code #t)))
-                   (else (step depth 'string #t))))
-                ((string-escape) (step depth 'string #t))
-                ((comment)
-                 (if (memv c '(#\newline #\return))
-                     (if (and content? (fx<=? depth 0))
-                         (done-or (attempt) (lambda () (step depth 'code content?)))
-                         (step depth 'code content?))
-                     (step depth 'comment content?))))))))
-    (define (code-char depth c content?)
+        (cond ((or (jolt-nil? u) (and (number? u) (< u 0))) #f)
+              ((and snap (eqv? u 13)) " ")   ; pushed back (pbr-pushed-text)
+              (else (string (integer->char (exact (truncate u))))))))
+    (define (origin)
+      (if snap
+          (let ((o (pbr-numbering-origin snap "" 0)))
+            (vector-set! o 2 (- (vector-ref o 2) (newlines-in pushed 0 npushed)))
+            (vector-set! o 4 #f)
+            o)
+          (rdr-make-origin "" 0 #f #f #f #f)))
+    (define (back-to-end!)
       (cond
-        ((char=? c #\;) (step depth 'comment content?))
-        ((char=? c #\\) (step depth 'char-escape #t))
-        ((char=? c #\") (step depth 'string #t))
-        ((memv c '(#\( #\[ #\{)) (step (fx+ depth 1) 'code #t))
-        ((memv c '(#\) #\] #\}))
-         (let ((d (fx- depth 1)))
-           (if (fx<=? d 0)
-               (done-or (attempt) (lambda () (step d 'code #t)))
-               (step d 'code #t))))
-        ((or (char-whitespace? c) (char=? c #\,))
-         (if (and content? (fx<=? depth 0))
-             (done-or (attempt) (lambda () (step depth 'code content?)))
-             (step depth 'code content?)))
-        (else (step depth 'code #t))))
-    (step 0 'code #f)))
-
-(define (host-reader-read-form r)
-  (let-values (((form found? text) (host-reader-read r #f #f #f)))
-    (values form found?)))
-
-;; java.lang.String.trim: every char at or below U+0020 off both ends.
-;; clojure.edn/read over a reader: one EDN form off the reader, leaving the rest
-;; of it for the next read, through clojure.edn's own tag pass. Absent :eof in
-;; opts makes end of input an error, as on the JVM.
-(define (chez-edn-read opts reader)
-  (let ((edn->value (var-deref "clojure.edn" "edn->value"))
-        (kw-eof (keyword #f "eof")))
-    (let-values (((v found? text)
-                  (host-reader-read reader
-                                    (lambda (f) (jolt-invoke edn->value opts f))
-                                    (lambda (f) (jolt-invoke edn->value opts f) jolt-nil)
-                                    (not (jolt-truthy? (jolt-contains? opts kw-eof))))))
-      (if found? v (jolt-get opts kw-eof)))))
+        (end (do ((k 0 (fx+ k 1))) ((fx=? k (vector-length end))) (vector-set! st k (vector-ref end k)))
+             (when (pbr-put-back? (vector-ref st 0))
+               (vector-set! (jhost-state (vector-ref st 0)) 1 under)))
+        (else (set! end (vector-copy st))
+              (when (pbr-put-back? (vector-ref st 0))
+                (set! under (vector-ref (jhost-state (vector-ref st 0)) 1))))))
+    (define (stand! o k peek?)
+      (back-to-end!)
+      (let* ((s (vector-ref o 0)) (n (string-length s)))
+        (cond
+          ((fx=? k n))
+          ;; the character that ended the form's last token
+          ((and peek? (fx=? k (fx- n 1)))
+           (record-method-dispatch r "unread" (jolt-list (string-ref s k))))
+          (else
+           ;; what was R's pushback to begin with goes back on that
+           (pbr-put-tail! r snap o k
+                          (fxmin n (fx+ (vector-ref o 1) (fxmax 0 (fx- npushed (rdr-taken-before o)))))
+                          peek?))))
+      (set! left (list (vector-ref st 0) (vector-ref st 1))))
+    ;; nothing tells whether another thread has read on, off a reader of the program's
+    (define (unmoved?)
+      (and (not jolt-mt?) (for-all eq? left (list (vector-ref st 0) (vector-ref st 1)))))
+    (values (origin) more! (lambda () #f) stand! unmoved?)))
+;; R, all of O's text having been read off it, put back at K. More than an unread has
+;; room for goes back under it, in a pushback reader between it and its own: the
+;; collection holding an error has been read to its end, and lines the counters must come
+;; to again. Only the characters before M go on its own pushback.
+(define (pbr-put-tail! r snap o k m peek?)
+  (define (char-codes s) (map (lambda (c) (->num (char->integer c))) (string->list s)))
+  (let* ((st (jhost-state r))
+         (s (vector-ref o 0)) (end (string-length s))
+         (back (substring s (fxmax k m) end))
+         ;; a \r last read, as a \n, still has the \n of its \r\n to come
+         (cr? (and (vector-ref st 5) (fx>? (string-length back) 0))))
+    (when cr? (string-set! back (fx- (string-length back) 1) #\return))
+    (vector-set! st 0 (pbr-put-under (vector-ref st 0) (char-codes back)))
+    (when (fx<? k m)
+      (vector-set! st 1 (append (char-codes (substring s k m)) (vector-ref st 1))))
+    (when snap
+      (let-values (((line col skip-lf pending) (rdr-origin-advance o k)))
+        ;; the lines of what went back on the pushback stay counted
+        (vector-set! st 3 (- (+ line (if (fx<? k m) (newlines-in s k m) 0)) 1))
+        (vector-set! st 4 col)
+        (when cr? (vector-set! st 5 #f))
+        (vector-set! st 6 #f)
+        (vector-set! st 7 #f)
+        (vector-set! st 9 pending)))
+    ;; the character that ended a token was read and pushed back
+    (when (and peek? (fx>=? k m))
+      (record-method-dispatch r "unread" (jolt-list (record-method-dispatch r "read" jolt-nil))))))
 
 ;; line-seq: an io/reader is a jhost StringReader. Drain it (or take a string)
 ;; and split on a line terminator; a trailing terminator does NOT yield a final
@@ -3377,20 +3444,23 @@
           (else (loop (cddr o) hit)))))
 (define io-kw-append (keyword #f "append"))
 (define io-kw-encoding (keyword #f "encoding"))
+(define io-kw-buffer-size (keyword #f "buffer-size"))
 ;; io.clj's (boolean (:append opts)) and (or (:encoding opts) "UTF-8"): a nil or
 ;; false encoding is the default, not an error.
 (define (io-append? opts) (jolt-truthy? (io-opt opts io-kw-append)))
 (define (io-encoding opts)
   (let ((e (io-opt opts io-kw-encoding)))
     (if (jolt-truthy? e) (charset-arg-name e) "UTF-8")))
+(define (io-buffer-size opts)
+  (let ((n (io-opt opts io-kw-buffer-size)))
+    (if (and (number? n) (> n 0)) (jolt-box-int n) 1024)))
 (define (io-utf8? name) (string=? (charset-canonical-down name) "utf-8"))
 ;; The JVM opens a writer's charset by NAME, so one it does not know is
 ;; UnsupportedEncodingException -- the same check Charset/forName makes, minus
 ;; the IllegalCharsetNameException split, which an OutputStreamWriter does not
 ;; draw.
-(define (io-encoding-known? name) (or (charset-lookup name) (iconv-known? name)))
 (define (io-check-encoding! name)
-  (unless (io-encoding-known? name)
+  (unless (charset-known? name)
     (unsupported-encoding-throw name)))
 ;; (slurp src :encoding "...") as the rest list decode-bytevector takes.
 (define (slurp-encoding opts) (list (io-encoding opts)))
@@ -3407,14 +3477,6 @@
 ;; catchable as that class, so the caller's fallback never runs.
 (define (slurp-path path . given)
   (io-note-file-read! path)
-  ;; An entry inside a jar has no open to fail, so its absence is still checked
-  ;; here. A path ON DISK is not pre-checked: read-file-bytes-on-disk opens
-  ;; through open-path-guarded, which reports a missing file the same way and
-  ;; also reports the three this used to miss -- a directory, an unreadable
-  ;; file, and an open refused because the process is out of descriptors.
-  (when (and (jar-path? path) (not (jar-path-exists? path)))
-    (throw-jvm (quote java.io.FileNotFoundException)
-               (string-append path " (No such file or directory)")))
   (apply read-file-string path given))
 ;; The content a URL names, as text: a file: URL reads its target from disk (a
 ;; missing file is a FileNotFoundException, as on the JVM); any other protocol has
@@ -3441,26 +3503,11 @@
   (cond ((reader-jhost? s) (drain-reader s))
         ;; jolt's byte stream, or a reify/proxy InputStream (io-streams.ss),
         ;; whose readAllBytes is the class's
-        ((or (and (jhost? s) (string=? (jhost-tag s) "in-stream"))
+        ((or (in-stream? s)
              (user-in-stream? s))
          (utf8-bytes->string (na-bytearray->bv
                               (record-method-dispatch s "readAllBytes" jolt-nil))))
         (else (jolt-str-piece s))))
-;; slurp over a clojure.core/IReader (what *in* and with-in-str hand out). The
-;; protocol is line-based — -read-line, -read-form, -read+string, no char read —
-;; and -read-line drops the delimiter, so whether the input ended with a newline
-;; is not recoverable here: "a\nb" and "a\nb\n" both drain to "a\nb". Reading
-;; source text off a pipe, which is what this is for, does not care.
-(define (drain-ireader src)
-  (let ((out (open-output-string)))
-    (let loop ((first? #t))
-      (let ((line (record-method-dispatch src "-read-line" jolt-nil)))
-        (if (jolt-nil? line)
-            (get-output-string out)
-            (begin
-              (unless first? (put-char out #\newline))
-              (put-string out line)
-              (loop #f)))))))
 ;; The coercion error clojure.java.io raises for a value it cannot open. io.clj
 ;; extends IOFactory to nil with a make-reader/make-writer that refuse it by
 ;; name, while every other non-source reaches Object's impl, whose make-reader
@@ -3483,15 +3530,10 @@
     ;; The arms below read those as UTF-8 text and ignored :encoding.
     ((and (or (jfile? src) (string? src) (url-jhost? src) (embedded-res? src))
           (not (io-utf8? (io-encoding opts))))
-     (let* ((r (apply jolt-io-reader src opts))
-            (text (guard (e (#t (jolt-close r) (raise e))) (drain-reader r))))
-       (jolt-close r)
-       text))
+     (with-closeable (apply jolt-io-reader src opts) drain-reader))
     ((jfile? src) (slurp-path (jfile-fs src) (jfile-path src)))
     ((embedded-res? src) (utf8-bytes->string (embedded-res-bytes src)))
     ((reader-jhost? src) (drain-reader src))
-    ((reify-method-ref src "-read-line")
-     (drain-ireader src))
     ;; a file: URL reads its target (jar:/http:/… raise in url-content).
     ((and (jhost? src) (string=? (jhost-tag src) "url")) (url-content src))
     ;; bytes (a bytevector or a jolt byte-array): decode with :encoding (UTF-8
@@ -3530,7 +3572,7 @@
                   ;; The JVM's spit opens the target and THEN builds the writer
                   ;; that refuses the charset, so a charset it does not know
                   ;; still truncates the file (or creates it) before raising.
-                  (unless (io-encoding-known? enc)
+                  (unless (charset-known? enc)
                     (close-port (open-path-guarded given p
                                   (lambda (rp)
                                     (open-file-output-port rp
@@ -3573,11 +3615,8 @@
 ;; flush has to reach THAT, mirroring how jolt-write routes a write (printing.ss).
 ;; Flushing only the Chez port left a buffered writer unflushed, so text printed
 ;; through an OutputStreamWriter never reached the stream underneath it.
-(define flush-out-cell #f)
 (define (jolt-flush)
-  (let ((w (begin (unless flush-out-cell
-                    (set! flush-out-cell (jolt-var "clojure.core" "*out*")))
-                  (var-cell-deref flush-out-cell))))
+  (let ((w (out-writer)))
     (if (and (or (iface-method w "flush" #f)
                  (and (jhost? w) (not (out-port-writer? w))))
              w)
@@ -3589,24 +3628,18 @@
 ;; str of a jfile is its path (Clojure's File.toString).
 (register-str-render! jfile? (lambda (f) (path-native (jfile-path f))))
 
-;; The stdin line seam (__stdin-read-line, the *in* reader's source) lives in
-;; io-streams.ss, next to the System/in stream it reads.
-
 ;; (type f) -> :jolt/file (the tagged-file :jolt/type). Registered through the
 ;; type-arm registry (natives-meta.ss) so the dispatcher picks it up.
 (define io-kw-file (keyword "jolt" "file"))
 (register-type-arm! jfile? (lambda (x) io-kw-file))
 
 ;; (instance? java.io.File f): the instance? macro passes the class-name symbol;
-;; match "File" / "java.io.File" (and any *.File) against a jfile.
+;; match "File" / "java.io.File" against a jfile.
 (register-instance-check-arm!
   (lambda (type-sym val)
-    (let ((tname (symbol-t-name type-sym)))
-      (if (and (jfile? val)
-               (or (string=? tname "File") (string=? tname "java.io.File")
-                   (string=? (path-last-segment tname) "File")))
-          #t
-          'pass))))
+    (if (and (jfile? val) (member (symbol-t-name type-sym) '("File" "java.io.File")))
+        #t
+        'pass)))
 
 ;; --- def-var! the native names the overlay file-seq + str/slurp use ----
 (def-var! "clojure.core" "__make-file" jolt-make-file)
@@ -3618,14 +3651,15 @@
 (def-var! "clojure.core" "flush" jolt-flush)
 
 ;; --- with-open's close seam (__close): a map-like value closes via its :close
-;; fn; a jhost reader/writer/file via its .close method (a no-op here); anything
-;; else is an error. The :close keyword is interned once here: with-open closes
-;; through this on every exit, and interning it per call (a string hash and an
-;; intern-table probe) was a measurable share of a short-lived ffi arena.
+;; fn; a jhost reader/writer/file via its .close method (a no-op here); nil is the
+;; NullPointerException of (.close nil), and anything else an error. The :close
+;; keyword is interned once here: with-open closes through this on every exit, and
+;; interning it per call (a string hash and an intern-table probe) was a measurable
+;; share of a short-lived ffi arena.
 (define io-kw-close (keyword #f "close"))
 (define (jolt-close x)
   (cond
-    ((jolt-nil? x) jolt-nil)
+    ((jolt-nil? x) (record-method-dispatch x "close" jolt-nil))
     ((and (jhost? x) (or (pushback-reader-tag? (jhost-tag x))
                          (text-sink-tag? (jhost-tag x))
                          (string=? (jhost-tag x) "string-reader")))
@@ -3796,11 +3830,11 @@
                     (char=? (string-ref p 1) #\/))
                (substring p 2 (string-length p))
                p)))
-    (if (or (string=? (jolt-user-dir) (current-directory))
+    (if (or (string=? (jolt-user-dir) (process-directory))
             (= (string-length p) 0) (jfile-path-absolute? p) (jar-path? p)
             (windows-root-relative? p))
         (jfile-abs p)
-        (path-under (current-directory) p))))
+        (path-under (process-directory) p))))
 ;; The jar: URL for `nm` inside the jar at root JAR, absolute like the file: one.
 (define (resource-jar-url jar nm)
   (make-url (string-append jar-path-prefix (embedded-url-encode (file-uri-path (root-path-abs jar)))
@@ -3811,14 +3845,46 @@
 ;; entry's jar path, so the cache keys on the entry's content and re-validates
 ;; when the jar changes.
 (define (resource-candidate root nm)
-  (let ((d (root-jar-index root)))
-    (if d
-        (let ((p (make-jar-path (root-path-abs root) nm)))
-          ;; a directory's entry answers to its name without the "/", as the
-          ;; JDK's JarLoader finds it through JarFile.getJarEntry
-          (cons p (and (zipdir-lookup d nm) (lambda () (resource-jar-url root nm)))))
-        (let ((cand (string-append root "/" nm)))
-          (cons cand (and (file-exists? cand) (lambda () (resource-file-url root nm))))))))
+  (cond
+    ((root-jar-index root)
+     => (lambda (d)
+          (let ((p (make-jar-path (root-path-abs root) nm)))
+            ;; a directory's entry answers to its name without the "/", as the
+            ;; JDK's JarLoader finds it through JarFile.getJarEntry
+            (cons p (and (zipdir-lookup d nm) (lambda () (resource-jar-url root nm)))))))
+    ((directory-root-name root nm)
+     => (lambda (nm)
+          (let ((cand (jolt-path-normalize (string-append root "/" nm))))
+            (cons cand (and (file-exists? cand) (lambda () (resource-file-url root nm)))))))
+    (else (cons #f #f))))
+;; NM under the directory ROOT, and the file it is there, or #f (resource-name-under)
+(define (directory-root-name root nm)
+  (resource-name-under (lambda () (file-uri-path (root-path-abs root))) nm))
+(define (directory-root-file root nm)
+  (let ((nm (directory-root-name root nm))) (and nm (string-append root "/" nm))))
+(define (note-resource-candidate! cand) (when (car cand) (io-note-file-read! (car cand))))
+;; NM as a path under a directory root, "." and ".." segments taken out, or #f when it
+;; is not under it: the JDK's class loader resolves a name against the root's URL and
+;; answers nothing for one that starts with "/" or whose ".." leads out. A program that
+;; serves (io/resource (str "public/" path)) relies on it. ROOT is a thunk, asked for the
+;; absolute path only when NM needs it.
+(define (resource-name-under root nm0)
+  (let* ((nm (if (win32?) (path-backslashes->slashes nm0) nm0))
+         (n (string-length nm)))
+    (define (dots?)
+      (let loop ((i 0) (start? #t))
+        (and (fx<? i n)
+             (let ((c (string-ref nm i)))
+               (or (and start? (char=? c #\.)) (loop (fx+ i 1) (char=? c #\/)))))))
+    (cond ((and (fx>? n 0) (char=? (string-ref nm 0) #\/)) #f)
+          ((not (dots?)) nm)
+          (else
+           (let* ((base (url-normalize-path (string-append (root) "/")))
+                  (path (url-normalize-path (string-append base nm)))
+                  (k (string-length base)))
+             (and (fx>=? (string-length path) k)
+                  (string=? (substring path 0 k) base)
+                  (substring path k (string-length path))))))))
 
 ;; The name argument, or an NPE. The JVM throws NullPointerException for a null
 ;; resource name from ClassLoader.getResource / getResources /
@@ -3852,13 +3918,13 @@
 ;; contributes nothing here.
 (define (resolve-resource name)
   (let* ((nm (resource-name-arg name))
-         (emb (embedded-resource-url nm)))
+         (emb (embedded-resource-lookup nm)))
     (if emb emb
         (let loop ((roots (get-source-roots)))
           (if (null? roots)
               jolt-nil
               (let ((cand (resource-candidate (car roots) nm)))
-                (io-note-file-read! (car cand))
+                (note-resource-candidate! cand)
                 (if (cdr cand)
                     ((cdr cand))
                     (loop (cdr roots)))))))))
@@ -3959,13 +4025,13 @@
 ;; and every candidate is announced for the reason resolve-resource announces.
 (define (cl-get-resources self name)
   (let* ((nm (resource-name-arg name))
-         (emb (embedded-resource-url nm)))
+         (emb (embedded-resource-lookup nm)))
     (let loop ((roots (get-source-roots))
                (acc (if emb (list emb) '())))
       (cond ((null? roots) (list->cseq (reverse acc)))
             (else
              (let ((cand (resource-candidate (car roots) nm)))
-               (io-note-file-read! (car cand))
+               (note-resource-candidate! cand)
                (if (cdr cand)
                    (loop (cdr roots) (cons ((cdr cand)) acc))
                    (loop (cdr roots) acc))))))))
@@ -4055,13 +4121,14 @@
 ;;
 ;; State (concurrency.ss reads the same slots):
 ;;   #(thunk done? mutex cond interrupt-box started? name-box thread-id daemon
-;;     priority java-id uncaught-handler thread-group fiber proxy)
+;;     priority java-id uncaught-handler thread-group fiber proxy locals)
 ;; fiber is the fiber a VIRTUAL thread's object stands for, #f for a platform
 ;; thread's (virtual-thread-object below). proxy is the (proxy [Thread] ...)
 ;; standing over this object, #f when there is none: the tables below keep this
 ;; object, and what Java code is handed (currentThread, getAllStackTraces, an
 ;; uncaught handler's argument) is jthread-visible-object, the proxy when there
-;; is one, so a call on it reaches the proxy's overrides.
+;; is one, so a call on it reaches the proxy's overrides. locals is what a thread not
+;; started yet will start with, its creator's inheritable ThreadLocals (jthread-inherit!).
 ;; thread-id is the runtime's (get-thread-id) of the running thread, #f before
 ;; start; java-id is getId/threadId, assigned at construction as the JVM assigns
 ;; it, 1 for the boot thread as the JVM's main is. Once a thread runs, its name,
@@ -4073,6 +4140,16 @@
   (jolt-with-mutex java-thread-id-mu
     (let ((n java-thread-id-next)) (set! java-thread-id-next (+ n 1)) n)))
 (define jthread-proxy-slot 14)
+(define jthread-locals-slot 15)
+;; The JVM copies them as the Thread is constructed.
+(define (jthread-inherit! t)
+  (vector-set! (jhost-state t) jthread-locals-slot (jolt-thread-locals-inherited))
+  t)
+;; Take them off the object as the thread starts.
+(define (jthread-locals-take! st)
+  (let ((p (vector-ref st jthread-locals-slot)))
+    (vector-set! st jthread-locals-slot #f)
+    p))
 (define (jthread-visible-object t)
   (or (vector-ref (jhost-state t) jthread-proxy-slot) t))
 (define (make-thread-object thunk name started? tid daemon priority ibox)
@@ -4080,12 +4157,13 @@
               (vector thunk #f (make-mutex) (jolt-make-cv) ibox started? (box name) tid
                       daemon priority
                       (if (eqv? tid jolt-boot-thread-id) 1 (next-java-thread-id!))
-                      #f #f #f #f)))
+                      #f #f #f #f #f)))
 ;; A fiber's Thread object: a JVM virtual thread's surface. Its flag is the fiber's
 ;; own box, it is a daemon, its name is the empty string a virtual thread gets when
 ;; none is given, and it has no runtime thread id (slot 7 #f), since the OS thread
 ;; under it changes nothing about it. It is started, and done once the fiber
-;; finishes, which is what isAlive and join read; the fiber's monitor marks it.
+;; finishes, which is what isAlive and join read; the fiber's monitor marks it, unless
+;; a go block already has (concurrency.ss jthread-task-over!).
 ;; The fiber slot's index, named: the thread object's slots are shared with
 ;; concurrency.ss and grow.
 (define jthread-fiber-slot 13)
@@ -4104,7 +4182,7 @@
     (jolt-fiber-monitor! f
       (lambda (_err)
         (jolt-with-mutex (vector-ref st 2)
-          (vector-set! st 1 #t)
+          (unless (vector-ref st 1) (vector-set! st 1 #t))
           (jolt-cv-wake! (vector-ref st 3)))))))
 ;; The fiber's object, made once. Only the fiber's own code and whoever it hands
 ;; the object to can ask, and the fiber runs on one thread at a time, so the
@@ -4156,10 +4234,8 @@
   (let ((cl (current-base-loader)))
     (if (and cl (or (jhost? cl) (htable? cl))) cl the-classloader)))
 ;; The object for each running thread, by id, so another thread finds the same
-;; one; and this thread's own, cached in a thread parameter. The cell carries the
-;; owning thread's id because a Chez thread parameter is inherited by a forked
-;; thread, and a child must not report the parent's object as its own.
-(define thread-handle-cell (make-thread-parameter #f))      ; (thread-id . object)
+;; one; and this thread's own, cached in a thread parameter.
+(define thread-handle-cell (sa-make-fresh-parameter #f))
 (define thread-handles-by-id (make-eqv-hashtable))
 (define thread-handles-mutex (make-mutex))
 ;; Thread.start: the started thread IS its object. Registered by the parent right
@@ -4187,13 +4263,10 @@
   (let ((f (jolt-current-fiber)))
     (if f
         (fiber-thread-object f)
-        (let ((c (thread-handle-cell))
-              (id (get-thread-id)))
-          (if (and (pair? c) (eqv? (car c) id))
-              (cdr c)
-              (let ((h (thread-object-for-id! id)))
-                (thread-handle-cell (cons id h))
-                h))))))
+        (or (thread-handle-cell)
+            (let ((h (thread-object-for-id! (get-thread-id))))
+              (thread-handle-cell h)
+              h)))))
 (define (thread-handle-for-id id)
   (if (and (eqv? id (get-thread-id)) (not (jolt-current-fiber)))
       (current-thread-handle)
@@ -4215,7 +4288,7 @@
       (when obj
         (let ((st (jhost-state obj)))
           (jolt-with-mutex (vector-ref st 2)
-            (jthread-finish! st id))))
+            (jthread-finish! st id #t))))
       (jolt-with-mutex thread-handles-mutex
         (hashtable-delete! thread-names-by-id id)
         (hashtable-delete! thread-priorities-by-id id)))))
@@ -4960,14 +5033,10 @@
   (call/cc (lambda (k)
              (apply uri-parse-1 s (lambda (reason idx) (k (list 'uri-error reason idx))) opt))))
 (define (uri-error? r) (and (pair? r) (eq? (car r) 'uri-error)))
-(define (uri-error-message s r)
-  (let ((idx (caddr r)))
-    (string-append (cadr r) (if (< idx 0) "" (string-append " at index " (number->string idx))) ": " s)))
 (define (uri-parse s . opt)
   (let ((r (apply uri-parse-either s opt)))
     (if (uri-error? r)
-        (jolt-throw (jolt-host-throwable/detail "java.net.URISyntaxException" (uri-error-message s r)
-                                                (vector s (cadr r) (caddr r))))
+        (throw-exc "java.net.URISyntaxException" s (cadr r) (caddr r))
         r)))
 ;; Percent-encode what is illegal in a URI path. File.toURI is new URI(scheme,
 ;; host, path, fragment) on the JVM, which QUOTES rather than rejects, so a file
@@ -5056,9 +5125,7 @@
 ;; the parser turns the missing "/" into a nonsense authority.
 (define (uri-check-path! composed scheme path)
   (when (and scheme path (> (string-length path) 0) (not (char=? (string-ref path 0) #\/)))
-    (jolt-throw (jolt-host-throwable/detail "java.net.URISyntaxException"
-                  (string-append "Relative path in absolute URI: " composed)
-                  (vector composed "Relative path in absolute URI" -1)))))
+    (throw-exc "java.net.URISyntaxException" composed "Relative path in absolute URI")))
 ;; a nil component is absent, not the string "nil"
 (define (uri-arg x) (if (or (jolt-nil? x) (not x)) #f (jolt-str-piece x)))
 (define (uri-port-arg x) (if (jolt-nil? x) -1 (jnum->exact x)))
@@ -5096,7 +5163,8 @@
 (define (uri-create s)
   (let ((r (uri-parse-either s)))
     (if (uri-error? r)
-        (throw-jvm (quote IllegalArgumentException) (uri-error-message s r))
+        (let ((x (exc-new "java.net.URISyntaxException" s (cadr r) (caddr r))))
+          (throw-exc "java.lang.IllegalArgumentException" (jolt-ex-info-record-message x) x))
         r)))
 (register-class-statics! "java.net.URI"
   (list (cons "create" (lambda (s)

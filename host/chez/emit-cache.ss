@@ -383,9 +383,9 @@
 ;; What the emission of NS's analyzed FORMS depends on, as a digest whose ec-hex is
 ;; the key; #f if there is none.
 (define (ec-key s ns forms)
-  (guard (e ((eq? e ec-unkeyed-token)
-             (ec-session-unkeyed-set! s (cons ns (ec-session-unkeyed s)))
-             #f))
+  (jolt-catch-when (e ((eq? e ec-unkeyed-token)
+                       (ec-session-unkeyed-set! s (cons ns (ec-session-unkeyed s)))
+                       #f))
     (let ((d (ec-new-digest)) (base (ec-base s)))
       (ec-mix-lanes! d (car base) (cdr base))
       (ec-string! d ns)

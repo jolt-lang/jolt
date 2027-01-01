@@ -117,19 +117,23 @@
        [(exactly :char) ["char?"]] [(exactly :string) ["string?"]]
        [(exactly :keyword) ["keyword?"]] [(exactly :symbol) ["symbol?"]]
        [(exactly :keyword :symbol) ["ident?"]] [(exactly :record) ["record?"]]
-       [(collection :vector) ["vector?"]] [(collection :seq) ["seq?"]] [(collection :set) ["set?"]]
+       [(collection :vector) ["vector?" "indexed?"]] [(collection :seq) ["seq?"]] [(collection :set) ["set?"]]
        [(collection :map :record) ["map?"]] [(collection :vector :map :record) ["associative?"]]
        [(collection :vector :seq :map :set :record) ["coll?"]]
+       [(collection :nil :string :vector :seq :map :set :record) ["seqable?"]]
+       [[(mask :vector :seq :map :set :record :object) (without all (mask :vector :map :set :record))] ["counted?"]]
+       [[(mask :vector :map :set :object) (without all (mask :vector))] ["reversible?"]]
        [(interface :vector :seq) ["sequential?"]] [(interface :fn) ["fn?"]]
        [(interface :keyword :symbol :vector :map :set :fn) ["ifn?"]]
-       [(among :seq :object) ["list?"]] [(among :map :set :object) ["sorted?"]]
+       [(among :seq :object) ["list?"]] [(among :seq :record :object) ["chunked-seq?"]]
+       [(among :map :set :object) ["sorted?"]]
        [(among :vector :record :object) ["map-entry?"]]
        [(among :keyword) ["simple-keyword?" "qualified-keyword?"]]
        [(among :symbol) ["simple-symbol?" "qualified-symbol?"]]
        [(among :keyword :symbol) ["simple-ident?" "qualified-ident?"]]
        [(among :number) ["integer?" "int?" "nat-int?" "pos-int?" "neg-int?" "ratio?" "decimal?" "rational?"]]
        [(among :record :object) ["future?"]]
-       [(among :object) ["delay?" "var?" "volatile?" "uuid?" "bytes?" "class?" "reduced?"]]])))
+       [(among :object) ["delay?" "var?" "volatile?" "uuid?" "uri?" "bytes?" "class?" "reduced?"]]])))
 
 (def classes
   "What instance? answers of the classes a program asks about most, by full name. Of any
@@ -167,7 +171,7 @@
      [(among :record :object) ["clojure.lang.IDeref" "clojure.lang.IAtom" "clojure.lang.Atom" "clojure.lang.Var"
                                "java.lang.Throwable" "java.lang.Exception" "clojure.lang.ExceptionInfo"
                                "java.lang.Class" "java.util.UUID" "java.util.Date" "java.util.regex.Pattern"
-                               "java.io.File"]]]))
+                               "java.io.File" "java.net.URI"]]]))
 (defn class-named
   "The class of `classes` that NM names, in full or as a program that imports nothing may
   name it, or nil."

@@ -2,7 +2,7 @@
 ;; refuse, hang on, or take exponential time over.
 ;;
 ;; host/chez/java/regex-anchor-sre.scm is jolt's copy of irregex's sre->procedure
-;; and cset-union, and three of its changes are gated here:
+;; and cset-union, and four of its changes are gated here:
 ;;
 ;;   jolt-0e5k  a repetition over a body that can match empty — (?:c?)*, (x?)*y,
 ;;              (?:.*?|a)+ — runs under java.util.regex's rule (an empty
@@ -13,6 +13,9 @@
 ;;              quantifiers the JVM runs in linear time no longer take time
 ;;              exponential in the input: one fuzzed pattern took 15 s on 32
 ;;              characters. Counted bodies are compiled once, not per iteration.
+;;   TA-30      once a start has failed after many steps, the rest of the search
+;;              tries only those where a match can start, so a search that finds
+;;              nothing is no longer cubic in the text.
 ;;   jolt-t16   cset-union keeps a char set sorted, so [^a]|\s matches "A".
 ;;
 ;; Every expected answer is java.util.regex's (JDK 21): each row is a pattern,
@@ -89,6 +92,18 @@
           (equal? got (caddr row)))))
   vectors)
 
+;; Every start of a long text fails here. With the memo alone each one takes time
+;; quadratic in what is left, and the budget runs out.
+(for-each
+  (lambda (row)
+    (let* ((s (string-append (make-string 1000 #\a) (cadr row))) (got (budgeted-finds (car row) s)))
+      (ok (format "~s over 1000 a and ~s: ~s, the JVM's ~s" (car row) (cadr row) got (caddr row))
+          (equal? got (caddr row)))))
+  '(("(\\w+\\s?)+!" "#" ())
+    ("(a+)+!" "#a!" ((1001 1003 (1001 1002))))
+    ("(?:(\\w+)[ .]*)+;" "#b.a;" ((1001 1005 (1003 1004))))
+    ("(?i)(?:(A)|B|(ab))*(!|c)" "#abc" ((1001 1004 (1001 1002) #f (1003 1004))))))
+
 ;; The memo is per match attempt: a pattern that failed from one start must still
 ;; match from a later one, and a second string must not see the first's memo.
 (ok "a memoized loop still matches from a later start"
@@ -154,6 +169,33 @@
       (let* ((a (random-cset)) (b (random-cset)) (u (cset-union a b))
              (want (filter (lambda (i) (or (memv i (members a)) (memv i (members b)))) (iota 130))))
         (lp (+ t 1) (if (and (sorted? u) (equal? (members u) want)) bad (+ bad 1))))))
+
+;; The case index is read off the blocks jr-cased-blocks lists and no others, so each
+;; character that has another case has to be in one of them.
+(let lp ((cp 0) (outside '()))
+  (cond ((> cp #x10FFFF)
+         (ok (format "every cased character is in jr-cased-blocks, not ~a" outside) (null? outside)))
+        ((= cp #xD800) (lp #xE000 outside))
+        (else
+         (let ((c (integer->char cp)))
+           (lp (+ cp 1)
+               (if (or (and (char=? c (char-jdk-upcase c)) (char=? c (char-jdk-downcase c)))
+                       (exists (lambda (b) (<= (car b) cp (cdr b))) jr-cased-blocks))
+                   outside
+                   (cons cp outside)))))))
+
+;; A loop over a body that can match empty keeps its state in cells the match vector
+;; carries. They are numbered within their pattern, so a match of a pattern compiled
+;; late in a long run allocates no more than a match of the first.
+(define (cells-of pattern s)
+  (let ((mt (jolt-re-matcher (jolt-regex pattern) s)))
+    (jolt-re-find mt)
+    (let* ((m (matcher-t-last mt)) (v (vector-ref m (%cells-slot m))))
+      (if (vector? v) (vector-length v) 0))))
+(let ((first (cells-of "(?:(a)?)*b" "ab")))
+  (do ((i 0 (+ i 1))) ((= i 300)) (cells-of (format "(?:(a)?)*b~a" i) (format "ab~a" i)))
+  (ok "a match's cells do not grow with the patterns compiled before it"
+      (and (> first 0) (= first (cells-of "(?:(z)?)*b" "zb")))))
 
 (printf "regex-backtrack: ~a/~a passed\n" (- total fails) total)
 (exit (if (= fails 0) 0 1))

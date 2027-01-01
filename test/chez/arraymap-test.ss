@@ -1408,31 +1408,16 @@
                          (and (fx=? (vector-ref r i) i) (ck (fx+ i 1)))))
                    (lp (fx+ n 1))))))))
 
-;; --- override-layer fixed-arity preservation (Chez runtime + static AST) -----
-;; Every set! override of jolt-assoc / jolt-conj / jolt-dissoc (records-coll.ss,
-;; host-table.ss, records-gambit.ss, and any future layer) must mirror the base
-;; case-lambda's fixed arities; dropping one silently routes through (coll . xs)
-;; + apply, consing a rest list and bypassing the fast path.
-;; 1) Runtime check after all Chez layers are installed: no-op calls at every
-;;    fixed arity allocate 0 extra bytes (= base), while the first variadic
-;;    arity allocates > base (proving rest-list consing is detected).
+;; --- assoc / conj / dissoc keep their fixed arities, and nothing wraps them -----
+;; 1) No-op calls at every fixed arity allocate 0 extra bytes (= base), while the
+;;    first variadic arity allocates > base: it conses a rest list.
 (let* ((m24 (evv "(reduce (fn [m i] (assoc m (keyword (str \"k\" i)) i)) {} (range 24))"))
        (v20 (evv "(vec (range 20))"))
        (k0 (kw "k0")) (k1 (kw "k1")) (k2 (kw "k2")) (k3 (kw "k3")) (k4 (kw "k4"))
        (a0 (kw "abs0")) (a1 (kw "abs1")) (a2 (kw "abs2")) (a3 (kw "abs3")) (a4 (kw "abs4"))
        (b0 (bytes-of (lambda () m24)))
        (b-vec (lambda (len)
-                (bytes-of (lambda () (%mk-pvec len 5 pv-empty-node (make-vector len) #f 0 jolt-nil)))))
-       (check-dissoc-layer
-         (lambda (label fn)
-           (let ((d0 (bytes-of (lambda () (fn m24))))
-                 (d1 (bytes-of (lambda () (fn m24 a0))))
-                 (d2 (bytes-of (lambda () (fn m24 a0 a1))))
-                 (d3 (bytes-of (lambda () (fn m24 a0 a1 a2))))
-                 (d4 (bytes-of (lambda () (fn m24 a0 a1 a2 a3))))
-                 (d5 (bytes-of (lambda () (fn m24 a0 a1 a2 a3 a4)))))
-             (ok (string-append label " keeps fixed arities 0..4 keys (0 extra bytes) and variadic 5+ conses")
-                 (and (= d0 b0) (= d1 b0) (= d2 b0) (= d3 b0) (= d4 b0) (> d5 b0)))))))
+                (bytes-of (lambda () (%mk-pvec len 5 pv-empty-node (make-vector len) #f 0 jolt-nil))))))
   (ok "jolt-assoc keeps fixed arities 1..4 pairs (0 extra bytes on no-op) and variadic 5+ conses"
       (and (= (bytes-of (lambda () (jolt-assoc m24 k0 0))) b0)
            (= (bytes-of (lambda () (jolt-assoc m24 k0 0 k1 1))) b0)
@@ -1446,140 +1431,47 @@
            (= (bytes-of (lambda () (jolt-conj v20 1 2))) (b-vec 22))
            (= (bytes-of (lambda () (jolt-conj v20 1 2 3))) (b-vec 23))
            (> (bytes-of (lambda () (jolt-conj v20 1 2 3 4))) (b-vec 24))))
-  (check-dissoc-layer "jolt-dissoc (all layers: host-table -> records-coll -> collections)" jolt-dissoc)
-  (check-dissoc-layer "%h-dissoc (records-coll -> collections)" %h-dissoc)
-  (check-dissoc-layer "%r-jolt-dissoc (collections base)" %r-jolt-dissoc))
+  (ok "jolt-dissoc keeps fixed arities 0..4 keys (0 extra bytes on no-op) and variadic 5+ conses"
+      (and (= (bytes-of (lambda () (jolt-dissoc m24))) b0)
+           (= (bytes-of (lambda () (jolt-dissoc m24 a0))) b0)
+           (= (bytes-of (lambda () (jolt-dissoc m24 a0 a1))) b0)
+           (= (bytes-of (lambda () (jolt-dissoc m24 a0 a1 a2))) b0)
+           (= (bytes-of (lambda () (jolt-dissoc m24 a0 a1 a2 a3))) b0)
+           (> (bytes-of (lambda () (jolt-dissoc m24 a0 a1 a2 a3 a4))) b0))))
 
-;; 2) Static AST check covering Chez and Gambit override files (including
-;;    host/gambit/records-gambit.ss, which is generated from records-coll.ss
-;;    and verified by gambitgencheck; Gambit directly ##includes collections.ss
-;;    and host-table.ss). Every (set! jolt-{assoc,conj,dissoc} ...) across the
-;;    runtime must be a case-lambda mirroring all fixed arities of collections.ss
-;;    without routing any fixed clause through apply.
+;; 2) No runtime file wraps one of the three by set!: a wrapper costs every call of
+;;    a native collection a test and a jump, and one that lacks an arity takes a rest
+;;    list there. A type of the host's own registers an arm (register-conj-arm!,
+;;    register-dissoc-arm!), or extends jolt-assoc1, which jolt-assoc asks last.
 (let ()
-  (define targets '(jolt-assoc jolt-conj jolt-dissoc))
-  (define (read-forms path)
-    (with-input-from-file path
-      (lambda ()
-        (let lp ((acc '()))
-          (let ((x (read)))
-            (if (eof-object? x) (reverse acc) (lp (cons x acc))))))))
-  (define (proper-list-length x)
-    (let lp ((x x) (n 0))
-      (cond ((null? x) n)
-            ((pair? x) (lp (cdr x) (fx+ n 1)))
-            (else #f))))
-  (define (form-contains-apply? expr)
-    (and (pair? expr)
-         (or (eq? (car expr) 'apply)
-             (form-contains-apply? (car expr))
-             (form-contains-apply? (cdr expr)))))
-  (define (fixed-arities-of rhs)
-    (and (pair? rhs) (eq? (car rhs) 'case-lambda)
-         (let lp ((cs (cdr rhs)) (acc '()))
-           (if (null? cs)
-               (list-sort < acc)
-               (let* ((cl (car cs))
-                      (n (and (pair? cl) (proper-list-length (car cl)))))
-                 (cond ((not n) (lp (cdr cs) acc))
-                       ((form-contains-apply? (cdr cl)) #f)
-                       (else (lp (cdr cs) (cons n acc)))))))))
-  (define (subset? need have)
-    (for-all (lambda (x) (memv x have)) need))
+  (define targets '("(set! jolt-assoc " "(set! jolt-conj " "(set! jolt-dissoc "))
   (define (ends-with? s suf)
     (let ((sl (string-length s)) (fl (string-length suf)))
       (and (fx>=? sl fl) (string=? (substring s (fx- sl fl) sl) suf))))
   (define (ss-files-in dir)
     (map (lambda (f) (string-append dir "/" f))
          (filter (lambda (f) (ends-with? f ".ss")) (directory-list dir))))
-  (define base-arities
-    (let ((forms (read-forms "host/chez/collections.ss")))
-      (map (lambda (name)
-             (let lp ((fs forms))
-               (cond ((null? fs) (cons name #f))
-                     ((and (pair? (car fs)) (eq? (caar fs) 'define)
-                           (pair? (cdar fs)) (eq? (cadar fs) name)
-                           (pair? (cddar fs)))
-                      (cons name (fixed-arities-of (caddar fs))))
-                     (else (lp (cdr fs))))))
-           targets)))
-  ;; the fixed arities dissoc-override's case-lambda declares, read from its
-  ;; define-syntax in collections.ss
-  (define dissoc-override-arities
-    (let lp ((fs (read-forms "host/chez/collections.ss")))
-      (cond ((null? fs) #f)
-            ((and (pair? (car fs)) (eq? (caar fs) 'define-syntax)
-                  (eq? (cadar fs) 'dissoc-override))
-             ;; (define-syntax n (syntax-rules () ((_ ...) (case-lambda ...))))
-             (fixed-arities-of (cadr (caddr (caddar fs)))))
-            (else (lp (cdr fs))))))
-  (define chez-files
-    (append (ss-files-in "host/chez") (ss-files-in "host/chez/java")))
-  ;; Check Gambit non-seed .ss files textually so any unexpected set! in a
-  ;; Gambit-specific file (with Gambit reader syntax) is still caught.
-  (define gambit-set-files
-    (filter
-      (lambda (path)
-        (with-input-from-file path
-          (lambda ()
-            (let lp ()
-              (let ((line (get-line (current-input-port))))
-                (cond ((eof-object? line) #f)
-                      ((or (let ((n (string-length line)))
-                             (let scan ((i 0))
-                               (and (fx<=? (fx+ i 15) n)
-                                    (or (string=? (substring line i (fx+ i 15)) "(set! jolt-conj")
-                                        (and (fx<=? (fx+ i 16) n)
-                                             (string=? (substring line i (fx+ i 16)) "(set! jolt-assoc"))
-                                        (and (fx<=? (fx+ i 17) n)
-                                             (string=? (substring line i (fx+ i 17)) "(set! jolt-dissoc"))
-                                        (scan (fx+ i 1)))))))
-                       #t)
-                      (else (lp))))))))
-      (ss-files-in "host/gambit")))
-  (define checked-files (cons "host/gambit/records-gambit.ss" chez-files))
-  (define overrides-found '())
-  (define all-overrides-ok #t)
-  (define (walk-sets path expr)
-    (when (pair? expr)
-      (cond
-        ((memq (car expr) '(quote define-syntax)) #f)
-        ((and (eq? (car expr) 'set!)
-              (pair? (cdr expr)) (memq (cadr expr) targets)
-              (pair? (cddr expr)))
-         (let* ((name (cadr expr))
-                (need (cdr (assq name base-arities)))
-                (rhs (caddr expr))
-                ;; dissoc-override expands to a case-lambda whose arities the
-                ;; macro checks below hold to the base's
-                (have (if (and (eq? name 'jolt-dissoc) (pair? rhs)
-                               (eq? (car rhs) 'dissoc-override))
-                          dissoc-override-arities
-                          (fixed-arities-of rhs))))
-           (set! overrides-found (cons (cons path name) overrides-found))
-           (unless (and need have (subset? need have))
-             (printf "  override arity mismatch in ~a for ~a: need=~a have=~a\n"
-                     path name need have)
-             (set! all-overrides-ok #f))))
-        (else
-         (walk-sets path (car expr))
-         (walk-sets path (cdr expr))))))
-  (for-each
-    (lambda (path)
-      (for-each (lambda (f) (walk-sets path f)) (read-forms path)))
-    checked-files)
-  (ok "dissoc-override declares exactly jolt-dissoc's fixed arities"
-      (equal? dissoc-override-arities (cdr (assq 'jolt-dissoc base-arities))))
-  (ok "base fixed arities in collections.ss match expected (assoc 1/2/3/5/7/9, conj 0..4, dissoc 1..5)"
-      (and (equal? (cdr (assq 'jolt-assoc base-arities)) '(1 2 3 5 7 9))
-           (equal? (cdr (assq 'jolt-conj base-arities)) '(0 1 2 3 4))
-           (equal? (cdr (assq 'jolt-dissoc base-arities)) '(1 2 3 4 5))))
-  (ok "every set! override of jolt-{assoc,conj,dissoc} across Chez and Gambit keeps all fixed arities without apply"
-      (and all-overrides-ok
-           (member '("host/chez/records-coll.ss" . jolt-dissoc) overrides-found)
-           (member '("host/chez/host-table.ss" . jolt-dissoc) overrides-found)
-           (member '("host/gambit/records-gambit.ss" . jolt-dissoc) overrides-found)
-           (equal? gambit-set-files '("host/gambit/records-gambit.ss")))))
+  (define (contains? line t)
+    (let ((n (string-length line)) (k (string-length t)))
+      (let scan ((i 0))
+        (and (fx<=? (fx+ i k) n)
+             (or (string=? (substring line i (fx+ i k)) t) (scan (fx+ i 1)))))))
+  (define wrapped
+    (let ((found '()))
+      (for-each
+        (lambda (path)
+          (with-input-from-file path
+            (lambda ()
+              (let lp ()
+                (let ((line (get-line (current-input-port))))
+                  (unless (eof-object? line)
+                    (when (exists (lambda (t) (contains? line t)) targets)
+                      (set! found (cons (cons path line) found)))
+                    (lp)))))))
+        (append (ss-files-in "host/chez") (ss-files-in "host/chez/java") (ss-files-in "host/gambit")))
+      found))
+  (for-each (lambda (f) (printf "  wrapped in ~a: ~a\n" (car f) (cdr f))) wrapped)
+  (ok "no runtime file wraps jolt-assoc, jolt-conj or jolt-dissoc" (null? wrapped)))
 
 (printf "arraymap-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (= fails 0) 0 1))

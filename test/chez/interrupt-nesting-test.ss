@@ -138,19 +138,17 @@
       (interrupted-condition? (vector-ref (probe-state a) 2)))
   (interrupt-and-require-done! "concurrent worker B" b))
 
-;; Thread parameters are inherited. A child can see the raw stack value, but it
-;; must not treat the parent's active polling extent as its own.
-(let ((child-effective-stack #f))
+;; A polling extent is the thread's own: a thread started inside one polls nothing.
+(let ((child-stack #f))
   (jolt-run-interruptible
    (jolt-make-interrupt)
    (lambda ()
      (let ((child (fork-thread
                    (lambda ()
-                     (set! child-effective-stack
-                           (current-interrupt-poll-stack))))))
+                     (set! child-stack (interrupt-poll-stack))))))
        (thread-join child))))
-  (ok "child thread does not inherit effective polling ownership"
-      (null? child-effective-stack)))
+  (ok "a thread started inside a polling extent is outside it"
+      (null? child-stack)))
 
 ;; A jolt catch leaves the winders above its try itself (sa-unwind-to!) rather
 ;; than through Chez's $do-wind, and has to leave each as $do-wind does: a

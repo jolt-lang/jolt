@@ -122,11 +122,11 @@ endif
 JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke emitcachesmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
-  corpustraced unittraced unituncached readscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable ondemand expandpreempt poolshape coreproc grenadine sentinelthrow \
+  corpustraced corpusbuilt unittraced unituncached readscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable ondemand ondemandreads expandpreempt poolshape coreproc grenadine sentinelthrow \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer callcheck typeconstraint inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
-  deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
+  deadhost recordshadow guardcheck emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
   apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource faultcontext termopen dirtycard inspectorsexpr rettype typefuzz s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
   traceemit tracecompilecost vfaslceiling protohost sbiter \
   shakesmoke smoke sortedcoll staticnativesmoke stateimage test testbin transient unit unitcontext zlibregistersmoke zlibnativesmoke noexecsmoke \
@@ -184,13 +184,13 @@ install: build
 # naming the covered tree is written ONLY on a complete pass. `make gate-status`
 # answers "is this working tree gated?" — which is not something to remember.
 
-CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait exitteardown watchsmoke fifofallback completionssmoke depscpcache depsunit \
+CI-GATES := submodules values flonumprint recordinline corpus corpustraced corpusbuilt nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait exitteardown watchsmoke fifofallback completionssmoke depscpcache depsunit \
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke emitcachesmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer callcheck typeconstraint inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash stringloops opfacts instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext termopen dirtycard inspectorsexpr rettype typefuzz s64wrap toplevelinline mathfl flonumdisp flarr \
-  fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
-  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
+  fnform ondemand ondemandreads expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
+  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck tablelockcheck mmepochcheck threadparamcheck parkcheck guardcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure collecthurry buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke chezpatches attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild nativejitbuild nativecrossbuild gpu gpubuild
@@ -207,7 +207,7 @@ TEST-GATES := submodules selfhost ci
 # `seed` would demand a provisioned Chez just to print its skip line.
 seed: | submodules $(JOLT-CHEZ)
 	@sh host/chez/remint.sh --if-stale
-SEED-FREE := submodules seed remint shelloutcheck strrender attributioncheck noticecheck readmecheck portcheck lockcheck \
+SEED-FREE := submodules seed remint shelloutcheck strrender attributioncheck noticecheck readmecheck portcheck lockcheck threadparamcheck guardcheck tablelockcheck \
   gambit-seed-fresh gambitcheck gambitkernel gambitgencheck gambitboot gambiteval gambitunbound gambitvars \
   gambitstatics gambittwins gambitprofile gambitweb gambitwebcheck gambithashjs
 SEED-USERS := $(filter-out $(SEED-FREE),$(sort $(JOLT-TARGETS-NEEDING-DEPS) $(CI-GATES) $(TEST-GATES) gambitseed \
@@ -597,12 +597,16 @@ fibersresidue:
 	@$(CHEZ) --script bench/fibers/residue.ss
 	@$(CHEZ) --script bench/fibers/churn.ss
 
-# Corpus conformance vs JVM-sourced expecteds, with and without tracing.
+# Corpus conformance vs JVM-sourced expecteds, with and without tracing, and as a
+# release build compiles each row: typed as a whole, direct-linked and inlined.
 corpus:
 	@$(CHEZ) --script host/chez/run-corpus.ss
 
 corpustraced:
 	@JOLT_TRACE=1 $(CHEZ) --script host/chez/run-corpus.ss
+
+corpusbuilt:
+	@JOLT_CORPUS_BUILT=1 $(CHEZ) --script host/chez/run-corpus.ss
 
 # Host-specific cases on fresh caches and with the cache disabled.
 unit:
@@ -784,13 +788,14 @@ httpsfetch:
 # OPT-IN: replay third-party libraries' own clojure.test suites and compare the
 # tallies against test/conformance/libs/manifest.edn. Not in `make test` — needs
 # the upstream library checkouts ($JOLT_CONFORMANCE_LIBS, default
-# ../conformance-libraries), which are not vendored. Skips cleanly without them.
-# `make libconformance LIBS="malli honeysql"` runs a subset.
-# See test/conformance/libs/README.md.
+# conformance-libraries beside the main checkout), which are not vendored, and
+# fails without them. `make libconformance LIBS="malli honeysql"` runs a subset,
+# without the Migratus check. See test/conformance/libs/README.md.
 libconformance: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" \
 	 JOLT_NO_USER_DEPS=1 target/release/jolt run test/conformance/libs/run.clj $(LIBS)
-	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/embedded-migratus-upstream-smoke.sh
+	@[ -n "$(LIBS)" ] || \
+	 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/embedded-migratus-upstream-smoke.sh
 
 # OPT-IN: differential fuzzing against JVM Clojure. Generates forms from a
 # seed, runs each on jolt and on the oracle certify uses (the Clojure and JDK
@@ -843,11 +848,11 @@ readscaling: testbin
 # in backend emit-fn).
 lazyretain: testbin
 	@t=test/lazy_retention_test.clj; j=target/release/jolt; fails=0; n=0; \
-	 for c in $$(JOLT_NO_USER_DEPS=1 $$j run $$t); do \
+	 for c in $$(JOLT_NO_USER_DEPS=1 $$j run $$t); do for m in run script; do \
 	   n=$$((n + 1)); \
-	   out=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=256m timeout 60 $$j run $$t $$c 2>&1 | tail -1); \
-	   case "$$out" in "$$c ok") ;; *) fails=$$((fails + 1)); echo "FAIL lazyretain: $$c: $${out:-timed out}";; esac; \
-	 done; \
+	   out=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=256m timeout 60 $$j $$m $$t $$c 2>&1 | tail -1); \
+	   case "$$out" in "$$c ok") ;; *) fails=$$((fails + 1)); echo "FAIL lazyretain: jolt $$m, $$c: $${out:-timed out}";; esac; \
+	 done; done; \
 	 [ "$$fails" = 0 ] || exit 1; \
 	 echo "lazyretain: $$n cases in constant memory under a 256MB heap"
 
@@ -1455,12 +1460,14 @@ nativejitbuild: testbin
 nativecrossbuild: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/native-cross-smoke.sh
 
-# GPU kernels (stdlib/jolt/gpu): what must not compile, valid SPIR-V (where
-# spirv-val is installed), and, on a machine with Metal or a Vulkan 1.2 driver,
-# every kernel's answers against native regions and plain Clojure, then random
-# kernels over random views against a model of the buffer's cells. Without a
+# GPU kernels (stdlib/jolt/gpu): that a check the compiler leaves out is one that
+# passes, in kernels interpreted with exact integers; what must not compile; valid
+# SPIR-V (where spirv-val is installed); and, on a machine with Metal or a Vulkan
+# 1.2 driver, every kernel's answers against native regions and plain Clojure, then
+# random kernels over random views against a model of the buffer's cells. Without a
 # device the rows that need one are skipped; GPU_REQUIRE=1 makes that a failure.
 gpu: mirlib
+	@bin/jolt run test/chez/gpu-facts-test.clj
 	@bin/jolt run test/chez/gpu-test.clj
 	@bin/jolt run test/chez/gpu-views-test.clj
 	@bin/jolt run test/chez/gpu-backprop-test.clj
@@ -1541,9 +1548,11 @@ gosm:
 # The runtime's shared side-tables under concurrent access (jolt-3907). Scenario 1
 # is a reproducer: with the hasheq caches shared instead of per-thread it faults
 # inside the collector on most runs. test/chez/thread-tables.clj (smoke.sh) covers
-# the same bug class through a core.async pipeline sweep.
+# the same bug class through a core.async pipeline sweep. A thread lost in a broken
+# table never reaches a safe point, so the test's own time limits can hang in a
+# collection that waits for it: the script runs under an outside cap.
 threadsafety:
-	@$(CHEZ) --script test/chez/thread-safety-test.ss
+	@sh host/chez/cap.sh 600 $(CHEZ) --script test/chez/thread-safety-test.ss
 
 # A lock a fiber park takes with interrupts disabled must not stall a collection
 # whose requester holds it (locks.ss jolt-mutex-acquire!), nor may a condition
@@ -1822,6 +1831,12 @@ ondemand: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/ondemand-smoke.sh
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_OD_TIER_THRESHOLD=1 sh test/chez/ondemand-smoke.sh
 
+# No read of a local on demand finds the slot its last use emptied, in a sample of the
+# corpus with nothing tiered up.
+ondemandreads:
+	@JOLT_ON_DEMAND=1 JOLT_OD_TIER_THRESHOLD=0 JOLT_CORPUS_READS=1 JOLT_CORPUS_LIMIT=2400 \
+	  $(CHEZ) --script host/chez/run-corpus.ss
+
 # Protocol calls on built-in types answer from the flat table (protocols.ss
 # proto-host-vtable-ref) as the tag walk would, across extension, redefinition and
 # class-graph changes. On demand too, where the call site is ondemand.ss's.
@@ -1968,7 +1983,8 @@ inline:
 
 # Tree-shake soundness: build example apps (incl. deps.edn git-lib apps) default vs
 # --tree-shake and require identical output. Slow (two builds per app); not in the
-# default gate. Skips without the examples repo / Chez kernel dev files.
+# default gate. Needs the examples repo beside the main checkout, or $JOLT_EXAMPLES;
+# skips without the Chez kernel dev files.
 shakesmoke: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/tree-shake-smoke.sh
 
@@ -2006,6 +2022,7 @@ readmecheck:
 	 for f in CONTRIBUTING.md llms.txt; do \
 	   [ -f "$$f" ] || { echo "readmecheck: $$f is missing (README links to it)" >&2; exit 1; }; \
 	 done; \
+	 sh tools/readmeclaims.sh || exit 1; \
 	 echo "readmecheck: divergences end at byte $$end (ceiling $(README-DIFF-CEILING))"
 
 # PSL R1 portability lint gate: fails when a blocklisted Chez-only identifier
@@ -2107,7 +2124,9 @@ normalizecheck:
 # derivation must agree with the class graph (the child's class a strict
 # descendant of the parent's, both tags naming a class), the chain cannot cycle,
 # an alias of a derived tag inherits the link, and reflection lists a shadowed
-# member once. Also re-checks every derivation the runtime itself registers.
+# member once. Also re-checks every derivation the runtime itself registers, and
+# that every arm of the class and print walks answers from a value's type or is
+# marked live, since the walks keep one value's answer for its whole type.
 hostregistry:
 	@$(CHEZ) --script test/chez/host-registry-test.ss
 
@@ -2130,9 +2149,9 @@ apidocs:
 
 apidocscheck: apiinventory apiruntime
 	@if $(API-ORACLE); then \
-		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-1.edn && \
-		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-2.edn && \
-		cmp target/api/jolt-api-check-1.edn target/api/jolt-api-check-2.edn && \
+		tools/gen-api-manifest.sh bin/jolt local target/api-check/1/jolt-api.edn && \
+		tools/gen-api-manifest.sh bin/jolt local target/api-check/2/jolt-api.edn && \
+		diff -r target/api-check/1 target/api-check/2 && \
 		tools/test-api-manifest.sh; \
 	else \
 		echo "apidocscheck: clojure or the pinned JDK not found — skipped"; \
@@ -2244,6 +2263,7 @@ regexreplace:
 # refusals jolt makes of patterns the JVM compiles (known-divergences.edn).
 regexsyntax:
 	@$(CHEZ) --script test/chez/regex-syntax-test.ss
+	@$(CHEZ) --script test/chez/regex-compare.ss
 
 # java.io.File/getCanonicalPath's LEXICAL half, per platform (#991). On Windows
 # realpath(3) is not bound, so the fallback IS getCanonicalPath there — and its
@@ -2270,8 +2290,9 @@ winpath:
 winplatform:
 	@$(CHEZ) --script test/chez/win-platform-test.ss
 
-# Every name the runtime's Scheme refers to is defined by something it loads,
-# including in the branches only Windows or macOS takes, which no gate runs here.
+# Every name the runtime's Scheme refers to is defined by something it loads, and
+# every procedure it calls by name takes that many arguments, including in the
+# branches only Windows or macOS takes, which no gate runs here.
 unboundnames:
 	@$(CHEZ) --script test/chez/unbound-names-test.ss
 
@@ -2356,11 +2377,25 @@ statlayout:
 lockcheck:
 	@sh host/chez/lock-check.sh
 
+# Two threads writing one Chez hashtable lose entries or link a bucket into a cycle, so
+# every table the running program can write needs a mutex, and the same one at each
+# write. The gate reads the runtime as data, works out the locks each write holds, and
+# fails on a table whose writes share none. A use it cannot follow takes a line with its
+# reason in host/chez/table-lock-allowlist.txt.
+tablelockcheck:
+	@sh host/chez/table-lock-check.sh
+
 # Every multimethod epoch bump goes through mm-epoch-bump!, whose release fence
 # (paired with mm-resolve-table's acquire) keeps the dispatch caches from pairing
 # a new epoch with an old method on arm64.
 mmepochcheck:
 	@sh host/chez/mm-epoch-check.sh
+
+# Every parameter of the runtime says which threads its value is for. Chez copies a
+# thread parameter into each thread forked while it is set, and a pool's worker that
+# a binding, a transaction or a reader's options reached keeps them for good.
+threadparamcheck:
+	@sh host/chez/thread-param-check.sh
 
 # The other half of the same rule: a fiber never leaves the CPU while its carrier
 # holds a counted lock. lockcheck above proves the runtime can TELL that a lock is
@@ -2372,6 +2407,14 @@ mmepochcheck:
 # halves cannot be removed independently.
 parkcheck:
 	@sh host/chez/park-lock-check.sh
+
+# A guard of the runtime's that takes only some exceptions goes back into the
+# raise to hand on the rest, so what it passes on its way out runs twice: a
+# program's finally, a load's entry, a lock's release. jolt-catch-when (values.ss)
+# is the one to use there; this reads every host .ss as data and fails on a guard
+# with no catch-all clause.
+guardcheck:
+	@$(CHEZ) --script host/chez/guard-check.ss
 
 # jolt.host/sh is Chez's `system`, which is cmd.exe on Windows: `mkdir -p a/b`
 # there creates a directory named `-p`, and mv/rm/touch/test/find are not

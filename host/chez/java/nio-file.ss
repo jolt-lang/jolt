@@ -108,6 +108,18 @@
   (if (and (null? more) (uri-jhost? first))
       (nio-uri-path first)
       (npath-get-strings first more)))
+;; The URI the default filesystem goes by, "file:///"
+;; (UnixFileSystemProvider.checkUri).
+(define (nio-check-file-system-uri uri)
+  (define (check ok? msg) (unless ok? (throw-jvm 'IllegalArgumentException msg)))
+  (define (absent? field) (jolt-nil? (uri-field uri field)))
+  (let ((scheme (uri-field uri 'scheme)) (path (uri-field uri 'path)))
+    (check (and (string? scheme) (string-ci=? scheme "file")) "URI does not match this provider")
+    (check (absent? 'authority) "Authority component present")
+    (check (string? path) "Path component is undefined")
+    (check (string=? path "/") "Path component should be '/'")
+    (check (absent? 'query) "Query component present")
+    (check (absent? 'fragment) "Fragment component present")))
 ;; Path.of(URI): the provider installed for the URI's scheme answers it, as
 ;; FileSystemProvider.getPath(URI) does on the JDK; "file" is the host's own.
 (define (nio-uri-path uri)
@@ -153,8 +165,10 @@
     (throw-jvm 'ProviderMismatchException "paths belong to different filesystems")))
 (define (npath-resolve self other)
   (when (nio-path? other) (npath-same-provider! self other))
-  (npath-like self (npath-resolve-for (nio-path-windows? self)
-                                      (nio-path-str self) (npath-string-of other))))
+  (let ((windows? (nio-path-windows? self)) (other (npath-string-of other)))
+    ;; here, so that the refusal names OTHER and not the path it would have made
+    (when (string-has-char? other #\nul) (npath-refuse-nul windows? other))
+    (npath-like self (npath-resolve-for windows? (nio-path-str self) other))))
 
 ;; Path.relativize(other): the path from self to other. The JVM demands both be
 ;; rooted the same way and throws IllegalArgumentException otherwise; this
@@ -183,9 +197,18 @@
   (let ((r (npath-parent-for (nio-fs-windows? fs) s)))
     (if (string? r) (make-nio-path-on fs r) r)))
 
+;; A path's names, its root left out. The empty path has one name, which is empty;
+;; a root alone has none.
+(define (npath-names self)
+  (let ((s (nio-path-str self)))
+    (if (string=? s "") '("") (npath-segs-for (nio-path-windows? self) s))))
+;; The last name. The default filesystem's empty path is its own; an empty path in a
+;; zip, like a root, has none.
 (define (npath-file-name-on fs s)
   (let ((segs (npath-segs-for (nio-fs-windows? fs) s)))
-    (if (null? segs) jolt-nil (make-nio-path-on fs (car (reverse segs))))))
+    (cond ((pair? segs) (make-nio-path-on fs (car (reverse segs))))
+          ((and (string=? s "") (eq? fs default-nio-filesystem)) (make-nio-path-on fs ""))
+          (else jolt-nil))))
 (define (npath-file-name s) (npath-file-name-on default-nio-filesystem s))
 
 ;; ---- the Path jhost ---------------------------------------------------------
@@ -245,8 +268,10 @@
   (make-nio-provider "file" nio-windows? (lambda (s) (path-native s))
                      (make-hashtable string-hash string=?) (make-hashtable string-hash string=?)
                      #f
-                     (lambda (uri . env) (zip-throw "java.nio.file.FileSystemAlreadyExistsException" jolt-nil))
-                     (lambda (uri) default-nio-filesystem)
+                     (lambda (uri . env)
+                       (nio-check-file-system-uri uri)
+                       (zip-throw "java.nio.file.FileSystemAlreadyExistsException" jolt-nil))
+                     (lambda (uri) (nio-check-file-system-uri uri) default-nio-filesystem)
                      (lambda (p) (nio-read-bv (nfp p) (nio-shown p)))))
 (define nio-fs-providers (make-hashtable string-hash string=?))      ; FileSystem tag -> provider
 (define nio-scheme-providers (make-hashtable string-ci-hash string-ci=?)) ; URI scheme -> provider
@@ -274,14 +299,13 @@
 ;; at the NUL, acting on another file. The normalizing scan finds it, so a
 ;; well-formed path pays no second pass.
 (define (npath-refuse-nul windows? s)
-  (throw-jvm 'java.nio.file.InvalidPathException
-             (if windows?
-                 (let loop ((i 0))
-                   (if (char=? (string-ref s i) #\nul)
-                       (string-append "Illegal char <" (string #\nul) "> at index "
-                                      (number->string i) ": " s)
-                       (loop (fx+ i 1))))
-                 (string-append "Nul character not allowed: " s))))
+  (if windows?
+      (let loop ((i 0))
+        (if (char=? (string-ref s i) #\nul)
+            (throw-exc "java.nio.file.InvalidPathException"
+                       s (string-append "Illegal char <" (string #\nul) ">") i)
+            (loop (fx+ i 1))))
+      (throw-exc "java.nio.file.InvalidPathException" s "Nul character not allowed")))
 (define (make-nio-path-on fs s)
   (make-jhost "nio-path"
               (cons fs (let ((w? (nio-fs-windows? fs)) (str (if (string? s) s (npath-string-of s))))
@@ -375,9 +399,10 @@
    (cons "getFileName"    (lambda (self) (npath-file-name-on (nio-path-filesystem self) (nio-path-str self))))
    (cons "getParent"      (lambda (self) (npath-parent-on (nio-path-filesystem self) (nio-path-str self))))
    (cons "getName"        (lambda (self i)
-                            (npath-like self (list-ref (npath-segs-for (npath-w self) (nio-path-str self))
-                                                       (exact (truncate i))))))
-   (cons "getNameCount"   (lambda (self) (length (npath-segs-for (npath-w self) (nio-path-str self)))))
+                            (let ((names (npath-names self)) (i (exact (truncate i))))
+                              (unless (< -1 i (length names)) (throw-jvm 'IllegalArgumentException jolt-nil))
+                              (npath-like self (list-ref names i)))))
+   (cons "getNameCount"   (lambda (self) (length (npath-names self))))
    (cons "getRoot"        (lambda (self)
                             (let ((r (npath-root-for (npath-w self) (nio-path-str self))))
                               (if (string=? r "") jolt-nil (npath-like self r)))))
@@ -403,9 +428,11 @@
    (cons "endsWith"       (lambda (self other) (npath-ends-with self other)))
    (cons "isAbsolute"     (lambda (self) (npath-absolute-for? (npath-w self) (nio-path-str self))))
    (cons "subpath"        (lambda (self b0 e0)
-                            (let ((segs (npath-segs-for (npath-w self) (nio-path-str self)))
+                            (let ((names (npath-names self))
                                   (b (exact (truncate b0))) (e (exact (truncate e0))))
-                              (npath-like self (npath-rebuild "" (list-head (list-tail segs b) (- e b)))))))
+                              (unless (and (<= 0 b) (< b e) (<= e (length names)))
+                                (throw-jvm 'IllegalArgumentException jolt-nil))
+                              (npath-like self (npath-rebuild "" (list-head (list-tail names b) (- e b)))))))
    (cons "compareTo"      (lambda (self other)
                             (npath-same-provider! self other)
                             (npath-compare-for (npath-w self) (nio-path-str self) (nio-path-str other))))
@@ -415,9 +442,25 @@
                                  (string=? (nio-path-str self) (nio-path-str other)))))
    (cons "hashCode"       (lambda (self) (equal-hash (jhost-state self))))
    (cons "iterator"       (lambda (self)
-                            (list->cseq (map (lambda (segment) (npath-like self segment))
-                                             (npath-segs-for (npath-w self) (nio-path-str self))))))))
+                            (list->cseq (map (lambda (name) (npath-like self name)) (npath-names self)))))))
 
+;; The absolute path ABS without "." and "..", its links kept, as toRealPath answers
+;; under NOFOLLOW_LINKS. A ".." after a link stays: it leaves where the link leads.
+(define (nio-path-with-links windows? abs)
+  (let* ((parsed (path-parse windows? abs))
+         (upto (lambda (names) (npath-render parsed (reverse names))))
+         (look (lambda (names)
+                 (let ((s (upto names))) (nio-snapshot (project-relative s) #f s #f))))
+         (names (fold-left
+                  (lambda (names name)
+                    (cond ((string=? name ".") names)
+                          ((not (string=? name "..")) (cons name names))
+                          ((null? names) names)
+                          ((nio-snap-ref (look names) "isSymbolicLink") (cons name names))
+                          (else (cdr names))))
+                  '() (ppath-segs parsed))))
+    (look names)                         ; raises for a path that is not there
+    (upto names)))
 ;; The host filesystem's answers to the Path members a provider owns.
 (for-each
  (lambda (p) (hashtable-set! (nio-provider-path-ops default-nio-provider) (car p) (cdr p)))
@@ -432,7 +475,7 @@
                  (windows? (nio-path-windows? self))
                  (abs (if (npath-absolute-for? windows? s) s (jfile-abs s)))
                  (fp (project-relative abs))
-                 (rp (nio-realpath fp)))
+                 (rp (if (nio-opts-nofollow? opts) (nio-path-with-links windows? abs) (nio-realpath fp))))
             (cond (rp (npath-like self rp))
                   ((file-exists? fp) (npath-like self (npath-normalize-for windows? abs)))
                   (else (nio-no-such-file s))))))
@@ -468,10 +511,7 @@
 ;; A glob the JDK's Globs refuses is its PatternSyntaxException, with the glob
 ;; itself as the pattern and the index the JDK names.
 (define (nio-bad-glob desc idx pattern)
-  (jolt-throw
-   (jolt-host-throwable/detail "java.util.regex.PatternSyntaxException"
-     (pattern-syntax-message desc idx pattern)
-     (vector desc idx pattern))))
+  (throw-exc "java.util.regex.PatternSyntaxException" desc pattern idx))
 (define (npath-glob->regex-for windows? pattern)
   (define n (string-length pattern))
   (define (at i) (and (< i n) (string-ref pattern i)))
@@ -551,10 +591,13 @@
 
 ;; The regex a filesystem matches names with, from SOURCE. A Windows one ignores
 ;; case, as the JDK's compiles it CASE_INSENSITIVE | UNICODE_CASE; SOURCE compiles
-;; alone first, so a syntax error names it and not the flags.
+;; alone first, so a syntax error names it and not the flags. On macOS an accent matches
+;; whether it is composed or not, as with CANON_EQ.
 (define (npath-name-pattern windows? source)
-  (let ((rx (jolt-re-pattern source)))
+  (let* ((source (composed-name source)) (rx (jolt-re-pattern source)))
     (if windows? (jolt-re-pattern (string-append "(?iu)" source)) rx)))
+(define (npath-name-matches? rx name)
+  (jolt-truthy? (jolt-re-matches rx (composed-name name))))
 
 ;; getPathMatcher("glob:..."|"regex:...") -> a matcher jhost; .matches(path) is
 ;; a whole-string match of the compiled pattern against the path's string form.
@@ -580,7 +623,7 @@
   (list (cons "matches" (lambda (self p)
                           (when (jolt-nil? p) (throw-jvm 'NullPointerException jolt-nil))
                           (unless (nio-path? p) (jolt-checkcast-fail p "java.nio.file.Path"))
-                          (jolt-truthy? (jolt-re-matches (jhost-state self) (nio-path-render p)))))))
+                          (npath-name-matches? (jhost-state self) (nio-path-render p))))))
 
 (register-host-methods! "nio-filesystem"
   (list (cons "getPathMatcher" (lambda (self spec) (npath-make-matcher spec)))
@@ -610,7 +653,13 @@
                                        (apply nio-new-file-system-from-path uri env)
                                        (apply (nio-provider-new-file-system (nio-uri-provider uri)) uri env))))
                            (cons "getFileSystem"
-                                 (lambda (uri) ((nio-provider-get-file-system (nio-uri-provider uri)) uri))))))
+                                 (lambda (uri)
+                                   (when (jolt-nil? uri)
+                                     (throw-jvm 'NullPointerException
+                                                (jolt-null-invoke "java.net.URI.getScheme()" "uri")))
+                                   (when (and (uri-jhost? uri) (jolt-nil? (uri-field uri 'scheme)))
+                                     (throw-jvm 'IllegalArgumentException (jolt-str-piece uri)))
+                                   ((nio-provider-get-file-system (nio-uri-provider uri)) uri))))))
   (register-class-statics! "Paths" paths-statics)
   (register-class-statics! "java.nio.file.Paths" paths-statics)
   (register-class-statics! "Path" path-statics)
@@ -755,10 +804,6 @@
       (close-port port)
       (if (eof-object? bv) (make-bytevector 0) bv))))
 
-(define (nio-write-bv! fp bv)
-  (let ((port (open-file-output-port fp (file-options no-fail))))
-    (put-bytevector port bv) (close-port port)))
-
 ;; Files.write's Iterable<CharSequence>: each line and the line separator ("\n"
 ;; on every platform, known-divergences.edn), built in one pass.
 (define (nio-lines-text data)
@@ -846,9 +891,16 @@
                      (and windows? (win32-file-attributes (nfp p)))
                      (npath-string-of (npath-file-name (npath-string-of p))))))
 
+;; #t for a path that is known not to be there. One that cannot be looked at, in a
+;; directory that may not be searched or under a file, is neither there nor not.
+(define (nio-not-exists? p . opts)
+  (jolt-catch-when (e ((raised-io-exception e)
+                       (jch-isa? (ex-info-class (raised-io-exception e)) "java.nio.file.NoSuchFileException")))
+    (nio-snapshot (nfp p) (not (nio-opts-nofollow? opts)) (nio-shown p) #f)
+    #f))
 (let ((files-statics
        (list
-        (cons "notExists"     (lambda (p . _) (if (file-exists? (nfp p)) #f #t)))
+        (cons "notExists"     nio-not-exists?)
         ;; the effective user's permission, from the one predicate java.io.File's
         ;; canRead/canWrite/canExecute uses (io.ss) — these are the same question
         ;; and must not drift into two answers for one path.
@@ -942,8 +994,8 @@
 
 ;; Files/walkFileTree(start, opts, max-depth, visitor): pre-order directory walk
 ;; calling the visitor and honoring CONTINUE / SKIP_SUBTREE / SKIP_SIBLINGS /
-;; TERMINATE. Returns the start path. (Symlink following via opts is not yet
-;; distinct — there are no symlinks to follow on this host layer.)
+;; TERMINATE. Returns the start path. A symbolic link is visited as itself, or as
+;; what it leads to under FOLLOW_LINKS.
 (define (nio-path-join base name)
   (if (char=? (string-ref base (- (string-length base) 1)) #\/)
       (string-append base name) (string-append base "/" name)))
@@ -952,12 +1004,13 @@
        (guard (e (#t #f))
          (exists (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "fvo")))
                  (seq->list (jolt-seq opts))))))
+;; The java.io.IOException that E was raised as, thrown or a port's own failure, or #f.
+(define (raised-io-exception e)
+  (let ((v (jolt-unwrap-throw e)))
+    (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException") v)))
 ;; What THUNK answers, or the IOException it throws, as a value.
-(define (nio-or-io-exception thunk)
-  (guard (e ((and (jolt-throw-condition? e)
-                  (let ((v (jolt-throw-condition-value e)))
-                    (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException"))))
-             (jolt-throw-condition-value e)))
+(define (or-io-exception thunk)
+  (jolt-catch-when (e ((raised-io-exception e) (raised-io-exception e)))
     (thunk)))
 ;; The attributes the walk visits PATH-OBJ with, as FileTreeWalker.getAttributes
 ;; reads them: one snapshot, through links when following and of the link itself
@@ -966,16 +1019,31 @@
 ;; deleted between its listing and its visit is NoSuchFileException there.
 (define (nio-walk-attrs fp shown follow?)
   (define (read follow?)
-    (nio-or-io-exception (lambda () (make-basic-attrs (nio-snapshot fp follow? shown #t)))))
+    (or-io-exception (lambda () (make-basic-attrs (nio-snapshot fp follow? shown #t)))))
   (let ((a (read follow?)))
     (if (and follow? (not (jhost? a)))
         (let ((b (read #f))) (if (jhost? b) b a))
         a)))
+;; What tells a directory from any other while links are followed: its fileKey, or #f
+;; for one that has none.
+(define (nio-walk-key attrs)
+  (let ((k (record-method-dispatch attrs "fileKey" jolt-nil))) (and (jhost? k) (jhost-state k))))
+;; A link back to a directory the walk is in would make it endless; the JDK reports it
+;; instead. KEYS are those of the directories above.
+(define (nio-walk-loops? key keys) (and key (member key keys) #t))
+(define (nio-walk-loop-exception path)
+  (nio-fs-exception "java.nio.file.FileSystemLoopException" (nio-shown path)))
+;; How many levels below its start a walk goes.
+(define (nio-walk-depth n)
+  (let ((depth (jnum->exact n)))
+    (when (< depth 0) (throw-jvm 'IllegalArgumentException "'maxDepth' is negative"))
+    depth))
 ;; walkFileTree(start, visitor) | walkFileTree(start, options, maxDepth, visitor)
+(define (nio-walk-tree-depth args)
+  (if (= (length args) 3) (nio-walk-depth (cadr args)) 2147483647))
 (define (nio-walk-file-tree start . args)
   (let* ((visitor (list-ref args (- (length args) 1)))
-         (max-depth (if (= (length args) 3) (cadr args) 2147483647))
-         (md (if (number? max-depth) (exact (truncate max-depth)) 2147483647))
+         (md (nio-walk-tree-depth args))
          (follow? (and (= (length args) 3) (nio-opts-follow? (car args)))))
     (call/cc
      (lambda (stop)
@@ -996,12 +1064,9 @@
               ;; a directory that will not open is never entered
               (failed path-obj (nio-fs-exception "java.nio.file.AccessDeniedException" (nio-shown path-obj))))
              (enter?
-               (let ((key (and follow? (let ((k (nio-snap-ref (jhost-state attrs) "fileKey")))
-                                         (and (jhost? k) (jhost-state k))))))
-                 ;; following a link back into an ancestor is a cycle -> visitFileFailed
-                 (if (and key (member key ancestors))
-                     (failed path-obj (nio-fs-exception "java.nio.file.FileSystemLoopException"
-                                                        (nio-shown path-obj)))
+               (let ((key (and follow? (nio-walk-key attrs))))
+                 (if (nio-walk-loops? key ancestors)
+                     (failed path-obj (nio-walk-loop-exception path-obj))
                      (let ((r (nio-call-visitor visitor "preVisitDirectory" path-obj attrs)))
                        (cond
                          ((eq? r 'terminate) (stop #t))
@@ -1024,22 +1089,33 @@
     (->path start)))
 
 ;; ---- newDirectoryStream: a closeable, seqable listing of a directory's kids --
-;; state #(paths iterated? closed?). Like the JDK's, it hands out ONE iterator:
+;; state #(paths iterated? closed? keep?). Like the JDK's, it hands out ONE iterator:
 ;; a second, or one after close, is IllegalStateException, and an iterator whose
 ;; stream was closed has nothing more. seq goes through the iterator, as it does
-;; over any Iterable.
-(define (make-dir-stream paths) (make-jhost "dir-stream" (vector paths #f #f)))
+;; over any Iterable. The iterator asks the filter, KEEP?, about a path as it comes
+;; to it, and an IOException of the filter's is a DirectoryIteratorException there.
+(define (make-dir-stream paths keep?) (make-jhost "dir-stream" (vector paths #f #f keep?)))
 (define-jhost-tag-pred (dir-stream? t) (string=? t "dir-stream"))
 (define (dir-stream-closed? ds) (vector-ref (jhost-state ds) 2))
+(define (dir-stream-keeps? ds path)
+  (jolt-catch-when (e ((raised-io-exception e)
+                       (throw-exc "java.nio.file.DirectoryIteratorException" (raised-io-exception e))))
+    ((vector-ref (jhost-state ds) 3) path)))
 (define (dir-stream-iterator ds)
   (let ((st (jhost-state ds)))
     (cond ((vector-ref st 2) (throw-jvm 'IllegalStateException "Directory stream is closed"))
           ((vector-ref st 1) (throw-jvm 'IllegalStateException "Iterator already obtained"))
           (else (vector-set! st 1 #t)
-                (make-jhost "dir-stream-iterator" (vector ds (vector-ref st 0)))))))
+                (make-jhost "dir-stream-iterator" (vector ds (vector-ref st 0) #f))))))
+;; state #(stream paths kept?): KEPT? once the filter has kept the first of PATHS
 (define (dir-stream-iterator-more? it)
-  (let ((st (jhost-state it)))
-    (and (pair? (vector-ref st 1)) (not (dir-stream-closed? (vector-ref st 0))))))
+  (let* ((st (jhost-state it)) (ds (vector-ref st 0)))
+    (let loop ()
+      (let ((paths (vector-ref st 1)))
+        (cond ((or (null? paths) (dir-stream-closed? ds)) #f)
+              ((vector-ref st 2))
+              ((dir-stream-keeps? ds (car paths)) (vector-set! st 2 #t) #t)
+              (else (vector-set! st 1 (cdr paths)) (loop)))))))
 (register-host-methods! "dir-stream"
   (list (cons "iterator" dir-stream-iterator)
         (cons "close" (lambda (self) (vector-set! (jhost-state self) 2 #t) jolt-nil))))
@@ -1047,9 +1123,10 @@
   (list (cons "hasNext" dir-stream-iterator-more?)
         (cons "next" (lambda (self)
                        (unless (dir-stream-iterator-more? self) (throw-jvm 'NoSuchElementException jolt-nil))
-                       (let* ((st (jhost-state self)) (rest (vector-ref st 1)))
-                         (vector-set! st 1 (cdr rest))
-                         (car rest))))
+                       (let* ((st (jhost-state self)) (paths (vector-ref st 1)))
+                         (vector-set! st 1 (cdr paths))
+                         (vector-set! st 2 #f)
+                         (car paths))))
         (cons "remove" (lambda (self) (throw-jvm 'UnsupportedOperationException jolt-nil)))))
 (hashtable-set! jhost-tag->fqn "dir-stream" "java.nio.file.DirectoryStream")
 (hashtable-set! jhost-tag->fqn "dir-stream-iterator" "java.util.Iterator")
@@ -1066,12 +1143,20 @@
       ((string? arg)
        (let ((rx (npath-name-pattern windows? (npath-glob->regex-for windows? arg))))
          (lambda (child)
-           (jolt-truthy?
-            (jolt-re-matches rx (npath-string-of (npath-file-name-on (nio-path-filesystem child)
-                                                                     (nio-path-str child))))))))
+           (npath-name-matches? rx (npath-string-of (npath-file-name-on (nio-path-filesystem child)
+                                                                        (nio-path-str child)))))))
       ((or (rd-ifn? arg) (rd-instance-of? "java.nio.file.DirectoryStream$Filter" arg))
        (lambda (child) (jolt-truthy? (jolt-fi-call arg "accept" child))))
       (else (host-nil-prim-refuse "newDirectoryStream" 2)))))
+;; The names in the directory FP, or the errno's exception naming SHOWN. Chez's
+;; listing fails with strerror's text and no errno, so a directory that may not be
+;; read is told by access(2).
+(define (nio-directory-names fp shown)
+  (guard (e (#t (let ((err (nio-access-errno fp access-r-ok)))
+                  (if (eqv? err 0)
+                      (nio-fs-detail shown (nio-fs-error-reason e fp))
+                      (nio-errno-throw shown #f err)))))
+    (os-directory-list fp)))
 (define (nio-new-directory-stream dir . rest)
   (let* ((keep? (nio-child-filter (nio-windows?) rest))
          (base (npath-string-of dir))
@@ -1079,9 +1164,9 @@
          (_ (cond ((not (file-exists? fp)) (nio-no-such-file base))
                   ((not (file-directory? fp))
                    (nio-fs-throw "java.nio.file.NotDirectoryException" base))))
-         (names (nio-fs-call fp (lambda () (os-directory-list fp)) base))
+         (names (nio-directory-names fp base))
          (paths (map (lambda (nm) (make-nio-path (nio-path-join base nm))) names)))
-    (make-dir-stream (filter keep? paths))))
+    (make-dir-stream paths keep?)))
 
 ;; dir-stream is seqable (its child Paths) and closeable (a no-op) so
 ;; (with-open [s (newDirectoryStream d)] (mapv f s)) works.
@@ -1092,13 +1177,13 @@
   (lambda (x)
     ;; takes the stream's one iterator, and with it every path
     (dir-stream-iterator x)
-    (list->cseq (vector-ref (jhost-state x) 0))))
+    (list->cseq (filter (lambda (path) (dir-stream-keeps? x path)) (vector-ref (jhost-state x) 0)))))
 (register-seq-arm! nio-path?
   (lambda (x)
-    (let ((segs (npath-segs-for (nio-path-windows? x) (nio-path-str x))))
-      ;; the empty path iterates as one empty component (java parity)
-      (list->cseq (map (lambda (segment) (npath-like x segment))
-                       (if (null? segs) '("") segs))))))
+    (let ((names (npath-names x)))
+      (if (null? names)
+          jolt-nil
+          (list->cseq (map (lambda (name) (npath-like x name)) names))))))
 (let ((prev jolt-close))
   (set! jolt-close (lambda (x) (if (dir-stream? x) (begin (vector-set! (jhost-state x) 2 #t) jolt-nil) (prev x))))
   (def-var! "clojure.core" "__close" jolt-close))
@@ -1228,36 +1313,33 @@
     (cond ((= i (string-length s)) (reverse (cons (substring s start i) acc)))
           ((char=? (string-ref s i) #\,) (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
           (else (loop (+ i 1) start acc)))))
-(define (nio-str-suffix? s suf)
-  (let ((n (string-length s)) (m (string-length suf)))
-    (and (>= n m) (string=? (substring s (- n m) n) suf))))
 ;; readAttributes(path, Class | "view:names", LinkOption...). Both forms take
 ;; one snapshot (nio-snapshot, below); NOFOLLOW_LINKS describes a symbolic link
 ;; as itself. The Class form IS the snapshot, so its getters answer what was
 ;; there at this call; the String form is a map of the names the spec asks for.
 (define (nio-read-attributes path what . opts)
-  (let ((w (if (jclass? what) (jclass-name what) (npath-string-of what)))
-        (fp (nfp path))
-        (follow? (not (nio-opts-nofollow? opts))))
-    (if (nio-str-suffix? w "Attributes")
-        (cond ((nio-str-suffix? w "PosixFileAttributes")
-               (nio-posix-view!)
-               (make-jhost "posix-attrs" (nio-snapshot fp follow? (nio-shown path) #t)))
-              ((nio-str-suffix? w "BasicFileAttributes")
-               (make-basic-attrs (nio-snapshot fp follow? (nio-shown path) #t)))
-              ((and (nio-str-suffix? w "DosFileAttributes") (nio-dos-view?))
-               (make-jhost "dos-attrs" (nio-dos-snapshot path follow? #t)))
-              ;; a view this host has not
-              (else (jolt-throw (jolt-host-throwable "java.lang.UnsupportedOperationException" jolt-nil))))
-        (cond
-          ((nio-special-view-read path w opts)
-           => (lambda (alist) (fold-left (lambda (m e) (jolt-assoc m (car e) (cdr e))) empty-pmap alist)))
-          (else
-        (let* ((snap #f)
-               (take! (lambda () (unless snap (set! snap (nio-snapshot fp follow? (nio-shown path) #f)))))
-               (names (nio-attr-spec-names w take!)))
-          (unless snap (set! snap (nio-snapshot fp follow? (nio-shown path) (and (member "creationTime" names) #t))))
-          (fold-left (lambda (m nm) (jolt-assoc m nm (nio-snap-ref snap nm))) empty-pmap names)))))))
+  (let ((fp (nfp path)) (follow? (not (nio-opts-nofollow? opts))))
+    (if (jclass? what)
+        (let ((class (jclass-name what)))
+          (cond ((string=? class "java.nio.file.attribute.BasicFileAttributes")
+                 (make-basic-attrs (nio-snapshot fp follow? (nio-shown path) #t)))
+                ((string=? class "java.nio.file.attribute.PosixFileAttributes")
+                 (nio-posix-view!)
+                 (make-jhost "posix-attrs" (nio-snapshot fp follow? (nio-shown path) #t)))
+                ((and (string=? class "java.nio.file.attribute.DosFileAttributes") (nio-dos-view?))
+                 (make-jhost "dos-attrs" (nio-dos-snapshot path follow? #t)))
+                ;; a view this host has not, or no attributes at all
+                (else (throw-jvm 'UnsupportedOperationException jolt-nil))))
+        (let ((spec (npath-string-of what)))
+          (cond
+            ((nio-special-view-read path spec opts)
+             => (lambda (alist) (fold-left (lambda (m e) (jolt-assoc m (car e) (cdr e))) empty-pmap alist)))
+            (else
+             (let* ((snap #f)
+                    (take! (lambda () (unless snap (set! snap (nio-snapshot fp follow? (nio-shown path) #f)))))
+                    (names (nio-attr-spec-names spec take!)))
+               (unless snap (set! snap (nio-snapshot fp follow? (nio-shown path) (and (member "creationTime" names) #t))))
+               (fold-left (lambda (m nm) (jolt-assoc m nm (nio-snap-ref snap nm))) empty-pmap names))))))))
 ;; getAttribute(path, "view:name", LinkOption...): Files.getAttribute refuses a
 ;; spec naming more than one attribute, then reads that one from a snapshot.
 (define (nio-get-attribute path attr . opts)
@@ -1285,14 +1367,26 @@
 ;; (.add perms OWNER_WRITE) before setPosixFilePermissions.
 (define (make-perm-set elems)
   (make-hs "hashset" elems))
-(define (posix-set->mode s)                    ; a jolt set of PosixFilePermission -> mode int
-  (fold-left (lambda (acc p)
-               (let ((nm (if (pfp? p) (jhost-state p) (npath-string-of p))))
-                 (let loop ((os posix-order) (bs posix-bits))
-                   (cond ((null? os) acc)
-                         ((string=? (car os) nm) (+ acc (car bs)))
-                         (else (loop (cdr os) (cdr bs)))))))
-             0 (seq->list (jolt-seq s))))
+;; the mode bit of a PosixFilePermission
+(define (pfp-bit p)
+  (let loop ((os posix-order) (bs posix-bits))
+    (if (string=? (car os) (jhost-state p)) (car bs) (loop (cdr os) (cdr bs)))))
+;; The mode the permissions in S stand for, whatever else S holds: toString asks
+;; the set for each of the nine.
+(define (posix-set->mode s)
+  (fold-left (lambda (mode p) (if (pfp? p) (bitwise-ior mode (pfp-bit p)) mode)) 0 (seq->list (jolt-seq s))))
+;; The permissions of a call that sets a mode, every one of them cast before
+;; anything is changed: a nil among them is a NullPointerException, and any other
+;; value a ClassCastException. NIL-MESSAGE is what the JDK says of a nil set.
+(define (posix-perm-set-arg s nil-message)
+  (when (jolt-nil? s) (throw-jvm 'NullPointerException nil-message))
+  (jolt-checkcast "java.util.Set" s)
+  (let ((xs (seq->list (jolt-seq s))))
+    (for-each (lambda (p)
+                (when (jolt-nil? p) (throw-jvm 'NullPointerException jolt-nil))
+                (jolt-checkcast "java.nio.file.attribute.PosixFilePermission" p))
+              xs)
+    xs))
 (define (posix-set->str s)
   (let ((mode (posix-set->mode s)))
     (list->string
@@ -1301,7 +1395,11 @@
            (loop (cdr bs) (cdr ch) (cons (if (> (bitwise-and mode (car bs)) 0) (car ch) #\-) acc)))))))
 ;; PosixFilePermissions.fromString lives in enum-colls.ss: it answers an
 ;; EnumSet, and EnumSet is a lazy shim the runtime may not name.
-(let ((pfp-statics (list (cons "toString" (lambda (s) (posix-set->str s))))))
+(let ((pfp-statics (list (cons "toString" (lambda (s)
+                                            (when (jolt-nil? s)
+                                              (throw-jvm 'NullPointerException
+                                                         "Cannot invoke \"java.util.Set.contains(Object)\" because \"perms\" is null"))
+                                            (posix-set->str s))))))
   (register-class-statics! "PosixFilePermissions" pfp-statics)
   (register-class-statics! "java.nio.file.attribute.PosixFilePermissions" pfp-statics))
 
@@ -1454,6 +1552,11 @@
         (else
          (throw-jvm 'UnsupportedOperationException
                     "Symbolic links not supported on this operating system"))))
+;; chmod(2) of the path P; its failure is the errno's exception, naming the path.
+(define (nio-chmod! p mode)
+  (when c-chmod
+    (let-values (((r err) (io-call+errno (c-chmod (nfp p) mode))))
+      (unless (= r 0) (nio-errno-throw (nio-shown p) #f err)))))
 (define fvo-nofollow (make-jhost "link-option" 'nofollow-links))
 (let ((files-attr
        (list (cons "readAttributes" nio-read-attributes)
@@ -1476,7 +1579,11 @@
                                                           (else (nio-fs-throw "java.nio.file.NotLinkException" (nio-shown p)))))))
              (cons "setPosixFilePermissions" (lambda (p perms . _)
                                                (nio-posix-view!)
-                                               (when c-chmod (c-chmod (nfp p) (posix-set->mode perms))) (->path p))))))
+                                               (nio-chmod! p (posix-set->mode
+                                                              (list->cseq
+                                                               (posix-perm-set-arg perms
+                                                                "Cannot invoke \"java.util.Set.iterator()\" because \"perms\" is null"))))
+                                               (->path p))))))
   (set! files-accum-chunks (cons files-attr files-accum-chunks)))
 (register-enum-class! "java.nio.file.LinkOption" (list (cons "NOFOLLOW_LINKS" fvo-nofollow)))
 
@@ -1785,12 +1892,6 @@
 ;; lstat and fstat below take the same pair.
 (define c-stat (or (jolt-foreign-proc-collect-safe "stat$INODE64" '(cstring buf) 'int)
                    (jolt-foreign-proc-collect-safe "stat" '(cstring buf) 'int)))
-(define (nio-stat-mode fp)
-  (and c-stat
-       (begin
-         (nio-stat-layout-guard! "getPosixFilePermissions")
-         (let ((lay (nio-stat-layout)) (buf (make-bytevector 256 0)))
-           (and (= 0 (c-stat fp buf)) (nio-layout-mode-ref lay buf))))))
 ;; resolve symlinks; #f if the path is absent. One binding of realpath(3) for
 ;; the whole runtime, in java/io.ss, which loads before this file and needs it
 ;; for File.getCanonicalPath.
@@ -1855,9 +1956,10 @@
 (register-class-statics! "java.nio.file.attribute.PosixFilePermissions"
   (list (cons "asFileAttribute"
               (lambda (perms)
-                (let ((xs (seq->list (jolt-seq perms))))
-                  (when (memq jolt-nil xs) (throw-jvm 'NullPointerException jolt-nil))
-                  (make-jhost "file-attribute" (apply jolt-hash-set xs)))))))
+                (make-jhost "file-attribute"
+                            (apply jolt-hash-set
+                                   (posix-perm-set-arg perms
+                                    "Cannot invoke \"java.util.Collection.size()\" because \"c\" is null")))))))
 (register-host-methods! "file-attribute"
   (list (cons "name" (lambda (self) "posix:permissions"))
         (cons "value" (lambda (self) (jhost-state self)))))
@@ -1909,9 +2011,11 @@
           ((and (eqv? err io-EEXIST) (file-directory? fp)) (void))
           ((eqv? err -1) (nio-fs-call fp (lambda () (mkdir fp)) shown))
           (else (nio-errno-throw shown #f err)))))
-(define (nio-access-errno p)          ; checkAccess: 0, or the errno it failed with
+;; checkAccess for access(2)'s MODE bits, 0 for existence: 0, or the errno it failed
+;; with. Windows answers for existence alone.
+(define (nio-access-errno p mode)
   (if (and c-access (not (nio-windows?)))
-      (let-values (((r err) (io-call+errno (c-access p 0))))
+      (let-values (((r err) (io-call+errno (c-access p mode))))
         (if (= r 0) 0 err))
       (if (file-exists? p) 0 nio-ENOENT)))
 (define (nio-up p)                    ; parent directory, "/" above "/x", "" above a root
@@ -1929,7 +2033,7 @@
                     (cond ((string=? q "")
                            (nio-fs-throw "java.nio.file.FileSystemException" fp #f
                                          "Unable to determine if root directory exists"))
-                          (else (let ((e (nio-access-errno q)))
+                          (else (let ((e (nio-access-errno q 0)))
                                   (cond ((eqv? e 0) q)
                                         ((eqv? e nio-ENOENT) (loop (nio-up q)))
                                         (else (nio-errno-throw q #f e)))))))))
@@ -1939,6 +2043,24 @@
          #t)))))
 ;; is the dest present as a link (even broken) or a real file?
 (define (nio-dest-present? d) (or (file-exists? d) (nio-is-symlink? d)))
+;; Make the directory FP with the permission bits MODE, under the umask; a failure is
+;; the JDK's exception naming SHOWN. The class comes from mkdir's own errno, as the
+;; JDK's does: a stat before the mkdir names EEXIST only for a directory that was
+;; already there, and one another process makes between the two comes back a plain
+;; FileSystemException, so a createDirectory used as a lock misreads losing it
+;; (jolt-lang/jolt#1529). ENOTDIR, a non-directory in the way above, is a
+;; FileSystemException on the JVM too. Windows sets no errno, so there EEXIST and
+;; ENOENT are named by looking first, and Chez's own failure is translated.
+(define (nio-make-directory! fp shown mode)
+  (if c-mkdir
+      (let ((err (io-mkdir fp mode)))
+        (unless (eqv? err 0) (nio-errno-throw shown #f err)))
+      (begin
+        (when (nio-dest-present? fp) (nio-already-exists shown))
+        (let ((parent (nio-parent-of fp)))
+          (when (and (not (string=? parent "")) (not (file-exists? parent)))
+            (nio-no-such-file shown)))
+        (nio-fs-call fp (lambda () (mkdir fp)) shown))))
 
 ;; Files.move with ATOMIC_MOVE is one rename(2), as UnixCopyFile.move does: no
 ;; existence checks first, REPLACE_EXISTING ignored, and an existing target
@@ -1989,26 +2111,7 @@
        (list
         (cons "createDirectory" (lambda (p . attrs)
                                   (let ((fp (nfp p)))
-                                    (if c-mkdir
-                                        ;; the class comes from mkdir's own errno, as the
-                                        ;; JDK's does. A stat before the mkdir named EEXIST
-                                        ;; only for a directory that was already there; one
-                                        ;; another process made between the stat and the
-                                        ;; mkdir came back a plain FileSystemException, so a
-                                        ;; createDirectory used as a lock misread losing it
-                                        ;; (jolt-lang/jolt#1529). ENOTDIR, a non-directory in
-                                        ;; the way above, is a FileSystemException on the JVM
-                                        ;; too.
-                                        (let ((err (io-mkdir fp (nio-attrs-mode attrs #o777))))
-                                          (unless (eqv? err 0) (nio-errno-throw (nio-shown p) #f err)))
-                                        ;; Windows: no errno, so EEXIST and ENOENT are named by
-                                        ;; looking first, and Chez's own failure translated.
-                                        (begin
-                                          (when (nio-dest-present? fp) (nio-already-exists (nio-shown p)))
-                                          (let ((parent (nio-parent-of fp)))
-                                            (when (and (not (string=? parent "")) (not (file-exists? parent)))
-                                              (nio-no-such-file (nio-shown p))))
-                                          (nio-fs-call fp (lambda () (mkdir fp)) (nio-shown p))))
+                                    (nio-make-directory! fp (nio-shown p) (nio-attrs-mode attrs #o777))
                                     (nio-apply-attrs-umask! fp attrs) (->path p))))
         ;; CREATE_NEW's open, for the same reason Files/newOutputStream takes it:
         ;; `no-fail` here made createFile TRUNCATE an existing file and return it.
@@ -2022,25 +2125,7 @@
                                       (if (nio-create-directories! (nfp p) (nio-shown p) attrs)
                                           ((nio-path-op path "toAbsolutePath") path)
                                           path))))
-        (cons "move" (lambda (src dst . opts)
-                       (let ((s (nfp src)) (d (nfp dst)))
-                         (cond
-                           ((nio-opts-have? opts copt-sym 'atomic-move)
-                            (nio-atomic-move! s d (nio-shown src) (nio-shown dst))
-                            (->path dst))
-                           ((string=? s d) (->path dst))
-                           ((not (nio-dest-present? s)) (nio-no-such-file (nio-shown src)))
-                           ((and (nio-dest-present? d) (not (nio-opts-have? opts copt-sym 'replace-existing)))
-                            (nio-already-exists (nio-shown dst)))
-                           (else
-                            ;; The JDK removes the target first and reports a
-                            ;; target it cannot remove naming the TARGET
-                            ;; (AccessDeniedException for a held file or an
-                            ;; unwritable directory), never the source
-                            ;; (jolt-lang/jolt#1263). nio-delete1 raises that.
-                            (when (nio-dest-present? d)
-                              (nio-delete1 d #t (nio-shown dst)))
-                            (nio-fs-call s (lambda () (rename-file s d)) (nio-shown src)) (->path dst)))))))))
+        (cons "move" (lambda (src dst . opts) (nio-move src dst opts))))))
   (set! files-accum-chunks (cons files-create+move files-accum-chunks)))
 
 ;; ---- nofollow timestamps (the link's own mtime, via lstat/lutimes) ----------
@@ -2132,7 +2217,7 @@
 ;; file (CREATE + WRITE) inside with-open; others read and write through it.
 ;; The channel holds the file open for its lifetime, on a descriptor (POSIX) or a
 ;; HANDLE (Windows), which is what its locks are taken on.
-;; State: #(path native open? readable? writable? file-id mutex waits port append?)
+;; State: #(path native open? readable? writable? file-id mutex waits port append? fifo? lock)
 ;; PORT is #f until the first read, write or position, then the platform's port
 ;; on NATIVE as the ops' port entry answers it, #(port size truncate! owns?):
 ;; OWNS? when closing the port closes NATIVE, which from then on is the only
@@ -2140,6 +2225,7 @@
 ;; second close of the bare descriptor could close a reused one).
 ;; WAITS are the lock() kernel waits in flight on helper threads, which a close
 ;; ends before it closes the descriptor they are waiting on.
+;; LOCK is the lock of the file stream whose port this is, or #f (fc-in-stream).
 ;; NATIVE is the descriptor or HANDLE, an integer the platform's ops below know
 ;; how to lock and close. The mutex orders close against the lock calls: each
 ;; lock call runs with it held and the channel seen open, so a close on another
@@ -2154,6 +2240,12 @@
 (define (fc-waits self) (vector-ref (jhost-state self) 7))
 (define (fc-waits-set! self w) (vector-set! (jhost-state self) 7 w))
 (define (fc-append? self) (vector-ref (jhost-state self) 9))
+;; THUNK with nobody else in the stream whose port the channel works. A call that keeps the
+;; stream, as a read of a terminal can, is not waited for: on the JDK the channel's call and
+;; the stream's go on side by side. The stream's lock comes before the channel's mutex,
+;; since the stream's close closes the channel.
+(define (fc-in-stream self thunk)
+  (call-with-lock-soon (vector-ref (jhost-state self) 11) thunk #f))
 (let ((fc-statics
        (list (cons "open" (lambda (path . opts)
                             (if (nio-path? path)
@@ -2593,7 +2685,8 @@
                   ((memq 'dsync syms) (nio-sync-port port fp "DSYNC"))
                   (else port))
             file-length
-            set-port-length!)))
+            set-port-length!
+            fd)))
 
 ;; Windows: a custom port reading and writing the HANDLE with ReadFile and
 ;; WriteFile, positioned by SetFilePointerEx, closed by CloseHandle (which is
@@ -2656,7 +2749,7 @@
                              (make-custom-binary-output-port fp write! get-position set-position! close)))
                  (else (make-custom-binary-input/output-port
                         fp read! write! get-position set-position! close)))))
-      (port-size-probe! port (lambda () (fc-win32-size h fp)))   ; available, skip (io-streams.ss)
+      (port-probe! port 'size (lambda () (fc-win32-size h fp)))   ; available, skip (io-streams.ss)
       (vector port
               (lambda (port) (fc-win32-size h fp))
               ;; SetEndOfFile cuts at the file pointer, so move it there and back
@@ -2665,20 +2758,31 @@
                   (fc-win32-seek! h size win32-FILE-BEGIN)
                   (let-values (((r err) (fc-win32-call (lambda (r) (not (= r 0))) (lambda () (set-eof h)))))
                     (set-port-position! port here)
-                    (when (= r 0) (io-fail err)))))))))
+                    (when (= r 0) (io-fail err)))))
+              h))))
+
+;; What names the file a PATH leads to, as file-id names an open file's: #f when
+;; nothing is there, or this host has no struct stat to ask. FOLLOW? #f asks about a
+;; symbolic link itself.
+(define (fc-posix-path-id fp follow?)
+  (let ((buf (nio-stat-buf fp follow?)))
+    (and buf (cons (nio-layout-dev-ref (nio-stat-layout) buf)
+                   (bytevector-u64-ref buf 8 (native-endianness))))))
+(define (fc-win32-path-id fp follow?)
+  (win32-with-attr-handle fp 0 follow? (lambda (h) (fc-win32-file-id h #f))))
 
 ;; The platform seam: #(open close! lock! can-lock? file-id nofollow? size
-;; unknown-option-message port lock-wait can-wait? error-message), one vector
+;; unknown-option-message port lock-wait can-wait? error-message path-id), one vector
 ;; per host, chosen once per call rather than branched on in the shared code
 ;; below.
 (define fc-posix-ops
   (vector fc-posix-open fc-posix-close! fc-posix-lock! fc-posix-can-lock? fc-posix-file-id fc-posix-nofollow?
           fc-posix-size fc-posix-unknown-option fc-posix-port fc-posix-lock-wait fc-posix-can-wait?
-          fc-posix-error-message))
+          fc-posix-error-message fc-posix-path-id))
 (define fc-win32-ops
   (vector fc-win32-open fc-win32-close! fc-win32-lock! fc-win32-can-lock? fc-win32-file-id (lambda () #t)
           fc-win32-size (lambda (o) jolt-nil) fc-win32-port fc-win32-lock-wait fc-win32-can-wait?
-          win32-error-message))
+          win32-error-message fc-win32-path-id))
 (define (fc-ops) (if (nio-windows?) fc-win32-ops fc-posix-ops))
 (define (fc-native-close! n) ((vector-ref (fc-ops) 1) n))
 (define (fc-native-lock! n kind start size) ((vector-ref (fc-ops) 2) n kind start size))
@@ -2691,10 +2795,12 @@
   (let ((ops (fc-ops)))
     (fc-open-flags (append extra (npath-spread-args opts)) ((vector-ref ops 5)) (vector-ref ops 7))))
 ;; Open FP the way FileChannel/open does, then put a MODE port on it:
-;; #(port size truncate!) as the ops' port entry answers.
-(define (nio-native-port fp shown syms mode)
+;; #(port size truncate! native) as the ops' port entry answers, NATIVE being the
+;; descriptor or HANDLE under the port. PERMS are the permission bits of a file the
+;; open creates, under the umask.
+(define (nio-native-port fp shown syms mode . perms)
   (let* ((ops (fc-ops))
-         (native ((vector-ref ops 0) fp shown syms #o666)))
+         (native ((vector-ref ops 0) fp shown syms (if (pair? perms) (car perms) #o666))))
     (guard (e (#t (guard (_ (#t #f)) ((vector-ref ops 1) native)) (raise e)))
       ((vector-ref ops 8) native mode syms fp))))
 ;; The options only the channel's open can honour: DELETE_ON_CLOSE, and
@@ -2736,7 +2842,7 @@
         (let* ((id ((vector-ref ops 4) native fp))
                (st (vector fp native #t (and (memq 'read syms) #t) (and (memq 'write syms) #t)
                            id (make-mutex) '() #f (and (memq 'append syms) #t)
-                           (and (not (nio-windows?)) (fc-posix-stream? native))))
+                           (and (not (nio-windows?)) (fc-posix-stream? native)) #f))
                (ch (make-jhost "file-channel" st)))
           (fc-guardian ch st)
           ch)))))
@@ -2751,8 +2857,8 @@
   (let* ((np (make-nio-path (or path "")))
          (fp (nfp np)))
     (make-jhost "file-channel"
-                (vector fp -1 #f #f #f #f (make-mutex) '() #f #f #f))))
-(define (nio-file-channel-on-port port path readable? writable? append?)
+                (vector fp -1 #f #f #f #f (make-mutex) '() #f #f #f #f))))
+(define (nio-file-channel-on-port port path readable? writable? append? lock)
   (let ((fd (and (not (nio-windows?))
                  (guard (_ (#t #f)) (port-file-descriptor port)))))
     (if (and (integer? fd) (>= fd 0))
@@ -2762,7 +2868,7 @@
                (id ((vector-ref ops 4) fd fp))
                (st (vector fp fd #t readable? writable? id (make-mutex) '() #f
                            (and append? #t)
-                           (and (not (nio-windows?)) (fc-posix-stream? fd))))
+                           (and (not (nio-windows?)) (fc-posix-stream? fd)) lock))
                (ch (make-jhost "file-channel" st)))
           (vector-set! st 8 (vector port file-length set-port-length! #t))
           ch)
@@ -2947,7 +3053,8 @@
 ;; mutex (each one waits for its helper to come back), and none can start once
 ;; the channel reads closed; the descriptor is closed only after they are all
 ;; back, so none is left waiting on a closed or reused descriptor.
-(define (fc-close! self)
+(define (fc-close! self) (fc-in-stream self (lambda () (fc-close-now! self))))
+(define (fc-close-now! self)
   (define (release-and-close!)
     (for-each (lambda (l)
                 (when (fl-valid? l)
@@ -3166,15 +3273,17 @@
 ;; ESPIPE, as the JDK reports it.
 (define fc-ESPIPE 29)                     ; Linux and macOS
 (define (fc-with-port self proc)
-  (jolt-with-mutex (fc-mutex self)
-    (unless (fc-open? self)
-      (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
-    (when (fc-stream? self) (throw-jvm 'IOException (fc-posix-error-message fc-ESPIPE)))
-    (let* ((pv (fc-port-of self)) (port (vector-ref pv 0)))
-      ;; a shared FileOutputStream port buffers: make its bytes visible to the
-      ;; descriptor lseek/fstat and port-position the channel uses
-      (when (output-port? port) (flush-output-port port))
-      (proc port (vector-ref pv 1) (vector-ref pv 2)))))
+  (fc-in-stream self
+    (lambda ()
+      (jolt-with-mutex (fc-mutex self)
+        (unless (fc-open? self)
+          (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+        (when (fc-stream? self) (throw-jvm 'IOException (fc-posix-error-message fc-ESPIPE)))
+        (let* ((pv (fc-port-of self)) (port (vector-ref pv 0)))
+          ;; a shared FileOutputStream port buffers: make its bytes visible to the
+          ;; descriptor lseek/fstat and port-position the channel uses
+          (when (output-port? port) (flush-output-port port))
+          (proc port (vector-ref pv 1) (vector-ref pv 2)))))))
 (define (fc-check-readable! self)
   (fc-ensure-open! self)
   (unless (fc-readable? self)
@@ -3462,11 +3571,13 @@
 (define (fc-size self)
   (fc-ensure-open! self)
   (fc-begin! self)
-  (let ((pv (vector-ref (jhost-state self) 8)))
-    (when pv
-      (let ((port (vector-ref pv 0)))
-        (when (output-port? port) (flush-output-port port)))))
-  ((vector-ref (fc-ops) 6) (fc-native-of self) (fc-path self)))
+  (fc-in-stream self
+    (lambda ()
+      (let ((pv (vector-ref (jhost-state self) 8)))
+        (when pv
+          (let ((port (vector-ref pv 0)))
+            (when (output-port? port) (flush-output-port port)))))
+      ((vector-ref (fc-ops) 6) (fc-native-of self) (fc-path self)))))
 (register-host-methods! "file-channel"
   (list (cons "close" fc-close!)
         (cons "isOpen" fc-open?)
@@ -3717,11 +3828,6 @@
             (else
              (nio-time-set-or-raise! (nio-shown path) "creation time" (nio-set-creation-time! fp ns follow?)))))))
 
-;; isSameFile compares inodes (so hard links are the same file); copy preserves
-;; the source permissions by default, like java.nio.file on this host.
-(define (nio-stat-ino fp)
-  (and c-stat (let ((buf (make-bytevector 256 0)))
-                (and (= 0 (c-stat fp buf)) (bytevector-u64-ref buf 8 (native-endianness))))))
 ;; BasicFileAttributes.fileKey: on POSIX the JDK's UnixFileKey, the (st_dev,
 ;; st_ino) pair, which is what makes two hard links to one file the same key;
 ;; Windows answers null, as its provider does. It answered nil everywhere.
@@ -3753,68 +3859,11 @@
 (register-hash-arm! file-key? nio-file-key-hash)
 (let ((files-final
        (list
-        (cons "isSameFile" (lambda (a b)
-                             (or (string=? (nfp a) (nfp b))
-                                 (let ((ia (nio-stat-ino (nfp a))) (ib (nio-stat-ino (nfp b))))
-                                   (and ia ib (= ia ib) #t)))))
+        (cons "isSameFile" (lambda (a b) (nio-same-file? a b)))
         (cons "copy" (lambda (src dst . opts)
-                       (cond
-                         ;; copy(InputStream, Path, CopyOption...): the stream's
-                         ;; bytes become the file, replaced only with
-                         ;; REPLACE_EXISTING; the count is answered. A jolt
-                         ;; in-stream or a reify InputStream (io-streams.ss).
-                         ((or (in-stream? src) (user-in-stream? src))
-                          (let ((d (nfp dst)))
-                            (when (and (nio-dest-present? d)
-                                       (not (nio-opts-have? opts copt-sym 'replace-existing)))
-                              (nio-already-exists (nio-shown dst)))
-                            (when (nio-dest-present? d) (nio-delete1 d #t))
-                            ;; a chunk at a time (io-streams.ss copy-bytes-into!),
-                            ;; as the JDK copies through an 8 KiB buffer: the
-                            ;; stream never has to fit in memory
-                            (let ((port (open-file-output-port d (file-options no-fail) (buffer-mode block))))
-                              (->num (dynamic-wind
-                                       jolt-finally-in
-                                       (lambda () (copy-bytes-into! src (lambda (bv) (put-bytevector port bv))))
-                                       (lambda () (close-port port)))))))
-                         ;; copy(Path, OutputStream): the file's bytes into the
-                         ;; stream a chunk at a time; the count is answered.
-                         ((or (out-stream? dst) (user-out-stream? dst))
-                          (let ((s (nfp src)))
-                            (unless (nio-dest-present? s) (nio-no-such-file (nio-shown src)))
-                            (io-note-file-read! s)
-                            (let ((port (nio-open-input-port s (nio-shown src))))
-                              (->num (dynamic-wind
-                                       jolt-finally-in
-                                       (lambda ()
-                                         (copy-port-chunks! port
-                                           (lambda (bv)
-                                             (record-method-dispatch dst "write"
-                                               (list->cseq (list (na-byte-array bv) (->num 0) (->num (bytevector-length bv))))))))
-                                       (lambda () (close-port port)))))))
-                         (else
-                       (let ((s (nfp src)) (d (nfp dst)))
-                         (cond
-                           ((string=? s d) (->path dst))
-                           ((not (nio-dest-present? s)) (nio-no-such-file (nio-shown src)))
-                           ((and (nio-dest-present? d) (not (nio-opts-have? opts copt-sym 'replace-existing)))
-                            (nio-already-exists (nio-shown dst)))
-                           (else
-                            (when (nio-dest-present? d) (nio-delete1 d #t))
-                            (cond
-                              ((and (nio-opts-nofollow? opts) (nio-is-symlink? s))
-                               (nio-make-symlink! d (or (nio-readlink s) "") (nio-shown dst)))
-                              ((file-directory? s) (unless (file-exists? d) (mkdir d)))
-                              (else
-                               (nio-write-bv! d (nio-read-bv s))
-                               (let ((mode (nio-stat-mode s)))            ; preserve source perms
-                                 (when (and mode c-chmod) (c-chmod d (bitwise-and mode #o777))))
-                               ;; COPY_ATTRIBUTES carries both times, at full resolution
-                               (when (nio-opts-have? opts copt-sym 'copy-attributes)
-                                 (let ((snap (nio-snapshot s #t (nio-shown src) #f)))
-                                   (set-file-times-ns! d (file-time-ns (nio-snap-ref snap "lastAccessTime"))
-                                                       (file-time-ns (nio-snap-ref snap "lastModifiedTime")) #t)))))
-                            (->path dst))))))))) ))
+                       (cond ((or (in-stream? src) (user-in-stream? src)) (nio-copy-in src dst opts))
+                             ((or (out-stream? dst) (user-out-stream? dst)) (nio-copy-out src dst))
+                             (else (nio-copy src dst opts))))))))
   (set! files-accum-chunks (cons files-final files-accum-chunks)))
 
 ;; getOwner resolves the real owning user (stat st_uid -> getpwuid -> pw_name),
@@ -4025,6 +4074,236 @@
       ((string=? nm "owner")            (nio-owner-without-layout))
       ((member nm '("isSymbolicLink" "isOther")) #f)
       (else jolt-nil))))
+
+;; ---- Files.copy, move and isSameFile ----------------------------------------------
+;; UnixFileSystem.copy and move, and WindowsFileCopy's, in their order: the source is
+;; looked at first, and a source that is missing or cannot be read is raised naming
+;; it. Then the target, which is left alone when it is the source itself under another
+;; path. Only then does REPLACE_EXISTING delete it, so nothing that can go wrong with
+;; the source costs the target's bytes.
+
+;; What names the file at FP whatever path leads there (the platform seam's path-id),
+;; or #f. A file system that keeps no ids answers zeros for every file.
+(define (nio-path-id fp follow?)
+  (let ((id ((vector-ref (fc-ops) 12) fp follow?)))
+    (and id (not (equal? id '(0 . 0))) id)))
+;; FP with its links resolved, all but one FP itself is when FOLLOW? is #f.
+(define (nio-resolved-path fp follow?)
+  (if (or follow? (not (nio-is-symlink? fp)))
+      (or (nio-realpath fp) fp)
+      (let ((parent (nio-up fp)))
+        (string-append (or (nio-realpath (if (string=? parent "") "." parent)) parent) "/" (path-last fp)))))
+;; Do A and B, which both exist, lead to one file? By id; where the host has none to
+;; give (no stat(2) to call: glibc before 2.33 exports none) by the resolved paths,
+;; which tell everything but two hard links.
+(define (nio-one-file? a follow-a? b follow-b?)
+  (let ((ia (nio-path-id a follow-a?)) (ib (nio-path-id b follow-b?)))
+    (if (and ia ib)
+        (equal? ia ib)
+        (string=? (nio-resolved-path a follow-a?) (nio-resolved-path b follow-b?)))))
+(define (nio-same-file? a b)
+  (or (string=? (nio-shown a) (nio-shown b))
+      (let* ((fa (nfp a)) (fb (nfp b)) (ia (nio-path-id fa #t)) (ib (nio-path-id fb #t)))
+        (if (and ia ib)
+            (equal? ia ib)
+            (begin
+              (nio-snapshot fa #t (nio-shown a) #f)        ; raises for a missing one
+              (nio-snapshot fb #t (nio-shown b) #f)
+              (nio-one-file? fa #t fb #t))))))
+
+;; The options of a copy or a move as symbols. REFUSED is the one the operation does
+;; not take; it, and anything else that is no copy option, is
+;; UnsupportedOperationException with the message UNKNOWN-MSG makes of its name, and
+;; null NullPointerException.
+(define (nio-copy-option-syms opts refused unknown-msg)
+  (map (lambda (o)
+         (cond ((jolt-nil? o) (throw-jvm 'NullPointerException jolt-nil))
+               ((link-option? o) 'nofollow-links)
+               ((let ((sym (copt-sym o))) (and (not (eq? sym refused)) sym)))
+               (else (throw-jvm 'UnsupportedOperationException (unknown-msg (jolt-str-piece o))))))
+       (npath-spread-args opts)))
+
+;; Is the target D of a copy or move of S the source itself? #t when the two are one
+;; file, and then there is nothing to do. Otherwise nothing is at D once this answers:
+;; what was there is FileAlreadyExistsException without REPLACE_EXISTING and deleted
+;; with it. One that cannot be deleted is raised naming the target
+;; (AccessDeniedException for a file held open or an unwritable directory), never the
+;; source (jolt-lang/jolt#1263).
+(define (nio-target-is-source? s follow? d shown-d replace?)
+  (and (nio-dest-present? d)
+       (or (nio-one-file? s follow? d #f)
+           (begin
+             (unless replace? (nio-already-exists shown-d))
+             (nio-delete1 d #t shown-d)
+             #f))))
+
+;; What S is to a copy: 'link for a symbolic link that is not followed, 'directory,
+;; or 'file.
+(define (nio-entry-kind s snap follow?)
+  (cond ((and (not follow?) (nio-is-symlink? s)) 'link)
+        ((nio-snap-ref snap "isDirectory") 'directory)
+        (else 'file)))
+;; The permission bits a copy of S is made with, S's own: from the snapshot, or from
+;; Chez where the host has no struct stat to read them in.
+(define (nio-entry-mode s snap)
+  (bitwise-and #o7777
+    (cond ((nio-windows?) #o666)
+          ((vector-ref snap 0) (nio-snap-ref snap "mode"))
+          (else (get-mode s)))))
+
+;; Under COPY_ATTRIBUTES a copy also gets the source's owner, group and exact
+;; permissions, by descriptor, so that a path swapped for a link meanwhile leads
+;; nowhere. One the process may not give away keeps the owner and permissions it was
+;; made with, as on the JDK: a set-user-ID bit never lands on another owner's file.
+(define c-fchown
+  (and (not (nio-windows?)) (jolt-foreign-proc-safe "fchown" '(int unsigned-int unsigned-int) 'int)))
+(define c-fchmod
+  (and (not (nio-windows?)) (jolt-foreign-proc-safe "fchmod" '(int int) 'int)))
+(define c-lchown
+  (and (not (nio-windows?)) (jolt-foreign-proc-collect-safe "lchown" '(cstring unsigned-int unsigned-int) 'int)))
+(define (nio-give-owner+mode! fd s snap)
+  (when (and c-fchown c-fchmod (vector-ref snap 0)
+             (= 0 (c-fchown fd (nio-snap-ref snap "uid") (nio-snap-ref snap "gid"))))
+    (c-fchmod fd (nio-entry-mode s snap))))
+(define (nio-give-times! d shown-d snap)
+  (nio-mtime-set-or-raise! shown-d
+    (set-file-times-ns! d (file-time-ns (nio-snap-ref snap "lastAccessTime"))
+                        (file-time-ns (nio-snap-ref snap "lastModifiedTime")) #f)))
+
+;; Run THUNK, which finishes the new entry D. When it does not get to its end (it
+;; raised, or its fiber was killed) DELETE! takes the unfinished entry away.
+(define (nio-or-delete! d delete! thunk)
+  (let ((done? #f))
+    (dynamic-wind
+      jolt-finally-in
+      (lambda () (thunk) (set! done? #t))
+      (lambda () (unless done? (delete! d))))))
+
+;; Copy the entry S, of KIND and SNAP, to D, where nothing is: READY answers whether
+;; to go on, once S is open and known to be readable.
+(define (nio-copy-entry! s snap kind d shown-s shown-d attributes? ready)
+  (case kind
+    ((link)
+     (when (ready)
+       (nio-make-symlink! d (or (nio-readlink s) "") shown-d)
+       (when (and attributes? c-lchown (vector-ref snap 0))
+         (c-lchown d (nio-snap-ref snap "uid") (nio-snap-ref snap "gid")))))
+    ((directory)
+     (let ((err (nio-access-errno s access-r-ok)))
+       (unless (eqv? err 0) (nio-errno-throw shown-s #f err)))
+     (when (ready)
+       (nio-make-directory! d shown-d (nio-entry-mode s snap))
+       (when attributes?
+         (nio-or-delete! d delete-directory
+           (lambda ()
+             (unless (nio-windows?)
+               (let ((fd (guard (_ (#t #f)) (fc-posix-open d shown-d '(read nofollow-links) 0))))
+                 (when fd (nio-give-owner+mode! fd s snap) (fc-posix-close! fd))))
+             (nio-give-times! d shown-d snap))))))
+    (else
+     (io-note-file-read! s)
+     (let ((in (vector-ref (nio-native-port s shown-s '(read) 'input) 0)))
+       (dynamic-wind
+         jolt-finally-in
+         (lambda ()
+           (when (ready) (nio-copy-file! in s snap d shown-d attributes?)))
+         (lambda () (close-port in)))))))
+;; The bytes of IN, the file S open, to the new file D, a chunk at a time.
+(define (nio-copy-file! in s snap d shown-d attributes?)
+  (let* ((opened (nio-native-port d shown-d '(write create-new) 'output (nio-entry-mode s snap)))
+         (out (vector-ref opened 0)))
+    (nio-or-delete! d delete-file
+      (lambda ()
+        (dynamic-wind
+          jolt-finally-in
+          (lambda ()
+            (let ((buf (make-bytevector 65536)))
+              (let loop ()
+                (let ((n (get-bytevector-n! in buf 0 65536)))
+                  (unless (eof-object? n)
+                    (put-bytevector out buf 0 n)
+                    (loop)))))
+            (when attributes? (nio-give-owner+mode! (vector-ref opened 3) s snap)))
+          (lambda () (close-port out)))
+        (when attributes? (nio-give-times! d shown-d snap))))))
+
+(define (nio-copy src dst opts)
+  (let* ((syms (nio-copy-option-syms opts 'atomic-move
+                 (lambda (name) (string-append "Unsupported copy option: " name))))
+         (follow? (not (memq 'nofollow-links syms)))
+         (s (nfp src)) (d (nfp dst)) (shown-d (nio-shown dst))
+         (snap (nio-snapshot s follow? (nio-shown src) #f)))
+    (nio-copy-entry! s snap (nio-entry-kind s snap follow?) d (nio-shown src) shown-d
+                     (memq 'copy-attributes syms)
+                     (lambda () (not (nio-target-is-source? s follow? d shown-d (memq 'replace-existing syms)))))
+    (->path dst)))
+;; copy(InputStream, Path, CopyOption...): the stream's bytes become the file, made
+;; anew as newOutputStream makes it with CREATE_NEW, a chunk at a time
+;; (io-streams.ss copy-bytes-into!), so the stream never has to fit in memory; the
+;; count is answered.
+(define (nio-copy-in in dst opts)
+  (for-each (lambda (o)
+              (cond ((eq? (copt-sym o) 'replace-existing) (void))
+                    ((jolt-nil? o) (throw-jvm 'NullPointerException "options contains 'null'"))
+                    (else (throw-jvm 'UnsupportedOperationException
+                                     (string-append (jolt-str-piece o) " not supported")))))
+            (npath-spread-args opts))
+  (let ((d (nfp dst)) (shown (nio-shown dst)))
+    (when (nio-opts-have? opts copt-sym 'replace-existing) (nio-delete1 d #t shown))
+    (let ((out (vector-ref (nio-native-port d shown '(write create-new) 'output) 0)))
+      (->num (dynamic-wind
+               jolt-finally-in
+               (lambda () (copy-bytes-into! in out "UTF-8" (lambda (bv) (put-bytevector out bv))))
+               (lambda () (close-port out)))))))
+;; copy(Path, OutputStream): the file's bytes into the stream a chunk at a time; the
+;; count is answered.
+(define (nio-copy-out src out)
+  (let ((s (nfp src)))
+    (unless (nio-dest-present? s) (nio-no-such-file (nio-shown src)))
+    (io-note-file-read! s)
+    (let ((port (nio-open-input-port s (nio-shown src))))
+      (->num (dynamic-wind
+               jolt-finally-in
+               (lambda ()
+                 (copy-port-chunks! src port
+                   (lambda (bv)
+                     (record-method-dispatch out "write"
+                       (list->cseq (list (na-byte-array bv) (->num 0) (->num (bytevector-length bv))))))))
+               (lambda () (close-port port)))))))
+
+;; rename(2), or its Windows kin: #f when the target is on another file system
+;; (EXDEV, or EISDIR), where a move copies and deletes; any other failure is the
+;; errno's exception, naming both paths.
+(define (nio-rename? s d shown-s shown-d)
+  (if (nio-windows?)
+      (begin (nio-fs-call s (lambda () (rename-file s d)) shown-s) #t)
+      (let-values (((r err) (io-call+errno (c-rename s d))))
+        (cond ((= r 0) #t)
+              ((or (= err nio-EXDEV) (= err nio-EISDIR)) #f)
+              (else (nio-errno-throw shown-s shown-d err))))))
+;; The move between two file systems: a copy of the entry with its attributes, then
+;; the source deleted; a directory goes this way only when it is empty. When the
+;; source cannot be deleted the copy is taken away again, so there is one of them
+;; either way.
+(define (nio-move-by-copy! s snap d shown-s shown-d)
+  (let ((kind (nio-entry-kind s snap #f)))
+    (nio-copy-entry! s snap kind d shown-s shown-d #t (lambda () #t))
+    (nio-or-delete! d (if (eq? kind 'directory) delete-directory delete-file)
+      (lambda () (nio-delete1 s #f shown-s)))))
+(define (nio-move src dst opts)
+  (let ((syms (nio-copy-option-syms opts 'copy-attributes
+                (lambda (name) (string-append "Unsupported option: " name))))
+        (s (nfp src)) (d (nfp dst)) (shown-s (nio-shown src)) (shown-d (nio-shown dst)))
+    (if (memq 'atomic-move syms)
+        (nio-atomic-move! s d shown-s shown-d)
+        (let ((snap (nio-snapshot s #f shown-s #f)))
+          (when (eq? (nio-entry-kind s snap #f) 'directory)
+            (let ((err (nio-access-errno s access-w-ok)))
+              (unless (eqv? err 0) (nio-errno-throw shown-s #f err))))
+          (unless (or (nio-target-is-source? s #f d shown-d (memq 'replace-existing syms))
+                      (nio-rename? s d shown-s shown-d))
+            (nio-move-by-copy! s snap d shown-s shown-d))))
+    (->path dst)))
 
 ;; ---- the views: which attribute names a "view:names" spec may ask for ----------
 ;; AbstractFileSystemProvider.readAttributes: the view is what precedes the
@@ -5262,9 +5541,7 @@
       ((and (member view '("posix" "unix")) (string=? nm "group"))
        (nio-host-set-group path value))
       ((and (string=? view "unix") (string=? nm "mode"))
-       (let ((fp (nfp path)) (mode (jnum->exact value)))
-         (let-values (((r err) (io-call+errno (c-chmod fp mode))))
-           (unless (= r 0) (nio-errno-throw (nio-shown path) #f err)))))
+       (nio-chmod! path (jnum->exact value)))
       ((and (string=? view "unix") (member nm '("uid" "gid")))
        (nio-chown-ids! path (if (string=? nm "uid") (jnum->exact value) #xFFFFFFFF)
                        (if (string=? nm "gid") (jnum->exact value) #xFFFFFFFF)))
@@ -5393,19 +5670,24 @@
   (append
    (list
     (cons "getScheme" (lambda (self) "file"))
-    (cons "getFileSystem" (lambda (self uri) default-nio-filesystem))
+    (cons "getFileSystem" (lambda (self uri) ((nio-provider-get-file-system default-nio-provider) uri)))
     (cons "getPath" (lambda (self uri) (npath-get uri)))
     (cons "newFileSystem"
           (lambda (self first . rest)
             (if (nio-path? first)
                 (throw-jvm 'UnsupportedOperationException jolt-nil)
-                (jolt-throw (jolt-host-throwable "java.nio.file.FileSystemAlreadyExistsException" jolt-nil)))))
+                (apply (nio-provider-new-file-system default-nio-provider) first rest))))
+    (cons "newFileChannel" (lambda (self path . opts) (apply nio-host-file-channel path opts)))
+    (cons "readAttributesIfExists"
+          (lambda (self path what . opts)
+            (jolt-catch-when (e ((rd-instance-of? "java.nio.file.NoSuchFileException" (jolt-unwrap-throw e)) jolt-nil))
+              (apply nio-files-call "readAttributes" path what opts))))
     (cons "checkAccess" nio-host-check-access))
    (map (lambda (op) (cons op (nio-host-provider-files op)))
         '("newInputStream" "newOutputStream" "newByteChannel" "newDirectoryStream" "createDirectory"
           "createSymbolicLink" "createLink" "delete" "deleteIfExists" "readSymbolicLink" "copy"
           "move" "isSameFile" "isHidden" "getFileStore" "getFileAttributeView" "readAttributes"
-          "setAttribute"))))
+          "setAttribute" "exists"))))
 (hashtable-set! jhost-tag->fqn "host-file-system-provider" "java.nio.file.spi.FileSystemProvider")
 (define nio-host-provider (make-jhost "host-file-system-provider" #f))
 (register-host-methods! "nio-filesystem"
@@ -5445,40 +5727,32 @@
   (if (and (pair? args) (nio-charset-arg? (car args))) (string-charset-name args) "UTF-8"))
 (define (nio-after-charset args)
   (if (and (pair? args) (nio-charset-arg? (car args))) (cdr args) args))
-(define (nio-path-bytes p)
-  ((nio-provider-read-bytes (if (nio-path? p) (nio-path-provider p) default-nio-provider)) p))
+;; The provider of path P: the host's for what is no Path, but nil is refused, as the JDK's
+;; provider(path) refuses it.
+(define (nio-provider-of p)
+  (cond ((nio-path? p) (nio-path-provider p))
+        ((jolt-nil? p)
+         (throw-jvm 'NullPointerException (jolt-null-invoke "java.nio.file.Path.getFileSystem()" "path")))
+        (else default-nio-provider)))
+(define (nio-path-bytes p) ((nio-provider-read-bytes (nio-provider-of p)) p))
 ;; The JDK reads and writes text with a REPORTING coder: malformed input raises
 ;; MalformedInputException rather than decoding to U+FFFD, and a character the
 ;; charset cannot hold UnmappableCharacterException rather than writing "?".
 (define (nio-decode-strict bv cs-name) (charset-decode-report bv cs-name))
-;; BufferedReader.readLine's terminators: "\n", "\r" and "\r\n".
-(define (nio-split-lines s)
-  (let ((n (string-length s)))
-    (let loop ((i 0) (start 0) (acc '()))
-      (cond
-        ((= i n) (reverse (if (> i start) (cons (substring s start i) acc) acc)))
-        ((char=? (string-ref s i) #\newline) (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
-        ((char=? (string-ref s i) #\return)
-         (let ((next (if (and (< (+ i 1) n) (char=? (string-ref s (+ i 1)) #\newline)) (+ i 2) (+ i 1))))
-           (loop next next (cons (substring s start i) acc))))
-        (else (loop (+ i 1) start acc))))))
 (define (nio-read-text p args) (nio-decode-strict (nio-path-bytes p) (nio-charset-name args)))
 
-(define (nio-files-read-string p . args) (nio-read-text p args))
+(define (nio-files-read-string p . args)
+  (when (jolt-nil? p) (throw-jvm 'NullPointerException jolt-nil))
+  (nio-read-text p args))
 (define (nio-files-read-all-lines p . args)
-  (make-pvec (list->vector (nio-split-lines (nio-read-text p args)))))
+  (make-pvec (list->vector (string-lines (nio-read-text p args)))))
 ;; A stream whose elements are read as they are pulled, as Files.lines and walk
 ;; are on the JDK: an IOException met then is UncheckedIOException, its cause the
 ;; IOException and its message the cause's toString, and any other throwable
 ;; passes as it is.
-(define (nio-unchecked-io thunk)
-  (guard (e ((and (jolt-throw-condition? e)
-                  (let ((v (jolt-throw-condition-value e)))
-                    (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException"))))
-             (let ((cause (jolt-throw-condition-value e)))
-               (jolt-throw (jolt-host-throwable "java.io.UncheckedIOException"
-                                                (record-method-dispatch cause "toString" jolt-nil)
-                                                cause)))))
+(define (unchecked-io thunk)
+  (jolt-catch-when (e ((raised-io-exception e)
+                       (throw-exc "java.io.UncheckedIOException" (raised-io-exception e))))
     (thunk)))
 ;; Files.lines: the file opened now -- a missing one is NoSuchFileException at
 ;; the call -- and decoded through the charset's reporting decoder as the stream
@@ -5527,7 +5801,7 @@
     (st-lazy
      (lambda ()
        (let loop ((pending pending) (skip-lf? skip-lf?))
-         (let ((chunk (nio-unchecked-io read-chunk)))
+         (let ((chunk (unchecked-io read-chunk)))
            (if (eof-object? chunk)
                (if (string=? pending "") jolt-nil (st-cell pending jolt-nil))
                (let* ((text (if (string=? pending "") chunk (string-append pending chunk)))
@@ -5561,6 +5835,7 @@
                       (apply nio-files-call "newOutputStream" p (nio-after-charset args))
                       (record-method-dispatch (charset-for-name (nio-charset-name args)) "newEncoder" jolt-nil))))
 (define (nio-files-write-string p text . args)
+  (when (or (jolt-nil? p) (jolt-nil? text)) (throw-jvm 'NullPointerException jolt-nil))
   (let ((bytes (charset-encode-report (jolt-str-piece text) (nio-charset-name args))))
     (apply nio-files-call "write" p (na-bv->bytearray bytes) (nio-after-charset args))))
 (define (nio-files-mismatch a b)
@@ -5575,16 +5850,24 @@
 ;; order; a link is followed only under FOLLOW_LINKS. Lazy, as the JDK's
 ;; FileTreeIterator is: the start is checked and, being a directory, listed at
 ;; the call, and every directory below it is listed when the walk reaches it, an
-;; IOException there arriving as UncheckedIOException (nio-unchecked-io).
+;; IOException there arriving as UncheckedIOException (unchecked-io).
 (define (nio-walk-seq start depth opts)
-  (let ((link-opts (if (nio-opts-follow? (list->cseq (npath-spread-args opts))) '() (list fvo-nofollow))))
-    ;; PATH at LEVEL as #(path level descend?): descend? when the walk goes below it
-    (define (item path level)
-      (vector path level (and (< level depth) (apply nio-files-call "isDirectory" path link-opts) #t)))
+  (let* ((follow? (nio-opts-follow? (list->cseq (npath-spread-args opts))))
+         (link-opts (if follow? '() (list fvo-nofollow)))
+         (depth (nio-walk-depth depth)))
+    ;; PATH at LEVEL as #(path level how keys). HOW the walk treats it: #t, go below
+    ;; it; #f, don't; 'loop, a link to one of the directories above, whose KEYS these
+    ;; are, its own first.
+    (define (item path level keys)
+      (let* ((enter? (and (< level depth) (apply nio-files-call "isDirectory" path link-opts) #t))
+             (key (and enter? follow?
+                       (nio-walk-key (nio-files-call "readAttributes" path
+                                       (jolt-class-for "java.nio.file.attribute.BasicFileAttributes"))))))
+        (vector path level (if (nio-walk-loops? key keys) 'loop enter?) (if key (cons key keys) keys))))
     ;; the items below a descended directory, in its stream's order
     (define (children it)
       (let ((level (+ (vector-ref it 1) 1)))
-        (map (lambda (child) (item child level))
+        (map (lambda (child) (item child level (vector-ref it 3)))
              (seq->list (jolt-seq (nio-files-call "newDirectoryStream" (vector-ref it 0)))))))
     ;; STACK is a list of sibling lists still to visit, innermost first. A file's
     ;; cell is built at once; a directory's listing waits for its rest to be asked for.
@@ -5593,19 +5876,24 @@
             ((null? (car stack)) (walk (cdr stack)))
             (else
              (let ((it (caar stack)) (rest (cons (cdar stack) (cdr stack))))
-               (st-cell (vector-ref it 0)
-                        (if (vector-ref it 2)
-                            (st-lazy (lambda () (walk (cons (nio-unchecked-io (lambda () (children it))) rest))))
-                            (walk rest)))))))
+               (if (eq? (vector-ref it 2) 'loop)
+                   ;; what comes before it is delivered first
+                   (st-lazy (lambda ()
+                              (unchecked-io
+                                (lambda () (jolt-throw (nio-walk-loop-exception (vector-ref it 0)))))))
+                   (st-cell (vector-ref it 0)
+                            (if (vector-ref it 2)
+                                (st-lazy (lambda () (walk (cons (unchecked-io (lambda () (children it))) rest))))
+                                (walk rest))))))))
     (unless (apply nio-files-call "exists" start link-opts)
       (nio-no-such-file (nio-shown start)))
-    (let ((top (item start 0)))
+    (let ((top (item start 0 '())))
       (st-cell start (walk (list (if (vector-ref top 2) (children top) '())))))))
 (define (nio-files-list p)
   (make-stream 'ref (jolt-seq (nio-files-call "newDirectoryStream" p))))
 (define (nio-files-walk p . args)
   (let-values (((depth opts) (if (and (pair? args) (number? (car args)))
-                                 (values (jnum->exact (car args)) (cdr args))
+                                 (values (car args) (cdr args))
                                  (values 2147483647 args))))
     (make-stream 'ref (nio-walk-seq p depth opts))))
 ;; Each entry's attributes are read as the walk reads them: of a link itself
@@ -5615,18 +5903,15 @@
         (follow? (nio-opts-follow? (list->cseq (npath-spread-args opts)))))
     (make-stream 'ref
       (st-filter (lambda (path)
-                   (let ((attrs (nio-unchecked-io
+                   (let ((attrs (unchecked-io
                                  (lambda ()
                                    (if follow?
-                                       (guard (e ((and (jolt-throw-condition? e)
-                                                       (let ((v (jolt-throw-condition-value e)))
-                                                         (and (ex-info-map? v)
-                                                              (jch-isa? (ex-info-class v) "java.io.IOException"))))
-                                                  (nio-files-call "readAttributes" path attrs-class fvo-nofollow)))
+                                       (jolt-catch-when (e ((raised-io-exception e)
+                                                            (nio-files-call "readAttributes" path attrs-class fvo-nofollow)))
                                          (nio-files-call "readAttributes" path attrs-class))
                                        (nio-files-call "readAttributes" path attrs-class fvo-nofollow))))))
                      (jolt-truthy? (jolt-fi-call predicate "test" path attrs))))
-                 (nio-walk-seq p (jnum->exact depth) opts)))))
+                 (nio-walk-seq p depth opts)))))
 
 ;; ---- Files.probeContentType ----------------------------------------------------
 ;; The JDK's default detector, measured against OpenJDK 21: on Linux (and the
@@ -5849,6 +6134,7 @@
     (if raw (or (nio-mime-parse raw) jolt-nil) jolt-nil)))
 
 (define (nio-files-probe-content-type p)
+  (when (jolt-nil? p) (throw-jvm 'NullPointerException "'file' is null"))
   (let ((fname (npath-file-name (npath-string-of p))))
     (if (jolt-nil? fname)
         jolt-nil
@@ -5858,35 +6144,57 @@
 (define (nio-content-type-of name)
   (or (nio-file-name-map-type name) jolt-nil))
 
-;; Two paths on different providers: Files.copy and move go through the
-;; source's bytes and the target's writes (CopyMoveHelper.copyToForeignTarget),
-;; and isSameFile is false.
+;; Two paths on different providers: Files.copy and move go through the source's
+;; bytes and the target's writes (CopyMoveHelper.copyToForeignTarget), and isSameFile
+;; is false. The source's attributes and bytes are read before a target is replaced,
+;; and a move carries the times over as COPY_ATTRIBUTES does.
 (define (nio-foreign-pair? a b)
   (and (nio-path? a) (nio-path? b)
        (not (eq? (nio-path-provider a) (nio-path-provider b)))))
-(define (nio-copy-foreign src dst opts)
-  (if (nio-opts-have? opts copt-sym 'replace-existing)
-      (nio-files-call "deleteIfExists" dst)
-      (when (nio-files-call "exists" dst)
-        (nio-already-exists (nio-shown dst))))
-  (if (nio-files-call "isDirectory" src)
-      (nio-files-call "createDirectory" dst)
-      (nio-files-call "write" dst (na-bv->bytearray (nio-path-bytes src))))
-  dst)
+(define nio-foreign-times '("lastModifiedTime" "lastAccessTime" "creationTime"))
+(define (nio-copy-foreign src dst syms)
+  (let* ((attrs (apply nio-files-call "readAttributes" src
+                       "isDirectory,isSymbolicLink,lastModifiedTime,lastAccessTime,creationTime"
+                       (if (memq 'nofollow-links syms) (list fvo-nofollow) '())))
+         (dir? (jolt-truthy? (jolt-get attrs "isDirectory"))))
+    (when (jolt-truthy? (jolt-get attrs "isSymbolicLink"))
+      (throw-jvm 'IOException "Copying of symbolic links not supported"))
+    (let ((bytes (if dir? #f (na-bv->bytearray (nio-path-bytes src)))))
+      (when (nio-files-call "exists" dst fvo-nofollow)
+        ;; a directory that is not empty stays, and is the file that already exists
+        (unless (and (memq 'replace-existing syms) (nio-foreign-deletable? dst))
+          (nio-already-exists (nio-shown dst)))
+        (nio-files-call "delete" dst))
+      (if dir?
+          (nio-files-call "createDirectory" dst)
+          (nio-files-call "write" dst bytes))
+      (when (memq 'copy-attributes syms)
+        (nio-or-delete! dst (lambda (dst) (nio-files-call "deleteIfExists" dst))
+          (lambda ()
+            (for-each (lambda (name) (nio-files-call "setAttribute" dst name (jolt-get attrs name)))
+                      nio-foreign-times))))
+      dst)))
+(define (nio-foreign-deletable? path)
+  (or (not (nio-files-call "isDirectory" path fvo-nofollow))
+      (jolt-nil? (jolt-seq (nio-files-call "newDirectoryStream" path)))))
+(define (nio-foreign-option-syms opts)
+  (nio-copy-option-syms opts 'atomic-move
+    (lambda (name) (string-append "'" name "' is not a recognized copy option"))))
 (define (nio-files-copy src dst . opts)
   (if (nio-foreign-pair? src dst)
-      (nio-copy-foreign src dst opts)
+      (nio-copy-foreign src dst (nio-foreign-option-syms opts))
       (apply nio-files-provider-call "copy" src dst opts)))
 (define (nio-files-move src dst . opts)
-  (when (and (nio-foreign-pair? src dst) (nio-opts-have? opts copt-sym 'atomic-move))
-    ;; moving between providers is a copy and a delete, which is not atomic
-    (nio-fs-throw "java.nio.file.AtomicMoveNotSupportedException" #f #f
-                  "Atomic move between providers is not supported"))
-  (if (nio-foreign-pair? src dst)
-      (begin (nio-copy-foreign src dst opts)
-             (nio-files-call "delete" src)
-             dst)
-      (apply nio-files-provider-call "move" src dst opts)))
+  (cond
+    ((not (nio-foreign-pair? src dst)) (apply nio-files-provider-call "move" src dst opts))
+    ((nio-opts-have? opts copt-sym 'atomic-move)
+     ;; moving between providers is a copy and a delete, which is not atomic
+     (nio-fs-throw "java.nio.file.AtomicMoveNotSupportedException" #f #f
+                   "Atomic move between providers is not supported"))
+    (else
+     (nio-copy-foreign src dst (append '(nofollow-links copy-attributes) (nio-foreign-option-syms opts)))
+     (nio-files-call "delete" src)
+     dst)))
 (define (nio-files-same-file a b)
   (if (nio-foreign-pair? a b) #f (nio-files-provider-call "isSameFile" a b)))
 
@@ -5919,9 +6227,12 @@
 ;; ---- Files: dispatch to the path's provider ---------------------------------------
 ;; Files.x(path, ...) asks the provider of its path argument, as the JDK's
 ;; provider(path) does; copy(InputStream, Path) has its path second.
-(define (nio-args-provider args)
+(define (nio-args-provider name args)
   (cond ((null? args) default-nio-provider)
-        ((nio-path? (car args)) (nio-path-provider (car args)))
+        ;; these two take a nil prefix there
+        ((and (jolt-nil? (car args)) (member name '("createTempFile" "createTempDirectory")))
+         default-nio-provider)
+        ((or (nio-path? (car args)) (jolt-nil? (car args))) (nio-provider-of (car args)))
         ((and (pair? (cdr args)) (nio-path? (cadr args))) (nio-path-provider (cadr args)))
         (else default-nio-provider)))
 (define (nio-provider-op provider name)
@@ -5931,11 +6242,11 @@
                    (string-append "Files." name " is not supported by the "
                                   (nio-provider-name provider) " filesystem provider")))))
 (define (nio-files-provider-call name . args)
-  (apply (nio-provider-op (nio-args-provider args) name) args))
+  (apply (nio-provider-op (nio-args-provider name args) name) args))
 (define (nio-files-dispatcher name)
   (let ((host-op (nio-provider-op default-nio-provider name)))
     (lambda args
-      (let ((provider (nio-args-provider args)))
+      (let ((provider (nio-args-provider name args)))
         (if (eq? provider default-nio-provider)
             (apply host-op args)
             (apply (nio-provider-op provider name) args))))))

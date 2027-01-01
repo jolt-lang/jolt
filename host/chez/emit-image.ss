@@ -332,7 +332,8 @@
 ;; literal compiles in a `jolt build` the same as it does in an interpreted load.
 ;; #f (the default, and during the seed mint where loader.ss isn't loaded) is no
 ;; transform, so emit-image.ss carries no loader dependency.
-(define ei-emit-form-hook (make-parameter #f))
+(define ei-emit-form-hook
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 
 ;; Read every form of a namespace's source once — ns set for ::kw resolution, the
 ;; per-form hook (the data-reader rewrite under `jolt build`) applied, requires
@@ -374,8 +375,11 @@
 
 ;; (ns path) -> the file a load of path would read, or #f. The build installs this
 ;; (build.ss), so that the seed mint, which has no loader, never needs one.
-(define ei-load-file-resolver (make-parameter (lambda (ns path) #f)))
-(define ei-load-stack (make-parameter '()))   ; files being walked, for a cycle
+(define ei-load-file-resolver
+  (sa-make-process-parameter (lambda (ns path) #f) "a build takes over the process, and its compile workers read it"))
+;; the files being walked, for a cycle
+(define ei-load-stack
+  (sa-make-process-parameter '() "a build takes over the process, and its compile workers read it"))
 (define ei-load-noted (make-hashtable string-hash string=?))
 
 (define (ei-load-symbol? h)
@@ -455,6 +459,13 @@
          (let ((files (map (lambda (p) (ei-loaded-file ns-name p)) paths)))
            (and (for-all values files) files)))))
 
+;; The forms of FILE are walked as the loader compiles them: under the reader's file,
+;; for positions, and the program's *file* and *source-path*, which a macro may read as
+;; it expands and which the class of a reify is named after.
+(define (ei-with-source-file file thunk)
+  (parameterize ((rdr-source-file file))
+    (dyn-with-frame (ldr-file-name-pairs file) thunk)))
+
 ;; SETTLED and LATER: the files of the same load that ran before this one, this one
 ;; included, and those still to run. They all stamp the enclosing file at one ordinal.
 (define (ei-walk-loaded ns-name lf ord settled later proc)
@@ -464,17 +475,18 @@
     (dynamic-wind
       jolt-ns-load-vars-push!
       (lambda ()
-        (parameterize ((rdr-source-file file)
-                       (ei-load-stack (cons file (ei-load-stack)))
+        (parameterize ((ei-load-stack (cons file (ei-load-stack)))
                        (jolt-form-outer-frames
                          (cons (vector outer ord settled later) (jolt-form-outer-frames))))
-          (jolt-enter-file! file)
-          (let loop ((forms (cdr lf)) (i 0))
-            (unless (null? forms)
-              ;; the file's (in-ns 'this-ns) has nothing to do in this namespace's unit
-              (unless (ei-in-ns-target (car forms))
-                (ei-walk-form ns-name (car forms) i proc))
-              (loop (cdr forms) (fx+ i 1))))))
+          (ei-with-source-file file
+            (lambda ()
+              (jolt-enter-file! file)
+              (let loop ((forms (cdr lf)) (i 0))
+                (unless (null? forms)
+                  ;; the file's (in-ns 'this-ns) has nothing to do in this namespace's unit
+                  (unless (ei-in-ns-target (car forms))
+                    (ei-walk-form ns-name (car forms) i proc))
+                  (loop (cdr forms) (fx+ i 1))))))))
       jolt-ns-load-vars-pop!)
     (when outer (jolt-enter-file! outer))))
 
@@ -654,7 +666,8 @@
 (define-record-type ei-form
   (fields node macro meta ctx source) (nongenerative jolt-ei-form-v1))
 ;; (ns-name forms emit) -> records, where EMIT is a thunk that makes them.
-(define ei-emit-cache (make-parameter (lambda (ns-name forms emit) (emit))))
+(define ei-emit-cache
+  (sa-make-process-parameter (lambda (ns-name forms emit) (emit)) "a build takes over the process, and its compile workers read it"))
 
 (define (ei-emit-ns-records ns-name src)
   (ei-publish-unit!)
@@ -664,7 +677,8 @@
 ;; The build's success-type check and its warnings run here: every app form passes
 ;; on every build (compile-eval.ss). A form that is broken does not hide an error
 ;; in emitting one before it.
-(define ei-mark-node (make-parameter (lambda (n) n)))
+(define ei-mark-node
+  (sa-make-process-parameter (lambda (n) n) "a build takes over the process, and its compile workers read it"))
 (define (ei-analyze-ns ns-name src)
   (let ((acc '()))
     (with-exception-handler
@@ -735,12 +749,14 @@
   (list (cons "jolt.op-registry" "jolt-core/jolt/op_registry.clj")
         (cons "jolt.ir" "jolt-core/jolt/ir.clj")
         (cons "jolt.analyzer.diagnostics" "jolt-core/jolt/analyzer/diagnostics.clj")
+        (cons "jolt.analyzer.interop" "jolt-core/jolt/analyzer/interop.clj")
         (cons "jolt.analyzer.hints" "jolt-core/jolt/analyzer/hints.clj")
         (cons "jolt.analyzer.tree" "jolt-core/jolt/analyzer/tree.clj")
+        (cons "jolt.analyzer.locals" "jolt-core/jolt/analyzer/locals.clj")
         (cons "jolt.analyzer.ffi" "jolt-core/jolt/analyzer/ffi.clj")
-        (cons "jolt.analyzer.interop" "jolt-core/jolt/analyzer/interop.clj")
         (cons "jolt.analyzer.native" "jolt-core/jolt/analyzer/native.clj")
         (cons "jolt.analyzer.load-eval" "jolt-core/jolt/analyzer/load_eval.clj")
+        (cons "jolt.analyzer.objx" "jolt-core/jolt/analyzer/objx.clj")
         (cons "jolt.analyzer" "jolt-core/jolt/analyzer.clj")
         (cons "jolt.passes.facts" "jolt-core/jolt/passes/facts.clj")
         (cons "jolt.passes.types.kinds" "jolt-core/jolt/passes/types/kinds.clj")
@@ -815,7 +831,8 @@
           (cons "clojure.core" "jolt-core/clojure/core/90-docs.clj")
           (cons "clojure.core" "jolt-core/clojure/core/91-docs.clj")
           (cons "clojure.core" "jolt-core/clojure/core/92-docs.clj")
-          (cons "clojure.core" "jolt-core/clojure/core/93-docs.clj"))))
+          (cons "clojure.core" "jolt-core/clojure/core/93-docs.clj")
+          (cons "clojure.core" "jolt-core/clojure/core/94-docs.clj"))))
 
 ;; Join a list of form strings with "\n", no trailing newline.
 (define (ei-join forms)

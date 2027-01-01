@@ -36,6 +36,25 @@
               (= op :host))
       (get foldable (get fnode :name)))))
 
+;; An expression whose value the JVM holds as Object (no primitive/array static
+;; type) — the return of an untyped fn, or an `if` with a non-case throw arm.
+;; Marking the tails preserves JVM boxed semantics once the boundary is folded
+;; away (inline splice, dead-branch removal).
+(defn boxed-answer [node]
+  (case (get node :op)
+    :let (update node :body boxed-answer)
+    :do (update node :ret boxed-answer)
+    :if (assoc node :then (boxed-answer (get node :then)) :else (boxed-answer (get node :else)))
+    (assoc node :boxed-param true)))
+
+(defn- throw-arm? [node]
+  (case (get node :op)
+    :throw (not (get node :case-arm))
+    :do (throw-arm? (get node :ret))
+    :let (throw-arm? (get node :body))
+    :if (and (throw-arm? (get node :then)) (throw-arm? (get node :else)))
+    false))
+
 (defn const-fold
   "Bottom-up constant folding: a call of a foldable numeric fn whose args are
   all constant numbers becomes a constant; an if with a constant test becomes
@@ -50,7 +69,10 @@
             args (get n :args)
             folded (when (and ff (pos? (count args)) (every? const-num? args))
                      (try
-                       {:op :const :val (apply ff (mapv (fn [a] (get a :val)) args))}
+                       (let [c {:op :const :val (apply ff (mapv (fn [a] (get a :val)) args))}]
+                         (if (every? #(get % :boxed-param) args)
+                           (assoc c :boxed-param true)
+                           c))
                        ;; :default (not Exception) — match the rest of jolt-core and
                        ;; also catch a raw host condition from a folding primitive.
                        (catch :default e nil)))]
@@ -59,10 +81,13 @@
       (= op :if)
       (let [t (const-fold (get node :test))]
         (if (const? t)
-          ;; jolt truthiness = Clojure's: nil/false take else
-          (if (or (nil? (get t :val)) (= false (get t :val)))
-            (const-fold (get node :else))
-            (const-fold (get node :then)))
+          ;; jolt truthiness = Clojure's: nil/false take else. When the dropped
+          ;; arm is a non-case throw, the JVM typed the `if` as Object (boxed),
+          ;; so keep that boxedness on the surviving arm.
+          (let [falsy? (or (nil? (get t :val)) (= false (get t :val)))
+                taken  (const-fold (get node (if falsy? :else :then)))
+                dead   (get node (if falsy? :then :else))]
+            (if (throw-arm? dead) (boxed-answer taken) taken))
           (assoc node
                  :test t
                  :then (const-fold (get node :then))

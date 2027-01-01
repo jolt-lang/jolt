@@ -1,14 +1,11 @@
 ;; Draining a string reader — by lines or by forms — must cost time LINEAR in
-;; the input, not quadratic.
+;; the input, not quadratic, and so must reading one form after a run of comments.
 ;;
-;; The IReader implementations in clojure.core (50-io.clj) held the UNREAD REST
-;; of the input in an atom: every read-line re-copied the whole remaining
-;; buffer ((subs cur (inc i))), and every read re-parsed and re-copied it
-;; through __parse-next, which returned [form rest-of-string]. Draining S chars
-;; over L lines/forms cost O(S*L) — (line-seq (with-in-str ...)) and read loops
-;; are the standard way tests feed input. The fix keeps a [string offset]
-;; cursor (str-find takes a start, __parse-next-from returns [form next-index])
-;; so nothing re-copies the tail.
+;; A read that copies the rest of the input for the next one, or parses again what an
+;; earlier look at a form still arriving has passed, costs O(S*L) over S characters in L
+;; lines or forms. (line-seq (with-in-str ...)) and read loops are the standard way tests
+;; feed input. The reader of *in* (host/chez/reader.ss) keeps its place in a text it
+;; doesn't copy.
 ;;
 ;; Same judgment as read_scaling_test.clj: the SHAPE, in one run, alternated
 ;; arms, only the in-process 1x-vs-4x ratio judged — linear ~4, the old copy ~16.
@@ -107,8 +104,8 @@
 ;; There is no fail-on-sight threshold: one reading is never enough to fail on,
 ;; and a clear regression reads high on the re-measure too.
 (def ^:private reader-hint
-  (str "The IReader in jolt-core/clojure/core/50-io.clj is re-copying or re-parsing "
-       "the remaining buffer per item instead of advancing a cursor."))
+  (str "The text reader *in* is over (host/chez/reader.ss) is copying or parsing the rest "
+       "of its text again for each item."))
 
 (defn- judge [label f1 f4 & [hint]]
   (let [m (paired f1 f4 factor)
@@ -150,6 +147,33 @@
 (defn- scan-line [s]
   (count (.nextLine (java.util.Scanner. (java.io.StringReader. s)))))
 
+;; One form after N lines that hold none, off a stream whose text arrives a line at a time:
+;; standard input, and a pushback reader over a Reader of the program's.
+(defn- arriving-src [line n]
+  (.getBytes (str (apply str (repeat n line)) "(+ 1 2)\n")))
+(defn- read-arriving-stdin [^bytes bs]
+  (let [was System/in]
+    (try (System/setIn (java.io.ByteArrayInputStream. bs))
+         (read)
+         (finally (System/setIn was)))))
+(defn- read-arriving-reader [^bytes bs]
+  (let [r (java.io.StringReader. (String. bs))
+        own (proxy [java.io.Reader] []
+              (read ([] (.read r)) ([b off len] (.read r ^chars b (int off) (int len))))
+              (close []))]
+    (read (java.io.PushbackReader. own))))
+
+;; readAllBytes of an InputStream the program wrote joined each block to everything
+;; read before it (host/chez/java/io-streams.ss user-read-bytes): 32 MB took 17 s.
+(defn- read-all [n]
+  (let [left (atom (* 1024 n))
+        in (proxy [java.io.InputStream] []
+             (read ([b] (.read ^java.io.InputStream this b 0 (alength ^bytes b)))
+                   ([b off len]
+                    (let [k (min len @left)]
+                      (if (zero? k) -1 (do (swap! left - k) k))))))]
+    (alength (.readAllBytes in))))
+
 (defn -main [& _]
   (let [ls1 (lines-src n1) ls4 (lines-src (* factor n1))
         fs1 (forms-src n1) fs4 (forms-src (* factor n1))]
@@ -164,12 +188,25 @@
       (System/exit 1))
     (judge "read-line" #(drain-lines ls1) #(drain-lines ls4))
     (judge "read" #(drain-forms fs1) #(drain-forms fs4))
+    (doseq [[what line] [["comments" ";; nothing to read on this line\n"] ["#_ forms" "#_ (not this one)\n"]]
+            [from read-one] [["stdin" read-arriving-stdin] ["a program's Reader" read-arriving-reader]]]
+      (let [b1 (arriving-src line n1) b4 (arriving-src line (* factor n1))]
+        (when-not (= '(+ 1 2) (read-one b1) (read-one b4))
+          (println "FAIL io-scaling: wrong form after" what "from" from)
+          (System/exit 1))
+        (judge (str "a form after " what " from " from) #(read-one b1) #(read-one b4)
+               "reader.ss rdr-arrive is looking again at text that it has passed.")))
     (let [l1 (apply str (repeat (* 100 n1) \x)) l4 (apply str (repeat (* 100 factor n1) \x))]
       (when-not (and (= (scan-line l1) (* 100 n1)) (= (scan-line l4) (* 100 factor n1)))
         (println "FAIL io-scaling: Scanner.nextLine returned the wrong line")
         (System/exit 1))
       (judge "Scanner nextLine" #(scan-line l1) #(scan-line l4)
              "scanner.ss is refilling in fixed-size chunks, copying and rescanning the unread text per chunk."))
+    (when-not (= [(* 1024 n1) (* 1024 factor n1)] [(read-all n1) (read-all (* factor n1))])
+      (println "FAIL io-scaling: readAllBytes returned the wrong bytes")
+      (System/exit 1))
+    (judge "readAllBytes" #(read-all n1) #(read-all (* factor n1))
+           "io-streams.ss is joining each block to all it has read so far.")
     (let [z1 (zip-of n1) z4 (zip-of (* factor n1))]
       (when-not (and (= (open-zip z1) n1) (= (open-zip z4) (* factor n1)))
         (println "FAIL io-scaling: a zip filesystem listed the wrong entries")

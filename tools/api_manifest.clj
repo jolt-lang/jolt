@@ -61,6 +61,7 @@
     {:kind :method
      :name (.getName method)
      :static? (Modifier/isStatic (.getModifiers method))
+     :varargs (.isVarArgs method)
      :params (mapv class-type-name (.getParameterTypes method))
      :return (class-type-name (.getReturnType method))}))
 
@@ -68,6 +69,7 @@
   {:kind :constructor
    :name (.getName constructor)
    :static? false
+   :varargs (.isVarArgs constructor)
    :params (mapv class-type-name (.getParameterTypes constructor))
    :return (.getName (.getDeclaringClass constructor))})
 
@@ -84,8 +86,11 @@
                           (when (.isInterface class) (.getMethods Object)))]
       {:name class-name
        :module (.getName (.getModule class))
-       :constructors (deduplicate-members
-                       (mapv official-constructor (.getConstructors class)))
+       ;; only a subclass calls an abstract class's, so new has none to support
+       :constructors (if (Modifier/isAbstract (.getModifiers class))
+                       []
+                       (deduplicate-members
+                         (mapv official-constructor (.getConstructors class))))
        :fields (deduplicate-members (mapv official-field (.getFields class)))
        :methods (deduplicate-members
                   (into [] (keep official-method) methods))})))
@@ -232,14 +237,28 @@
 (defn- official-signature [method]
   [(:name method) (:static? method) (:params method) (:return method)])
 
+(defn- takes-rest-from? [member arity]
+  (let [varargs-min (or (:varargs-min member)
+                        (when (seq (:arities member)) (reduce min (:arities member))))]
+    (and (:varargs member) (some? varargs-min) (>= arity varargs-min))))
+
+(defn- names-arity? [member arity]
+  (boolean (some #(= arity %) (:arities member))))
+
 (defn- arity-supported? [member arity]
-  (let [arities (:arities member)
-        varargs-min (or (:varargs-min member)
-                        (when (seq arities) (reduce min arities)))]
-    (boolean
-      (or (some #(= arity %) arities)
-          (and (:varargs member) (some? varargs-min)
-               (>= arity varargs-min))))))
+  (boolean (or (names-arity? member arity) (takes-rest-from? member arity))))
+
+;; A procedure that takes any number of arguments may refuse all but a few of them, so
+;; its arity shows that OFFICIAL is implemented only where the JDK's member has an
+;; overload that takes any number too.
+(defn- arity-proves? [member official official-members]
+  (let [arity (count (:params official))]
+    (or (names-arity? member arity)
+        (and (takes-rest-from? member arity)
+             (some #(and (:varargs %)
+                         (= (:name official) (:name %))
+                         (= (:static? official) (:static? %)))
+                   official-members)))))
 
 (defn- matching-runtime-members [official members]
   (filter #(and (= (:name official) (:name %))
@@ -273,7 +292,8 @@
       (contains? exact-signatures (official-signature official)) :signature
       (not callable?) :missing
       (conservative-signature-evidence? official runtime-members) :arity
-      (unique-official-signature? official official-members) :signature
+      (and (unique-official-signature? official official-members)
+           (some #(arity-proves? % official official-members) runtime-members)) :signature
       :else :arity)))
 
 (defn- method-support [official official-methods class exact-signatures]
@@ -303,7 +323,8 @@
                         (= :signature support))
                  :reviewed
                  (or (:review entry) :unreviewed))]
-    (-> (assoc official :class class-name :support support)
+    (-> (dissoc official :varargs)
+        (assoc :class class-name :support support)
         (merge (select-keys entry [:reason :evidence]))
         (assoc :review review))))
 
@@ -613,6 +634,38 @@
                                 #(merge-var-definitions namespace-name %)
                                 target-count))))
 
+;; The default FileSystem and its paths are classes of the platform's own in the JDK,
+;; and jolt names them as it does.
+(defn- platform-class? [class-name]
+  (str/starts-with? class-name "sun.nio.fs."))
+
+(defn- listed-names [fragment]
+  {:classes (into (sorted-set) (remove platform-class?) (map :name (:classes fragment)))
+   :namespaces (into (sorted-set) (map :name) (:namespaces fragment))
+   :vars (into (sorted-set)
+               (for [namespace (:namespaces fragment), var (:vars namespace)]
+                 (str (:name namespace) "/" (:name var))))})
+
+(defn check-complete!
+  "Refuse a runtime fragment that lists no classes, namespaces or vars, or lacks one
+  that another target's has. Each is well formed, so the merge would take it and
+  publish the target as missing what it lacks. A class that only some platforms have
+  belongs in platform-class?."
+  [fragments]
+  (let [listed (map (juxt :target listed-names) fragments)]
+    (doseq [kind [:classes :namespaces :vars]
+            :let [everywhere (into (sorted-set) (mapcat #(get (second %) kind)) listed)]
+            [target names] listed
+            :let [here (get names kind)
+                  missing (into [] (remove here) everywhere)]]
+      (when (empty? here)
+        (fail! (str "The runtime fragment lists no " (name kind)) {:target target}))
+      (when (seq missing)
+        (fail! (str "The runtime fragment lacks " (name kind) " other targets have: "
+                    (str/join ", " (take 20 missing))
+                    (when (< 20 (count missing)) (str " and " (- (count missing) 20) " more")))
+               {:target target :missing missing})))))
+
 (defn merge-runtime-fragments [fragments]
   (when-not (seq fragments)
     (fail! "At least one runtime fragment is required" {:fragment-count 0}))
@@ -780,6 +833,36 @@
                                           coverage))
                   :targets targets}]
     (validate-manifest! manifest)))
+
+(defn- reference-metadata
+  "The metadata of each public var of a namespace this JVM's Clojure has, by name;
+  nil for a namespace it has not."
+  [namespace-name]
+  (let [path (-> namespace-name (str/replace "-" "_") (str/replace "." "/"))]
+    (when (some #(io/resource (str path %)) [".clj" ".cljc"])
+      (require (symbol namespace-name))
+      (into {} (map (fn [[var-name v]] [(name var-name) (meta v)]))
+            (ns-publics (symbol namespace-name))))))
+
+(defn reference-gaps
+  "What Clojure documents of the manifest's vars and the manifest does not: one line
+  for each :doc or :arglists that is missing."
+  [manifest]
+  (vec (for [namespace (:namespaces manifest)
+             :let [reference (reference-metadata (:name namespace))]
+             v (:vars namespace)
+             k [:doc :arglists]
+             :when (and (get-in reference [(:name v) k]) (not (get v k)))]
+         (str (:name namespace) "/" (:name v) " has no " k))))
+
+(defn check-documented!
+  "Refuse a manifest with a var that Clojure documents and jolt does not. The docs of
+  clojure.core are generated (tools/gen-core-docs.sh), and the generated file goes
+  out of date when a var is added."
+  [manifest]
+  (when-let [gaps (seq (reference-gaps manifest))]
+    (fail! (str "Clojure documents what jolt does not: " (str/join ", " gaps))
+           {:gaps (vec gaps)})))
 
 (defn undocumented-report [manifest]
   {:schema 1
