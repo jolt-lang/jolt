@@ -2827,6 +2827,8 @@
                              (proc-record-exit! self c) (->num c)))
                           (else (throw-jvm (quote IllegalThreadStateException) "process has not exited")))))))))
         (cons "toHandle" (lambda (self) (make-proc-handle (proc-p-pid self))))
+        (cons "descendants" (lambda (self) (proc-self-handles self proc-descendants)))
+        (cons "children" (lambda (self) (proc-self-handles self proc-children)))
         (cons "info"     (lambda (self) (make-proc-info (proc-p-pid self))))
         (cons "supportsNormalTermination" (lambda (self) (and proc-kill #t)))
         (cons "onExit"   (lambda (self) (make-proc-completable self)))
@@ -2855,31 +2857,34 @@
                     (loop)))))))
 
 ;; --- java.lang.ProcessHandle (destroy-tree) ----------------------------------
-;; descendants asks the OS for the live tree under a pid — jolt tracks nothing
-;; itself. Darwin: libproc's proc_listchildpids per pid (returns a COUNT of
-;; pid_t entries; the size argument is in BYTES — probed, jolt-hpdu). Linux: one
-;; pass over /proc/*/stat building ppid -> pids, then a walk from the root.
-;; Windows (no arm here) and a missing entry point answer empty — the old
-;; behavior, where destroy-tree reduces to destroy. babashka.process's
-;; destroy-tree destroys (cons handle descendants), so a real answer here is
-;; what makes killing a wrapper also kill the work it spawned: `lake env repl`
-;; killed via :shutdown destroy-tree used to leave the repl grandchild running
-;; as an orphan.
+;; children / descendants ask the OS for the live tree under a pid — jolt tracks
+;; nothing itself. Darwin: libproc's proc_listchildpids per pid (returns a COUNT
+;; of pid_t entries; the size argument is in BYTES — probed, jolt-hpdu). Linux:
+;; one pass over /proc/*/stat building ppid -> pids, then a walk from the root.
+;; Windows: one Toolhelp32 snapshot filtered by start time (proc-win-children-map).
+;; A missing entry point answers empty. babashka.process's destroy-tree destroys
+;; (cons handle descendants), so a real answer here is what makes killing a
+;; wrapper also kill the work it spawned: `lake env repl` killed via :shutdown
+;; destroy-tree used to leave the repl grandchild running as an orphan.
 (define proc-listchildpids
   (and (eq? (sa-os-family) 'macos)
        (jolt-foreign-proc-safe "proc_listchildpids" '(int u8* int) 'int)))
 
 ;; Direct children via libproc. A count equal to the capacity may be a truncated
-;; answer: retry doubled, up to a cap no real tree reaches.
+;; answer: retry doubled, up to a cap no real tree reaches. Clamp the read count
+;; to cap so a truncated answer at the cap never reads past buf.
 (define (proc-children-darwin pid)
-  (let loop ((cap 256))
-    (let* ((buf (make-bytevector (* cap 4) 0))
-           (n (proc-listchildpids pid buf (* cap 4))))
-      (cond ((or (not (fixnum? n)) (<= n 0)) '())
-            ((and (>= n cap) (<= cap 65536)) (loop (* cap 2)))
-            (else (let col ((i 0) (acc '()))
-                    (if (= i n) acc
-                        (col (+ i 1) (cons (bytevector-s32-native-ref buf (* i 4)) acc)))))))))
+  (if (<= pid 0)
+      '()
+      (let loop ((cap 256))
+        (let* ((buf (make-bytevector (* cap 4) 0))
+               (n (proc-listchildpids pid buf (* cap 4))))
+          (cond ((or (not (fixnum? n)) (<= n 0)) '())
+                ((and (>= n cap) (<= cap 65536)) (loop (* cap 2)))
+                (else (let ((lim (min n cap)))
+                        (let col ((i 0) (acc '()))
+                          (if (= i lim) acc
+                              (col (+ i 1) (cons (bytevector-s32-native-ref buf (* i 4)) acc)))))))))))
 
 ;; Linux: /proc/<pid>/stat is "pid (comm) state ppid ..." and comm may contain
 ;; spaces and ')', so the ppid is parsed after the LAST ')'. Each read is
@@ -2889,7 +2894,7 @@
     (for-each
       (lambda (name)
         (let ((pid (string->number name)))
-          (when (fixnum? pid)
+          (when (and (fixnum? pid) (> pid 0))
             (guard (e (#t #f))
               (let* ((s (call-with-port (open-input-file (string-append "/proc/" name "/stat"))
                           get-string-all))
@@ -2903,28 +2908,53 @@
                                                        (substring s (+ rp 1) (string-length s)) " "))))
                                   (and (pair? parts) (pair? (cdr parts))
                                        (string->number (cadr parts)))))))
-                (when (fixnum? ppid)
+                (when (and (fixnum? ppid) (> ppid 0) (not (= pid ppid)))
                   (hashtable-set! tbl ppid (cons pid (hashtable-ref tbl ppid '())))))))))
       (guard (e (#t '())) (directory-list "/proc")))
     tbl))
 
+;; A direct-children lookup for this host: one snapshot of the OS tables per
+;; call. Nothing is shared across calls or threads.
+(define (proc-child-lister)
+  (cond (proc-listchildpids proc-children-darwin)
+        ((eq? (sa-os-family) 'linux)
+         (let ((tbl (proc-linux-ppid-map)))
+           (lambda (p) (hashtable-ref tbl p '()))))
+        (proc-win? (proc-win-children-map))
+        (else (lambda (p) '()))))
+
+;; Direct children of pid (Process.children / ProcessHandle.children).
+(define (proc-children pid)
+  (if (<= pid 0) '() ((proc-child-lister) pid)))
+
 ;; All live descendants of pid, depth-first. State is per-call (nothing shared
-;; across threads); the seen set stops a walk that pid reuse made cyclic.
+;; across threads); seen starts with pid itself so a cycle from pid reuse never
+;; loops or reports pid as its own descendant.
 (define (proc-descendants pid)
-  (let ((kids (cond (proc-listchildpids proc-children-darwin)
-                    ((eq? (sa-os-family) 'linux)
-                     (let ((tbl (proc-linux-ppid-map)))
-                       (lambda (p) (hashtable-ref tbl p '()))))
-                    (proc-win? (proc-win-children-map))
-                    (else (lambda (p) '()))))
-        (seen (make-eqv-hashtable)))
-    (let walk ((frontier (kids pid)) (acc '()))
-      (cond ((null? frontier) (reverse acc))
-            ((hashtable-ref seen (car frontier) #f) (walk (cdr frontier) acc))
-            (else
-             (hashtable-set! seen (car frontier) #t)
-             (walk (append (kids (car frontier)) (cdr frontier))
-                   (cons (car frontier) acc)))))))
+  (if (<= pid 0)
+      '()
+      (let ((kids (proc-child-lister))
+            (seen (make-eqv-hashtable)))
+        (hashtable-set! seen pid #t)
+        (let walk ((frontier (kids pid)) (acc '()))
+          (cond ((null? frontier) (reverse acc))
+                ((hashtable-ref seen (car frontier) #f) (walk (cdr frontier) acc))
+                (else
+                 (hashtable-set! seen (car frontier) #t)
+                 (walk (append (kids (car frontier)) (cdr frontier))
+                       (cons (car frontier) acc))))))))
+
+(define (make-proc-handle-stream pids)
+  (make-stream 'ref (list->cseq (map make-proc-handle pids))))
+
+;; A POSIX Process that has already been reaped has no children (the kernel
+;; reparented them on exit) and its pid may have been reused by an unrelated
+;; process; return an empty stream instead of probing a stale pid.
+(define (proc-self-handles self pids-fn)
+  (make-proc-handle-stream
+    (if (and (not proc-win?) (unbox (proc-p-exit-box self)))
+        '()
+        (pids-fn (proc-p-pid self)))))
 
 (define (make-proc-handle pid) (make-jhost "process-handle" pid))
 (define (proc-handle? x) (and (jhost? x) (string=? (jhost-tag x) "process-handle")))
@@ -3377,8 +3407,10 @@
           (proc-handle-compare self o)))
         ;; ProcessHandleImpl.toString is the pid and nothing else
         (cons "toString" (lambda (self) (number->string (jhost-state self))))
+        (cons "children" (lambda (self)
+          (make-proc-handle-stream (proc-children (jhost-state self)))))
         (cons "descendants" (lambda (self)
-          (apply jolt-vector (map make-proc-handle (proc-descendants (jhost-state self))))))
+          (make-proc-handle-stream (proc-descendants (jhost-state self)))))
         (cons "parent" (lambda (self) (proc-handle-parent (jhost-state self))))
         (cons "info"   (lambda (self) (make-proc-info (jhost-state self))))))
 
