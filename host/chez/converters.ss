@@ -717,7 +717,6 @@
 ;; private, as doseq's helpers are: only case's expansion names it
 (def-var! "clojure.core" "__case-int" jolt-case-int)
 (set-var-meta! "clojure.core" "__case-int" (jolt-hash-map (keyword #f "private") #t))
-(def-var! "jolt.host" "case-int" jolt-case-int)
 ;; RT.longCast of such a number, which the checked casts and an index go through, reads
 ;; its doubleValue: past 2^53 a BigDecimal rounds, and past the long range the refusal
 ;; names the double or, at 2^63, the answer is Long/MAX_VALUE.

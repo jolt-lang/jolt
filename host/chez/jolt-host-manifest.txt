@@ -32,7 +32,6 @@ call-with-capture
 call-with-read-opts
 callable-host?
 capture-binding-frame-without
-case-int
 cast-throw
 catvec
 chez-number-literal

@@ -1558,7 +1558,6 @@
 (define (props-state tbl ord defaults writethrough)
   (vector tbl ord 0 defaults writethrough #f))
 (define (props-own-monitor! self) (vector-set! (jhost-state self) 5 (object-monitor self)) self)
-(define (hm-props? self) (string=? (jhost-tag self) "properties"))
 (define-syntax with-props
   (syntax-rules ()
     ((_ self e ...)

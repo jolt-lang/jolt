@@ -578,14 +578,15 @@
           (cond ((null? xs) (if (null? rear) '() (loop (reverse rear) '() room)))
                 ((fx=? room 0) (lambda () (run xs rear)))
                 (else (cons (car xs) (loop (cdr xs) rear (fx- room 1)))))))))
-;; (walk-index (j i n) check … x): X of each index J from I up to N, each CHECK made as a
+;; (walk-index (j i n) [check] x): X of each index J from I up to N, CHECK made as a
 ;; run begins
 (define-syntax walk-index
   (syntax-rules ()
-    ((_ (j i n) check ... x)
+    ((_ (j i n) x) (walk-index (j i n) (void) x))
+    ((_ (j i n) check x)
      (let ((to n))
        (let run ((from i))
-         check ...
+         check
          (let ((e (fxmin to (fx+ from walk-run))))
            (let loop ((j (fx- e 1)) (acc (if (fx=? e to) '() (lambda () (run e)))))
              (if (fx<? j from) acc (loop (fx- j 1) (cons x acc))))))))))
