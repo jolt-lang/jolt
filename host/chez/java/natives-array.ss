@@ -2434,6 +2434,11 @@
                                               (else jolt-nil)))))
                    (jolt-native-region-names)))))
 
-;; records-interop.ss jolt-checkcast-kind: an array's element kind, for the
-;; cast a resolved call emits on a primitive array parameter.
-(set! jolt-array-kind-of (lambda (x) (and (jolt-array? x) (jolt-array-kind x))))
+;; The cast a resolved call emits on an array parameter (records-interop.ss). An array of
+;; any reference type is an Object[].
+(set! jolt-checkcast-kind
+  (lambda (kind to x)
+    (if (and (jolt-array? x)
+             (let ((k (jolt-array-kind x))) (or (eq? k kind) (and (eq? kind 'object) (string? k)))))
+        x
+        (jolt-checkcast to x))))

@@ -604,13 +604,10 @@
 ;; compareTo's refusal of an argument of another class, or of nil
 (define (jolt-compare-to-fail x to)
   (jolt-reflect-cast-fail x to (jolt-compare-to-npe to)))
-;; A primitive array parameter's cast, emitted with the element KIND
-;; (backend_scheme/interop.clj): the array's own kind answers before the class
-;; name is built. natives-array.ss sets jolt-array-kind-of; a host with no
-;; arrays answers #f, and the general cast decides.
-(define jolt-array-kind-of (lambda (x) #f))
-(define (jolt-checkcast-kind kind to x)
-  (if (or (jolt-nil? x) (eq? (jolt-array-kind-of x) kind)) x (jolt-checkcast to x)))
+;; The cast to an array parameter of primitives or of Object, emitted with the element KIND
+;; (backend_scheme/interop.clj). natives-array.ss puts one here that asks the array its kind,
+;; which answers before the class name is built; a host with no arrays keeps this one.
+(define jolt-checkcast-kind (lambda (kind to x) (jolt-checkcast to x)))
 (define (jolt-checkcast to x)
   (if (or (jolt-nil? x)
           (if (and (fx>? (string-length to) 0) (char=? (string-ref to 0) #\[))

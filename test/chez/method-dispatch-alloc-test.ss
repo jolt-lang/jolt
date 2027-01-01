@@ -76,5 +76,17 @@
 (ok "a fn's own methods ask no collection test" (= coll-tests 0))
 (set! dot-coll? coll-test)
 
+;; A resolved call casts an argument for an array parameter by the array's kind. The general
+;; cast builds the name of the array's class first, which cost more than Arrays/copyOf did.
+(define longs (make-jolt-array (fxvector 1 2) 'long))
+(define (cast-bytes kind to x) (bytes-per (lambda () (jolt-checkcast-kind kind to x))))
+(ok "the cast to an array parameter allocates nothing, for a String[] as an Object[] too"
+    (equal? '(0 0 0)
+            (list (cast-bytes 'long "[J" longs)
+                  (cast-bytes 'object "[Ljava.lang.Object;" (make-jolt-array (vector 1) 'object))
+                  (cast-bytes 'object "[Ljava.lang.Object;" (make-jolt-array (vector "a") "java.lang.String")))))
+(ok "...and refuses an array of primitives for an Object[]"
+    (string? (failure (lambda () (jolt-checkcast-kind 'object "[Ljava.lang.Object;" longs)))))
+
 (printf "method-dispatch-alloc: ~a/~a passed\n" (- total fails) total)
 (exit (if (= fails 0) 0 1))

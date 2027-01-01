@@ -291,7 +291,8 @@
         (str "(let ((" v " " e ")) (if (" p " " v ") " v " (jolt-checkcast " lit " " v ")))"))
       (str "(jolt-checkcast " lit " " e ")"))))
 (def ^:private array-kinds
-  {"[B" "byte" "[I" "int" "[J" "long" "[D" "double" "[F" "float" "[C" "char" "[S" "short" "[Z" "boolean"})
+  {"[B" "byte" "[I" "int" "[J" "long" "[D" "double" "[F" "float" "[C" "char" "[S" "short" "[Z" "boolean"
+   "[Ljava.lang.Object;" "object"})
 (defn- arg-cast-emit [p a]
   (cond (or (nil? p) (= p "java.lang.Object")) a
         (get array-kinds p) (str "(jolt-checkcast-kind '" (get array-kinds p) " " (chez-str-lit p) " " a ")")
