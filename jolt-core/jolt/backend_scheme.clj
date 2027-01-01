@@ -1419,8 +1419,9 @@
                             (str "(jolt-set-own-field! " (hoist-const-per-site "(jrec-field-site-make)") " ")
                             "(jolt-set-field! ")
                      operands [(:obj node) (:val node)]]
-                 (ordered-call operands (mapv emit operands)
-                               (fn [[obj v]] (str head obj " " kw " " v ")"))))
+                 (with-site node
+                   (ordered-call operands (mapv emit operands)
+                                 (fn [[obj v]] (str head obj " " kw " " v ")")))))
     ;; a non-top-level defmacro -> def the expander fn + mark the var a macro at
     ;; runtime (the spine does the same for top-level forms). mark-macro! answers
     ;; the var, which is the form's value, as defmacro's defn is on the JVM.
@@ -1639,7 +1640,7 @@
      ;; (converters.ss jolt-cast-windows), computed at load from the target's
      ;; own fixnum limits: the compiling host's fixnum width is not the
      ;; target's, so no bound is baked in here.
-     :coerce (emit-coerce-node node)
+     :coerce (with-site node (emit-coerce-node node))
     ;; guard's continuation points at the try expression itself. Reset its
     ;; marker so it cannot inherit an inline chain from the preceding branch.
     :try (with-site node (emit-try node))
@@ -1660,8 +1661,8 @@
      ;; sited-tail-call, for the same reason: a callee's own tail sites must not
      ;; stomp the slot). The host raising from inside that call — string-append
      ;; on nil — is then reported at this fn and line, TCO having erased the
-     ;; frame. Untraced and non-tail emission is byte-identical to before.
-     :host-call (emit-host-call-node node)
+     ;; frame. A call that is not the last has its frame, and the line of its marker.
+     :host-call (with-site node (emit-host-call-node node))
     (:let :let-values :loop :recur) (emit-binding-form node)
     (:ffi-layout :ffi-fn :ffi-callable :native-region) (emit-ffi-node emit node)
     :fn (emit-fn emit node)

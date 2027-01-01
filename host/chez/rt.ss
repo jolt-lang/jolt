@@ -4809,7 +4809,7 @@
 ;; token boundary as (.indexOf "\":;'@^`~()[]{}\\" (int c)), and the scan of the
 ;; literal was most of that. Anything else is str-index-of-any, which owns the
 ;; rest (a string needle, a wide code point, a non-literal target).
-(define-syntax str-index-of-any/i
+(sa-define-sourced-syntax str-index-of-any/i
   (lambda (x)
     (syntax-case x ()
       ((k t0 a0)
@@ -4839,7 +4839,7 @@
 ;; the test of it. A wrong one is refused here and not by the first thing FORM does with
 ;; it, so the message names the method and not the host procedure, and by a call that is
 ;; not the last, so the caller keeps its frame. The 0 is never reached.
-(define-syntax jolt-hinted-call/i
+(sa-define-sourced-syntax jolt-hinted-call/i
   (syntax-rules ()
     ((_ ok? t cls m local (arg ...) form)
      (if (ok? t) form (begin (jolt-receiver-fail t 'cls 'm local arg ...) 0)))))
@@ -4863,11 +4863,11 @@
 ;; (zero? x), (pos? x), (neg? x) on Chez: a fixnum answers inline, anything else
 ;; takes the procedure, which owns the coercion and the error (calls.clj
 ;; native-op). As calls they cost ~10 ns for a fixnum compare.
-(define-syntax jolt-zero?/i
+(sa-define-sourced-syntax jolt-zero?/i
   (syntax-rules () ((_ e) (let ((x e)) (if (fixnum? x) (fx=? x 0) (jolt-zero? x))))))
-(define-syntax jolt-pos?/i
+(sa-define-sourced-syntax jolt-pos?/i
   (syntax-rules () ((_ e) (let ((x e)) (if (fixnum? x) (fx>? x 0) (jolt-pos? x))))))
-(define-syntax jolt-neg?/i
+(sa-define-sourced-syntax jolt-neg?/i
   (syntax-rules () ((_ e) (let ((x e)) (if (fixnum? x) (fx<? x 0) (jolt-neg? x))))))
 ;; java.lang.Character's predicates on a char, open-coded for ASCII on Chez
 ;; (calls.clj emit-host-static-call); any other argument -- a wider char, an int
@@ -4899,7 +4899,7 @@
 ;; cached place read unchecked (records-dispatch.ss jrec-field-site-ref, which
 ;; fills the site and answers every other receiver). As a call, each read paid
 ;; the call and the checked per-arity accessor behind it: ~13 ns for a load.
-(define-syntax jrec-field-site-ref/i
+(sa-define-sourced-syntax jrec-field-site-ref/i
   (syntax-rules ()
     ((_ site0 o0 name)
      (let ((site site0) (o o0))

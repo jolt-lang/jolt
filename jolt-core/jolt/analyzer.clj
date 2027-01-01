@@ -885,10 +885,12 @@
                       (or (:up-here env) (:here env)) (:here env))
                     :expression)))
 
-(defn- analyze-try-positioned [ctx form items env]
-  (let [node (analyze-try ctx form items env)
-        p (or (form-position form) (current-form-position))]
-    (if p (assoc node :pos p) node)))
+;; The list form's source position on a node, or that of the form around it when a macro
+;; made the list: the same stamp an :invoke carries. It is the line of the frame that
+;; waits or fails there, and what a host call in tail position stores as its trace site
+;; (backend sited host call).
+(defn- stamp-pos [node form]
+  (if-let [p (or (form-position form) (current-form-position))] (assoc node :pos p) node))
 
 ;; The special forms, by name: each analyzer takes (ctx op form items env). A map
 ;; rather than one case, so the dispatch reads as the table it is.
@@ -907,7 +909,7 @@
                  (analyze ctx f env)
                  (analyze-loop* ctx form items env)))
    "recur"   (fn [ctx _ form items env] (analyze-recur ctx form items env))
-   "try"     (fn [ctx _ form items env] (analyze-try-positioned ctx form items env))
+   "try"     (fn [ctx _ form items env] (stamp-pos (analyze-try ctx form items env) form))
    ;; (monitor-enter x) / (monitor-exit x) — the bare halves of `locking`, which
    ;; is a macro over the same jolt.host per-object monitor. Libraries that
    ;; expand their own locking macro rather than calling clojure.core/locking
@@ -922,7 +924,7 @@
    "syntax-quote" (fn [ctx _ _ items env] (analyze ctx (form-syntax-quote-lower ctx (second items)) env))
    "var"     (fn [ctx _ _ items _] (analyze-var ctx items))
    "defmacro" (fn [ctx _ _ items env] (analyze-defmacro ctx items env))
-   "set!"    (fn [ctx _ _ items env] (analyze-set! ctx items env))
+   "set!"    (fn [ctx _ form items env] (stamp-pos (analyze-set! ctx items env) form))
    "load-time-value" (fn [ctx _ _ items _] (analyze-load-time-value ctx items))})
 
 (defn- analyze-special [ctx op form items env]
@@ -930,14 +932,6 @@
     (f ctx op form items env)
     (analysis-error :analyze/unsupported-special-form
                     (str "Unsupported special form: " op))))
-
-;; The list form's source position on a node, when the reader recorded one —
-;; the same stamp an :invoke carries. A host call in tail position stores it as
-;; its trace site (backend sited host call), and it is what a report names when
-;; the host raises from inside the call.
-(defn- stamp-pos [node form]
-  (let [p (form-position form)]
-    (if p (assoc node :pos p) node)))
 
 ;; The class the JVM compiler would resolve (.m target …) against (hints.clj
 ;; host-call-resolution): a tag written on the target form wins, ^Object included,
@@ -1447,10 +1441,7 @@
 ;; A clojure.core numeric cast (bare or clojure.core/-qualified, the latter from
 ;; syntax-quote) becomes a checked :coerce node.
 (defn- analyze-cast [ctx cast form items env]
-  (let [node (coerce-node (:kind cast) (analyze ctx (second items) env)
-                          (:cast-fn cast))
-        p (form-position form)]
-    (if p (assoc node :pos p) node)))
+  (stamp-pos (coerce-node (:kind cast) (analyze ctx (second items) env) (:cast-fn cast)) form))
 
 ;; A name mapped to a class is no function to call.
 (defn- deny-class [ctx head]
