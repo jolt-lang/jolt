@@ -738,15 +738,16 @@
 ;; and the let-struct elimination skip it (jolt.passes.inline). Built fresh; chez-record-shapes-map
 ;; below serves it from the generation cache.
 ;; When non-#f, a hashtable of namespace names (ns -> #t) whose record shapes
-;; are excluded from chez-record-shapes-map so eager build units construct lazy
-;; records through host-new-site (triggering their lazy provider) instead of
-;; emitting make-jrecN with a raw (hashtable-ref chez-tag-desc ...) (#2590).
+;; are tagged :lazy true in chez-record-shapes-map so type inference and call
+;; checking still see their full shapes, while eager build units construct lazy
+;; records through host-new-site / var-routed factories (triggering their lazy
+;; provider) instead of emitting make-jrecN with a raw chez-tag-desc lookup (#2590).
 (define chez-record-shapes-exclude-ns
   (sa-make-process-parameter #f "a build takes over the process, and its emit workers read it"))
 
 (define (chez-record-shapes-map-build)
   (let ((kw-fields (keyword #f "fields")) (kw-tags (keyword #f "tags")) (kw-type (keyword #f "type"))
-        (kw-record (keyword #f "record"))
+        (kw-record (keyword #f "record")) (kw-lazy (keyword #f "lazy"))
         (excl (chez-record-shapes-exclude-ns))
         (out (jolt-hash-map)))
     (let-values (((ks vs) (jolt-with-mutex rec-tbl-mu
@@ -757,14 +758,16 @@
           (let* ((fields (vector-ref v 0)) (tags (vector-ref v 1)) (type-tag (vector-ref v 2))
                  (owner-ns (chez-ctor-key-ns k))
                  (rtags (map (lambda (t) (chez-resolve-field-tag t owner-ns)) tags)))
-            (unless (or (and excl (hashtable-ref excl owner-ns #f))
-                        (hashtable-ref chez-redefined-type-tbl type-tag #f))
+            (unless (hashtable-ref chez-redefined-type-tbl type-tag #f)
               (set! out (jolt-assoc out k
-                                    (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields)
-                                                            kw-tags   (apply jolt-vector rtags)
-                                                            kw-type   type-tag)))
-                                      (if (hashtable-ref chez-record-type-tbl type-tag #f)
-                                          (jolt-assoc m kw-record #t)
+                                    (let* ((m (jolt-hash-map kw-fields (apply jolt-vector fields)
+                                                             kw-tags   (apply jolt-vector rtags)
+                                                             kw-type   type-tag))
+                                           (m (if (hashtable-ref chez-record-type-tbl type-tag #f)
+                                                  (jolt-assoc m kw-record #t)
+                                                  m)))
+                                      (if (and excl (hashtable-ref excl owner-ns #f))
+                                          (jolt-assoc m kw-lazy #t)
                                           m)))))))
         ks vs))
     out))

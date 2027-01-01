@@ -100,7 +100,7 @@
 ;; (Name. …) constructor call names, where (->Name …) names the shape's key
 (defn record-shape-for-class [class]
   (when (string? class)
-    (some (fn [e] (let [s (val e)] (when (= class (get s :type)) s))) (ctor-shapes))))
+    (some (fn [e] (let [s (val e)] (when (and (= class (get s :type)) (not (get s :lazy))) s))) (ctor-shapes))))
 
 ;; Tail-frame tracing (JOLT_TRACE): a TAIL CALL SITE stores its static
 ;; ('ns/fn' . line) pair in the site vreg — one store, no allocation, nothing

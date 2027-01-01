@@ -753,6 +753,7 @@
         (kw-tags (keyword #f "tags"))
         (kw-type (keyword #f "type"))
         (kw-record (keyword #f "record"))
+        (kw-lazy (keyword #f "lazy"))
         (excl (chez-record-shapes-exclude-ns))
         (out (jolt-hash-map)))
     (let-values (((ks vs)
@@ -771,19 +772,21 @@
                  (rtags (map (lambda (t)
                                (chez-resolve-field-tag t owner-ns))
                              tags)))
-            (unless (or (and excl (hashtable-ref excl owner-ns #f))
-                        (hashtable-ref
-                          chez-redefined-type-tbl
-                          type-tag
-                          #f))
+            (unless (hashtable-ref chez-redefined-type-tbl type-tag #f)
               (set! out
                 (jolt-assoc
                   out
                   k
-                  (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields) kw-tags
-                             (apply jolt-vector rtags) kw-type type-tag)))
-                    (if (hashtable-ref chez-record-type-tbl type-tag #f)
-                        (jolt-assoc m kw-record #t)
+                  (let* ((m (jolt-hash-map kw-fields (apply jolt-vector fields) kw-tags
+                              (apply jolt-vector rtags) kw-type type-tag))
+                         (m (if (hashtable-ref
+                                  chez-record-type-tbl
+                                  type-tag
+                                  #f)
+                                (jolt-assoc m kw-record #t)
+                                m)))
+                    (if (and excl (hashtable-ref excl owner-ns #f))
+                        (jolt-assoc m kw-lazy #t)
                         m)))))))
         ks
         vs))

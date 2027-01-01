@@ -62,7 +62,8 @@
      (let* ((cell cell-expr) (flag (var-cell-dyn-bound? cell)))
        (unless (eq? flag #t)
          (cond ((not (jolt-nil? v)) (var-cell-dyn-bound?-set! cell #t))
-               ((not flag) (sa-record-cas! cell var-cell-dyn-bound-slot #f 'nil))))))))
+               ((or (not flag) (eq? flag 'lazy))
+                (sa-record-cas! cell var-cell-dyn-bound-slot flag 'nil))))))))
 ;; P is the (cell . value) pair of a frame
 (define (dyn-binding-set! p v)
   (dyn-note-bound! (car p) v)
@@ -256,16 +257,18 @@
 (define-syntax dyn-with-binding-frame
   (syntax-rules ()
     ((_ cell (f p) found none)
-     (let loop ((frames (if (eq? (var-cell-dyn-bound? cell) #t) (dyn-binding-stack) '())))
-       (if (pair? frames)
-           (let* ((f (car frames)) (p (assq cell (dyn-frame-alist f))))
-             (if p found (loop (cdr frames))))
-           none)))))
+     (let ((b (var-cell-dyn-bound? cell)))
+       (let loop ((frames (if (and b (not (eq? b 'lazy))) (dyn-binding-stack) '())))
+         (if (pair? frames)
+             (let* ((f (car frames)) (p (assq cell (dyn-frame-alist f))))
+               (if p found (loop (cdr frames))))
+             none))))))
 (define (dyn-find-binding-frame cell) (dyn-with-binding-frame cell (f p) f #f))
 
 ;; the innermost (cell . value) pair binding CELL, or #f
 (define (dyn-find-binding cell)
-  (and (eq? (var-cell-dyn-bound? cell) #t) (dyn-walk-frames cell)))
+  (let ((b (var-cell-dyn-bound? cell)))
+    (and b (not (eq? b 'lazy)) (dyn-walk-frames cell))))
 
 ;; a unique sentinel: distinguishes "no thread binding" from a binding whose
 ;; value happens to be jolt-nil.
@@ -273,19 +276,23 @@
 ;; No empty-stack check of its own: the walk answers that in one pair?, and the
 ;; gate has already turned away every var that is not dynamic.
 (define (dyn-binding-value cell)
-  (if (eq? (var-cell-dyn-bound? cell) #t)
-      (let ((p (dyn-walk-frames cell)))
-        (if p
-             (let ((val (cdr p)))
-               val)   ; no auto-deref — a var-cell value is the value, like JVM
-            dyn-no-binding))
-      dyn-no-binding))
+  (let ((b (var-cell-dyn-bound? cell)))
+    (if (and b (not (eq? b 'lazy)))
+        (let ((p (dyn-walk-frames cell)))
+          (if p
+               (let ((val (cdr p)))
+                 val)   ; no auto-deref — a var-cell value is the value, like JVM
+              dyn-no-binding))
+        dyn-no-binding)))
 
 ;; Does CELL read as nil on every thread? Its root is, and so was every binding it
 ;; ever had: a var that a program rarely sets (*math-context*) is asked in two reads.
 (define-syntax var-cell-nil?
   (syntax-rules ()
-    ((_ cell) (and (jolt-nil? (var-cell-root cell)) (not (eq? (var-cell-dyn-bound? cell) #t))))))
+    ((_ cell)
+     (and (jolt-nil? (var-cell-root cell))
+          (let ((b (var-cell-dyn-bound? cell)))
+            (or (not b) (eq? b 'nil)))))))
 
 ;; push-thread-bindings: frame is a jolt map of var-cell -> value. Validate each
 ;; var is ^:dynamic (matching JVM — non-dynamic vars throw), then fold into an
@@ -597,6 +604,8 @@
 (define (jolt-set-var! v val)
   (if (var-cell? v)
       (begin
+        (when (eq? (var-cell-dyn-bound? v) 'lazy)
+          (jolt-force-lazy-cell! v))
         (iref-validate v val)
         (dyn-with-binding-frame v (f p)
           (begin (dyn-check-owner f v) (dyn-binding-set! p val) val)
