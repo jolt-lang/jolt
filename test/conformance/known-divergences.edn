@@ -962,7 +962,7 @@
   ;; the others at entry for the watcher instead (concurrency.ss).
   {:category :restrictive
    :behavior "(sun.misc.Signal/handle (sun.misc.Signal. \"BUS\") handler)"
-   :jvm "accepts the handler"
+   :jvm "accepts the handler on Linux; on macOS it refuses as jolt does"
    :jolt "throws IllegalArgumentException \"Signal already used by VM or OS: SIGBUS\""
    :check :prose
    :why "Chez handles BUS as a fault, as it does SEGV, FPE and ILL"
@@ -1955,25 +1955,6 @@
            :jvm "\"Stream closed\""
            :jolt "97"}
    :note "A superset, as in every release so far: a lazy seq over *in* that leaves the body still has its lines."}
-  ;; Process lifetime is Chez's, not the JVM's. A java.lang.Thread is a real OS
-  ;; thread over fork-thread, but Chez exits when the main thread returns and does
-  ;; not wait for the others — so every jolt thread behaves as a JVM DAEMON thread,
-  ;; and .setDaemon has nothing to switch (it is accepted and ignored rather than
-  ;; raising, since the daemon case is the one jolt already implements). Not a
-  ;; corpus row: the divergence is in whether the process exits, which a corpus row
-  ;; evaluating an expression cannot observe.
-  ;;
-  ;; This one misleads specifically because the shim is otherwise faithful — code
-  ;; that starts a worker and returns from -main looks correct and silently drops
-  ;; the worker. Join the thread (or block the main thread on a latch/promise) to
-  ;; keep it alive.
-  {:category :host-model
-   :behavior "(.start (Thread. f)) as the last act of a program, without a join"
-   :jvm "the process stays up until f returns — a non-daemon thread holds it open"
-   :jolt "the process exits when the main thread returns; f may never finish"
-   :check :prose
-   :why "process-level: asserts whether the process outlives its main thread"
-   :note "Inherent to Chez's thread model. .setDaemon is a no-op because every thread is already a daemon. Explicit .join / a latch / a deref of a promise all work."}
   ;; jolt IS Clojure, so org.clojure/clojure is TERMINAL during deps.edn expansion:
   ;; the coordinate contributes no artifact (its source on the roots would shadow
   ;; core) and, since #645, no children either. On the JVM that artifact's POM
