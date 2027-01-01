@@ -223,4 +223,4 @@
   (d! "chunk-buffer" na-chunk-buffer) (d! "chunk-append" na-chunk-append)
   (d! "chunk" na-chunk) (d! "chunk-cons" na-chunk-cons)
   (d! "chunk-first" na-chunk-first) (d! "chunk-rest" na-chunk-rest)
-  (d! "chunk-next" na-chunk-next) (d! "chunked-seq?" na-chunked-seq?))
+  (d! "chunk-next" na-chunk-next) (d! "chunked-seq?" jolt-chunked-seq?))

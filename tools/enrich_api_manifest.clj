@@ -8,9 +8,11 @@
     (throw (ex-info "Usage: enrich-api-manifest <output.edn> <fragment.edn> ..."
                     {:output output-edn})))
   (let [fragments (mapv #(edn/read-string (slurp %)) fragment-paths)
+        _ (api/check-complete! fragments)
         policy (edn/read-string
                  (slurp (io/file "tools" "api-coverage-policy.edn")))
         manifest (api/enrich-fragments fragments policy)
+        _ (api/check-documented! manifest)
         output (io/file output-edn)]
     (when-let [parent (.getParentFile output)]
       (.mkdirs parent))

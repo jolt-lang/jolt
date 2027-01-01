@@ -134,19 +134,40 @@
     (when (negative? ms)
       (throw-jvm (quote IllegalArgumentException) "timeout value is negative"))
     ms))
-(define (jolt-thread-sleep-ms+ns ms ns)
+(define (thread-timeout-ms ms ns)
   (let ((ms (thread-sleep-millis-arg ms)) (ns (jnum->exact ns)))
     (when (or (negative? ns) (> ns 999999))
       (throw-jvm (quote IllegalArgumentException) "nanosecond timeout value out of range"))
-    (jolt-thread-sleep-ms (+ ms (/ ns 1000000)))))
+    (+ ms (/ ns 1000000))))
+
+;; A java.time.Duration argument in nanoseconds: what TimeUnit.convert(Duration),
+;; Thread.sleep and Thread.join read of one. #f for a value that is neither one nor
+;; nil, which is the JDK's NullPointerException.
+(define (duration-arg-nanos d)
+  (cond ((jolt-nil? d)
+         (throw-jvm (quote NullPointerException)
+                    "Cannot invoke \"java.time.Duration.getSeconds()\" because \"duration\" is null"))
+        ((and (not (number? d)) (rd-instance-of? "java.time.Duration" d))
+         (+ (* 1000000000 (jnum->exact (record-method-dispatch d "getSeconds" jolt-nil)))
+            (jnum->exact (record-method-dispatch d "getNano" jolt-nil))))
+        (else #f)))
+;; Thread.sleep(Duration) of a negative one does nothing, not even the check for an
+;; interrupt that a sleep of no time makes.
+(define (jolt-thread-sleep-duration d)
+  (let ((ns (duration-arg-nanos d)))
+    (cond ((not ns) (throw-jvm (quote IllegalArgumentException) "No matching method sleep found taking 1 args"))
+          ((negative? ns) jolt-nil)
+          (else (jolt-thread-sleep-ms (/ ns 1000000))))))
 
 (define thread-statics
   (list (cons "MIN_PRIORITY" 1)
         (cons "NORM_PRIORITY" 5)
         (cons "MAX_PRIORITY" 10)
         (cons "sleep" (case-lambda
-                        ((ms) (jolt-thread-sleep-ms (thread-sleep-millis-arg ms)))
-                        ((ms ns) (jolt-thread-sleep-ms+ns ms ns))))
+                        ((ms) (if (number? ms)
+                                  (jolt-thread-sleep-ms (thread-sleep-millis-arg ms))
+                                  (jolt-thread-sleep-duration ms)))
+                        ((ms ns) (jolt-thread-sleep-ms (thread-timeout-ms ms ns)))))
         ;; a fiber yields to the other fibers on its carrier, as a virtual
         ;; thread yields its carrier; not while it holds a counted lock
         (cons "yield" (lambda _ (unless (jolt-fiber-wait-turn! 0) (thread-yield!)) jolt-nil))
@@ -812,45 +833,44 @@
 (define (arraycopy-out-of-bounds what i a)
   (arraycopy-range-throw what " " (number->string i) " out of bounds for "
                          (arraycopy-label a) "[" (number->string (ja-len a)) "]"))
-;; The int arguments are cast first, in order, and then the arrays are looked at.
-(define (arraycopy-int i)
-  (let ((n (na-number-idx i))) (index-int-check! n) n))
-(define (sys-arraycopy src src-pos dst dst-pos len)
-  (let* ((sp (arraycopy-int src-pos)) (dp (arraycopy-int dst-pos)) (n (arraycopy-int len)))
-    (sys-arraycopy-ints src sp dst dp n)))
 ;; an arraycopy out of SRC into a place that has the room, as a buffered stream makes
 (define (arraycopy-source-check! src sp n)
   (cond ((jolt-nil? src) (throw-jvm 'NullPointerException jolt-nil))
         ((negative? sp) (arraycopy-out-of-bounds "source index" sp src))
         ((negative? n) (arraycopy-range-throw "length " (number->string n) " is negative"))
         ((> (+ sp n) (ja-len src)) (arraycopy-out-of-bounds "last source index" (+ sp n) src))))
-(define (sys-arraycopy-ints src sp dst dp n)
-  (when (or (jolt-nil? src) (jolt-nil? dst))
-    (throw-jvm 'NullPointerException "arraycopy source or destination is nil"))
-  (unless (jolt-array? src)
-    (arraycopy-store-throw (string-append "source type " (jolt-class-label src) " is not an array")))
-  (unless (jolt-array? dst)
-    (arraycopy-store-throw (string-append "destination type " (jolt-class-label dst) " is not an array")))
-  ;; A copy between different element kinds is the JVM's ArrayStoreException;
-  ;; only reference arrays may differ, and then each element is checked as it is
-  ;; stored (arraycopy-checked! below).
-  (unless (or (eq? (jolt-array-kind src) (jolt-array-kind dst))
-              (and (na-ref-kind? (jolt-array-kind src)) (na-ref-kind? (jolt-array-kind dst))))
-    (arraycopy-store-throw (string-append "type mismatch: can not copy " (arraycopy-label src)
-                                          "[] into " (arraycopy-label dst) "[]")))
-  (let ((slen (ja-len src)) (dlen (ja-len dst)))
-    (cond ((negative? sp) (arraycopy-out-of-bounds "source index" sp src))
-          ((negative? dp) (arraycopy-out-of-bounds "destination index" dp dst))
-          ((negative? n) (arraycopy-range-throw "length " (number->string n) " is negative"))
-          ((> (+ sp n) slen) (arraycopy-out-of-bounds "last source index" (+ sp n) src))
-          ((> (+ dp n) dlen) (arraycopy-out-of-bounds "last destination index" (+ dp n) dst)))
-    ;; ja-copy-range! (natives-array.ss) owns the move: a block copy between two
-    ;; bytevector, flvector or fxvector backings, and the descending walk when the regions overlap
-    ;; forwards inside one array — which is what gives the JVM's "as if the source
-    ;; were copied to a temporary first" without the temporary.
-    ;; Into a typed reference array from one whose component class is not
-    ;; known to be assignable to it, every element is checked.
-    (let ((sk (jolt-array-kind src)) (dk (jolt-array-kind dst)))
+;; The int arguments are cast first, in order, and then the arrays are looked at.
+(define-syntax arraycopy-int
+  (syntax-rules ()
+    ((_ i) (let ((v i)) (if (and (fixnum? v) (fx<=? -2147483648 v 2147483647)) v (arraycopy-cast-int v))))))
+(define (arraycopy-cast-int i)
+  (let ((n (->idx i))) (index-int-check! n) n))
+(define (sys-arraycopy src src-pos dst dst-pos len)
+  (let* ((sp (arraycopy-int src-pos)) (dp (arraycopy-int dst-pos)) (n (arraycopy-int len)))
+    (when (or (jolt-nil? src) (jolt-nil? dst))
+      (throw-jvm 'NullPointerException "arraycopy source or destination is nil"))
+    (unless (jolt-array? src)
+      (arraycopy-store-throw (string-append "source type " (jolt-class-label src) " is not an array")))
+    (unless (jolt-array? dst)
+      (arraycopy-store-throw (string-append "destination type " (jolt-class-label dst) " is not an array")))
+    (let ((sk (jolt-array-kind src)) (dk (jolt-array-kind dst)) (slen (ja-len src)) (dlen (ja-len dst)))
+      ;; A copy between different element kinds is the JVM's ArrayStoreException;
+      ;; only reference arrays may differ, and then each element is checked as it is
+      ;; stored (arraycopy-checked! below).
+      (unless (or (eq? sk dk) (and (na-ref-kind? sk) (na-ref-kind? dk)))
+        (arraycopy-store-throw (string-append "type mismatch: can not copy " (arraycopy-label src)
+                                              "[] into " (arraycopy-label dst) "[]")))
+      (cond ((fx<? sp 0) (arraycopy-out-of-bounds "source index" sp src))
+            ((fx<? dp 0) (arraycopy-out-of-bounds "destination index" dp dst))
+            ((fx<? n 0) (arraycopy-range-throw "length " (number->string n) " is negative"))
+            ((fx>? (fx+ sp n) slen) (arraycopy-out-of-bounds "last source index" (fx+ sp n) src))
+            ((fx>? (fx+ dp n) dlen) (arraycopy-out-of-bounds "last destination index" (fx+ dp n) dst)))
+      ;; ja-copy-range! (natives-array.ss) owns the move: a block copy between two
+      ;; bytevector, flvector or fxvector backings, and the descending walk when the regions overlap
+      ;; forwards inside one array — which is what gives the JVM's "as if the source
+      ;; were copied to a temporary first" without the temporary.
+      ;; Into a typed reference array from one whose component class is not
+      ;; known to be assignable to it, every element is checked.
       (if (and (string? dk) (not (arraycopy-kind-assignable? sk dk)))
           (arraycopy-checked! src sp dst dp n sk dk)
           (ja-copy-range! src sp dst dp n)))
@@ -1027,28 +1047,12 @@
                  (string-append "Range [" (number->string b) ", " (number->string e)
                                 ") out of bounds for length " (number->string len))))
     (when (or (< radix 2) (> radix 36)) (parse-int-or-throw "0" radix type))
-    (when (= b e) (throw-jvm 'NumberFormatException "For input string: \"\""))
-    ;; Integer.parseInt's loop: accumulate negatively, and name the index (from
-    ;; begin) of the sign or digit that fails or overflows
-    (let* ((bits (if (string=? type "int") 32 64))
-           (c0 (string-ref str b))
-           (neg? (char=? c0 #\-))
-           (signed? (or neg? (char=? c0 #\+)))
-           (limit (if neg? (- (expt 2 (- bits 1))) (- 1 (expt 2 (- bits 1)))))
-           (fail (lambda (i)
-                   (throw-jvm 'NumberFormatException
-                              (string-append "Error at index " (number->string (- i b))
-                                             " in: \"" (substring str b e) "\"")))))
-      (when (and (char<? c0 #\0) (not signed?)) (fail b))
-      (when (and signed? (= (+ b 1) e)) (fail (+ b 1)))
-      (let loop ((i (if signed? (+ b 1) b)) (r 0))
-        (if (= i e)
-            (->num (if neg? r (- r)))
-            (let ((d (char-digit-value (char->integer (string-ref str i)) radix)))
-              (when (< d 0) (fail i))
-              (let ((r2 (- (* r radix) d)))
-                (when (< r2 limit) (fail i))
-                (loop (+ i 1) r2))))))))
+    (let* ((row (assoc type java-int-types))
+           (v (java-int-parse-range str b e radix (cadr row) (caddr row))))
+      (if (string? v)
+          (throw-jvm 'NumberFormatException
+                     (if (and (= b e) (string=? type "int")) "For input string: \"\"" v))
+          (->num v)))))
 ;; parseX(String) / parseX(String, radix) / valueOf(String, radix): the radix is
 ;; an int parameter
 (define (parse-radix r) (if (null? r) 10 (jolt-unbox-int (car r))))
@@ -1681,15 +1685,13 @@
 (register-host-methods! "string-ci-comparator"
   (list (cons "compare" (lambda (self a b) (jvm-string-ci-compare a b)))))
 (define string-ci-comparator (make-jhost "string-ci-comparator" #f))
-;; String.valueOf(char[]) is the chars as a string, not the array's own rendering —
-;; it answered "#object[[C]" where (String. ca) already gave "hi". The three-arg
-;; overload is valueOf(char[], offset, count) and nothing else: it USED to be the
-;; one-arg arm with the offset and count dropped on the floor, so (String/valueOf
-;; ca 1 2) answered the whole array. A case-lambda states the two arities, which is
-;; what lets the invocation layer reject any other (host-static.ss host-arity-ok?).
-;;
-;; copyValueOf IS valueOf — the JDK defines the two as the same value at both
-;; arities, and it was simply missing.
+;; String.valueOf(char[]) is the chars as a string, and valueOf(Object) the value's
+;; own toString. By name the value picks the one of the two; a call the compiler
+;; resolved takes that one's row (records-interop.ss, the JDK signatures). The
+;; three-arg overload is valueOf(char[], offset, count) and nothing else. A
+;; case-lambda states the two arities, which is what lets the invocation layer
+;; reject any other (host-static.ss host-arity-ok?). copyValueOf is valueOf over
+;; the char[] overloads alone.
 ;; char-array-arg? / char-array-chunk are host-static-classes.ss, loaded after this
 ;; file and resolved at call time.
 (define string-value-of
@@ -1721,6 +1723,9 @@
         (else (throw-jvm 'ClassCastException
                          (string-append "class " (jolt-class-name x)
                                         " cannot be cast to class java.lang.CharSequence")))))
+(let ((statics (list (cons "compare" (lambda (a b) (jolt-str-compare (rx-charseq->string a) (rx-charseq->string b)))))))
+  (register-class-statics! "CharSequence" statics)
+  (register-class-statics! "java.lang.CharSequence" statics))
 (register-class-statics! "String"
   (list (cons "CASE_INSENSITIVE_ORDER" string-ci-comparator)
         (cons "valueOf" string-value-of)
@@ -1730,7 +1735,8 @@
         ;; String.join(delim, elems) — elems as a collection or spread as varargs,
         ;; the two shapes the JVM overloads on.
         (cons "join" (lambda (delim . parts)
-                       (when (jolt-nil? delim) (throw-jvm (quote NullPointerException) jolt-nil))
+                       (when (or (jolt-nil? delim) (and (fx=? (length parts) 1) (jolt-nil? (car parts))))
+                         (throw-jvm (quote NullPointerException) jolt-nil))
                        (let ((items (if (and (fx=? (length parts) 1)
                                              (not (string? (car parts))))
                                         (or (iterable->list (car parts)) (seq->list (jolt-seq (car parts))))
@@ -1896,7 +1902,9 @@
   ;; chez-condition-exc-class hands over), where (Class/forName "String") is a
   ;; ClassNotFoundException on the JVM. Every class the graph models answers,
   ;; interfaces included — the set resolve answers for.
-  (and (forname-qualified? nm)
+  (and (or (forname-qualified? nm)
+           ;; a class made in a namespace whose name has no dot: user$reify__12
+           (and (jch-fn-class-name? nm) (jch-known-exact? nm)))
        (or (hashtable-ref class-statics-tbl nm #f)
            (hashtable-ref class-ctors-tbl nm #f)
            ;; a class whose host shim loads on first reference: forName is one
@@ -2009,12 +2017,17 @@
         ;; One representation covers the typed overloads. A two-argument aget
         ;; is a single read, without the core var's variadic index walk.
         (cons "aget" (lambda (arr i) (jolt-aget arr i)))
-        (cons "aset" (lambda (arr i v) (jolt-ref-put! arr (jnum->exact i) v) v))
+        (cons "aset" (lambda (arr i v) (jolt-aset3 arr i v)))
         (cons "alength" (lambda (arr) (jolt-alength arr)))
         (cons "booleanCast" jolt-boolean) (cons "charCast" jolt-char)
         (cons "byteCast" jolt-byte-cast) (cons "shortCast" jolt-short-cast)
         (cons "intCast" jolt-int-cast) (cons "longCast" jolt-long-cast)
         (cons "floatCast" jolt-float) (cons "doubleCast" jolt-double)
+        (cons "uncheckedByteCast" (rt-core-var "unchecked-byte"))
+        (cons "uncheckedShortCast" (rt-core-var "unchecked-short"))
+        (cons "uncheckedCharCast" (rt-core-var "unchecked-char"))
+        (cons "uncheckedIntCast" jolt-unchecked-int) (cons "uncheckedLongCast" jolt-unchecked-long)
+        (cons "uncheckedFloatCast" jolt-unchecked-float) (cons "uncheckedDoubleCast" jolt-double)
         (cons "isReduced" jolt-reduced-pred)
         ;; list has fixed-arity overloads, so it takes the elements; vector and
         ;; set are Object... only, an ARRAY to a reflective caller (which is what
@@ -2217,14 +2230,18 @@
 (define sys-prop-mu (make-mutex))
 (define sys-prop-table (make-hashtable string-hash string=?))
 (define (sys-set-property k v)
-  (jolt-with-mutex sys-prop-mu
-    (let ((prev (hashtable-ref sys-prop-table k jolt-nil)))
-      (hashtable-set! sys-prop-table k (jolt-str-piece v))
-      prev)))
+  (let ((prev (jolt-with-mutex sys-prop-mu
+                (let ((prev (hashtable-ref sys-prop-table k jolt-nil)))
+                  (hashtable-set! sys-prop-table k (jolt-str-piece v))
+                  prev))))
+    (sys-props-show! k)
+    prev))
 (define (sys-clear-property k)
-  (jolt-with-mutex sys-prop-mu
-    (let ((prev (hashtable-ref sys-prop-table k jolt-nil)))
-      (hashtable-delete! sys-prop-table k) prev)))
+  (let ((prev (jolt-with-mutex sys-prop-mu
+                (let ((prev (hashtable-ref sys-prop-table k jolt-nil)))
+                  (hashtable-delete! sys-prop-table k) prev))))
+    (sys-props-show! k)
+    prev))
 ;; The PATH-LIST separator is not the file separator, and Windows is the reason
 ;; they must be told apart: ":" is the drive suffix there, so ";" separates list
 ;; entries. Answering ":" everywhere cut every Windows entry in half —
@@ -2320,10 +2337,10 @@
           ((pair? dflt) (car dflt))
           (else jolt-nil))))
 ;; System/getProperties: a java.util.Properties holding the same values
-;; System/getProperty answers one at a time. make-properties-jhost is defined in
-;; host-static-classes.ss, which loads after this file — resolved at call time.
-(define (sys-properties-map)
-  (make-system-properties (sys-properties-pmap) sys-prop-table))
+;; System/getProperty answers one at a time, one object for the process.
+;; system-properties! and sys-props-show! are defined in host-static-classes.ss,
+;; which loads after this file — resolved at call time.
+(define (sys-properties-map) (system-properties! (sys-properties-pmap)))
 (define (sys-properties-pmap)
   (let ((base (jolt-hash-map "os.name" sys-os-name "os.arch" sys-os-arch
                              "line.separator" "\n" "file.separator" (file-separator)
@@ -2404,33 +2421,22 @@
 ;; — so the ctor here hands back a procedure with that convention rather than an
 ;; object; nothing ever reads a field or calls a method on it.
 ;;
-;; It consumes the literal's BODY, up to and including the closing quote, and
-;; returns the unescaped string. Characters come from the jolt reader the caller
-;; passes (with-in-str binds *in* to one). IReader hands out lines rather than
-;; chars, so the body is accumulated a line at a time until the terminating quote
-;; appears, then parsed by the same helper jolt's own reader uses — so \n, \uXXXX
-;; and the octal escapes all agree with the reader proper.
-;;
-;; Anything after the closing quote is consumed rather than pushed back: IReader
-;; has no push-back, and the callers build a reader per literal and drop it. A
-;; caller that shared one reader across reads would lose the remainder, so this is
-;; deliberately not registered as a general-purpose reader.
-(define (lrsr-terminated? s)
-  (let ((n (string-length s)))
-    (let loop ((i 0))
-      (cond ((fx>=? i n) #f)
-            ((char=? (string-ref s i) #\\) (loop (fx+ i 2)))
-            ((char=? (string-ref s i) #\") #t)
-            (else (loop (fx+ i 1)))))))
+;; It consumes the literal's BODY, up to and including the closing quote, a character at
+;; a time off the java.io.Reader the caller passes (with-in-str binds *in* to one), and
+;; returns the unescaped string. The body is parsed by the helper jolt's own reader uses,
+;; so \n, \uXXXX and the octal escapes all agree with the reader proper.
 (define (lrsr-read-literal rdr)
-  (let ((read-line-fn (var-deref "clojure.core" "-read-line")))
-    (let loop ((acc ""))
-      (if (lrsr-terminated? acc)
-          (let-values (((v _) (rdr-read-string-lit acc 0 (string-length acc)))) v)
-          (let ((line (jolt-invoke1 read-line-fn rdr)))
-            (if (jolt-nil? line)
-                (throw-jvm 'RuntimeException "EOF while reading string")
-                (loop (string-append acc line "\n"))))))))
+  (define (next)
+    (let ((c (jnum->exact (record-method-dispatch rdr "read" jolt-nil))))
+      (when (< c 0) (throw-jvm 'RuntimeException "EOF while reading string"))
+      (integer->char c)))
+  (let loop ((acc '()))
+    (let ((c (next)))
+      (cond ((char=? c #\\) (loop (cons (next) (cons c acc))))
+            ((char=? c #\")
+             (let ((s (list->string (reverse (cons c acc)))))
+               (let-values (((v _) (rdr-read-string-lit s 0 (string-length s)))) v)))
+            (else (loop (cons c acc)))))))
 (for-each (lambda (nm)
             (register-class-ctor! nm (lambda _ (lambda (rdr . _) (lrsr-read-literal rdr)))))
           '("LispReader$StringReader" "clojure.lang.LispReader$StringReader"))

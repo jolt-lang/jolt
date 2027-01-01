@@ -1,5 +1,5 @@
 ;; clojure.core — collection tier, part 3 (canonical Clojure ports: find,
-;; merge-with, memoize, get-in/assoc-in/update-in, comp, transduce/into,
+;; merge-with, memoize, assoc-in/update-in, comp, transduce/into,
 ;; and the JVM-shape stubs). Continues 21-coll.clj; same constraints.
 ;; (key/val/group-by/frequencies live in 20-coll.clj.)
 
@@ -124,23 +124,11 @@
                    (reduce merge-entry (or m1 {}) (seq m2)))]
       (reduce merge2 maps))))
 
-;; The not-found value get-in and req! pass to get: an object no collection
-;; holds, so a present-but-nil (or present-but-empty) value is told from a
-;; missing key. An empty map will not do — {} is one shared value, so a key
-;; mapped to an empty map read as missing.
+;; The not-found value req! passes to get: an object no collection holds, so a
+;; present-but-nil (or present-but-empty) value is told from a missing key. An empty
+;; map will not do — {} is one shared value, so a key mapped to an empty map read as
+;; missing.
 (def ^:private absent-sentinel (atom nil))
-
-(defn get-in
-  ([m ks] (reduce get m (jolt.host/seq-walk-source ks)))
-  ([m ks not-found]
-   (let [sentinel absent-sentinel]
-     (loop [m m ks (seq ks)]
-       (if ks
-         (let [nxt (get m (first ks) sentinel)]
-           (if (identical? sentinel nxt)
-             not-found
-             (recur nxt (next ks))))
-         m)))))
 
 (defn req!
   "Returns the value mapped to key k in map m, like `get`, but throws
@@ -167,11 +155,30 @@
             (swap! mem assoc args ret)
             ret))))))
 
+;; the reference's arities: up to three more arguments are a plain call
 (defn partial
   ([f] f)
-  ([f a] (fn [& args] (apply f a args)))
-  ([f a b] (fn [& args] (apply f a b args)))
-  ([f a b c] (fn [& args] (apply f a b c args)))
+  ([f a]
+   (fn
+     ([] (f a))
+     ([x] (f a x))
+     ([x y] (f a x y))
+     ([x y z] (f a x y z))
+     ([x y z & args] (apply f a x y z args))))
+  ([f a b]
+   (fn
+     ([] (f a b))
+     ([x] (f a b x))
+     ([x y] (f a b x y))
+     ([x y z] (f a b x y z))
+     ([x y z & args] (apply f a b x y z args))))
+  ([f a b c]
+   (fn
+     ([] (f a b c))
+     ([x] (f a b c x))
+     ([x y] (f a b c x y))
+     ([x y z] (f a b c x y z))
+     ([x y z & args] (apply f a b c x y z args))))
   ([f a b c & more] (fn [& args] (apply f a b c (concat more args)))))
 
 (defn trampoline
@@ -199,16 +206,16 @@
     ;; a defrecord without its own empty can't have one (RT: UnsupportedOperation)
     (record? coll) (throw (new UnsupportedOperationException
                                (str "Can't create empty: " (.getName (class coll)))))
-    (sorted? coll) (with-meta ((get (jolt.host/ref-get coll :ops) :empty) coll) (meta coll))
+    (jolt.host/sorted-kind coll) (with-meta ((get (jolt.host/ref-get coll :ops) :empty) coll) (meta coll))
     ;; a hash map empties to an empty hash map (the arm), an array map to {}
     (map? coll) (or (jolt.host/empty-coll-arm coll) (with-meta {} (meta coll)))
     (set? coll) (with-meta #{} (meta coll))
     ;; a map entry is a vector with no empty one (MapEntry.empty() is null)
     (map-entry? coll) nil
     (vector? coll) (with-meta [] (meta coll))
-    ;; only a list's .empty() keeps meta; a seq, lazy seq or range answers a bare
-    ;; () (ASeq/LazySeq.empty is PersistentList.EMPTY)
-    (list? coll) (with-meta () (meta coll))
+    ;; only a list's .empty() keeps meta; a seq, lazy seq or range answers a bare ()
+    ;; (ASeq/LazySeq.empty is PersistentList.EMPTY). A queue, list? as well, has an arm
+    (jolt.host/list? coll) (with-meta () (meta coll))
     (coll? coll) (or (jolt.host/empty-coll-arm coll) ())
     :else nil))
 
@@ -328,13 +335,6 @@
         (if (pred input)
           (reduced (hash-map ::halt (if retf (retf (rf result) input) input)))
           (rf result input)))))))
-
-;; parse-boolean: exact "true"/"false" only; nil on anything else, throw on a
-;; non-string (Clojure 1.11).
-(defn parse-boolean [s]
-  (if (string? s)
-    (cond (= s "true") true (= s "false") false :else nil)
-    (throw (IllegalArgumentException. (str "parse-boolean requires a string, got: " s)))))
 
 (defn newline [] (__append "\n") nil)
 

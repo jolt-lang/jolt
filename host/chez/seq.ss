@@ -678,45 +678,39 @@
 (define variadic-tbl-mu (box #f))
 (define-syntax with-variadic-tbl
   (syntax-rules () ((_ e) (sa-with-spin-lock variadic-tbl-mu e))))
-(define (jolt-register-variadic! v proc)
-  (with-variadic-tbl (hashtable-set! variadic-fixed-arity-tbl proc v))
-  proc)
-;; A compiled variadic literal always binds the same number of fixed
-;; parameters. All its closures share one code object, even when they
-;; capture different values. Keep just that weak key, not a weak entry per
-;; closure. Interpreter wrappers and native procedures can share code but
-;; differ in arity or how they consume rest arguments: those keep using
-;; jolt-register-variadic! above.
+;; Every variadic lambda whose closures all bind the same number of fixed parameters is
+;; registered by its code object, which they share: one weak key, whatever they capture
+;; and however many are made. That is a compiled literal and a lambda of the runtime's
+;; own. An apply asks for the code first, so one look also answers for a native that is
+;; not registered. Where a target answers no code, the closure is the key.
 (define (jolt-register-variadic-literal! v proc)
   (let ((key (or (sa-procedure-code proc) proc)))
     (with-variadic-tbl
-      (unless (eqv? (hashtable-ref variadic-fixed-arity-tbl key #f) v)
-        (hashtable-set! variadic-fixed-arity-tbl key v))))
+      (let ((c (hashtable-ref variadic-fixed-arity-tbl key #f)))
+        (unless (eqv? c v)
+          (hashtable-set! variadic-fixed-arity-tbl key (if (pair? c) (list v) v))))))
   proc)
-;; A native factory that mints variadic closures in a hot loop (natives-seq.ss
-;; jolt-fnil) registers its lambdas once at boot instead of each closure, by the
-;; code-name string OBJECT a sample closure answers: every closure of one lambda
-;; answers that same object, so the probe below is an assq on it. Keyed by the
-;; string's contents it was a string hash on every apply of an unregistered fn
-;; (~20ns on (apply vector x v)). Written only at boot, so read unlocked. A
-;; back end whose closures answer no stable name (Gambit) never matches here,
-;; and the factory registers each closure instead.
-(define variadic-code-names '())
-(define (jolt-register-variadic-code! v proc)
-  (let ((nm (sa-procedure-code-name proc)))
-    ;; lambdas bound under one name share its string, so a miss scans each once
-    (when (and nm (not (assq nm variadic-code-names)))
-      (set! variadic-code-names (cons (cons nm v) variadic-code-names)))))
+;; For a closure whose code is another's with another count, an interpreter's wrapper:
+;; it has its own entry, and the code's becomes a pair that says so, of the count of the
+;; code's other closures or #f.
+(define (jolt-register-variadic! v proc)
+  (let ((code (sa-procedure-code proc)))
+    (with-variadic-tbl
+      (let ((c (and code (hashtable-ref variadic-fixed-arity-tbl code #f))))
+        (when (and code (not (pair? c)))
+          (hashtable-set! variadic-fixed-arity-tbl code (list c)))
+        (hashtable-set! variadic-fixed-arity-tbl proc v))))
+  proc)
 (define (variadic-fixed-arity-of proc)
   ;; A finite arity mask rules out a rest parameter. Its negative counterpart
-  ;; does not tell us the fixed count, so consult the registration as before.
+  ;; does not tell us the fixed count.
   (and (negative? (procedure-arity-mask proc))
-       (or (with-variadic-tbl
-             (or (hashtable-ref variadic-fixed-arity-tbl proc #f)
-                 (let ((code (sa-procedure-code proc)))
-                   (and code (hashtable-ref variadic-fixed-arity-tbl code #f)))))
-           (let ((e (assq (sa-procedure-code-name proc) variadic-code-names)))
-             (and e (cdr e))))))
+       (let ((key (or (sa-procedure-code proc) proc)))
+         (with-variadic-tbl
+           (let ((c (hashtable-ref variadic-fixed-arity-tbl key #f)))
+             (if (pair? c)
+                 (or (hashtable-ref variadic-fixed-arity-tbl proc #f) (car c))
+                 c))))))
 ;; The rest binding emitted for every variadic arity. A boxed rest is the seq
 ;; itself; anything else is the ordinary Chez rest list.
 (define (jolt-rest-seq xs)
@@ -781,14 +775,13 @@
 (define (register-seq-arm! pred handler)
   (seq-arm-reject-fast-type! 'register-seq-arm! pred)
   (set! jolt-seq-arms (cons (cons pred handler) jolt-seq-arms)))
-;; The host collection a program seqs most, answered ahead of the arm walk: the
-;; arms run newest-registration-first, and the java.util.ArrayList family's arm
-;; is registered early (host-static-classes.ss), so a (seq list) paid one
-;; predicate call per arm registered after it -- ~75 ns, which clojure.tools.
-;; reader pays on every character it reads, as (seq pending-forms) of an empty
-;; LinkedList. A host runtime sets this to a procedure answering such a value's
-;; seq, or #f for any other value, which then walks the arms. No other arm may
-;; claim what it answers.
+;; A host collection, answered ahead of the arm walk: the arms run
+;; newest-registration-first, and the java.util.ArrayList family's arm is
+;; registered early (host-static-classes.ss), so a (seq list) paid one predicate
+;; call per arm registered after it -- ~75 ns, which clojure.tools.reader pays on
+;; every character it reads, as (seq pending-forms) of an empty LinkedList. A
+;; host runtime sets this to a procedure answering such a value's seq as its arm
+;; does, or #f for any other value, which then walks the arms.
 (define jolt-seq-host-first (lambda (x) #f))
 (define (set-jolt-seq-host-first! f) (set! jolt-seq-host-first f))
 ;; At the END of the walk, for a family of rare values (the arms run newest first).
@@ -1257,15 +1250,70 @@
 ;; exact raised Chez's own "exact: no exact representation" for a NaN or an
 ;; infinity, and widened 1e20 to a bignum.
 (define (jnum->exact n)
-  (let ((n (jolt-need-num n)))
-    (if (flonum? n) (jolt-long-cast n) (exact (truncate n)))))
+  (if (fixnum? n)                       ; nearly always, an address or a count
+      n
+      (let ((n (jolt-need-num n)))
+        (if (flonum? n) (jolt-long-cast n) (exact (truncate n))))))
 (define (jolt-need-str x) (if (string? x) x (jolt-cast-throw x "java.lang.CharSequence")))
 (define (jolt-need-string x) (if (string? x) x (jolt-cast-throw x "java.lang.String")))
 
-;; slow hooks: one per op, taking over when an operand is outside Chez's tower.
-;; A numeric shim (java/bigdec.ss) set!-extends them; the base case is the JVM's:
-;; not a number -> ClassCastException. The hooks are BINARY and never re-enter
-;; the variadic shims, so extension order can't recurse.
+;; --- the numbers that are not Chez's own --------------------------------------
+;; A Float, a BigDecimal, an AtomicLong and a proxy of Number are records. Each is
+;; one KIND, registered with its record type; #t when every value of the type is a
+;; number, or the test that tells for a type that holds other things too (a host
+;; object, a reify); and (operand x other), the plain number X does arithmetic as
+;; beside OTHER (0 where there is no other). A kind with arithmetic of its own
+;; registers that through register-num-arm! and has #f for its operand: a
+;; BigDecimal.
+;;
+;; Every op asks number? first and comes here only after, so these cost a plain
+;; number nothing, and a value that is no number at all one search by record type.
+;; Another kind is another entry in the table: no op gets a test for it.
+;;
+;; The table is #(type (number? . operand) ...), #f where no kind is. It has a fixed
+;; number of slots, so that a search is that many compares in a row and no loop;
+;; with-num-kind-slots names them, for the table and the search alike.
+(define-syntax with-num-kind-slots
+  (syntax-rules () ((_ (m arg ...)) (m arg ... (0 1) (2 3) (4 5) (6 7)))))
+(define-syntax num-kind-table
+  (syntax-rules () ((_ slot ...) (make-vector (fx* 2 (length '(slot ...))) #f))))
+(define-syntax num-kind-of-type
+  (syntax-rules ()
+    ((_ type kinds (i j) ...)
+     (cond ((eq? type (sa-uvector-ref kinds i)) (sa-uvector-ref kinds j)) ... (else #f)))))
+(define jolt-num-kinds (with-num-kind-slots (num-kind-table)))
+(define (register-num-kind! type number? operand)
+  (let slot ((i 0))
+    (cond ((fx=? i (vector-length jolt-num-kinds))
+           (error 'register-num-kind! "every slot is taken: name another in with-num-kind-slots" type))
+          ((vector-ref jolt-num-kinds i) (slot (fx+ i 2)))
+          (else (vector-set! jolt-num-kinds (fx+ i 1) (cons number? operand))
+                (vector-set! jolt-num-kinds i type)))))
+(define-syntax jolt-num-kind
+  (syntax-rules ()
+    ((_ e)
+     (let* ((x e) (type (sa-record-rtd x)))
+       (and type
+            (let* ((kinds jolt-num-kinds)
+                   (k (with-num-kind-slots (num-kind-of-type type kinds))))
+              (and k (or (eq? (car k) #t) ((car k) x)) k)))))))
+;; whether X is one of them
+(define (jolt-num-slow? x) (and (jolt-num-kind x) #t))
+;; X's operand procedure, or #f for a plain number, a BigDecimal or no number
+(define (jolt-num-operand x) (let ((k (jolt-num-kind x))) (and k (cdr k))))
+;; (OP A B) with each operand as the plain number it stands for, or (SLOW A B) when
+;; neither stands for one. Each is read once: an atomic's value can change between.
+(define (jolt-num-redo op slow a b)
+  (let* ((ka (jolt-num-kind a)) (kb (jolt-num-kind b))
+         (fa (and ka (cdr ka))) (fb (and kb (cdr kb))))
+    (if (or fa fb)
+        (op (if fa (fa a b) a) (if fb (fb b a) b))
+        (slow a b))))
+
+;; slow hooks: one per op, taking over when an operand is outside Chez's tower and
+;; stands for no number of it. A numeric shim (java/bigdec.ss) set!-extends them;
+;; the base case is the JVM's: not a number -> ClassCastException. The hooks are
+;; BINARY and never re-enter the variadic shims, so extension order can't recurse.
 ;;
 ;; WHICH operand is named follows the reference's order of operations.
 ;; Numbers.add/minus/multiply and the comparisons are
@@ -1286,11 +1334,15 @@
 ;; comparison of operands outside the Chez tower: numeric shims extend this to a
 ;; 3-way compare; anything left over is not a number.
 (define (jolt-num-cmp-slow a b) (jolt-num2-throw a b))
+;; compare's -1, 0 or 1 for two numbers of any kind: 0 for a NaN operand too
+(define (jolt-num-cmp a b)
+  (if (and (number? a) (number? b))
+      (jolt-cmp3 a b)
+      (jolt-num-redo jolt-num-cmp jolt-num-cmp-slow a b)))
 
 ;; A Float (a jfloat) meeting a double or another Float is double arithmetic,
-;; as on the JVM, so it is answered here: through the slow hooks it cost a
-;; second full dispatch, and a jolt.ffi :float result is a Float. Every other
-;; mix still reaches the hooks, which float.ss extends.
+;; as on the JVM, so it is answered here, ahead of the search for its kind: a
+;; jolt.ffi :float result is a Float.
 (define (jolt-floating? x) (or (flonum? x) (jfloat? x)))
 ;; A long meeting a double is double arithmetic on the JVM: the long converts
 ;; first. Chez's + and - treat an exact 0 as a true identity, (+ 0 -0.0) is
@@ -1303,24 +1355,45 @@
         ((and (number? a) (number? b))
          (if (or (flonum? a) (flonum? b)) (fl+ (real->flonum a) (real->flonum b)) (+ a b)))
         ((and (jolt-floating? a) (jolt-floating? b)) (fl+ (jfloat-unbox a) (jfloat-unbox b)))
-        (else (jolt-add-slow a b))))
+        (else (jolt-num-redo jolt-add2 jolt-add-slow a b))))
 (define (jolt-sub2 a b)
   (cond ((and (fixnum? a) (fixnum? b)) (- a b))
         ((and (number? a) (number? b))
          (if (or (flonum? a) (flonum? b)) (fl- (real->flonum a) (real->flonum b)) (- a b)))
         ((and (jolt-floating? a) (jolt-floating? b)) (fl- (jfloat-unbox a) (jfloat-unbox b)))
-        (else (jolt-sub-slow a b))))
-;; unary minus is Numbers.negate, not 0 - x: numeric shims extend the slow hook
-;; (a BigDecimal keeps its scale), anything else answers as 0 - x did.
-(define (jolt-negate-slow x) (jolt-sub2 0 x))
-(define (jolt-negate x) (if (number? x) (- x) (jolt-negate-slow x)))
+        (else (jolt-num-redo jolt-sub2 jolt-sub-slow a b))))
+;; (OP X) with X as the plain number it stands for, or (SLOW X) where it stands for none.
+(define-syntax jolt-num-redo1
+  (syntax-rules ()
+    ((_ op slow x) (let ((f (jolt-num-operand x))) (if f (op (f x 0)) (slow x))))))
+;; The one-operand ops: PLAIN is the answer for a number of Chez's, given as an
+;; expression over X, and SLOW is the hook a kind with arithmetic of its own extends,
+;; which refuses the rest as the JVM's cast does.
+(define-syntax define-num-op1
+  (syntax-rules ()
+    ((_ (name x) slow plain)
+     (begin
+       (define (slow x) (jolt-num-cast-throw x))
+       (define (name x) (if (number? x) plain (jolt-num-redo1 name slow x)))))))
+;; unary minus is Numbers.negate and abs is Numbers.abs, neither an addition or
+;; subtraction with 0: a BigDecimal keeps its scale
+(define-num-op1 (jolt-negate x) jolt-negate-slow (- x))
+(define-num-op1 (jolt-abs x) jolt-abs-slow (abs x))
+(define-num-op1 (jolt-inc x) jolt-inc-slow (+ x 1))
+(define-num-op1 (jolt-dec x) jolt-dec-slow (- x 1))
+;; A fixnum answers first in the sign tests, as the /i forms (rt.ss jolt-zero?/i)
+;; open-code it at a call: passed as a value, (filter zero? xs), the procedure is
+;; what runs.
+(define-num-op1 (jolt-pos? x) jolt-pos?-slow (if (fixnum? x) (fx>? x 0) (> x 0)))
+(define-num-op1 (jolt-neg? x) jolt-neg?-slow (if (fixnum? x) (fx<? x 0) (< x 0)))
+(define-num-op1 (jolt-zero? x) jolt-zero?-slow (if (fixnum? x) (fx=? x 0) (= x 0)))
 (define (jolt-mul2 a b)
   (cond ((and (number? a) (number? b))
          (if (or (flonum? a) (flonum? b))
              (fl* (real->flonum a) (real->flonum b))
              (* a b)))
         ((and (jolt-floating? a) (jolt-floating? b)) (fl* (jfloat-unbox a) (jfloat-unbox b)))
-        (else (jolt-mul-slow a b))))
+        (else (jolt-num-redo jolt-mul2 jolt-mul-slow a b))))
 ;; Division is the one op whose answer depends on the overload the JVM compiler
 ;; picks. Numbers.divide(Object, Object) raises "Divide by zero" on ANY zero
 ;; divisor, 0.0 included, unless an operand is a NaN; an overload with a
@@ -1328,12 +1401,17 @@
 ;; jolt-div2 is the Object path: every value-position, unary and boxed call.
 ;; jolt-div2-prim is the primitive one, which the back end emits for a step
 ;; with an operand jolt.passes.numeric proved a double or float (:div-prim).
-(define (jolt-nan-operand? x)
-  (or (and (flonum? x) (nan? x)) (and (jfloat? x) (nan? (jfloat-fl x)))))
+;;
+;; Numbers.isNaN: a Double's or a Float's, and no other Number is asked.
+(define-syntax jolt-nan-operand?
+  (syntax-rules ()
+    ((_ e) (let ((x e))
+             (or (and (flonum? x) (nan? x)) (and (jfloat? x) (nan? (jfloat-fl x))))))))
+;; Any zero: a BigDecimal's, and an atomic's or a proxy's too.
 (define (jolt-zero-divisor? b)
-  (or (eq? b 0)
-      (and (flonum? b) (fl= b 0.0))
-      (and (jfloat? b) (fl= (jfloat-fl b) 0.0))))
+  (if (number? b)
+      (or (eq? b 0) (and (flonum? b) (fl= b 0.0)))
+      (and (jolt-num-slow? b) (jolt-zero? b))))
 (define (jolt-div2 a b)
   (cond ((and (number? a) (number? b))
          (if (or (flonum? a) (flonum? b))
@@ -1350,7 +1428,7 @@
              (fl/ (real->flonum a) (real->flonum b))
              (if (eqv? b 0) (jolt-div0-throw) (/ a b))))
         ((and (jolt-floating? a) (jolt-floating? b)) (fl/ (jfloat-unbox a) (jfloat-unbox b)))
-        (else (jolt-div-slow a b))))
+        (else (jolt-num-redo jolt-div2-prim jolt-div-slow a b))))
 ;; A long, BigInt or Ratio meeting a double compares as two doubles on the JVM:
 ;; Numbers takes DoubleOps for the pair and converts the exact one first. Chez
 ;; compares an exact integer and a flonum exactly, which disagrees whenever the
@@ -1363,32 +1441,33 @@
         ((flonum? b) (k (real->flonum a) b))
         (else (k a b))))
 (define (jolt-lt2 a b)
-  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b <) (< (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b <) (< (jolt-num-cmp a b) 0)))
 (define (jolt-gt2 a b)
-  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b >) (> (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b >) (> (jolt-num-cmp a b) 0)))
 (define (jolt-le2 a b)
   (if (and (number? a) (number? b))
       (jolt-real-cmp-args a b <=)
-      (let ((c (jolt-num-cmp-slow a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (< c 0)))))
+      (let ((c (jolt-num-cmp a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (< c 0)))))
 (define (jolt-ge2 a b)
   (if (and (number? a) (number? b))
       (jolt-real-cmp-args a b >=)
-      (let ((c (jolt-num-cmp-slow a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (> c 0)))))
-;; jolt-num-cmp-slow answers as compare does, so 0 means equal or a NaN operand,
-;; and <= and >= are false for a NaN.
+      (let ((c (jolt-num-cmp a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (> c 0)))))
+;; jolt-num-cmp answers 0 for a NaN operand, and <= and >= are false for a NaN.
 (define (jolt-cmp-ordered? a b)
-  (let ((num? (lambda (x) (let ((d (if (jfloat? x) (jfloat-fl x) x)))
-                            (not (and (flonum? d) (nan? d)))))))
-    (and (num? a) (num? b))))
+  (not (or (jolt-nan-operand? a) (jolt-nan-operand? b))))
 ;; min/max return the ORIGINAL operand (type and exactness kept, like
 ;; Numbers.min): (min 1 2.0) is 1, not 1.0. A NaN operand wins.
 (define (jolt-min2 a b)
-  (cond ((and (flonum? a) (nan? a)) a)
-        ((and (flonum? b) (nan? b)) b)
+  (cond ((and (fixnum? a) (fixnum? b)) (if (fx<? a b) a b))
+        ((and (flonum? a) (flonum? b)) (if (or (fl<? a b) (nan? a)) a b))
+        ((jolt-nan-operand? a) a)
+        ((jolt-nan-operand? b) b)
         (else (if (jolt-lt2 a b) a b))))
 (define (jolt-max2 a b)
-  (cond ((and (flonum? a) (nan? a)) a)
-        ((and (flonum? b) (nan? b)) b)
+  (cond ((and (fixnum? a) (fixnum? b)) (if (fx>? a b) a b))
+        ((and (flonum? a) (flonum? b)) (if (or (fl>? a b) (nan? a)) a b))
+        ((jolt-nan-operand? a) a)
+        ((jolt-nan-operand? b) b)
         (else (if (jolt-gt2 a b) a b))))
 
 ;; quot/rem/mod over the full tower: truncating division; a double operand makes
@@ -1409,7 +1488,7 @@
 ;; already an integer, never zero.
 (define (jolt-quot-trunc q) (let ((t (fltruncate q))) (if (fl= t 0.0) 0.0 t)))
 (define (jolt-quot a b)
-  (cond ((not (and (number? a) (number? b))) (jolt-quot-slow a b))
+  (cond ((not (and (number? a) (number? b))) (jolt-num-redo jolt-quot jolt-quot-slow a b))
         ((or (flonum? a) (flonum? b))
          (let ((n (real->flonum a)) (d (real->flonum b)))
            (if (fl= d 0.0) (jolt-div0-throw)
@@ -1422,7 +1501,7 @@
         ((and (integer? a) (integer? b)) (quotient a b))
         (else (truncate (/ a b)))))
 (define (jolt-rem a b)
-  (cond ((not (and (number? a) (number? b))) (jolt-rem-slow a b))
+  (cond ((not (and (number? a) (number? b))) (jolt-num-redo jolt-rem jolt-rem-slow a b))
         ((or (flonum? a) (flonum? b))
          (let ((n (real->flonum a)) (d (real->flonum b)))
            (if (fl= d 0.0) (jolt-div0-throw)
@@ -1442,7 +1521,7 @@
 (define-syntax jolt-prem
   (syntax-rules () ((_ ea eb) (let ((a ea) (b eb)) (if (eq? b 0) (jolt-l-div0-throw) (jolt-rem a b))))))
 (define (jolt-mod a b)
-  (cond ((not (and (number? a) (number? b))) (jolt-mod-slow a b))
+  (cond ((not (and (number? a) (number? b))) (jolt-num-redo jolt-mod jolt-mod-slow a b))
         ((and (integer? a) (integer? b) (not (flonum? a)) (not (flonum? b)))
          (if (eqv? b 0) (jolt-div0-throw) (modulo a b)))
         (else
@@ -1453,8 +1532,6 @@
 ;; Folded through the binary dispatch so contagion/edge rules hold; identities
 ;; (+)=0 / (*)=1 are exact, matching exact integer arithmetic. The hot path uses
 ;; the inlined native ops, not these.
-;; recognizer for slow-path numeric types; numeric shims extend it.
-(define (jolt-num-slow? x) #f)
 ;; the exact number an AtomicLong holds; X otherwise
 (define (jolt-num-unbox x) x)
 
@@ -1476,77 +1553,38 @@
     ((add-slow)      (set! jolt-add-slow      (extend jolt-add-slow)))
     ((sub-slow)      (set! jolt-sub-slow      (extend jolt-sub-slow)))
     ((negate-slow)   (set! jolt-negate-slow   (extend jolt-negate-slow)))
+    ((abs-slow)      (set! jolt-abs-slow      (extend jolt-abs-slow)))
     ((mul-slow)      (set! jolt-mul-slow      (extend jolt-mul-slow)))
     ((div-slow)      (set! jolt-div-slow      (extend jolt-div-slow)))
     ((quot-slow)     (set! jolt-quot-slow     (extend jolt-quot-slow)))
     ((rem-slow)      (set! jolt-rem-slow      (extend jolt-rem-slow)))
     ((mod-slow)      (set! jolt-mod-slow      (extend jolt-mod-slow)))
     ((num-cmp-slow)  (set! jolt-num-cmp-slow  (extend jolt-num-cmp-slow)))
-    ((num-slow?)     (set! jolt-num-slow?     (extend jolt-num-slow?)))
     ((num-unbox)     (set! jolt-num-unbox     (extend jolt-num-unbox)))
     ((num-count)     (set! jolt-num-count     (extend jolt-num-count)))
-    ((zero?)         (set! jolt-zero?         (extend jolt-zero?)))
-    ((pos?)          (set! jolt-pos?          (extend jolt-pos?)))
-    ((neg?)          (set! jolt-neg?          (extend jolt-neg?)))
-    ;; rt.ss
-    ((inc)           (set! jolt-inc           (extend jolt-inc)))
-    ((dec)           (set! jolt-dec           (extend jolt-dec)))
+    ((inc-slow)      (set! jolt-inc-slow      (extend jolt-inc-slow)))
+    ((dec-slow)      (set! jolt-dec-slow      (extend jolt-dec-slow)))
+    ((zero?-slow)    (set! jolt-zero?-slow    (extend jolt-zero?-slow)))
+    ((pos?-slow)     (set! jolt-pos?-slow     (extend jolt-pos?-slow)))
+    ((neg?-slow)     (set! jolt-neg?-slow     (extend jolt-neg?-slow)))
     ;; predicates.ss
-    ((number?)       (set! jolt-number?       (extend jolt-number?)))
     ((decimal?)      (set! jolt-decimal?      (extend jolt-decimal?)))
     ((num-equiv-slow) (set! jolt-num-equiv-slow (extend jolt-num-equiv-slow)))
     ;; converters.ss
     ((double-slow)   (set! jolt-double-slow   (extend jolt-double-slow)))
+    ((float-slow)    (set! jolt-float-slow    (extend jolt-float-slow)))
     ((cast-truncate-slow) (set! jolt-cast-truncate-slow (extend jolt-cast-truncate-slow)))
     ((integral-value-slow) (set! jolt-integral-value-slow (extend jolt-integral-value-slow)))
+    ((long-cast-slow) (set! jolt-long-cast-slow (extend jolt-long-cast-slow)))
     (else (error 'register-num-arm!
                  "unknown numeric extension point (an op is its jolt- var minus the prefix)"
                  op))))
-;; The arms of a number that is not Chez's own and does arithmetic as one that is: a
-;; Float as its double (float.ss), an AtomicLong as its long, a proxy of Number as
-;; its longValue or doubleValue (java/number-objects.ss). (UNBOX x other) answers that number, or X when it is
-;; not one of these; OTHER is the other operand, 0 where there is none. Each hook
-;; unboxes both sides, once each, and asks the full op again. What is not the same
-;; for every one -- casts, =, compare, hash -- its own file registers.
-;; A macro so BOXED? and UNBOX inline where they are a record's own.
-(define-syntax register-boxed-number-arms!
-  (syntax-rules ()
-    ((_ boxed? unbox)
-     (let ((binary! (lambda (op redo)
-                      (register-num-arm! op
-                        (lambda (prev)
-                          (lambda (a b)
-                            (if (or (boxed? a) (boxed? b)) (redo (unbox a b) (unbox b a)) (prev a b)))))))
-           (unary! (lambda (op)
-                     (register-num-arm! op (lambda (prev) (lambda (x) (prev (unbox x 0)))))))
-           (claim! (lambda (op)
-                     (register-num-arm! op (lambda (prev) (lambda (x) (or (boxed? x) (prev x))))))))
-       (claim! 'num-slow?)
-       (claim! 'number?)
-       (binary! 'add-slow jolt-add2)
-       (binary! 'sub-slow jolt-sub2)
-       (binary! 'mul-slow jolt-mul2)
-       (binary! 'div-slow jolt-div2-prim)   ; jolt-div2 checked the divisor first
-       (binary! 'quot-slow jolt-quot)
-       (binary! 'rem-slow jolt-rem)
-       (binary! 'mod-slow jolt-mod)
-       (binary! 'num-cmp-slow
-         (lambda (a b)
-           (if (and (number? a) (number? b)) (jolt-cmp3 a b) (jolt-num-cmp-slow a b))))
-       (binary! 'num-equiv-slow (lambda (a b) (jolt-num-equiv-slow a b)))
-       (for-each unary! '(inc dec zero? pos? neg?))
-       (def-var! "clojure.core" "number?" jolt-number?)
-       (def-var! "clojure.core" "inc" jolt-inc)
-       (def-var! "clojure.core" "dec" jolt-dec)
-       (def-var! "clojure.core" "zero?" jolt-zero?)
-       (def-var! "clojure.core" "pos?" jolt-pos?)
-       (def-var! "clojure.core" "neg?" jolt-neg?)))))
 ;; (+ x)/(* x) return x but still type-check it. nil passes: the reference casts
 ;; the lone operand to Number, and null passes any cast.
 (define (jolt-num-check1 x)
   (if (or (number? x) (jolt-nil? x) (jolt-num-slow? x)) x (jolt-num-cast-throw x)))
 (define jolt-add
-  (jolt-register-variadic! 0
+  (jolt-register-variadic-literal! 0
     (lambda xs
       (let ((bs (boxed-rest-seq xs)))
         (if bs
@@ -1558,11 +1596,9 @@
                   ((null? (cdr xs)) (jolt-num-check1 (car xs)))
                   (else (fold-left jolt-add2 (car xs) (cdr xs)))))))))
 (define (jolt-arity0-throw name)
-  (jolt-throw (jolt-host-throwable
-               "clojure.lang.ArityException"
-               (string-append "Wrong number of args (0) passed to: clojure.core/" name))))
+  (jolt-arity-error-name (string-append "clojure.core/" name) 0))
 (define jolt-sub
-  (jolt-register-variadic! 0
+  (jolt-register-variadic-literal! 0
     (lambda xs
       (let ((bs (boxed-rest-seq xs)))
         (if bs
@@ -1574,7 +1610,7 @@
                   ((null? (cdr xs)) (jolt-negate (car xs)))
                   (else (fold-left jolt-sub2 (car xs) (cdr xs)))))))))
 (define jolt-mul
-  (jolt-register-variadic! 0
+  (jolt-register-variadic-literal! 0
     (lambda xs
       (let ((bs (boxed-rest-seq xs)))
         (if bs
@@ -1586,7 +1622,7 @@
                   ((null? (cdr xs)) (jolt-num-check1 (car xs)))
                   (else (fold-left jolt-mul2 (car xs) (cdr xs)))))))))
 (define jolt-div
-  (jolt-register-variadic! 0
+  (jolt-register-variadic-literal! 0
     (lambda xs
       (let ((bs (boxed-rest-seq xs)))
         (if bs
@@ -1598,18 +1634,18 @@
                   ((null? (cdr xs)) (jolt-div2 1 (car xs)))
                   (else (fold-left jolt-div2 (car xs) (cdr xs)))))))))
 (define jolt-min
-  (jolt-register-variadic! 1
+  (jolt-register-variadic-literal! 1
     (lambda (x . xs)
       (let ((bs (boxed-rest-seq xs)))
         (if bs (fold-rest-seq jolt-min2 x bs) (fold-left jolt-min2 x xs))))))
 (define jolt-max
-  (jolt-register-variadic! 1
+  (jolt-register-variadic-literal! 1
     (lambda (x . xs)
       (let ((bs (boxed-rest-seq xs)))
         (if bs (fold-rest-seq jolt-max2 x bs) (fold-left jolt-max2 x xs))))))
 ;; variadic comparison chains for value position ((apply < xs)).
 (define (jolt-cmp-chain op2)
-  (jolt-register-variadic! 1
+  (jolt-register-variadic-literal! 1
     (lambda (x . xs)
       (let ((bs (boxed-rest-seq xs)))
         (if bs
@@ -1711,7 +1747,7 @@
     ((_ a b c ...) (jolt-n-max (jolt-max2 a b) c ...))))
 ;; inc/dec in call position: open-coded number fast path (generic + promotes past
 ;; the fixnum boundary, keeps flonum/ratio contagion); anything else falls to the
-;; jolt-inc/jolt-dec procedures, whose top-level cells carry the bigdec arms.
+;; jolt-inc/jolt-dec procedures, which take the other kinds of number.
 (sa-define-sourced-syntax jolt-n-inc
   (syntax-rules ()
     ((_ ea) (let ((a ea)) (if (number? a) (+ a 1) (jolt-inc a))))))
@@ -1777,16 +1813,24 @@
 ;; rt.ss binds jolt-s64-{add,sub,mul}-wrap to kernel entries (chez-patches/0008)
 ;; that return the wrapped result in one; on a stock Chez, and on Gambit, they
 ;; are #f and the exact op and jolt-wrap64 answer the same value.
+;;
+;; NAME is the op being defined: an atomic or a proxy of Number is a long pair's
+;; operand on the JVM, so it is asked again as the number it stands for.
 (define-syntax unc-wide2
   (syntax-rules ()
-    ((_ op checked prim x y)
-     (if (and (unc-long? x) (unc-long? y))
-         (if prim (prim x y) (jolt-wrap64 (op x y)))
-         (checked x y)))))
+    ((_ name op checked prim x y)
+     (cond ((and (unc-long? x) (unc-long? y))
+            (if prim (prim x y) (jolt-wrap64 (op x y))))
+           ((and (number? x) (number? y)) (checked x y))
+           (else (jolt-num-redo name checked x y))))))
 (define (jolt-uncadd2 a b)
-  (if (and (fixnum? a) (fixnum? b)) (+ a b) (unc-wide2 + jolt-add2 jolt-s64-add-wrap a b)))
+  (if (and (fixnum? a) (fixnum? b))
+      (+ a b)
+      (unc-wide2 jolt-uncadd2 + jolt-add2 jolt-s64-add-wrap a b)))
 (define (jolt-uncsub2 a b)
-  (if (and (fixnum? a) (fixnum? b)) (- a b) (unc-wide2 - jolt-sub2 jolt-s64-sub-wrap a b)))
+  (if (and (fixnum? a) (fixnum? b))
+      (- a b)
+      (unc-wide2 jolt-uncsub2 - jolt-sub2 jolt-s64-sub-wrap a b)))
 ;; Two fixnum factors whose product is plainly inside the fixnum range multiply
 ;; with no wrap: both under 2^30 in magnitude (the cheapest test, and the usual
 ;; case), or a flonum estimate of the product under 1e18 (2^60 is 1.15e18, so
@@ -1803,27 +1847,22 @@
               (fl< (flabs (fl* (fixnum->flonum a) (fixnum->flonum b))) 1e18))
           (* a b)
           (if jolt-s64-mul-wrap (jolt-s64-mul-wrap a b) (jolt-wrap64 (* a b))))
-      (unc-wide2 * jolt-mul2 jolt-s64-mul-wrap a b)))
-;; jolt-inc/jolt-dec are inc and dec themselves: they carry the BigDecimal arm
-;; and raise for nil and non-numbers as the JVM's do.
-(define (jolt-uncinc x)
-  (cond ((fixnum? x) (+ x 1))
-        ((unc-long? x) (if jolt-s64-add-wrap (jolt-s64-add-wrap x 1) (jolt-wrap64 (+ x 1))))
-        (else (jolt-inc x))))
-(define (jolt-uncdec x)
-  (cond ((fixnum? x) (- x 1))
-        ((unc-long? x) (if jolt-s64-sub-wrap (jolt-s64-sub-wrap x 1) (jolt-wrap64 (- x 1))))
-        (else (jolt-dec x))))
-;; A flonum is negated in place, not as (- 0 x): that is 0.0 on 0.0, where
-;; negate must answer -0.0. A Float negates to the double it widens to (the
-;; JVM's Float is in the double category). Anything else outside Chez's tower
-;; (a BigDecimal, nil, a non-number) is 0 minus it through the checked op.
-(define (jolt-uncneg x)
-  (cond ((fixnum? x) (- x))
-        ((unc-long? x) (if jolt-s64-sub-wrap (jolt-s64-sub-wrap 0 x) (jolt-wrap64 (- x))))
-        ((number? x) (- x))
-        ((jfloat? x) (fl- (jfloat-fl x)))
-        (else (jolt-sub2 0 x))))
+      (unc-wide2 jolt-uncmul2 * jolt-mul2 jolt-s64-mul-wrap a b)))
+;; Only a long wraps. The rest is inc, dec and unary minus themselves, which carry the
+;; BigDecimal arm and raise for nil and non-numbers as the JVM's do. Minus is no
+;; subtraction from 0: that is 0.0 on 0.0, where negate must answer -0.0, and it gives
+;; a BigDecimal 0's scale.
+(define-syntax define-unc-op1
+  (syntax-rules ()
+    ((_ (name x) checked plain prim wrapped)
+     (define (name x)
+       (cond ((fixnum? x) plain)
+             ((unc-long? x) (if prim wrapped (jolt-wrap64 plain)))
+             ((number? x) (checked x))
+             (else (jolt-num-redo1 name checked x)))))))
+(define-unc-op1 (jolt-uncinc x) jolt-inc (+ x 1) jolt-s64-add-wrap (jolt-s64-add-wrap x 1))
+(define-unc-op1 (jolt-uncdec x) jolt-dec (- x 1) jolt-s64-sub-wrap (jolt-s64-sub-wrap x 1))
+(define-unc-op1 (jolt-uncneg x) jolt-negate (- x) jolt-s64-sub-wrap (jolt-s64-sub-wrap 0 x))
 ;; The -int family is Numbers.unchecked_int_add(int, int) and its siblings: the
 ;; compiler casts EACH operand to int before the op, and only the op wraps. So
 ;; (unchecked-add-int 1/2 1/2) is 0 + 0 and (unchecked-add-int 1.5 1.5) is 2.
@@ -1847,10 +1886,8 @@
 (define-syntax unc-int-fx?
   (syntax-rules ()
     ((_ e) (let ((x e)) (and (fixnum? x) (fx>=? x -2147483648) (fx<=? x 2147483647))))))
-(define (unc-int-arg x)
-  (if (or (char? x) (jsurr? x)) (jolt-num-cast-throw x) (jolt-int-cast x)))
-(define (unc-int-arg-w x)
-  (if (or (char? x) (jsurr? x)) (jolt-num-cast-throw x) (jolt-unchecked-int x)))
+(define (unc-int-arg x) (jolt-int-cast (jolt-num-check1 x)))
+(define (unc-int-arg-w x) (jolt-unchecked-int (jolt-num-check1 x)))
 (define-syntax unc-i32
   (syntax-rules ()
     ((_ e) (let* ((r e)
@@ -2069,16 +2106,18 @@
 (define (jolt-proc-arity-name f)
   (let ((c (procedure-class-name f)))
     (if c (compiler-demunge c) "fn")))
-;; ArityException's count: the number, or "> 20" past twenty (CLJ-2739).
-(define (jvm-arity-count n)
-  (if (and (number? n) (> n 20)) "> 20" (if (number? n) (number->string n) (jolt-str-render-one n))))
+;; ArityException's message, whose count is "> 20" past twenty (CLJ-2739). Its
+;; actual and name fields are the count and the name as given.
+(define (jolt-arity-message name nargs)
+  (string-append "Wrong number of args (" (if (> nargs 20) "> 20" (number->string nargs))
+                 ") passed to: " name))
 (define (jolt-arity-error-name name nargs)
-  (jolt-throw (jolt-host-throwable "clojure.lang.ArityException"
-                (string-append "Wrong number of args ("
-                               (jvm-arity-count nargs)
-                               ") passed to: " name))))
+  (jolt-throw (jolt-host-throwable/detail "clojure.lang.ArityException"
+                (jolt-arity-message name nargs) (vector nargs name))))
+(define (jolt-arity-detail f nargs) (vector nargs (or (procedure-class-name f) "fn")))
 (define (jolt-proc-arity-error f nargs)
-  (jolt-arity-error-name (jolt-proc-arity-name f) nargs))
+  (jolt-throw (jolt-host-throwable/detail "clojure.lang.ArityException"
+                (jolt-arity-message (jolt-proc-arity-name f) nargs) (jolt-arity-detail f nargs))))
 ;; check one-arg-or-two: the common arity rule for keywords, symbols, maps.
 ;; Macros, not procedures, so the NAME expression — a string-append for a
 ;; keyword, jolt-class-name for a collection — is evaluated only on the error
@@ -2130,7 +2169,7 @@
                                            n)
                     (apply jolt-get (car args) f (cdr args))))   ; (:k m [d]) -> (get m :k [d])
     ((jolt-symbol? f) (let ((n (length args)))
-                        (jolt-check-arity-1or2 (symbol-t-name f) n)
+                        (jolt-check-arity-1or2 "clojure.lang.Symbol" n)
                         (apply jolt-get (car args) f (cdr args))))   ; ('s m [d]) -> (get m 's [d])
     ;; a VECTOR invokes as nth, exactly one arg (a bad index throws, like
     ;; IPersistentVector.invoke); 0 or 2+ args are an ArityException.
@@ -2155,10 +2194,7 @@
                   (apply jolt-get f args)))))
     ;; a record/reify implementing clojure.lang.IFn is callable: dispatch to its
     ;; inline `invoke` method with the value itself as the leading `this`.
-    ((and (jrec? f) (find-method-any-protocol (jrec-rtag f) "invoke"))
-     => (lambda (m) (apply jolt-invoke m f args)))
-    ((reify-method-ref f "invoke")
-     => (lambda (m) (apply jolt-invoke m f args)))
+    ((iface-method f "invoke" #f) => (lambda (m) (apply jolt-invoke m f args)))
     ;; host types registered as callable (promise delivers, …): consulted only
     ;; after every built-in case missed, so the hot dispatch pays nothing.
     ((jolt-invoke-arm-for f) => (lambda (h) (h f args)))
@@ -2320,6 +2356,10 @@
 ;; The flavor test is first: it is a fixnum compare, na-vblock allocates a pair.
 (define (na-chunked-seq? x)
   (and (cseq? x) (sk-chunked? (cseq-kind x)) (na-vblock x) #t))
+;; clojure.core/chunked-seq?: that, or a type or reify that is an IChunkedSeq, whose
+;; own methods the three accessors below call.
+(define (jolt-chunked-seq? x)
+  (or (na-chunked-seq? x) (and (iface-method x "chunkedFirst" 1) #t)))
 ;; Copy the block [i, end) straight out of the pvec trie's 32-element leaf node
 ;; (pv-chunk-for is O(log n)). seq-chunk-size == pv-width and vector-seq blocks are
 ;; 32-aligned, so a block is exactly one leaf; the rare non-aligned window crossing
@@ -2338,7 +2378,8 @@
                   (if (fx<? j len)
                       (begin (vector-set! out j (pvec-nth-d pv (fx+ i j) jolt-nil)) (loop (fx+ j 1)))
                       (make-pvec out))))))
-        (jolt-first s))))               ; eager-buffer fallback
+        (cond ((iface-method s "chunkedFirst" 1) => (lambda (m) (jolt-invoke m s)))
+              (else (jolt-first s))))))               ; eager-buffer fallback
 ;; chunk-rest / chunk-next: drop the whole current chunk. For a ChunkedCons that is
 ;; crest (the after-chunk seq); for a vector seq it is the seq at the next block.
 (define (na-chunk-rest s)
@@ -2351,6 +2392,7 @@
     ((na-vblock s) => (lambda (vb)
        (if (fx>=? (cdr vb) (pvec-count (car vb))) jolt-empty-list
            (vec->seq/k (car vb) (cdr vb) (cseq-kind s)))))
+    ((iface-method s "chunkedMore" 1) => (lambda (m) (jolt-invoke m s)))
     (else (jolt-rest s))))
 (define (na-chunk-next s)
   (cond
@@ -2358,6 +2400,7 @@
     ((na-vblock s) => (lambda (vb)
        (if (fx>=? (cdr vb) (pvec-count (car vb))) jolt-nil
            (vec->seq/k (car vb) (cdr vb) (cseq-kind s)))))
+    ((iface-method s "chunkedNext" 1) => (lambda (m) (jolt-invoke m s)))
     (else (jolt-next s))))
 
 ;; na-chunk-map-first / na-chunk-filter-first: transform a chunked seq's current
@@ -3054,6 +3097,9 @@
         (runs-for-each (lambda (x) (if (pair-run? x) (pairs-put! t (pair-run-kvs x)) (tmap-conj-entry! t x))) runs)
         (runs-for-each (lambda (x) (tset-put! t x)) runs))
     (jolt-persistent! t)))
+;; Is a value of the host's such a source too (a view over a persistent map,
+;; java/apersistent-map.ss)? #f until a host sets it.
+(define jolt-inert-source-hook #f)
 ;; A source whose fold runs no code but the conj!: a realized collection held
 ;; in place, or a seq over one -- a vector's (a cseqv with no chunk rest after
 ;; it) or one that knows its count (a cseqn: a list, an array's, a string's,
@@ -3063,7 +3109,8 @@
 (define (into-inert-source? from)
   (or (pvec? from) (pmap? from) (pset? from) (string? from) (jolt-nil? from)
       (empty-list-t? from) (cseqn? from)
-      (and (cseqv? from) (not (cseqv-crest from)))))
+      (and (cseqv? from) (not (cseqv-crest from)))
+      (and jolt-inert-source-hook (jolt-inert-source-hook from))))
 ;; the elements of a seq that knows its count
 (define (cseqn->vector s)
   (let* ((n (cseqn-cnt s)) (v (make-vector n)))
@@ -3334,7 +3381,7 @@
     ;; walks its nodes, stopping at a reduced step (host-table.ss)
     ((htable-sorted-map? coll)
      (reduce-finish (fx=? 0 (jolt-count coll)) init (sc-reduce-kv coll (kv-step f) init)))
-    ((jolt-map? coll)
+    ((and (jolt-map? coll) (not (jrec? coll)) (not (jreify? coll)))
      (let ((step (kv-step f)))
        (reduce-seq (lambda (acc k) (step acc k (jolt-get coll k))) init (jolt-seq (jolt-keys coll)))))
     ;; anything else takes the reference's slow-path default for
@@ -3807,10 +3854,7 @@
 ;; an ArityException. sci.lang.Var is exactly such a value, and SCI compiles a
 ;; call with 3+ arguments to (apply f args), so no SCI-evaluated call to a
 ;; variadic core fn could carry more than 21 arguments.
-(define (jolt-apply-to-method f)
-  (cond ((jrec? f) (find-method-any-protocol (jrec-rtag f) "applyTo"))
-        ((jreify? f) (reify-method-ref f "applyTo"))
-        (else #f)))
+(define (jolt-apply-to-method f) (iface-method f "applyTo" #f))
 ;; The whole argument list of a call that takes every argument: fixed++tail. A
 ;; vector tail is read by index, without the seq a seq->list walk would make.
 (define (apply-arg-list fixed tail)
@@ -3906,6 +3950,34 @@
        (jolt-apply* f (reverse (cdr r)) (car r))))))
 
 ;; ============================================================================
+;; get-in — a path of keys without a reduce's dispatch on what the path is
+;; ============================================================================
+;; The reference reduces get over KS, so a Reduced found on the way ends the walk of
+;; a vector's chunk and is the answer; a list is walked a key at a time, and so is any
+;; KS given a not-found value.
+(define get-in-absent (list 'absent))
+(define jolt-get-in
+  (case-lambda
+    ((m ks)
+     (if (pvec? ks)
+         (let ((n (pvec-cnt ks)))
+           (let walk ((m m) (idx 0))
+             (if (fx=? idx n)
+                 m
+                 (let ((v (jolt-get m (pvec-nth-in-range ks idx) jolt-nil)))
+                   (if (jolt-reduced? v) v (walk v (fx+ idx 1)))))))
+         (let walk ((m m) (s (jolt-seq ks)))
+           (if (jolt-nil? s)
+               m
+               (walk (jolt-get m (seq-first s) jolt-nil) (seq-step s))))))
+    ((m ks not-found)
+     (let walk ((m m) (s (jolt-seq ks)))
+       (if (jolt-nil? s)
+           m
+           (let ((v (jolt-get m (seq-first s) get-in-absent)))
+             (if (eq? v get-in-absent) not-found (walk v (seq-step s)))))))))
+
+;; ============================================================================
 ;; assoc-in / update-in — direct pvec index walk + single-descent pmap update
 ;; ============================================================================
 ;; Avoids per-call closure allocation, cseq destructuring of vector paths,
@@ -3995,7 +4067,7 @@
   (syntax-rules () ((_ f) (if (jolt-nil? f) update-in-nil-fn f))))
 
 (define jolt-update-in
-  (jolt-register-variadic! 6
+  (jolt-register-variadic-literal! 6
     (case-lambda
       ((m ks f)
        (let ((f (update-in-fn f)))
@@ -4060,28 +4132,20 @@
                            (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx)))))))))))))
 
 ;; ============================================================================
-;; numeric predicates / identity — usable in fn AND value position (map/filter).
-;; Return Scheme #t/#f (= jolt true/false). All-flonum model: coerce to an exact
-;; integer for the parity tests.
+;; even? / odd? / identity — usable in fn AND value position (map/filter). Return
+;; Scheme #t/#f (= jolt true/false).
 ;; ============================================================================
-;; Parity over the full integer range (JVM even?/odd? accept any integer,
-;; bignums included); a fixnum-only fxand crashes on a large value (e.g. a hash).
+;; N as the exact integer whose parity is asked, a bignum or a BigInteger proxy
+;; too; anything but an integer is refused, as the JVM does.
 (define (parity-int n)
-  (cond ((flonum? n) (exact (floor n))) ((number? n) n) (else (jolt-integral-value-slow n 64))))
-(define (jolt-parity-check n)
   (unless (jolt-integer? n)
     (jolt-throw (jolt-host-throwable
                  "java.lang.IllegalArgumentException"
                  (string-append "Argument must be an integer: "
-                                (guard (e (#t "?")) (jolt-str n)))))))
-(define (jolt-even? n) (jolt-parity-check n) (even? (parity-int n)))
-(define (jolt-odd? n) (jolt-parity-check n) (odd? (parity-int n)))
-;; A fixnum answers first, as the /i forms (rt.ss jolt-zero?/i) open-code it at a
-;; call: passed as a value (filter zero? xs), the procedure is what runs, and
-;; jolt-need-num's checks and a generic compare cost it ~60% more per call.
-(define (jolt-pos? n) (if (fixnum? n) (fx>? n 0) (> (jolt-need-num n) 0)))
-(define (jolt-neg? n) (if (fixnum? n) (fx<? n 0) (< (jolt-need-num n) 0)))
-(define (jolt-zero? n) (if (fixnum? n) (fx=? n 0) (= (jolt-need-num n) 0)))
+                                (guard (e (#t "?")) (jolt-str n))))))
+  (if (number? n) n (jolt-integral-value-slow n 64)))
+(define (jolt-even? n) (if (fixnum? n) (fx=? (fxand n 1) 0) (even? (parity-int n))))
+(define (jolt-odd? n) (if (fixnum? n) (fx=? (fxand n 1) 1) (odd? (parity-int n))))
 ;; Spliced, like the predicates in values.ss (see jolt-nil? there for why). This
 ;; one is pure overhead when called: the whole body is the argument.
 (define (jolt-identity-fn x) x)
@@ -4105,14 +4169,6 @@
 (define (entry-like? e)
   (or (and (pvec? e) (= 2 (pvec-count e)))
       (jolt-host-entry? e)))
-(define (entry-cast-error e)
-  (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                (string-append
-                  "class "
-                  (guard (x (#t "value"))
-                    (let ((c (jolt-class-label e)))
-                      (if (string? c) c (jolt-pr-str e))))
-                  " cannot be cast to class java.util.Map$Entry"))))
 ;; idx picks the half; the flavor says which half, since the JVM has a class for
 ;; each (APersistentMap$KeySeq / $ValSeq).
 (define (entry-seq-part m idx kind)
@@ -4120,7 +4176,7 @@
     (if (jolt-nil? s)
         (list->cseq/k (reverse acc) kind)
         (let ((e (seq-first s)))
-          (unless (entry-like? e) (entry-cast-error e))
+          (unless (entry-like? e) (jolt-cast-throw e "java.util.Map$Entry"))
           (loop (seq-step s) (cons (jolt-nth e idx jolt-nil) acc))))))
 (define (jolt-keys m)
   (cond ((jolt-nil? m) jolt-nil)

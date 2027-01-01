@@ -144,8 +144,8 @@
 ;; Canonical Clojure fnil with fixed arities matching JVM clojure.core/fnil:
 ;; avoids rest-list / jolt-apply on 1..3 args and checks (procedure? f) once at
 ;; creation. Its variadic arity is registered for jolt-apply (seq.ss
-;; jolt-register-variadic-code!) once per lambda, below, so making an fnil
-;; inside a loop takes no mutex.
+;; jolt-register-variadic-literal!) once per lambda, below, so making an fnil
+;; inside a loop takes no lock.
 (define fnil-closure
   (case-lambda
     ((f x)
@@ -188,14 +188,13 @@
              ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c) (jolt-rest-seq ds)))))))))
 
 ;; One sample closure of each of fnil-closure's six lambdas registers that
-;; lambda. Where a fresh closure is not then found (Gambit names no inner
-;; lambda), every closure is registered as it is made, as an emitted variadic
-;; fn is.
+;; lambda. Where a fresh closure is not then found (Gambit answers no code), every
+;; closure is registered as it is made, as an emitted variadic fn is.
 (define fnil-samples
   (lambda () (list (fnil-closure values 0) (fnil-closure jolt-nil 0)
                    (fnil-closure values 0 0) (fnil-closure jolt-nil 0 0)
                    (fnil-closure values 0 0 0) (fnil-closure jolt-nil 0 0 0))))
-(for-each (lambda (p) (jolt-register-variadic-code! 3 p)) (fnil-samples))
+(for-each (lambda (p) (jolt-register-variadic-literal! 3 p)) (fnil-samples))
 (define jolt-fnil
   (let loop ((ps (fnil-samples)))
     (cond ((null? ps) fnil-closure)
@@ -336,19 +335,16 @@
     (else (group-by-pairs (jolt-reduce (lambda (acc x) (cons (cons (jolt-invoke1 f x) x) acc)) '() coll)))))
 (def-var! "jolt.host" "group-by" core-group-by)
 
-;; some: scan vectors and strings by index, other seqables by first/next.
-;; Return the first truthy (pred x) or nil.
-;; Avoids the inner closure, reduced box, and reduce dispatch on every call.
+;; some: the first logical true (pred x), or nil. Everything but a vector or a
+;; string is walked as its seq, as the reference walks it (never by a reduce of its
+;; own), the way reduce-seq walks one: a chunk and an array in place, by index, and
+;; any other cell a step at a time. A host collection's hook looks through what its seq
+;; would hand out, where making that seq would be most of the cost, and answers #f for any
+;; other value. It answers #f for every one until a host sets it (java/jutil-views.ss).
+(define jolt-some-hook (lambda (pred coll) #f))
 (define (core-some pred coll)
   (cond
-    ((jolt-nil? coll) jolt-nil)
-    ((pvec? coll)
-     (let ((n (pvec-cnt coll)))
-       (let loop ((i 0))
-         (if (fx=? i n)
-             jolt-nil
-             (let ((v (jolt-invoke1 pred (pvec-nth-in-range coll i))))
-               (if (jolt-truthy? v) v (loop (fx+ i 1))))))))
+    ((pvec? coll) (some-in-vec pred coll 0))
     ;; Match str->seq's character order without allocating a cell per character.
     ((string? coll)
      (let ((n (string-length coll)))
@@ -357,12 +353,35 @@
              jolt-nil
              (let ((v (jolt-invoke1 pred (string-ref coll i))))
                (if (jolt-truthy? v) v (loop (fx+ i 1))))))))
+    ((and (not (cseq? coll)) (jolt-some-hook pred coll)))
     (else
      (let loop ((s (jolt-seq coll)))
-       (if (jolt-nil? s)
-           jolt-nil
-           (let ((v (jolt-invoke1 pred (jolt-first s))))
-             (if (jolt-truthy? v) v (loop (jolt-next s)))))))))
+       (cond
+         ((jolt-nil? s) jolt-nil)
+         ((and (cseq? s) (cseq-cvec s))
+          (let ((v (some-in-vec pred (cseq-cvec s) (cseq-ci s))))
+            (cond ((jolt-truthy? v) v)
+                  ((cseq-crest s) => (lambda (more) (loop (jolt-seq more))))
+                  (else jolt-nil))))
+         ((and (cseq? s) (array-cells-kind? (cseq-kind s)))
+          (array-cells-reduce
+            (lambda (_ x) (let ((v (jolt-invoke1 pred x))) (if (jolt-truthy? v) (make-jolt-reduced v) jolt-nil)))
+            jolt-nil (cseq-head s) (cseqn-cnt s)))
+         (else
+          (let ((v (jolt-invoke1 pred (if (cseq? s) (cseq-head s) (seq-first s)))))
+            (if (jolt-truthy? v) v (loop (seq-step s))))))))))
+;; over the vector V from element START, a leaf at a time (seq.ss vec-reduce)
+(define (some-in-vec pred v start)
+  (let ((n (pvec-cnt v)))
+    (let leaves ((i start))
+      (if (fx>=? i n)
+          jolt-nil
+          (let*-values (((leaf off) (pv-leaf-for v i)) ((len) (vector-length leaf)))
+            (let elems ((j off))
+              (if (fx=? j len)
+                  (leaves (fx+ i (fx- len off)))
+                  (let ((r (jolt-invoke1 pred (vector-ref leaf j))))
+                    (if (jolt-truthy? r) r (elems (fx+ j 1)))))))))))
 (def-var! "jolt.host" "some" core-some)
 ;; update-vals: f's answers gather onto an immutable list, since f can capture a
 ;; continuation, and the result is built after. A map keeps its own shape with
@@ -589,10 +608,13 @@
 ;; AFunction.compare's reading of an answer that is not a boolean: it casts it
 ;; to Number, so nil is a NullPointerException and anything else a
 ;; ClassCastException. A number orders by its sign; the JVM takes its intValue,
-;; which reads 2^32 and 0.5 as equal (a documented divergence, #2045).
+;; which reads 2^32 and 0.5 as equal (a documented divergence, #2045). The answer is a
+;; number of Chez's: a Float, a BigDecimal, an atomic or a proxy is read as its sign.
 (define (cmp-number-order r)
-  (cond ((fixnum? r) r)
-        ((and (number? r) (real? r)) r)
+  (cond ((number? r) r)
+        ((jolt-num-slow? r)
+         (let ((n (jolt-num-unbox r)))
+           (cond ((jolt-neg? n) -1) ((jolt-pos? n) 1) (else 0))))
         ((jolt-nil? r)
          (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
                        "Cannot invoke \"java.lang.Number.intValue()\" because \"n\" is null")))
@@ -815,6 +837,7 @@
 (def-var! "clojure.core" "partition" jolt-partition)
 (def-var! "clojure.core" "sort" jolt-sort)
 (def-var! "clojure.core" "identical?" jolt-identical?-fn)
+(def-var! "clojure.core" "get-in" jolt-get-in)            ; seq.ss
 
 ;; rseq: vectors + sorted colls only (Clojure), the reverse of the ascending seq.
 ;; Clojure's contract is explicit that this is CONSTANT time ("Returns, in
@@ -847,19 +870,21 @@
     ((htable-sorted? coll) (sc-call coll kw-op-rseq))
     ;; a deftype/record implementing clojure.lang.Reversible (rseq) — e.g.
     ;; data.priority-map — drives rseq through its own method.
-    ((and (jrec? coll) (find-method-any-protocol (jrec-rtag coll) "rseq"))
+    ((and (jrec? coll) (jrec-method coll "rseq"))
      => (lambda (f) (jolt-invoke1 f coll)))
     ((reify-coll-method coll "clojure.lang.Reversible" "rseq") => (lambda (f) (jolt-invoke1 f coll)))
     (else (jolt-cast-throw coll "clojure.lang.Reversible"))))
 (def-var! "clojure.core" "rseq" jolt-rseq)
 
-;; clojure.core/unchecked-* — host-defined wrapping (Java long) arithmetic from
-;; seq.ss. def-var!'d here because def-var! isn't bound when seq.ss loads.
+;; clojure.core/abs and unchecked-* — the first one more op over every kind of
+;; number, the rest host-defined wrapping (Java long) arithmetic — are seq.ss's,
+;; def-var!'d here because def-var! isn't bound when seq.ss loads.
 ;; The -int variants are INT-width: they wrap at 32 bits, not 64. Aliasing them to
 ;; the long ops let a value climb past 2^31 and then blow up at the next (int x) —
 ;; instaparse's hash mixing (unchecked-multiply-int in a loop) is exactly that
 ;; shape. Each is a fixed-arity helper from seq.ss, which op_registry.clj lowers to.
 (let ((d! (lambda (n v) (def-var! "clojure.core" n v))))
+  (d! "abs" jolt-abs)
   (d! "unchecked-add" jolt-uncadd2)             (d! "unchecked-add-int" jolt-uncaddi2)
   (d! "unchecked-subtract" jolt-uncsub2)        (d! "unchecked-subtract-int" jolt-uncsubi2)
   (d! "unchecked-multiply" jolt-uncmul2)        (d! "unchecked-multiply-int" jolt-uncmuli2)

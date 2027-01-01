@@ -54,6 +54,9 @@
 ;;   - The definition-time `def` pre-scan interns literal `(def name ...)` /
 ;;     `(defmacro name ...)` forms outside `quote` / `syntax-quote` template data
 ;;     (and `comment`), not `def`s that would only appear after macroexpansion.
+;;   - A ^:once fn, a lazy seq's body among them, that threw in a try or a loop whose
+;;     value it uses still has the captures that the reference gives to a fn it makes of
+;;     the try or the loop, when it runs again.
 ;;   - Two threads making an arity's first call at once both compile it, so its
 ;;     macros can expand twice. One of them waiting for the other could deadlock:
 ;;     expanding runs user code.
@@ -276,7 +279,7 @@
                    ((2) '("startsWith" "lastIndexOf" "codePointCount" "offsetByCodePoints"))
                    ((4) '("getChars"))
                    (else '())))
-       (lambda (t . as) (apply jolt-str-call t m as))))
+       (lambda (t . as) (jolt-string-method m t as))))
 (define (od-keyword-direct-proc m n)
   (case n
     ((0)
@@ -290,9 +293,7 @@
           (string-append ":"
                          (if (keyword-t-ns t) (string-append (keyword-t-ns t) "/") "")
                          (keyword-t-name t))))
-       ((string=? m "hashCode")
-        (lambda (t)
-          (jolt-s32 (+ (java-symbol-hash (keyword-t-name t) (keyword-t-ns t)) #x9e3779b9))))
+       ((string=? m "hashCode")     java-keyword-hash)
        (else #f)))
     ((1)
      (if (string=? m "equals") eq? #f))
@@ -480,16 +481,19 @@
 (define od-kw-line     (keyword #f "line"))
 (define od-kw-column   (keyword #f "column"))
 (define od-kw-file     (keyword #f "file"))
-(define od-kw-pre      (keyword #f "pre"))
-(define od-kw-post     (keyword #f "post"))
 (define od-kw-jolt-objx (keyword "jolt" "objx"))
+(define od-kw-same-objx (keyword "jolt" "same-objx"))
+(define od-kw-mutable-field (keyword "jolt" "mutable-field"))
 
 (define od-sym-amp-form (jolt-symbol #f "&form"))
 (define od-sym-amp-env  (jolt-symbol #f "&env"))
 (define od-sym-core-fn  (jolt-symbol "clojure.core" "fn"))
 (define od-sym-fn*      (jolt-symbol #f "fn*"))
+(define od-kw-once      (keyword #f "once"))
+(define od-sym-once-fn* (jolt-symbol/meta #f "fn*" (jolt-assoc1 empty-pmap od-kw-once #t)))
 (define od-sym-do       (jolt-symbol #f "do"))
 (define od-sym-let*     (jolt-symbol #f "let*"))
+(define od-sym-mutable-slot (jolt-symbol "clojure.core" "__deftype-mutable-slot"))
 (define od-sym-fallback-result (jolt-symbol #f "od-fallback-result"))
 (define od-sym-try      (jolt-symbol #f "try"))
 (define od-sym-finally  (jolt-symbol #f "finally"))
@@ -603,62 +607,111 @@
 ;; jolt.passes.numeric might type the local, double, long or both, or is (boolean)
 ;; for one a loop's primitive recur check reads (od-init-kind), else #f. tag is the class the
 ;; compiler knows the local by -- its ^Tag, the class its init constructs or its
-;; catch names, as written -- else #f.
+;; catch names, as written -- else #f, or 'array or 'class for one whose init has a
+;; type only the compiler can say (od-init-class). place is #f, or what makes the name stand for a
+;; mutable field of the instance a deftype method runs on (jolt.analyzer add-place): a
+;; list of the instance's own local, the field's binder and its (key index count). Such
+;; a local's slot is only what a closure captures the field's value by (od-compile-fn).
 (define-record-type od-local
-  (fields name slot (immutable kind od-local-kind-of) tag (immutable plain? od-local-plain?))
+  (fields name slot (immutable kind od-local-kind-of) tag place)
   (nongenerative jolt-od-local-v3)
   (protocol (lambda (new)
-              (case-lambda ((name slot) (new name slot #f #f #t))
-                           ((name slot kind) (new name slot kind #f #t))
-                           ((name slot kind tag) (new name slot kind tag #t))
-                           ((name slot kind tag plain?) (new name slot kind tag plain?))))))
-;; LOCAL as a parameter of the fn a fallback compiles around its code, with its tag.
+              (case-lambda ((name slot) (new name slot #f #f #f))
+                           ((name slot kind) (new name slot kind #f #f))
+                           ((name slot kind tag) (new name slot kind tag #f))
+                           ((name slot kind tag place) (new name slot kind tag place))))))
+(define (od-place-self l) (car (od-local-place l)))
+(define (od-place-binder l) (cadr (od-local-place l)))
+(define (od-place-key l) (caddr (od-local-place l)))
+;; The field a place L stands for, read or written where the code stands.
+(define (od-place-read l)
+  (let ((site (jrec-field-site-make)) (self (od-local-slot (od-place-self l))) (key (od-place-key l)))
+    (lambda (frame) (jrec-own-field site (vector-ref frame self) key))))
+(define (od-place-write l val-fn)
+  (let ((site (jrec-field-site-make)) (self (od-local-slot (od-place-self l))) (key (od-place-key l)))
+    (lambda (frame) (jolt-set-own-field! site (vector-ref frame self) key (val-fn frame)))))
+;; The locals among LOCALS that hold a value: what a fallback's fn takes.
+(define (od-value-locals locals)
+  (if (exists od-local-place locals)
+      (filter (lambda (l) (not (od-local-place l))) locals)
+      locals))
+;; LOCAL as a parameter of the fn a fallback compiles around its code, with its tag, or
+;; marked as one the code around it gives a type (hints.clj add-param).
+(define od-kw-unknown-type (keyword "jolt" "unknown-type"))
 (define (od-local->param l)
   (let ((tag (od-local-tag l)))
     (if tag
-        (jolt-symbol/meta #f (od-local-name l) (jolt-assoc1 empty-pmap od-kw-tag tag))
+        (jolt-symbol/meta #f (od-local-name l)
+                          (if (symbol? tag)
+                              (jolt-assoc1 empty-pmap od-kw-unknown-type #t)
+                              (jolt-assoc1 empty-pmap od-kw-tag tag)))
         (jolt-symbol #f (od-local-name l)))))
 ;; BODY as a fn of LOCALS, and the call of one on their values in FRAME. A fn takes
-;; at most 20 params, so more captures than that nest.
+;; at most 20 params, so more captures than that nest. A place is bound in the fn as
+;; the deftype macro bound it, so it is one to the compiler.
 (define od-max-params 20)
 (define (od-split-at l n)
   (let loop ((l l) (n n) (acc '()))
     (if (or (null? l) (fx=? n 0)) (cons (reverse acc) l) (loop (cdr l) (fx- n 1) (cons (car l) acc)))))
 (define (od-capture-fn locals body)
-  (let ((p (od-split-at locals od-max-params)))
-    (jolt-list od-sym-fn* (make-pvec (list->vector (map od-local->param (car p))))
-               (if (null? (cdr p)) body (od-capture-fn (cdr p) body)))))
-(define (od-apply-captures proc locals frame)
-  (let loop ((proc proc) (vals (map (lambda (l) (od-local-value l frame)) locals)))
+  (let ((places (filter od-local-place locals)))
+    (let loop ((locals (od-value-locals locals)))
+      (let ((p (od-split-at locals od-max-params)))
+        (jolt-list od-sym-fn* (make-pvec (list->vector (map od-local->param (car p))))
+                   (cond ((pair? (cdr p)) (loop (cdr p)))
+                         ((null? places) body)
+                         (else (jolt-list od-sym-let* (make-pvec (list->vector (od-place-bindings places)))
+                                          body))))))))
+(define (od-place-bindings places)
+  (fold-right (lambda (l acc)
+                (cons* (od-place-binder l)
+                       (apply jolt-list od-sym-mutable-slot
+                              (jolt-symbol #f (od-local-name (od-place-self l)))
+                              (cddr (od-local-place l)))
+                       acc))
+              '() places))
+(define (od-apply-captures proc vals)
+  (let loop ((proc proc) (vals vals))
     (let ((p (od-split-at vals od-max-params)))
       (if (null? (cdr p)) (apply proc vals) (loop (apply proc (car p)) (cdr p))))))
 ;; Build a specialized closure that passes LOCALS' values from a frame to PROC
 ;; without allocating a list or calling od-split-at for the common 0..4 / <=20 cases.
-(define (od-make-frame-capture-caller proc locals)
-  (let ((n (length locals))
-        (all-plain? (for-all (lambda (l) (not (pair? (od-local-slot l)))) locals)))
+;; EMPTY!, unless it is #f, empties the slots of those that PROC is the last to read.
+(define (od-make-frame-capture-caller proc locals empty!)
+  (let* ((locals (od-value-locals locals))
+         (n (length locals))
+         (all-plain? (for-all (lambda (l) (not (pair? (od-local-slot l)))) locals)))
     (cond
       ((fx=? n 0) (lambda (fr) (proc)))
       ((and all-plain? (fx=? n 1))
        (let ((s0 (od-local-slot (car locals))))
-         (lambda (fr) (proc (vector-ref fr s0)))))
+         (lambda (fr) (let ((v0 (vector-ref fr s0))) (when empty! (empty! fr)) (proc v0)))))
       ((and all-plain? (fx=? n 2))
        (let ((s0 (od-local-slot (car locals))) (s1 (od-local-slot (cadr locals))))
-         (lambda (fr) (proc (vector-ref fr s0) (vector-ref fr s1)))))
+         (lambda (fr)
+           (let ((v0 (vector-ref fr s0)) (v1 (vector-ref fr s1)))
+             (when empty! (empty! fr))
+             (proc v0 v1)))))
       ((and all-plain? (fx=? n 3))
        (let ((s0 (od-local-slot (car locals))) (s1 (od-local-slot (cadr locals)))
              (s2 (od-local-slot (caddr locals))))
-         (lambda (fr) (proc (vector-ref fr s0) (vector-ref fr s1) (vector-ref fr s2)))))
+         (lambda (fr)
+           (let ((v0 (vector-ref fr s0)) (v1 (vector-ref fr s1)) (v2 (vector-ref fr s2)))
+             (when empty! (empty! fr))
+             (proc v0 v1 v2)))))
       ((and all-plain? (fx=? n 4))
        (let ((s0 (od-local-slot (car locals))) (s1 (od-local-slot (cadr locals)))
              (s2 (od-local-slot (caddr locals))) (s3 (od-local-slot (cadddr locals))))
-         (lambda (fr) (proc (vector-ref fr s0) (vector-ref fr s1)
-                            (vector-ref fr s2) (vector-ref fr s3)))))
-      ((fx<=? n od-max-params)
-       (lambda (fr)
-         (apply proc (map (lambda (l) (od-local-value l fr)) locals))))
+         (lambda (fr)
+           (let ((v0 (vector-ref fr s0)) (v1 (vector-ref fr s1))
+                 (v2 (vector-ref fr s2)) (v3 (vector-ref fr s3)))
+             (when empty! (empty! fr))
+             (proc v0 v1 v2 v3)))))
       (else
-       (lambda (fr) (od-apply-captures proc locals fr))))))
+       (lambda (fr)
+         (let ((vals (map (lambda (l) (od-local-value l fr)) locals)))
+           (when empty! (empty! fr))
+           (if (fx<=? n od-max-params) (apply proc vals) (od-apply-captures proc vals))))))))
 ;; Read LOCAL's value from a closure's CAPS vector (and optional SELF-SLOT / SELF-BOX).
 (define (od-cap-value local caps self-slot self-box)
   (let ((sl (od-local-slot local)))
@@ -668,7 +721,7 @@
       (else (vector-ref caps sl)))))
 ;; Apply capture factory PROC once at closure instantiation from CAPS/SELF-BOX.
 (define (od-apply-captures-from-caps proc locals caps self-slot self-box)
-  (let ((n (length locals)))
+  (let* ((locals (od-value-locals locals)) (n (length locals)))
     (case n
       ((0) (proc))
       ((1) (proc (od-cap-value (car locals) caps self-slot self-box)))
@@ -690,9 +743,13 @@
                  (if (null? (cdr sp)) (apply p vs) (loop (apply p (car sp)) (cdr sp)))))))))))
 (define (od-has-letfn-local? locals)
   (exists (lambda (l) (pair? (od-local-slot l))) locals))
-(define (od-sym-tag sym)
-  (let* ((m (hc-sym-meta sym)) (t (if (pmap? m) (jolt-get m od-kw-tag jolt-nil) jolt-nil)))
-    (and (or (symbol-t? t) (string? t)) t)))
+(define (od-sym-tag sym) (od-meta-tag (hc-sym-meta sym)))
+;; The :tag in the metadata M as a symbol or a string, or #f. A var's may be the Class.
+(define (od-meta-tag m)
+  (let ((t (if (pmap? m) (jolt-get m od-kw-tag jolt-nil) jolt-nil)))
+    (cond ((or (symbol-t? t) (string? t)) t)
+          ((jclass? t) (jclass-name t))
+          (else #f))))
 
 ;; The value LOCAL holds in FRAME.
 (define (od-local-value local frame)
@@ -701,8 +758,22 @@
         (unbox (vector-ref frame (car sl)))
         (vector-ref frame sl))))
 
+;; LOCALS with the instance that the places among them read, under a name of its own
+;; when another local has taken its name.
+(define (od-with-self locals)
+  (let* ((place (find od-local-place locals)) (self (and place (od-place-self place))))
+    (if (or (not self) (memq self locals))
+        locals
+        (let ((alias (make-od-local (symbol-t-name (jolt-gensym)) (od-local-slot self))))
+          (cons alias
+                (map (lambda (l)
+                       (if (od-local-place l)
+                           (make-od-local (od-local-name l) (od-local-slot l) (od-local-kind-of l) (od-local-tag l)
+                                          (cons alias (cdr (od-local-place l))))
+                           l))
+                     locals))))))
 ;; Keep only the innermost (first-seen) binding for each local name in `env`.
-(define (od-dedup-env env)
+(define (od-innermost env)
   (let loop ((e env) (seen '()) (acc '()))
     (if (null? e)
         (reverse acc)
@@ -710,6 +781,7 @@
           (if (member nm seen)
               (loop (cdr e) seen acc)
               (loop (cdr e) (cons nm seen) (cons (car e) acc)))))))
+(define (od-dedup-env env) (od-with-self (od-innermost env)))
 
 ;; Record one macro expansion made by OD so a fallback compile replays it once.
 ;; The second field is FORM with sets for the reader's set forms, which a core macro
@@ -730,6 +802,13 @@
                  (make-eq-hashtable) form))
            (nf* (and (or made? (not (eq? nf form))) nf)))
       (set-box! exp-box (cons (vector form nf* expanded) (unbox exp-box))))))
+;; One macro step on FORM, recorded in EXP-BOX -> the expansion, or an hc-raised for an
+;; expander that throws. FORM is then the compiler's, which takes what was raised from the
+;; record and reports it at its place, without running the expander again.
+(define (od-expand-recorded ctx form env objx exp-box)
+  (let ((expanded (guard (e (#t (make-hc-raised e))) (od-expand-1 ctx form env objx))))
+    (od-record-expansion! exp-box form expanded)
+    expanded))
 
 ;; Run `jolt-compile-eval-form-fallback` with any expansions already recorded in
 ;; `exp-box` installed in `hc-replay-expansions` so macros do not expand twice.
@@ -756,16 +835,189 @@
   ;; identity cannot escape).
   ;; site?: #t while compiling what a top-level def's value evaluates outside
   ;; any fn, whose calls name themselves if they throw (od-sited).
+  ;; life: the od-life of what is being compiled.
+  ;; reads: (local box ...) for the last reads, so far, of each local it may empty.
   (fields punt-k cenv actx (mutable ltvs) exp-box (mutable pending-def)
-          size-box tier-ctx (mutable call-head?) (mutable site?))
-  (nongenerative jolt-od-cctx-v7)
+          size-box tier-ctx (mutable call-head?) (mutable site?) (mutable life) (mutable reads))
+  (nongenerative jolt-od-cctx-v8)
   (protocol (lambda (new)
               (case-lambda
-                ((punt-k cenv actx ltvs exp-box)
-                 (new punt-k cenv actx ltvs exp-box #f #f #f #f #f))
-                ((punt-k cenv actx ltvs exp-box size-box tier-ctx)
-                 (new punt-k cenv actx ltvs exp-box #f size-box tier-ctx #f #f))))))
+                ((punt-k cenv actx ltvs exp-box life)
+                 (new punt-k cenv actx ltvs exp-box #f #f #f #f #f life '()))
+                ((punt-k cenv actx ltvs exp-box size-box tier-ctx life)
+                 (new punt-k cenv actx ltvs exp-box #f size-box tier-ctx #f #f life '()))))))
 
+;; --- a local's last use ------------------------------------------------------
+;; The reference empties a local at its last use (Compiler's LocalBindingExpr), so what
+;; a loop or a call walks is not held by the local it came in. So does the code here:
+;; the last read of a local empties its slot in the frame. Which read is the last comes
+;; out as a form compiles, since its parts compile in the order they run: a read makes a
+;; box of #t, the next read on its path sets that to #f, and a read whose box still has
+;; #t when it runs empties the slot. A form whose parts compile in another order is
+;; compiled under od-no-life, where a read empties nothing.
+;;
+;; What compiles when it is reached (a branch, a catch, a fn) is a read, where it
+;; stands, of each local it may name, and is given no others (od-defer).
+;;
+;; An od-life says which locals a piece of code may empty: those it binds, whose slots
+;; start at FLOOR, and those around it that are in FREE. A loop's body runs again, so
+;; it may empty none around it. ONCE is #f, or (n . slot) in a ^:once fn, which may
+;; empty its N captures as well, both in the frame and in the vector they came in,
+;; which SLOT has.
+(define-record-type od-life
+  (fields floor free once)
+  (nongenerative jolt-od-life-v1))
+(define od-no-life (make-od-life (most-positive-fixnum) '() #f))
+
+(define (od-with-life cctx life thunk)
+  (let ((outer (od-cctx-life cctx)))
+    (od-cctx-life-set! cctx life)
+    (let ((v (thunk)))
+      (od-cctx-life-set! cctx outer)
+      v)))
+
+;; L is read here: the read's box, or #f when the slot is to be kept.
+(define (od-note-read! cctx l)
+  (let* ((reads (od-cctx-reads cctx))
+         (prior (assq l reads))
+         (others (if prior (remq prior reads) reads))
+         (life (od-cctx-life cctx))
+         (slot (od-local-slot l))
+         (b (and (fixnum? slot) (not (od-local-place l))
+                 (or (fx>=? slot (od-life-floor life)) (memq l (od-life-free life)))
+                 (box #t))))
+    (when prior (for-each (lambda (b) (set-box! b #f)) (cdr prior)))
+    (od-cctx-reads-set! cctx (if b (cons (list l b) others) others))
+    b))
+;; After both branches of an if, whose last reads are all last ones: OTHER has those of
+;; the branch compiled first, as od-cctx-reads was after it.
+(define (od-join-reads! cctx other)
+  (for-each
+    (lambda (e)
+      (let* ((reads (od-cctx-reads cctx)) (e2 (assq (car e) reads)))
+        (cond ((not e2) (od-cctx-reads-set! cctx (cons e reads)))
+              ((not (eq? e e2))
+               (od-cctx-reads-set! cctx (cons (append e (cdr e2)) (remq e2 reads)))))))
+    other))
+;; The reads of LOCALS by code that compiles when it is reached, as (local . box) pairs.
+;; Once all around that code has compiled, od-last answers the locals it is the last to
+;; read.
+(define (od-note-reads! cctx locals)
+  (let loop ((ls locals) (acc '()))
+    (if (null? ls)
+        acc
+        (let ((b (od-note-read! cctx (car ls))))
+          (loop (cdr ls) (if b (cons (cons (car ls) b) acc) acc))))))
+(define (od-last reads)
+  (let loop ((rs reads) (acc '()))
+    (cond ((null? rs) acc)
+          ((unbox (cdar rs)) (loop (cdr rs) (cons (caar rs) acc)))
+          (else (loop (cdr rs) acc)))))
+
+;; A ^:once fn that runs again finds nil in a capture it has read for the last time, as
+;; the reference's field is.
+(define (od-empty-slot! frame slot once)
+  (vector-set! frame slot #!bwp)
+  (when (and once (fx<? slot (car once)))
+    (vector-set! (vector-ref frame (cdr once)) slot jolt-nil)))
+(define (od-empty-slots! frame locals once)
+  (for-each (lambda (l) (od-empty-slot! frame (od-local-slot l) once)) locals))
+
+;; Set by run-corpus.ss (JOLT_CORPUS_READS): called with the name of a local whose read
+;; finds its slot empty, which is an error in this file, a part that compiles ahead of
+;; one it runs after.
+(define od-emptied-read! #f)
+;; The code of a read of L, whose slot is a plain one.
+(define (od-read-local cctx l)
+  (let* ((slot (od-local-slot l))
+         (once (od-life-once (od-cctx-life cctx)))
+         (last? (od-note-read! cctx l))
+         (read
+          (cond
+            ((not last?) (lambda (frame) (vector-ref frame slot)))
+            ((and once (fx<? slot (car once)))
+             (lambda (frame)
+               (let ((v (vector-ref frame slot)))
+                 (when (unbox last?) (od-empty-slot! frame slot once))
+                 v)))
+            (else
+             (lambda (frame)
+               (let ((v (vector-ref frame slot)))
+                 (when (unbox last?) (vector-set! frame slot #!bwp))
+                 v))))))
+    (if od-emptied-read!
+        (lambda (frame)
+          (let ((v (read frame)))
+            (when (eq? v #!bwp) (od-emptied-read! (od-local-name l)))
+            v))
+        read)))
+
+;; The locals of ENV that FORM may read, and whether a macro that is not clojure.core's
+;; is in it. That one, or a var's :inline fn, may read any, and a macro of clojure.core
+;; none that its form does not name, but for proxy-super, which reads `this`.
+(define (od-locals-named actx env form)
+  (define named '())
+  (define macro? #f)
+  (define any? #f)
+  (define (add! l) (unless (memq l named) (set! named (cons l named))))
+  (define (name! nm) (let ((l (od-env-local env nm))) (and l (begin (add! l) #t))))
+  (define (quote? h)
+    (and (symbol-t? h) (jolt-nil? (hc-sym-ns h)) (string=? (symbol-t-name h) "quote")))
+  (define (called! c)
+    (let ((core? (string=? (var-cell-ns c) "clojure.core")))
+      (cond ((not (macro-var? c))
+             (let ((m (and (not core?) (var-cell-meta c))))
+               (when (and (pmap? m) (not (jolt-nil? (jolt-get m od-kw-inline jolt-nil)))) (set! any? #t))))
+            ((not core?) (set! macro? #t))
+            ((string=? (var-cell-name c) "proxy-super") (name! "this")))))
+  (define (scan-meta m quoted?)
+    (when (pmap? m)
+      (pmap-fold m (lambda (k v a) (unless (or (fixnum? v) (string? v)) (scan v quoted?)) a) #f)))
+  (define (scan-pvec f quoted?)
+    (let ((n (pvec-count f)))
+      (let loop ((i 0))
+        (when (fx<? i n) (scan (pvec-nth-d f i jolt-nil) quoted?) (loop (fx+ i 1))))))
+  (define (scan-list xs quoted?)
+    (when (pair? xs)
+      (let ((quoted? (or quoted? (quote? (car xs)))))
+        (for-each (lambda (x) (scan x quoted?)) xs))))
+  (define (scan f quoted?)
+    (cond
+      (macro? #f)
+      ((symbol-t? f)
+       (scan-meta (hc-sym-meta f) quoted?)
+       (unless (or (and (jolt-nil? (hc-sym-ns f)) (name! (symbol-t-name f))) quoted?)
+         (let ((c (hc-resolve-cell actx f))) (when c (called! c)))))
+      ((pair? f) (scan-list f quoted?))
+      ((pvec? f) (scan-meta (hc-coll-meta f) quoted?) (scan-pvec f quoted?))
+      ((or (cseq? f) (jolt-lazyseq? f))
+       (scan-meta (hc-coll-meta f) quoted?) (scan-list (seq->list f) quoted?))
+      ((pmap? f)
+       (scan-meta (hc-coll-meta f) quoted?)
+       (pmap-fold f (lambda (k v a) (scan k quoted?) (scan v quoted?) a) #f))
+      ((hc-set? f) (scan-meta (hc-coll-meta f) quoted?) (scan-pvec (hc-set-items f) quoted?))
+      (else #f)))
+  (scan form #f)
+  (values (if (or macro? any?) (od-innermost env) named) macro?))
+;; Does FORM mention a macro that is not clojure.core's, outside a quote?
+(define (od-mentions-foreign-macro? actx form)
+  (let-values (((named macro?) (od-locals-named actx '() form))) macro?))
+;; LOCALS and the instances that the places among them read.
+(define (od-with-instances locals)
+  (fold-left (lambda (ls l)
+               (let ((self (and (od-local-place l) (od-place-self l))))
+                 (if (and self (not (memq self ls))) (cons self ls) ls)))
+             locals locals))
+;; FORM, in ENV, compiles when it is reached. The locals it may read, which are the ones
+;; it is given, as another may be empty by then, and the reads it is (od-note-reads!).
+(define (od-defer cctx env form)
+  (if (null? env)
+      (values '() '())
+      (let-values (((named macro?) (od-locals-named (od-cctx-actx cctx) env form)))
+        (let ((ls (od-with-instances named)))
+          (values (filter (lambda (l) (memq l ls)) env) (od-note-reads! cctx ls))))))
+
+;; --- what a tier-up needs to know --------------------------------------------
 ;; What an arity's on-demand compile, and its lazy branches' and catches' after it,
 ;; learn that deciding its tier-up needs (od-try-tier-arity!). Everything is under
 ;; od-lazy-mu, and only while open?: the decision closes it, dropping the lists so
@@ -838,7 +1090,8 @@
 
 ;; CCTX for a form whose parts the enclosing arity's tier-up need not know of.
 (define (od-cctx-untiered cctx)
-  (make-od-cctx (od-cctx-punt-k cctx) (od-cctx-cenv cctx) (od-cctx-actx cctx) '() (od-cctx-exp-box cctx)))
+  (make-od-cctx (od-cctx-punt-k cctx) (od-cctx-cenv cctx) (od-cctx-actx cctx) '() (od-cctx-exp-box cctx)
+                od-no-life))
 
 (define (od-cctx-ns cctx)
   (od-compile-env-ns (od-cctx-cenv cctx)))
@@ -876,27 +1129,33 @@
     ((hc-invoke-rewriter) 'invoke-rewrite)
     (else #f)))
 
-;; Grow frame vector from `live-n` live slots to `needed` slots.
-(define (od-grow-frame frame live-n needed)
+;; Grow frame vector from `live-n` live slots to `needed` slots. LAST are the locals
+;; that only code running on the new one still reads.
+(define (od-grow-frame frame live-n needed last)
   (let ((nf (make-vector needed #!bwp))
         (copy-n (fxmin live-n (vector-length frame))))
     (let loop ((i 0))
       (when (fx<? i copy-n)
         (vector-set! nf i (vector-ref frame i))
         (loop (fx+ i 1))))
+    (od-empty-slots! frame last #f)
     nf))
 
-;; Copy live outer slots [0..k-1] into a fresh closure capture vector.
-(define (od-copy-caps frame k)
-  (if (fxzero? k)
-      od-empty-frame
-      (let ((c (make-vector k #!bwp))
-            (n (fxmin k (vector-length frame))))
-        (let loop ((i 0))
-          (when (fx<? i n)
-            (vector-set! c i (vector-ref frame i))
-            (loop (fx+ i 1))))
-        c)))
+;; What a fn made here captures of FRAME: SLOTS of it, in a vector of K, one for each
+;; slot the frame has around the fn. READS are the reads that is (od-note-reads!), in a
+;; fn of ONCE (od-life).
+(define (od-copy-caps frame k slots reads once)
+  (let ((c (make-vector k #!bwp)))
+    (let loop ((ss slots))
+      (when (pair? ss)
+        (vector-set! c (car ss) (vector-ref frame (car ss)))
+        (loop (cdr ss))))
+    (let loop ((rs reads))
+      (when (pair? rs)
+        (when (unbox (cdar rs)) (od-empty-slot! frame (od-local-slot (caar rs)) once))
+        (loop (cdr rs))))
+    c))
+(define (od-frame-slot l) (let ((s (od-local-slot l))) (if (pair? s) (car s) s)))
 
 ;; Build &env pmap for macro expansion ONLY when lexical locals exist.
 (define (od-amp-env env)
@@ -910,9 +1169,16 @@
 ;; Expand one macro step on `form` in `ctx`/`env`.
 ;; Runs hc-sq-expand-all first (zero-alloc when no syntax-quote is present)
 ;; so macros inspecting their args see lowered backticks.
-(define (od-expand-1 ctx form env)
-  (let ((f (hc-sq-expand-all ctx form)))
-    (hc-propagate-pos form (hc-expand-1-raw ctx f (od-amp-env env)))))
+;; OBJX is the class path the expander sees around FORM (jolt.analyzer.objx
+;; expand-1-in), which a reify names its class by: od-objx-path's, or :top.
+(define od-objx-cell #f)
+(define (od-expand-1 ctx form env objx)
+  (unless od-objx-cell
+    (set! od-objx-cell (var-cell-lookup "jolt.analyzer.objx" "*objx*")))
+  (let* ((f (hc-sq-expand-all ctx form))
+         (step (lambda () (hc-expand-1-raw ctx f (od-amp-env env)))))
+    (hc-propagate-pos form
+      (if od-objx-cell (dyn-with-frame (list (cons od-objx-cell objx)) step) (step)))))
 
 ;; Unwrap (with-meta [params] meta) -> [params], the metadata on it.
 (define (od-strip-arglist-meta x)
@@ -1116,12 +1382,14 @@
 ;; the enclosing class (or the namespace), then $name for a fn a def names at
 ;; namespace level, $name__N for one a def names inside another class or for a
 ;; named fn, $fn__N for any other; a top-level form that is not a def is the
-;; class ns$evalN. N comes from objx-pos-id, from the form's position counted
+;; class ns$evalN; a type's method is OF the class its arglist names, and code the
+;; reference has inline is in the class around it. N comes from objx-pos-id, from
+;; the form's position counted
 ;; from the top-level form's first line, so a fn is named the same here as on
 ;; the compiled path. The analyzer's other classes (a try or loop wrapped in a
-;; fn of its own, a type's methods) are not tracked: a fn inside one names
-;; itself after the fn around it.
-(define od-kw-form-hash (keyword "jolt.analyzer" "form-hash"))
+;; fn of its own) are not tracked: a fn inside one names itself after the fn
+;; around it.
+(define od-kw-form-hash (keyword "jolt.analyzer.objx" "form-hash"))
 (define od-kw-jolt-defn (keyword "jolt" "defn"))
 (define od-pos-id-cell #f)
 
@@ -1141,19 +1409,23 @@
   (let ((m (hc-sym-meta sym)))
     (and (pmap? m) (jolt-truthy? (jolt-get m od-kw-jolt-defn jolt-nil)))))
 
+;; THUNK with a class's position counted as the unit CENV is of counts it.
+(define (od-with-unit cenv thunk)
+  (parameterize ((jolt-emit-line-base (od-compile-env-line-base cenv))
+                 (jolt-emit-form (od-compile-env-unit cenv)))
+    (thunk)))
+
 (define (od-pos-id cenv form hash?)
   (unless od-pos-id-cell
-    (set! od-pos-id-cell (var-cell-lookup "jolt.analyzer" "objx-pos-id")))
+    (set! od-pos-id-cell (var-cell-lookup "jolt.analyzer.objx" "objx-pos-id")))
   (let* ((pos (hc-form-position form))
-         (pos (if (and hash? (pmap? pos) (od-compile-env-line-base cenv))
-                  (jolt-assoc1 pos od-kw-form-hash
-                               (parameterize ((jolt-emit-form (od-compile-env-unit cenv)))
-                                 (jolt-emit-form-hash)))
-                  pos))
-         (id (if od-pos-id-cell
-                 (parameterize ((jolt-emit-line-base (od-compile-env-line-base cenv)))
-                   (jolt-invoke (var-cell-deref od-pos-id-cell) pos))
-                 #f)))
+         (id (and od-pos-id-cell
+                  (od-with-unit cenv
+                    (lambda ()
+                      (jolt-invoke (var-cell-deref od-pos-id-cell)
+                                   (if (and hash? (pmap? pos) (jolt-emit-line-base))
+                                       (jolt-assoc1 pos od-kw-form-hash (jolt-emit-form-hash))
+                                       pos)))))))
     (cond ((string? id) id)
           ((number? id) (number->string id))
           (else (od-next-anon-id)))))
@@ -1174,6 +1446,13 @@
 (define (od-top-eval-class cenv form)
   (string-append (class-munge-name (od-compile-env-ns cenv))
                  (od-class-seg (string-append "eval" (od-pos-id cenv form #t)))))
+
+;; The path of the class code under CENV sits in, or nil at namespace level.
+(define od-kw-class (keyword #f "class"))
+(define od-kw-top (keyword #f "top"))
+(define (od-objx-path cenv)
+  (let ((c (od-compile-env-objx cenv)))
+    (if c (jolt-vector (jolt-assoc1 empty-pmap od-kw-class c)) jolt-nil)))
 
 ;; KIND is named (a named fn), def (a fn a def names NAME) or fn.
 (define (od-fn-class-name cenv form kind name)
@@ -1202,9 +1481,10 @@
 ;; An arity's on-demand code. size-box: its frame size, which a lazy branch may
 ;; grow. direct: when the compiler took the arity, its procedure, or (factory .
 ;; outer-env) for one with captures; else #f. lazy?: may a branch grow the frame?
+;; caps-slot: where the body of a ^:once fn has the vector of its captures, else #f.
 (define-record-type od-arity-code
-  (fields size-box body pbase self-slot direct lazy?)
-  (nongenerative jolt-od-arity-code-v1))
+  (fields size-box body pbase self-slot direct lazy? caps-slot)
+  (nongenerative jolt-od-arity-code-v2))
 
 (define-record-type od-lazy-arity
   (fields n-fixed variadic? pvec raw-body
@@ -1231,8 +1511,10 @@
           class-name
           (mutable class-token)
           ;; the var's name for a defn's fn (od-defn-self-name), or #f
-          defn-name)
-  (nongenerative jolt-od-lazy-fn-spec-v4))
+          defn-name
+          ;; is it ^:once, with captures to let go of?
+          once?)
+  (nongenerative jolt-od-lazy-fn-spec-v5))
 
 ;; Report the class name of a lazy fn so
 ;; (class f), (str f) and ArityException messages name it as the compiled path
@@ -1337,36 +1619,6 @@
 (define (od-foreign-macro? actx h)
   (let ((c (hc-resolve-cell actx h)))
     (and c (macro-var? c) (not (string=? (var-cell-ns c) "clojure.core")))))
-;; Does FORM mention any symbol outside quote that resolves to a non-clojure.core
-;; macro (including non-head positions such as (-> x my-macro) or plain lists)?
-(define (od-mentions-foreign-macro? actx form)
-  (let scan ((form form))
-    (cond
-      ((symbol-t? form) (od-foreign-macro? actx form))
-      ((pair? form)
-       (let ((h (car form)))
-         (if (and (symbol-t? h) (jolt-nil? (hc-sym-ns h))
-                  (string=? (symbol-t-name h) "quote"))
-             #f
-             (or (scan h) (scan (cdr form))))))
-      ((pvec? form)
-       (let ((n (pvec-count form)))
-         (let loop ((i 0))
-           (and (fx<? i n) (or (scan (pvec-nth-d form i jolt-nil)) (loop (fx+ i 1)))))))
-      ((pmap? form)
-       (pmap-fold form (lambda (k v a) (or a (scan k) (scan v))) #f))
-      ((hc-set? form)
-       (scan (hc-set-items form)))
-      ((or (cseq? form) (jolt-lazyseq? form))
-       (let ((items (seq->list form)))
-         (and (pair? items)
-              (let ((h (car items)))
-                (if (and (symbol-t? h) (jolt-nil? (hc-sym-ns h))
-                         (string=? (symbol-t-name h) "quote"))
-                    #f
-                    (let loop ((xs items))
-                      (and (pair? xs) (or (scan (car xs)) (loop (cdr xs))))))))))
-      (else #f))))
 (define (od-mentions-recur? actx form)
   (let scan ((form form))
     (cond
@@ -1393,31 +1645,32 @@
                           (or (scan (car xs)) (loop (cdr xs)))))))))))
       (else #f))))
 
+;; A parameter list: how many are fixed, whether one is a rest, and whether each is a
+;; plain symbol. The count is #f for a list no fn has (hints.clj parse-params): a
+;; qualified name, or an & that other than one name follows.
 (define (od-scan-params pvec)
+  (define (amp? p) (and (symbol-t? p) (string=? (symbol-t-name p) "&")))
+  (define (qualified? p) (and (symbol-t? p) (not (jolt-nil? (hc-sym-ns p)))))
   (let ((n (pvec-count pvec)))
-    (let loop ((i 0) (nf 0) (var? #f) (plain? #t))
+    (let loop ((i 0) (plain? #t))
       (if (fx>=? i n)
-          (values nf var? plain?)
+          (values i #f plain?)
           (let ((p (pvec-nth-d pvec i jolt-nil)))
             (cond
-              ((and (symbol-t? p) (jolt-nil? (hc-sym-ns p))
-                    (string=? (symbol-t-name p) "&"))
-               (if (fx=? (fx+ i 2) n)
-                   (let ((rp (pvec-nth-d pvec (fx+ i 1) jolt-nil)))
-                     (values nf #t (and plain? (symbol-t? rp))))
-                   (values nf #t #f)))
-              (var? (values nf #t #f))
-              (else
-               (loop (fx+ i 1) (fx+ nf 1) #f (and plain? (symbol-t? p))))))))))
+              ((qualified? p) (values #f #f #f))
+              ((amp? p)
+               (let ((rp (and (fx=? (fx+ i 2) n) (pvec-nth-d pvec (fx+ i 1) jolt-nil))))
+                 (if (or (not rp) (amp? rp) (qualified? rp))
+                     (values #f #t #f)
+                     (values i #t (and plain? (symbol-t? rp))))))
+              (else (loop (fx+ i 1) (and plain? (symbol-t? p))))))))))
 
-;; Does raw body start with a {:pre [...] :post [...]} condition map?
-(define (od-has-prepost? raw-body)
+;; Does a map lead the body of a fn, with a form after it? It is the condition map,
+;; which is no code of the body, whether or not it has :pre or :post.
+(define (od-has-conditions? raw-body)
   (and (pair? raw-body)
        (pair? (cdr raw-body))
-       (hc-map? (car raw-body))
-       (let ((m (car raw-body)))
-         (or (not (jolt-nil? (jolt-get m od-kw-pre jolt-nil)))
-             (not (jolt-nil? (jolt-get m od-kw-post jolt-nil)))))))
+       (hc-map? (car raw-body))))
 
 ;; Extract fixed param names (list of strings) and optional rest param name (string or #f)
 ;; from a plain-symbol pvec.
@@ -1445,7 +1698,7 @@
 ;; Returns (values expanded-pvec expanded-body-list) or #f on unexpected shape.
 (define (od-expand-arity-via-fn actx pvec raw-body env)
   (let* ((form (apply jolt-list (cons od-sym-core-fn (cons pvec raw-body))))
-         (exp (od-expand-1 actx form env)))
+         (exp (od-expand-1 actx form env jolt-nil)))
     (if (and (cseq? exp) (not (empty-list-t? exp)))
         (let* ((items (seq->list exp))
                (rest1 (cdr items))
@@ -1496,20 +1749,22 @@
 ;; the outer form) so nested fns compile with identical class names.
 ;; DEFN-SELF-NAME is od-defn-self-name's answer; it does not name the class, which
 ;; :jolt/objx has. CONST-SYMS are bound outside OUTER-ENV, to be applied first
-;; (od-apply-const-vals).
+;; (od-apply-const-vals). A place in OUTER-ENV is one inside too (od-compile-fn), which
+;; the mark that kept it one says to the compiler.
 (define (od-wrap-arity-for-fallback spec cenv pvec raw-body outer-env defn-self-name const-syms)
   (let* ((cls (od-lazy-fn-spec-class-name spec))
-         (pvec* (if (string? cls)
-                    (let ((m (jolt-meta pvec)))
-                      (jolt-with-meta pvec
-                        (jolt-assoc1 (if (pmap? m) m empty-pmap) od-kw-jolt-objx cls)))
-                    pvec))
+         (mark (lambda (v k x)
+                 (let ((m (jolt-meta v)))
+                   (jolt-with-meta v (jolt-assoc1 (if (pmap? m) m empty-pmap) k x)))))
+         (pvec* (if (string? cls) (mark pvec od-kw-jolt-objx cls) pvec))
+         (pvec* (if (exists od-local-place outer-env) (mark pvec* od-kw-same-objx #t) pvec*))
+         (fn* (if (od-lazy-fn-spec-once? spec) od-sym-once-fn* od-sym-fn*))
          (fn-form
           (if defn-self-name
               (let ((self-sym (jolt-symbol/meta #f defn-self-name
                                                 (jolt-assoc1 empty-pmap od-kw-jolt-defn #t))))
-                (apply jolt-list (cons od-sym-fn* (cons self-sym (cons pvec* raw-body)))))
-              (apply jolt-list (cons od-sym-fn* (cons pvec* raw-body)))))
+                (apply jolt-list (cons fn* (cons self-sym (cons pvec* raw-body)))))
+              (apply jolt-list (cons fn* (cons pvec* raw-body)))))
          (wrapped1 (if (null? outer-env) fn-form (od-capture-fn outer-env fn-form)))
          (wrapped0 (if (null? const-syms) wrapped1 (od-wrap-const-syms const-syms wrapped1)))
          (lb (od-compile-env-line-base cenv)))
@@ -1545,7 +1800,7 @@
                    (needs-expand?
                     (and (od-lazy-fn-spec-is-fn-macro? spec)
                          (let-values (((nf var? plain?) (od-scan-params pvec0)))
-                           (or (not plain?) (od-has-prepost? raw-body0))))))
+                           (or (not plain?) (od-has-conditions? raw-body0))))))
               (let-values (((pvec raw-body)
                             (if needs-expand?
                                 (let-values (((ep eb) (od-expand-arity-via-fn actx pvec0 raw-body0 cap-env)))
@@ -1564,7 +1819,13 @@
                                          (cons (make-od-local rest-name slot) e)
                                          e)
                                      (loop (cdr ps) (fx+ slot 1) (cons (make-od-local (car ps) slot #f (od-param-tag pvec (car ps))) e)))))
-                         (next-slot (fx+ pbase nparams))
+                         ;; one that recurs to its start reads its captures again
+                         (caps-slot (and (od-lazy-fn-spec-once? spec)
+                                         (not (exists (lambda (f) (od-mentions-recur? actx f)) raw-body))
+                                         (fx+ pbase nparams)))
+                         (next-slot (fx+ pbase nparams (if caps-slot 1 0)))
+                         (life (make-od-life pbase (if caps-slot cap-env '())
+                                             (and caps-slot (cons nc caps-slot))))
                          (max-box (box next-slot))
                          (tier-eligible? (and (fx>? (od-tier-threshold) 0)
                                               (not (od-has-letfn-local? outer-env))))
@@ -1578,7 +1839,7 @@
                               (when (or (od-prim-hinted-params? pvec0) (od-prim-hinted-params? pvec))
                                 (punt-k (cons 'punt 'prim-hint)))
                               (let ((cctx (make-od-cctx punt-k cenv actx '() exp-box
-                                                        max-box tier-ctx)))
+                                                        max-box tier-ctx life)))
                                 (let ((bfn (od-compile-body raw-body cctx env1 next-slot max-box rtarget #t)))
                                   (let ((ltvs (reverse (od-cctx-ltvs cctx))))
                                     (unless (null? ltvs)
@@ -1598,7 +1859,7 @@
                                            proc0
                                            (cons proc0 outer-env))))
                           (let* ((cap-caller (and (pair? outer-env)
-                                                  (od-make-frame-capture-caller proc0 outer-env)))
+                                                  (od-make-frame-capture-caller proc0 outer-env #f)))
                                  (fb-fn
                                   (if (null? outer-env)
                                       (lambda (frame)
@@ -1618,7 +1879,7 @@
                                                                (append (reverse acc) (od-rest-args (vector-ref frame (fx+ pbase nf))))
                                                                (reverse acc))))))
                                           (apply p args)))))
-                                 (compiled (make-od-arity-code (box next-slot) fb-fn pbase self-slot direct #f)))
+                                 (compiled (make-od-arity-code (box next-slot) fb-fn pbase self-slot direct #f #f)))
                             (jolt-with-mutex od-lazy-mu
                               (unless (od-lazy-arity-compiled arity)
                                 (od-lazy-arity-compiled-set! arity compiled)
@@ -1629,7 +1890,7 @@
                           (let* ((dt (- (jolt-mono-nanos) t0))
                                  (refused (and tier-ctx (od-tier-ctx-refusal tier-ctx)))
                                  (lazy? (or (not tier-ctx) (pair? (od-tier-ctx-branches tier-ctx))))
-                                 (compiled (make-od-arity-code max-box res pbase self-slot #f lazy?)))
+                                 (compiled (make-od-arity-code max-box res pbase self-slot #f lazy? caps-slot)))
                             (if refused
                                 (od-tier-ctx-close! tier-ctx)
                                 (begin
@@ -1797,8 +2058,22 @@
          (self-slot (od-arity-code-self-slot compiled))
          (direct (od-arity-code-direct compiled))
          (has-lazy? (od-arity-code-lazy? compiled))
+         (caps-slot (od-arity-code-caps-slot compiled))
          (native (and direct (od-instantiate-direct direct caps self-slot self-box))))
     (or native
+        (and caps-slot
+             (let ((frame (lambda ()
+                            (let ((f (od-make-frame (unbox size-box) caps self-slot self-box)))
+                              (vector-set! f caps-slot caps)
+                              f))))
+               (if (and (fxzero? nf) (not variadic?))
+                   (lambda () (body (frame)))
+                   (lambda args
+                     (let ((f (frame)))
+                       (if variadic?
+                           (od-fill-variadic-args! f pb nf args)
+                           (od-fill-args! f pb args))
+                       (body f))))))
         (if variadic?
             (case nf
               ((0) (lambda r
@@ -2093,15 +2368,18 @@
 
 ;; Build an `od-lazy-fn-spec` from raw fn clauses WITHOUT analyzing any body.
 ;; `rest-items` is either `([params] body...)` or `(([p1] b1...) ([p2] b2...) ...)`.
-(define (od-make-lazy-fn-spec cenv fn-name rest-items env nc is-fn-macro? cctx class-name defn-name)
+(define (od-make-lazy-fn-spec cenv fn-name rest-items env nc is-fn-macro? cctx class-name defn-name once?)
   (when (null? rest-items)
     (od-punt! cctx 'invalid-fn))
   (let* ((first0 (od-strip-arglist-meta (car rest-items)))
+         (arity
+          (lambda (pv body)
+            (let-values (((nf var? plain?) (od-scan-params pv)))
+              (unless (and nf (or plain? is-fn-macro?)) (od-punt! cctx 'invalid-fn-params))
+              (make-od-lazy-arity nf var? pv body #f))))
          (arities
           (cond
-            ((pvec? first0)
-             (let-values (((nf var? plain?) (od-scan-params first0)))
-               (list (make-od-lazy-arity nf var? first0 (cdr rest-items) #f))))
+            ((pvec? first0) (list (arity first0 (cdr rest-items))))
             ((and (cseq? first0) (not (empty-list-t? first0)))
              (map (lambda (cl)
                     (unless (and (cseq? cl) (not (empty-list-t? cl)))
@@ -2110,8 +2388,7 @@
                            (pv (od-strip-arglist-meta (car es))))
                       (unless (pvec? pv)
                         (od-punt! cctx 'invalid-fn-params))
-                      (let-values (((nf var? plain?) (od-scan-params pv)))
-                        (make-od-lazy-arity nf var? pv (cdr es) #f))))
+                      (arity pv (cdr es))))
                   rest-items))
             (else (od-punt! cctx 'invalid-fn-params))))
          (single? (fx=? (length arities) 1))
@@ -2153,7 +2430,7 @@
         (set! od-stat-fns-created (+ od-stat-fns-created 1)))
       (make-od-lazy-fn-spec cenv fn-name nc env mask vfixed single?
                             (and single? (car arities)) fvec var-ar
-                            is-fn-macro? class-name #f defn-name))))
+                            is-fn-macro? class-name #f defn-name (and once? (fx>? nc 0))))))
 
 (define (od-own-meta? form)
   (let ((m (hc-coll-meta form)))
@@ -2225,44 +2502,80 @@
          (named? (and (pair? rest0) (symbol-t? (car rest0))))
          (fn-name (and named? (symbol-t-name (car rest0))))
          (rest-items (if named? (cdr rest0) rest0))
-         (_ (when (od-mentions-kinded-local? env rest-items)
+         (_ (when (od-mentions-typed-local? cctx env rest-items)
               (od-punt! cctx 'numeric-kind)))
          ;; metadata of its own is the fn's: the compiler puts it there
          (_ (when (od-own-meta? form) (od-punt! cctx 'fn-meta)))
          (cenv (od-cctx-cenv cctx))
          (pd (od-cctx-pending-def cctx))
          (def-name (and pd (eq? (car pd) form) (cdr pd)))
+         (alm (od-first-arglist-meta rest-items))
+         (same-objx? (od-same-objx-fn? (car items) alm))
+         (own-cls (jolt-get alm od-kw-jolt-objx jolt-nil))
          (cls (cond
+                ((string? own-cls) own-cls)
+                (same-objx? (od-compile-env-objx cenv))
                 ((and named? (not (od-defn-self-name? (car rest0))))
                  (od-fn-class-name cenv form 'named fn-name))
                 (def-name (od-fn-class-name cenv form 'def def-name))
                 (named? (od-fn-class-name cenv form 'def fn-name))
                 (else (od-fn-class-name cenv form 'fn #f))))
-         ;; Inner fns that reference no outer local (and no foreign macro that
-         ;; could inspect &env) need not capture the enclosing frame at all.
-         ;; A nested fn mentioning a foreign macro or a constant/inline-const
-         ;; also makes the enclosing arity ineligible for tier-up.
-         (has-foreign-macro? (od-mentions-foreign-macro? (od-cctx-actx cctx) rest-items))
-         (_ (when has-foreign-macro? (od-refuse-tier! cctx 'nested-macro)))
+         ;; It captures the locals it may read and no others. A nested fn mentioning a
+         ;; foreign macro or a constant/inline-const also makes the enclosing arity
+         ;; ineligible for tier-up.
+         (scan (let-values (((named macro?) (od-locals-named (od-cctx-actx cctx) env rest-items)))
+                 (cons named macro?)))
+         (named (car scan))
+         (_ (when (cdr scan) (od-refuse-tier! cctx 'nested-macro)))
          (_ (when (and (od-cctx-tier-ctx cctx)
                        (od-mentions-tier-const? (od-cctx-actx cctx) rest-items))
               (od-refuse-tier! cctx 'nested-const)))
-         (captures-none?
-          (or (fxzero? next-slot)
-              (and (not has-foreign-macro?)
-                   (not (od-mentions-any? (map od-local-name env) rest-items)))))
-         (cap-env (if captures-none? '() env))
-         (cap-nc (if captures-none? 0 next-slot))
+         ;; A deftype's mutable field is captured as the value it holds when the fn is
+         ;; made, a plain local in the fn (jolt.analyzer capture-places), but stays a
+         ;; place in code the reference has inline.
+         (by-value? (and (exists od-local-place named) (not same-objx?)))
+         (places (if by-value? (filter od-local-place named) '()))
+         (captured (if by-value? named (od-with-instances named)))
+         (cap-env (map (lambda (l)
+                         (if (and by-value? (od-local-place l))
+                             (make-od-local (od-local-name l) (od-local-slot l) #f
+                                            (od-sym-tag (od-place-binder l)))
+                             l))
+                       (filter (lambda (l) (memq l captured)) env)))
+         (cap-nc (if (null? cap-env) 0 next-slot))
+         (slots (map od-frame-slot cap-env))
+         (reads (od-note-reads! cctx (od-with-instances named)))
+         (once (od-life-once (od-cctx-life cctx)))
+         (once? (and (not is-fn-macro?)
+                     (let ((m (hc-sym-meta (car items))))
+                       (and (pmap? m) (jolt-truthy? (jolt-get m od-kw-once jolt-nil))))))
          (defn-self? (and named? (od-defn-self-name? (car rest0))))
          (spec (od-make-lazy-fn-spec cenv
                                      (and named? (not defn-self?) fn-name)
                                      rest-items
                                      cap-env cap-nc is-fn-macro? cctx cls
-                                     (and defn-self? fn-name))))
+                                     (and defn-self? fn-name) once?)))
     (od-prescan-spec-defs! (od-cctx-actx cctx) (od-cctx-ns cctx) spec)
-    (if (fxzero? cap-nc)
-        (lambda (frame) (od-instantiate-lazy-fn spec od-empty-frame))
-        (lambda (frame) (od-instantiate-lazy-fn spec (od-copy-caps frame cap-nc))))))
+    (cond
+      ((fxzero? cap-nc) (lambda (frame) (od-instantiate-lazy-fn spec od-empty-frame)))
+      ((null? places)
+       (lambda (frame)
+         (od-instantiate-lazy-fn spec (od-copy-caps frame cap-nc slots reads once))))
+      (else
+       (let ((pslots (map od-local-slot places)) (preads (map od-place-read places)))
+         (lambda (frame)
+           (for-each (lambda (slot read) (vector-set! frame slot (read frame))) pslots preads)
+           (od-instantiate-lazy-fn spec (od-copy-caps frame cap-nc slots reads once))))))))
+;; The metadata of a fn form's first arglist, nil when it has none.
+(define (od-first-arglist-meta rest-items)
+  (let* ((p (if (pair? rest-items) (car rest-items) jolt-nil))
+         (p (if (and (cseq? p) (not (empty-list-t? p))) (seq-first p) p)))
+    (if (pvec? p) (jolt-meta p) jolt-nil)))
+;; Is a fn form with this HEAD, and ALM on its first arglist, code the reference has
+;; inline (jolt.analyzer same-objx-fn?)?
+(define (od-same-objx-fn? head alm)
+  (define (marked? m) (jolt-truthy? (jolt-get m od-kw-same-objx jolt-nil)))
+  (or (marked? (hc-sym-meta head)) (marked? alm)))
 
 ;; --- definition-time def pre-scan (interns unbound vars without analyzing) --
 (define (od-prescan-defs! actx ns form)
@@ -2304,15 +2617,12 @@
                                                 (and (string? hns) (string=? hns "clojure.core"))))))
              (cond
                ;; (clojure.core/syntax-quote x) enters/deepens template data
-               ((and hname (string=? hname "syntax-quote")
-                     (string? hns) (string=? hns "clojure.core"))
+               ((rdr-marker? f "syntax-quote")
                 (when (pair? (cdr items))
                   (walk (cadr items) (fx+ sq-depth 1))))
                ;; Inside syntax-quote template: only unquote(-splicing) exits a level
                ((fx>? sq-depth 0)
-                (if (and core-or-bare?
-                         (or (string=? hname "unquote")
-                             (string=? hname "unquote-splicing")))
+                (if (or (rdr-marker? f "unquote") (rdr-marker? f "unquote-splicing"))
                     (when (pair? (cdr items))
                       (walk (cadr items) (fx- sq-depth 1)))
                     (for-each (lambda (x) (walk x sq-depth)) items)))
@@ -2361,6 +2671,12 @@
           (od-prescan-defs-list! actx ns (od-lazy-arity-raw-body var-ar))))))
 
 ;; --- body & bindings compilation --------------------------------------------
+;; FORM's value is dropped. Nothing is read when it is a local, as in the reference, so
+;; its slot is not emptied here.
+(define (od-compile-statement form cctx env next-slot max-box)
+  (let ((l (and (symbol-t? form) (od-bare-local env form))))
+    (cond (l (od-note-reads! cctx (od-with-instances (list l))) (lambda (frame) jolt-nil))
+          (else (od-compile form cctx env next-slot max-box #f #f)))))
 (define (od-compile-body forms cctx env next-slot max-box recur-target tail?)
   (cond
     ((null? forms) (lambda (frame) jolt-nil))
@@ -2371,7 +2687,7 @@
                   (if (null? (cdr fs))
                       (reverse (cons (od-compile (car fs) cctx env next-slot max-box recur-target tail?) acc))
                       (loop (cdr fs)
-                            (cons (od-compile (car fs) cctx env next-slot max-box #f #f) acc))))))
+                            (cons (od-compile-statement (car fs) cctx env next-slot max-box) acc))))))
        (case (length fns)
          ((2) (let ((f0 (car fns)) (f1 (cadr fns)))
                 (lambda (frame) (f0 frame) (f1 frame))))
@@ -2395,20 +2711,48 @@
          (and (even? n)
               (let loop ((i 0))
                 (or (fx>=? i n)
-                    (and (symbol-t? (pvec-nth-d bvec i jolt-nil))
+                    (and (od-local-name? (pvec-nth-d bvec i jolt-nil))
                          (loop (fx+ i 2)))))))))
+;; Can X name a local? A qualified symbol is the compiler's to refuse.
+(define (od-local-name? x) (and (symbol-t? x) (jolt-nil? (hc-sym-ns x))))
 
+;; Is binder BSYM a deftype's mutable field (30-macros.clj field-local)?
+(define (od-place-binder? bsym)
+  (let ((m (hc-sym-meta bsym)))
+    (and (pmap? m) (jolt-truthy? (jolt-get m od-kw-mutable-field jolt-nil)))))
+;; The local of such a binder, whose INIT-FORM is the read of the field,
+;; (__deftype-mutable-slot this :f i n).
+(define (od-make-place bsym init-form env slot)
+  (let ((read (cdr (seq->list init-form))) (tag (od-tag-name (hc-sym-meta bsym))))
+    (make-od-local (symbol-t-name bsym) slot
+                   (cond ((member tag '("long" "int" "short" "byte")) '(long))
+                         ((member tag '("double" "float")) '(double))
+                         (else #f))
+                   #f
+                   (cons* (od-env-local env (symbol-t-name (car read))) bsym (cdr read)))))
+;; INITS has no entry for a place, whose slot comes after those of the values: it is
+;; read when it is referred to.
 (define (od-compile-bindings bvec cctx env next-slot max-box . loop?)
   (unless (od-plain-bvec? bvec)
     (od-punt! cctx 'invalid-binding))
   (let* ((n (pvec-count bvec))
          (k (fxquotient n 2))
-         (inits (make-vector k)))
-    (let loop ((i 0) (slot next-slot) (e env))
-      (if (fx>=? i k)
-          (begin
-            (od-bump-max! max-box slot)
-            (values inits e slot))
+         (np (let count ((i 0) (np 0))
+               (if (fx>=? i k) np
+                   (count (fx+ i 1) (if (od-place-binder? (pvec-nth-d bvec (fx* i 2) jolt-nil)) (fx+ np 1) np)))))
+         (inits (make-vector (fx- k np)))
+         (end (fx+ next-slot k)))
+    (let loop ((i 0) (slot next-slot) (pslot (fx- end np)) (e env))
+      (cond
+        ((fx>=? i k)
+         (od-bump-max! max-box end)
+         (values inits e end))
+        ((od-place-binder? (pvec-nth-d bvec (fx* i 2) jolt-nil))
+         (loop (fx+ i 1) slot (fx+ pslot 1)
+               (cons (od-make-place (pvec-nth-d bvec (fx* i 2) jolt-nil)
+                                    (pvec-nth-d bvec (fx+ (fx* i 2) 1) jolt-nil) e pslot)
+                     e)))
+        (else
           (let* ((bsym (pvec-nth-d bvec (fx* i 2) jolt-nil))
                  (_ (when (od-prim-hinted-sym? bsym) (od-punt! cctx 'prim-hint)))
                  (nm (symbol-t-name bsym))
@@ -2422,36 +2766,15 @@
                             (let ((f (od-compile init-form cctx e slot max-box #f #f)))
                               (od-cctx-pending-def-set! cctx #f)
                               f)))
-                 (plain? (and (not (od-sym-tag bsym)) (od-plain-ref-or-str? cctx e init-form)))
-                 (tag (or (od-sym-tag bsym) (od-init-tag e init-form)))
-                 (kind (or (od-init-kind cctx e init-form (pair? loop?))
-                           (and (not plain?) (not tag) (not (od-plain-data-init? init-form)) '(typed)))))
+                 (kind (od-init-kind cctx e init-form (pair? loop?))))
             ;; A primitive boolean loop local rejects a boxed recur argument.
             ;; Let the analyzer decide before a fast counter step bypasses it.
             (when (and (pair? loop?) (equal? kind '(boolean)))
               (od-punt! cctx 'prim-hint))
-            (vector-set! inits i init-fn)
-            (loop (fx+ i 1) (fx+ slot 1)
-                  (cons (make-od-local nm slot kind tag plain?) e)))))))
-
-;; A let initializer whose JVM type cannot affect overload selection (plain
-;; collection literals, keywords, quotes and fn literals).
-(define (od-plain-data-init? form)
-  (and (not (od-form-tag form))
-       (or (keyword-t? form) (pvec? form) (hc-map? form) (hc-set? form)
-           (and (cseq? form) (not (empty-list-t? form))
-                (let ((h (seq-first form)))
-                  (and (symbol-t? h) (jolt-nil? (hc-sym-ns h))
-                       (member (symbol-t-name h) '("quote" "fn" "fn*")) #t))))))
-
-;; The class form of a constructor call, or a tagged/aliased local, else #f.
-(define (od-init-tag env form)
-  (or (od-ctor-class-form form)
-      (and (symbol-t? form)
-           (or (od-sym-tag form)
-               (and (jolt-nil? (hc-sym-ns form))
-                    (let ((l (od-env-local env (symbol-t-name form))))
-                      (and l (od-local-tag l))))))))
+            (vector-set! inits (fx- slot next-slot) init-fn)
+            (loop (fx+ i 1) (fx+ slot 1) pslot
+                  (cons (make-od-local nm slot kind (or (od-sym-tag bsym) (od-init-class cctx e init-form)))
+                        e))))))))
 
 ;; The class form of a constructor call, (Foo. x) or (new Foo x), else #f.
 (define (od-ctor-class-form form)
@@ -2464,6 +2787,94 @@
                       ((string=? nm "new")
                        (let ((c (jolt-first (jolt-next form)))) (and (symbol-t? c) c)))
                       (else #f)))))))
+
+;; What the compiler knows a local bound to INIT by (hints.clj jvm-type): the class a
+;; constructor names, the array a maker makes, what another local has; #f for an Object;
+;; and where INIT has a type that only the compiler can say, 'array when that may be an
+;; array or a nil's, and 'class when it is another. A call that gets its overload by such
+;; a type is the compiler's (records-interop.ss method-picked-by-type?).
+(define (od-init-class cctx env init)
+  (cond ((jolt-nil? init) 'array)
+        ((od-ctor-class-form init))
+        ((od-array-maker-class cctx env init))
+        ((and (symbol-t? init) (not (od-sym-tag init)) (od-bare-local env init)) => od-local-tag)
+        (else (od-form-type cctx env init))))
+(define od-array-makers
+  '(("char-array" . "[C") ("chars" . "[C") ("byte-array" . "[B") ("bytes" . "[B")
+    ("short-array" . "[S") ("shorts" . "[S") ("int-array" . "[I") ("ints" . "[I")
+    ("long-array" . "[J") ("longs" . "[J") ("float-array" . "[F") ("floats" . "[F")
+    ("double-array" . "[D") ("doubles" . "[D") ("boolean-array" . "[Z") ("booleans" . "[Z")
+    ("object-array" . "[Ljava.lang.Object;")))
+(define (od-array-maker-class cctx env init)
+  (and (cseq? init) (not (empty-list-t? init)) (not (od-list-tag init))
+       (let* ((h (seq-first init)) (p (and (symbol-t? h) (assoc (symbol-t-name h) od-array-makers))))
+         (and p (not (od-bare-local env h)) (od-core-sym? (od-cctx-actx cctx) h (car p)) (cdr p)))))
+;; The members, static ones among them, that may answer an array.
+(define od-array-members
+  '("toCharArray" "toChars" "array" "clone" "copyOf" "copyOfRange" "getChars" "toArray"))
+;; The local the symbol SYM names in ENV, or #f.
+(define (od-bare-local env sym)
+  (and (jolt-nil? (hc-sym-ns sym)) (od-env-local env (symbol-t-name sym))))
+;; The tag the list FORM is written with, or #f.
+(define (od-list-tag form) (od-meta-tag (hc-coll-meta form)))
+;; What a call of the var CELL may be tagged with: its own :tag and its arglists'.
+(define (od-cell-tags cell)
+  (let* ((m (var-cell-meta cell))
+         (arglists (if (pmap? m) (jolt-get m od-kw-arglists jolt-nil) jolt-nil)))
+    (filter values (cons (od-meta-tag m)
+                         (map (lambda (a) (od-meta-tag (jolt-meta a))) (seq->list (jolt-seq arglists)))))))
+(define (od-tag-type t)
+  (cond ((or (not t) (symbol? t)) t) ((od-strict-tag? t) 'array) (else 'class)))
+;; 'array, 'class or #f for FORM, asked of it as it is written, so it errs towards a
+;; type: a special form or a macro has any that something in it has.
+(define (od-form-type cctx env form)
+  (define actx (od-cctx-actx cctx))
+  (define (wider a b) (if (or (eq? a 'array) (eq? b 'array)) 'array (or a b)))
+  (define (any-of f xs) (fold-left (lambda (t x) (wider t (f x))) #f xs))
+  (define (cell-type c) (any-of od-tag-type (od-cell-tags c)))
+  (define (dotted? nm) (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\.)))
+  (define (member-type nm)
+    (if (member (if (dotted? nm) (substring nm 1 (string-length nm)) nm) od-array-members) 'array 'class))
+  (define (symbol-type sym)
+    (let ((nm (symbol-t-name sym)))
+      (cond ((od-sym-tag sym) => od-tag-type)
+            ((od-bare-local env sym) => (lambda (l) (od-tag-type (od-local-tag l))))
+            ((hc-resolve-cell actx sym) => cell-type)
+            ;; a static field, or a member that a macro calls, (-> s .toCharArray)
+            ((or (not (jolt-nil? (hc-sym-ns sym))) (dotted? nm) (member nm od-array-members))
+             (member-type nm))
+            (else #f))))
+  (define (var-call-type c nm args form)
+    (let ((core? (string=? (var-cell-ns c) "clojure.core")))
+      (cond ((and core? (or (string=? nm "aclone") (assoc nm od-array-makers))) 'array)
+            ((and core? (member nm '("proxy" "reify"))) 'class)
+            ((not (macro-var? c)) (cell-type c))
+            (core? (any-of type args))
+            ((od-recorded-expansion cctx form) => type)
+            (else 'array))))
+  (define (call-type h args form)
+    (let ((nm (symbol-t-name h)) (ns (hc-sym-ns h)))
+      (cond
+        ((or (od-bare-local env h) (member nm '("quote" "fn" "fn*"))) #f)
+        ((od-special-name h nm ns) (any-of type args))
+        ((hc-resolve-cell actx h) => (lambda (c) (var-call-type c nm args form)))
+        ((not (jolt-nil? ns)) (member-type nm))
+        ((string=? nm ".") (wider 'class (any-of type args)))
+        ;; a call on a target with no type is reflective, and an Object
+        ((dotted? nm) (and (pair? args) (or (string? (car args)) (type (car args))) (member-type nm)))
+        ((or (string=? nm "new") (od-ctor-head? nm)) 'class)
+        (else #f))))
+  (define (type form)
+    (cond
+      ((symbol-t? form) (symbol-type form))
+      ((pvec? form) (any-of type (seq->list form)))         ; a let's bindings
+      ((or (jolt-lazyseq? form) (and (cseq? form) (not (empty-list-t? form))))
+       (let ((h (jolt-first form)))
+         (cond ((od-list-tag form) => od-tag-type)
+               ((symbol-t? h) (call-type h (cdr (seq->list form)) form))
+               (else #f))))
+      (else #f)))
+  (type form))
 
 (define (od-wrap-bindings base inits body-fn)
   (let ((k (vector-length inits)))
@@ -2510,7 +2921,8 @@
 ;; grows `frame` once (preserving outer slots and supporting tail `recur`!).
 ;; Compile a punted subform via the full compiler (with optional outer lexical bindings).
 ;; Caller must already be inside `(od-with-compile-env cenv ...)`.
-(define (od-fallback-compile-expr cenv form env exp-box)
+;; LAST are the locals of ENV that FORM is the last to read, in a fn of ONCE (od-life).
+(define (od-fallback-compile-expr cenv form env exp-box last once)
   (let* ((ns (od-compile-env-ns cenv))
          (dedup (od-dedup-env env))
          ;; FORM is a branch or catch body, never the wrapper's tail: a recur in it
@@ -2532,10 +2944,12 @@
                       (jolt-list od-sym-fn* empty-pvec body)
                       (od-capture-fn dedup body)))
          (proc (od-fallback-eval wrapped ns #f exp-box '())))
-    (od-make-frame-capture-caller proc dedup)))
+    (od-make-frame-capture-caller proc dedup
+      (and (pair? last) (lambda (frame) (od-empty-slots! frame last once))))))
 
+;; ENV and READS are what od-defer makes of BRANCH-FORM, in a fn of ONCE (od-life).
 (define (od-make-lazy-branch cenv branch-form env parent-slots recur-target tail?
-                             arity-size-box tier-ctx site?)
+                             arity-size-box tier-ctx site? reads once)
   (jolt-with-mutex od-stats-mu
     (set! od-stat-branches-created (+ od-stat-branches-created 1)))
   (let ((cell (box #f)))
@@ -2554,11 +2968,13 @@
                               (actx (make-analyze-ctx ns))
                               (local-max (box parent-slots))
                               (exp-box (box '()))
+                              (last (od-last reads))
                               (res
                                (call/1cc
                                  (lambda (punt-k)
                                    (let ((cctx (make-od-cctx punt-k cenv actx '() exp-box
-                                                             arity-size-box tier-ctx)))
+                                                             arity-size-box tier-ctx
+                                                             (make-od-life parent-slots last once))))
                                      (od-cctx-site?-set! cctx site?)
                                      (let ((bfn (od-compile branch-form cctx env parent-slots local-max recur-target tail?)))
                                        (let ((ltvs (reverse (od-cctx-ltvs cctx))))
@@ -2570,7 +2986,7 @@
                                      (begin
                                        (od-record-punt! (cdr res))
                                        (od-tier-ctx-note-punted! tier-ctx actx branch-form exp-box)
-                                       (od-fallback-compile-expr cenv branch-form env exp-box))
+                                       (od-fallback-compile-expr cenv branch-form env exp-box last once))
                                      (let ((needed (unbox local-max)))
                                        (when (and arity-size-box (fx>? needed (unbox arity-size-box)))
                                          (jolt-with-mutex od-lazy-mu
@@ -2579,7 +2995,7 @@
                                        (if (fx>? needed parent-slots)
                                            (lambda (fr)
                                              (if (fx<? (vector-length fr) needed)
-                                                 (res (od-grow-frame fr parent-slots needed))
+                                                 (res (od-grow-frame fr parent-slots needed last))
                                                  (res fr)))
                                            res))))
                                 (dt (- (jolt-mono-nanos) t0)))
@@ -2603,14 +3019,21 @@
                            (od-env-lookup env (symbol-t-name form)))
                       (od-compile-symbol form cctx env))
                      ((or (and recur-target (od-mentions-recur? (od-cctx-actx cctx) form))
-                          (od-mentions-kinded-local? env form))
+                          (od-mentions-typed-local? cctx env form))
                       (od-compile form cctx env next-slot max-box recur-target tail?))
-                     (else (od-make-lazy-branch cenv form env next-slot recur-target tail?
-                                                (od-cctx-size-box cctx)
-                                                (od-cctx-tier-ctx cctx)
-                                                (od-cctx-site? cctx))))))
+                     (else
+                      (let-values (((env reads) (od-defer cctx env form)))
+                        (od-make-lazy-branch cenv form env next-slot recur-target tail?
+                                             (od-cctx-size-box cctx)
+                                             (od-cctx-tier-ctx cctx)
+                                             (od-cctx-site? cctx)
+                                             reads (od-life-once (od-cctx-life cctx))))))))
+         (before (od-cctx-reads cctx))
          (then-fn (branch then-form))
-         (else-fn (if has-else? (branch else-form) (lambda (frame) jolt-nil))))
+         (then-reads (od-cctx-reads cctx))
+         (_ (od-cctx-reads-set! cctx before))
+         (else-fn (if has-else? (branch else-form) (lambda (frame) jolt-nil)))
+         (_ (od-join-reads! cctx then-reads)))
     (lambda (frame)
       (if (jolt-truthy? (test-fn frame))
           (then-fn frame)
@@ -2624,7 +3047,10 @@
       (let* ((k (vector-length inits))
              (body-cell (box #f))
              (target (make-od-recur-target next-slot k body-cell (od-loop-counters bvec k)))
-             (body-fn (od-compile-body (cddr items) cctx env* end-slot max-box target tail?)))
+             (body-fn (od-with-life cctx
+                        (make-od-life next-slot '() (od-life-once (od-cctx-life cctx)))
+                        (lambda ()
+                          (od-compile-body (cddr items) cctx env* end-slot max-box target tail?)))))
         (set-box! body-cell body-fn)
         (od-wrap-bindings next-slot inits body-fn)))))
 
@@ -2649,12 +3075,13 @@
               (not (and (jolt-nil? (hc-sym-ns (car xs)))
                         (od-env-local env (symbol-t-name (car xs)))))
               (not (od-unchecked-math? cctx))
-              (cond
-                ((od-core-sym? (od-cctx-actx cctx) (car xs) "inc")
-                 (lambda (frame) (jolt-l-inc (vector-ref frame slot))))
-                ((od-core-sym? (od-cctx-actx cctx) (car xs) "dec")
-                 (lambda (frame) (jolt-l-dec (vector-ref frame slot))))
-                (else #f))))))
+              (let ((step (cond ((od-core-sym? (od-cctx-actx cctx) (car xs) "inc")
+                                 (lambda (frame) (jolt-l-inc (vector-ref frame slot))))
+                                ((od-core-sym? (od-cctx-actx cctx) (car xs) "dec")
+                                 (lambda (frame) (jolt-l-dec (vector-ref frame slot))))
+                                (else #f))))
+                (when step (od-note-read! cctx (od-env-local env (symbol-t-name (cadr xs)))))
+                step)))))
 
 (define (od-recur-counter target i form cctx env)
   (let* ((slots (od-recur-target-counters target))
@@ -2765,7 +3192,8 @@
 
 ;; Build a lazy catch dispatcher over raw catch clauses `((catch Cls e body...) ...)`.
 ;; Compiled ONLY if an exception is actually thrown at runtime!
-(define (od-make-lazy-catch cenv catches env parent-slots arity-size-box tier-ctx)
+;; ENV and READS are what od-defer makes of CATCHES, in a fn of ONCE (od-life).
+(define (od-make-lazy-catch cenv catches env parent-slots arity-size-box tier-ctx reads once)
   (jolt-with-mutex od-stats-mu
     (set! od-stat-catches-created (+ od-stat-catches-created 1)))
   (let ((cell (box #f)))
@@ -2782,6 +3210,7 @@
                               (catch-slot parent-slots)
                               (catch-end (fx+ parent-slots 1))
                               (local-max (box catch-end))
+                              (last (od-last reads))
                               (clauses
                                (map (lambda (cl)
                                       (let* ((cform (cadr cl))
@@ -2803,7 +3232,8 @@
                                               (call/1cc
                                                 (lambda (punt-k)
                                                   (let ((cctx (make-od-cctx punt-k cenv actx '() exp-box
-                                                                            arity-size-box tier-ctx)))
+                                                                            arity-size-box tier-ctx
+                                                                            (make-od-life catch-slot last once))))
                                                     (let ((bfn (od-compile-body bodyf cctx env* catch-end local-max #f #f)))
                                                       (let ((ltvs (reverse (od-cctx-ltvs cctx))))
                                                         (unless (null? ltvs)
@@ -2819,7 +3249,7 @@
                                                         (let ((bexpr (if (null? (cdr bodyf))
                                                                          (car bodyf)
                                                                          (apply jolt-list (cons od-sym-do bodyf)))))
-                                                          (od-fallback-compile-expr cenv bexpr env* exp-box))))
+                                                          (od-fallback-compile-expr cenv bexpr env* exp-box last once))))
                                                   (begin
                                                     (od-tier-ctx-note-exps! tier-ctx exp-box)
                                                     res))))
@@ -2829,7 +3259,7 @@
                               (dispatch
                                (lambda (fr ex)
                                  (let ((fr2 (if (fx<? (vector-length fr) needed)
-                                                (od-grow-frame fr parent-slots needed)
+                                                (od-grow-frame fr parent-slots needed last)
                                                 fr)))
                                    (let loop ((cs clauses))
                                      (if (null? cs)
@@ -2866,15 +3296,17 @@
                (has-fin? (and fin #t))
                (body-tail? (and tail? (not has-catch?) (not has-fin?)))
                (body-fn (od-compile-body body-forms cctx env next-slot max-box #f body-tail?))
-               (_ (when (and has-catch? (od-mentions-kinded-local? env catch-list))
+               (_ (when (and has-catch? (od-mentions-typed-local? cctx env catch-list))
                     (od-punt! cctx 'numeric-kind)))
                (_ (when (and has-catch? (od-mentions-foreign-macro? (od-cctx-actx cctx) catch-list))
                     (od-refuse-tier! cctx 'catch-macro)))
                (core-fn
                 (if has-catch?
-                    (let ((catch-fn (od-make-lazy-catch (od-cctx-cenv cctx) catch-list env next-slot
-                                                        (od-cctx-size-box cctx)
-                                                        (od-cctx-tier-ctx cctx))))
+                    (let ((catch-fn (let-values (((env reads) (od-defer cctx env catch-list)))
+                                      (od-make-lazy-catch (od-cctx-cenv cctx) catch-list env next-slot
+                                                          (od-cctx-size-box cctx)
+                                                          (od-cctx-tier-ctx cctx)
+                                                          reads (od-life-once (od-cctx-life cctx))))))
                       (lambda (frame)
                         (let ((gr (call/1cc (lambda (k) (jolt-guard-body k (body-fn frame))))))
                           (if (jolt-caught? gr)
@@ -2898,7 +3330,7 @@
           (cond
             (fin (od-punt! cctx 'invalid-try))
             ((and h (string=? h "catch"))
-             (unless (and (fx>=? (length xl) 3) (symbol-t? (caddr xl)))
+             (unless (and (fx>=? (length xl) 3) (od-local-name? (caddr xl)))
                (od-punt! cctx 'invalid-try))
              (loop (cdr xs) body (cons xl catches) #f))
             ((and h (string=? h "finally"))
@@ -2911,6 +3343,12 @@
   (let ((q (ce-quoted-datum v)))
     (if q q v)))
 
+;; Does the :tag V of a def name a class? A string is a constant and a call,
+;; ^{:tag 'String}, is evaluated. The compiler names the class of an array symbol,
+;; ^String/1.
+(define (od-tag-class? cctx v)
+  (when (and (symbol-t? v) (not (jolt-nil? (hc-sym-ns v)))) (od-punt! cctx 'array-tag))
+  (not (or (cseq? v) (string? v))))
 ;; Build runtime metadata evaluator thunk for a def/defn/defmacro metadata pmap.
 (define (od-compile-meta-map base-meta form cctx env next-slot max-box)
   (let* ((pos (hc-form-position form))
@@ -2934,11 +3372,8 @@
                     (cond
                       ((eq? k od-kw-arglists)
                        (jolt-assoc1 acc k (od-quoted cctx (od-unquote-arglists v))))
-                      ((eq? k od-kw-tag)
-                       (let* ((tn (cond ((symbol-t? v) (symbol-t-name v))
-                                        ((string? v) v)
-                                        (else #f)))
-                              (c (and tn (resolve-class-hint tn))))
+                      ((and (eq? k od-kw-tag) (od-tag-class? cctx v))
+                       (let ((c (od-tag->fqn cctx v)))
                          (jolt-assoc1 acc k (if (string? c) (jolt-class-for c) (od-quoted cctx v)))))
                       ((ce-static-datum? v)
                        (jolt-assoc1 acc k v))
@@ -2952,7 +3387,8 @@
               (let ((dyn-entries '()))
                 (pmap-fold m1
                   (lambda (k v _)
-                    (unless (or (eq? k od-kw-arglists) (eq? k od-kw-tag) (ce-static-datum? v))
+                    (unless (or (eq? k od-kw-arglists) (and (eq? k od-kw-tag) (od-tag-class? cctx v))
+                                (ce-static-datum? v))
                       (set! dyn-entries
                             (cons (cons k (od-compile v cctx env next-slot max-box #f #f))
                                   dyn-entries)))
@@ -2965,12 +3401,16 @@
                         (loop (cdr es)
                               (jolt-assoc1 m (caar es) ((cdar es) frame))))))))))))
 
+;; Can the symbol X name a var of the namespace being compiled?
+(define (od-def-name? cctx x)
+  (and (symbol-t? x)
+       (or (jolt-nil? (hc-sym-ns x)) (equal? (hc-sym-ns x) (od-cctx-ns cctx)))))
 (define (od-compile-def form items cctx env next-slot max-box)
   (let ((n (length items)))
     (when (or (fx<? n 2) (fx>? n 4) (and (fx=? n 4) (not (string? (caddr items)))))
       (od-punt! cctx 'invalid-def))
     (let ((name-sym (cadr items)))
-      (unless (symbol-t? name-sym) (od-punt! cctx 'invalid-def))
+      (unless (od-def-name? cctx name-sym) (od-punt! cctx 'invalid-def))
       (let ((nm (symbol-t-name name-sym))
             (ns (od-cctx-ns cctx))
             (actx (od-cctx-actx cctx)))
@@ -3029,7 +3469,7 @@
 (define (od-compile-defmacro form items cctx env next-slot max-box)
   (when (fx<? (length items) 2) (od-punt! cctx 'invalid-defmacro))
   (let* ((name-sym (cadr items))
-         (nm (begin (unless (symbol-t? name-sym) (od-punt! cctx 'invalid-defmacro))
+         (nm (begin (unless (od-def-name? cctx name-sym) (od-punt! cctx 'invalid-defmacro))
                     (symbol-t-name name-sym)))
          (ns (od-cctx-ns cctx))
          (actx (od-cctx-actx cctx))
@@ -3049,13 +3489,17 @@
          (base4 (if trail (pmap-fold trail (lambda (k v a) (jolt-assoc1 a k v)) base3) base3))
          (macro-arities (ce-macro-arities after-meta)))
     (hc-intern! actx ns nm)
-    (let* ((spec (od-make-lazy-fn-spec (od-cctx-cenv cctx) #f macro-arities env next-slot #t cctx
+    (let* ((cap-env (let-values (((env reads) (od-defer cctx env macro-arities))) env))
+           (cap-nc (if (null? cap-env) 0 next-slot))
+           (slots (map od-frame-slot cap-env))
+           (spec (od-make-lazy-fn-spec (od-cctx-cenv cctx) #f macro-arities cap-env cap-nc #t cctx
                                        (od-fn-class-name (od-cctx-cenv cctx) form 'def nm)
-                                       #f))
+                                       #f #f))
            (_ (od-prescan-spec-defs! actx ns spec))
-           (fn-fn (if (fxzero? next-slot)
+           (fn-fn (if (fxzero? cap-nc)
                       (lambda (frame) (od-instantiate-lazy-fn spec od-empty-frame))
-                      (lambda (frame) (od-instantiate-lazy-fn spec (od-copy-caps frame next-slot)))))
+                      (lambda (frame)
+                        (od-instantiate-lazy-fn spec (od-copy-caps frame cap-nc slots '() #f)))))
            (mfn (od-compile-meta-map base4 form cctx env next-slot max-box)))
       (lambda (frame)
         (let* ((m (if mfn (mfn frame) empty-pmap))
@@ -3091,12 +3535,12 @@
                            (call/1cc
                              (lambda (punt-k)
                                (let* ((cenv (od-capture-compile-env ns form unit 'ns-level))
-                                      (cctx (make-od-cctx punt-k cenv actx '() exp-box))
+                                      (cctx (make-od-cctx punt-k cenv actx '() exp-box od-no-life))
                                       ;; unnamed, as the compiled defn's fn is: a
                                       ;; self-call goes through the var
                                       (spec (od-make-lazy-fn-spec cenv #f after-meta '() 0 #t cctx
                                                                   (od-fn-class-name cenv form 'def nm)
-                                                                  nm))
+                                                                  nm #f))
                                       (base0 (let ((sm (hc-sym-meta name-sym))) (if (pmap? sm) sm empty-pmap)))
                                       (base1 (if private? (jolt-assoc1 base0 od-kw-private #t) base0))
                                       (base2 (jolt-assoc1 base1 od-kw-arglists arglists))
@@ -3152,7 +3596,7 @@
 
 ;; A call whose receiver class or static overload the compiler resolves casts and
 ;; unboxes its arguments, or calls the overload's own member
-;; (jolt.analyzer.hints host-call-arg-casts, static-invoke). This evaluator
+;; (jolt.analyzer.hints host-call-resolution, static-invoke). This evaluator
 ;; reaches a member by name alone, so a call the signature table
 ;; (records-interop.ss register-method-sig!) has an entry for goes to the compiler.
 (define (od-instance-sig? m argc)
@@ -3163,43 +3607,42 @@
   (and (fx>? argc 0) (string? cls)
        (let ((c (resolve-class-hint cls)))
          (method-sig-registered? (if (string? c) c cls) m #t argc))))
-;; Resolve a class tag symbol/string to its canonical FQN string, or 'unknown.
-(define (od-tag->fqn tag)
-  (let* ((nm (cond ((string? tag) tag)
-                   ((symbol-t? tag) (and (jolt-nil? (hc-sym-ns tag)) (symbol-t-name tag)))
-                   (else #f)))
-         (c (and nm (resolve-class-hint nm))))
-    (if (string? c) c 'unknown)))
+;; Resolve a class tag symbol/string to its canonical FQN string, or 'unknown: the
+;; class the namespace maps it to, else the host's of that name, as
+;; jolt.analyzer.hints/tag-class does.
+(define (od-tag->fqn cctx tag)
+  (let ((nm (cond ((string? tag) tag)
+                  ((symbol-t? tag) (and (jolt-nil? (hc-sym-ns tag)) (symbol-t-name tag)))
+                  (else #f))))
+    (or (and nm (or (ns-class-name (od-cctx-ns cctx) nm) (resolve-class-hint nm)))
+        'unknown)))
+;; The class of the static field SYM names, System/out, as the compiler types it, or #f.
+(define (od-static-field-class cctx sym)
+  (and (not (jolt-nil? (hc-sym-ns sym)))
+       (let* ((c (od-tag->fqn cctx (hc-sym-ns sym)))
+              (r (and (string? c) (method-call-class c (symbol-t-name sym) #t 0))))
+         (and (string? r) r))))
 ;; The receiver's known class FQN string, 'unknown when the compiler might know
-;; its class from a complex expression, or #f when the receiver is untyped Object.
+;; its class from a complex expression, 'maybe for a local bound to one (od-init-class),
+;; or #f when the receiver is untyped Object.
 (define (od-receiver-class cctx env target)
   (cond
     ((string? target) "java.lang.String")
     ((symbol-t? target)
-     (let ((st (od-sym-tag target)))
-       (if st
-           (od-tag->fqn st)
-           (let ((l (and (jolt-nil? (hc-sym-ns target)) (od-env-local env (symbol-t-name target)))))
-             (if l
-                 (cond ((od-local-tag l) => od-tag->fqn)
-                       ((not (od-local-plain? l)) 'unknown)
-                       (else #f))
-                 (let* ((c (hc-resolve-cell (od-cctx-actx cctx) target)) (m (and c (var-cell-meta c))))
-                   (and (pmap? m)
-                        (let ((vt (jolt-get m od-kw-tag jolt-nil)))
-                          (and (not (jolt-nil? vt)) (od-tag->fqn vt))))))))))
-    ((od-ctor-class-form target) => od-tag->fqn)
+     (let ((t (or (od-sym-tag target)
+                  (let ((l (and (jolt-nil? (hc-sym-ns target)) (od-env-local env (symbol-t-name target)))))
+                    (if l
+                        (od-local-tag l)
+                        (let ((c (hc-resolve-cell (od-cctx-actx cctx) target)))
+                          (if c
+                              (od-meta-tag (var-cell-meta c))
+                              (od-static-field-class cctx target))))))))
+       (and t (if (symbol? t) 'maybe (od-tag->fqn cctx t)))))
+    ((od-ctor-class-form target) => (lambda (c) (od-tag->fqn cctx c)))
     (else 'unknown)))
-(define (od-form-tag form)
-  (let ((m (hc-coll-meta form)))
-    (and (pmap? m)
-         (let ((t (jolt-get m od-kw-tag jolt-nil)))
-           (and (not (jolt-nil? t)) t)))))
-(define (od-arglists-tagged? m)
-  (and (pmap? m)
-       (let ((al (jolt-get m od-kw-arglists jolt-nil)))
-         (and (not (jolt-nil? al))
-              (exists (lambda (v) (and (pvec? v) (od-form-tag v))) (seq->list al))))))
+;; Has CELL no :tag, on the var or an arglist? What it holds and what a call of it
+;; answers are Objects to the compiler then.
+(define (od-untagged-cell? cell) (null? (od-cell-tags cell)))
 ;; True when FORM is guaranteed to have JVM static type Object or String (never
 ;; nil, primitive, array, or a narrowed tag), so StringBuilder.append(Object/String)
 ;; and String.valueOf(Object/String) cannot be ambiguous or unbox/cast.
@@ -3210,16 +3653,14 @@
      (and (not (od-sym-tag a))
           (if (and (jolt-nil? (hc-sym-ns a)) (od-env-local env (symbol-t-name a)))
               (let ((l (od-env-local env (symbol-t-name a))))
-                (and l (od-local-plain? l) (not (od-local-tag l)) (not (od-local-kind-of l))))
+                (and l (memq (od-local-tag l) '(#f class)) (not (od-local-kind-of l))))
               (let ((c (hc-resolve-cell (od-cctx-actx cctx) a)))
                 (and c (var-cell-defined? c) (not (macro-var? c))
                      (not (hc-cell-inline-const? c))
-                     (let ((m (var-cell-meta c)))
-                       (or (not (pmap? m)) (jolt-nil? (jolt-get m od-kw-tag jolt-nil)))))))))
-    ((and (cseq? a) (not (empty-list-t? a)))
+                     (od-untagged-cell? c))))))
+    ((and (cseq? a) (not (empty-list-t? a)) (not (od-list-tag a)))
      (let ((h (seq-first a)))
-       (and (not (od-form-tag a))
-            (symbol-t? h)
+       (and (symbol-t? h)
             (not (od-sym-tag h))
             (not (and (jolt-nil? (hc-sym-ns h)) (od-env-local env (symbol-t-name h))))
             (cond
@@ -3234,23 +3675,26 @@
                  (and c (var-cell-defined? c) (not (macro-var? c))
                       (not (string=? (var-cell-ns c) "clojure.core"))
                       (not (hc-cell-num-ret c))
-                      (let ((m (var-cell-meta c)))
-                        (and (or (not (pmap? m)) (jolt-nil? (jolt-get m od-kw-tag jolt-nil)))
-                             (not (od-arglists-tagged? m)))))))))))
+                      (od-untagged-cell? c))))))))
     (else #f)))
 ;; The one-argument member the compiler emits for a receiver it knows to be a CLS
 ;; (jolt.backend-scheme.interop), as a procedure of receiver and argument, when
-;; the argument needs no cast; else #f. The receiver may still be anything a hint
-;; lied about, or nil: these refuse it as compiled code does, where a call by name
-;; would read a map's key.
+;; the argument needs no cast; else #f.
 (define (od-known-member cls m arg-forms cctx env)
   (and (fx=? (length arg-forms) 1)
        (or (and (string=? m "append")
                 (member cls '("java.lang.StringBuilder" "java.lang.StringBuffer"))
                 (od-plain-ref-or-str? cctx env (car arg-forms))
                 (if (string=? cls "java.lang.StringBuilder")
-                    (lambda (t x) (sb-append! t (sb-piece x)) t)
-                    (lambda (t x) (sb-append*! t (sb-piece x)) t)))
+                    (lambda (t x) (sb-append! t (sb-object-piece x)) t)
+                    (lambda (t x) (sb-append*! t (sb-object-piece x)) t)))
+           ;; System/out and System/err
+           (and (equal? cls "java.io.PrintStream")
+                (member m '("print" "println"))
+                (od-plain-ref-or-str? cctx env (car arg-forms))
+                (let ((entry (string-append m "(Object)")))
+                  (lambda (t x)
+                    (record-method-dispatch t (host-overload-name t entry m 1) (jolt-vector x)))))
            (and (equal? cls "java.lang.String")
                 (string=? m "concat")
                 (let ((a (car arg-forms)))
@@ -3261,43 +3705,53 @@
                                   (not (and (jolt-nil? (hc-sym-ns h)) (od-env-local env (symbol-t-name h))))
                                   (od-core-sym? (od-cctx-actx cctx) h "str"))))))
                 string-append))))
-;; The member the compiler emits, from a hint alone, for a receiver of class CLS, or
-;; #f. It casts the receiver, so one the hint lied about is refused, as there.
-(define (od-hinted-member cls m n)
-  (define (checked direct ok? name)
-    (define (recv t)
-      (if (ok? t)
-          t
-          (jolt-cast-throw t cls (jolt-null-invoke (string-append name "." (jolt-str-call-sig m n)) "target"))))
-    (and direct
-         (case n
-           ((0) (lambda (t) (direct (recv t))))
-           ((1) (lambda (t a) (direct (recv t) a)))
-           ((2) (lambda (t a b) (direct (recv t) a b)))
-           (else (lambda (t . as) (apply direct (recv t) as))))))
+;; The member the compiler emits for a receiver of class CLS, or #f; KNOWN is
+;; od-known-member's. The receiver may still be nil, or anything a hint is wrong
+;; about, so it is tested as in compiled code (rt.ss jolt-hinted-call/i), where a
+;; call by name would read a map's key. LOCAL is what the program calls it.
+(define (od-hinted-member cls m n local known)
+  (define (checked ok? cls direct)
+    (let ((class (string->symbol cls)) (method (string->symbol m)))
+      (and direct
+           (case n
+             ((0) (lambda (t) (if (ok? t) (direct t) (jolt-receiver-fail t class method local))))
+             ((1) (lambda (t a) (if (ok? t) (direct t a) (jolt-receiver-fail t class method local a))))
+             ((2) (lambda (t a b) (if (ok? t) (direct t a b) (jolt-receiver-fail t class method local a b))))
+             (else (lambda (t . as)
+                     (if (ok? t) (apply direct t as) (apply jolt-receiver-fail t class method local as))))))))
   (cond
     ((not (string? cls)) #f)
     ((string=? cls "java.lang.String")
-     (or (checked (od-string-direct-proc m n) string? "String") (od-string-named-proc m n)))
-    ((and (string=? cls "clojure.lang.Keyword") (string=? m "equals")) (and (fx=? n 1) jolt-kw-equals?))
-    ((string=? cls "clojure.lang.Keyword") (checked (od-keyword-direct-proc m n) keyword-t? "Keyword"))
-    ((string=? cls "java.lang.StringBuilder")
-     (and (fxzero? n)
-          (cond ((string=? m "toString") sb-str) ((string=? m "length") sb-length) (else #f))))
-    (else #f)))
+     (checked string? cls (or known (od-string-direct-proc m n) (od-string-named-proc m n))))
+    ;; Object's, so a value that is no keyword has it too
+    ((and (string=? cls "clojure.lang.Keyword") (string=? m "equals") (fx=? n 1))
+     (checked jolt-some?-fn "java.lang.Object"
+              (lambda (t a) (if (keyword-t? t) (eq? t a) (record-method-dispatch t m (jolt-vector a))))))
+    ((string=? cls "clojure.lang.Keyword") (checked keyword-t? cls (od-keyword-direct-proc m n)))
+    ((member cls '("java.lang.StringBuilder" "java.lang.StringBuffer"))
+     (checked jolt-some?-fn cls
+              (or known
+                  (and (fxzero? n)
+                       (string=? cls "java.lang.StringBuilder")
+                       (cond ((string=? m "toString") sb-str) ((string=? m "length") sb-length) (else #f))))))
+    (else (checked jolt-some?-fn cls known))))
 (define (od-compile-host-call m target-form arg-forms cctx env next-slot max-box)
   (let* ((rcls (od-receiver-class cctx env target-form))
          (argc (length arg-forms))
-         (known (od-known-member rcls m arg-forms cctx env)))
+         (known (od-known-member rcls m arg-forms cctx env))
+         (local (if (and (symbol-t? target-form) (jolt-nil? (hc-sym-ns target-form))
+                         (od-env-local env (symbol-t-name target-form)))
+                    (symbol-t-name target-form)
+                    "target")))
     (when (and rcls
                (not known)
                (or (string=? m "sym")
-                   (if (string? rcls)
-                       (and (fx>? argc 0) (method-sig-registered? rcls m #f argc))
-                       (od-instance-sig? m argc))))
+                   (cond ((string? rcls) (and (fx>? argc 0) (method-sig-registered? rcls m #f argc)))
+                         ((eq? rcls 'maybe) (method-picked-by-type? m argc))
+                         (else (od-instance-sig? m argc)))))
       (od-punt! cctx 'resolved-method))
-    (od-compile-member m (or known (od-hinted-member rcls m argc)) target-form arg-forms cctx env next-slot max-box)))
-;; KNOWN is the member itself (od-known-member), or #f to find it by name.
+    (od-compile-member m (od-hinted-member rcls m argc local known) target-form arg-forms cctx env next-slot max-box)))
+;; KNOWN is the member itself (od-hinted-member), or #f to find it by name.
 (define (od-compile-member m known target-form arg-forms cctx env next-slot max-box)
   (let* ((target-fn (od-compile target-form cctx env next-slot max-box #f #f))
          (avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
@@ -3366,7 +3820,7 @@
   (let ((own (hc-deftype-ctor-class actx sns)))
     (cond
       ((string? own) own)
-      ((hc-host-class-name? sns) sns)
+      ((hc-host-class-name? actx sns) sns)
       (else
        (let ((target (hc-namespace-for actx sns)))
          (cond
@@ -3379,27 +3833,26 @@
 
 (define (od-compile-host-static-call cls mem arg-forms cctx env next-slot max-box)
   (let* ((c (and (string? cls) (let ((r (resolve-class-hint cls))) (if (string? r) r cls))))
-         (str-value-of-obj? (and (equal? c "java.lang.String")
-                                 (string=? mem "valueOf")
-                                 (fx=? (length arg-forms) 1)
-                                 (od-plain-ref-or-str? cctx env (car arg-forms)))))
-    (when (and (od-static-sig? cls mem (length arg-forms))
-               (not str-value-of-obj?))
-      (od-punt! cctx 'resolved-static))
-    (let* ((avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
-           (n (vector-length avec)))
-      (if str-value-of-obj?
-          (od-apply-proc java-string-of avec)
-          (let ((hsite (host-static-site-make)))
-            (od-apply-proc
-              (case n
-                ((0) (lambda () ((host-static-proc-site/i hsite cls mem 0))))
-                ((1) (lambda (v0) ((host-static-proc-site/i hsite cls mem 1) v0)))
-                ((2) (lambda (v0 v1) ((host-static-proc-site/i hsite cls mem 2) v0 v1)))
-                ((3) (lambda (v0 v1 v2) ((host-static-proc-site/i hsite cls mem 3) v0 v1 v2)))
-                ((4) (lambda (v0 v1 v2 v3) ((host-static-proc-site/i hsite cls mem 4) v0 v1 v2 v3)))
-                (else (lambda args (apply (host-static-proc-site/i hsite cls mem n) args))))
-              avec))))))
+         ;; the overload the compiler picks for such an argument
+         (mem (cond ((and (equal? c "java.lang.String")
+                          (string=? mem "valueOf")
+                          (fx=? (length arg-forms) 1)
+                          (od-plain-ref-or-str? cctx env (car arg-forms)))
+                     "valueOf(Object)")
+                    ((od-static-sig? cls mem (length arg-forms)) (od-punt! cctx 'resolved-static))
+                    (else mem)))
+         (avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
+         (n (vector-length avec))
+         (hsite (host-static-site-make)))
+    (od-apply-proc
+      (case n
+        ((0) (lambda () ((host-static-proc-site/i hsite cls mem 0))))
+        ((1) (lambda (v0) ((host-static-proc-site/i hsite cls mem 1) v0)))
+        ((2) (lambda (v0 v1) ((host-static-proc-site/i hsite cls mem 2) v0 v1)))
+        ((3) (lambda (v0 v1 v2) ((host-static-proc-site/i hsite cls mem 3) v0 v1 v2)))
+        ((4) (lambda (v0 v1 v2 v3) ((host-static-proc-site/i hsite cls mem 4) v0 v1 v2 v3)))
+        (else (lambda args (apply (host-static-proc-site/i hsite cls mem n) args))))
+      avec)))
 
 (define (od-resolve-class-target actx target env)
   (and (symbol-t? target)
@@ -3408,13 +3861,7 @@
        (let ((nm (symbol-t-name target)))
          (cond
            ((let ((own (hc-deftype-ctor-class actx nm))) (and (string? own) own)))
-           ((hc-host-class-name? nm) nm)
-           ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
-                 (host-class-has-statics? nm))
-            nm)
-           ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
-                 (chez-deftype-simple->tag nm))
-            => (lambda (dtag) dtag))
+           ((hc-host-class-name? actx nm) nm)
            (else #f)))))
 
 (define (od-compile-dot items cctx env next-slot max-box)
@@ -3453,52 +3900,55 @@
 (define (od-compile-set! items cctx env next-slot max-box)
   (unless (fx=? (length items) 3) (od-punt! cctx 'invalid-set!))
   (let* ((target (cadr items))
-         (val-fn (od-compile (caddr items) cctx env next-slot max-box #f #f))
-         (actx (od-cctx-actx cctx)))
+         (actx (od-cctx-actx cctx))
+         (local (and (symbol-t? target) (jolt-nil? (hc-sym-ns target))
+                     (od-env-local env (symbol-t-name target)))))
+    (define (compiled form) (od-compile form cctx env next-slot max-box #f #f))
+    (define (compiled-value) (compiled (caddr items)))
+    ;; (set! (.-FLD OBJ) v): OBJ is evaluated before v, and compiled before it, since a
+    ;; local's last use is the last read compiled
+    (define (field-write obj fld)
+      (let* ((obj-fn (compiled obj))
+             (val-fn (compiled-value))
+             (kw (keyword #f fld))
+             (fsite (jrec-field-site-make)))
+        (lambda (frame)
+          (let* ((o (obj-fn frame)) (v (val-fn frame)))
+            (jolt-set-own-field! fsite o kw v)))))
     (cond
+      ((and local (od-local-place local))
+       (let ((val-fn (compiled-value)))
+         (od-note-read! cctx (od-place-self local))
+         (od-place-write local val-fn)))
+      (local (od-punt! cctx 'invalid-set!))
       ((symbol-t? target)
-       (when (and (jolt-nil? (hc-sym-ns target)) (od-env-lookup env (symbol-t-name target)))
-         (od-punt! cctx 'invalid-set!))
        (let ((cell (hc-resolve-cell actx target)))
-         (unless (and cell (var-cell-defined? cell)) (od-punt! cctx 'invalid-set!))
-         (lambda (frame) (jolt-set-var! cell (val-fn frame)))))
+         ;; what is no var to the analyzer (analyze-set-value) is refused there
+         (unless (and cell (var-cell-defined? cell) (not (macro-var? cell))
+                      (not (hc-cell-inline-const? cell))
+                      (not (hc-host-class-name? actx (symbol-t-name target)))
+                      (or (string=? (var-cell-ns cell) (od-cctx-ns cctx)) (not (var-private? cell))))
+           (od-punt! cctx 'invalid-set!))
+         (let ((val-fn (compiled-value)))
+           (lambda (frame) (jolt-set-var! cell (val-fn frame))))))
       ((and (cseq? target) (not (empty-list-t? target)))
        (let* ((ti (seq->list target))
               (th (car ti))
               (thn (and (symbol-t? th) (symbol-t-name th))))
          (cond
            ((not thn) (od-punt! cctx 'invalid-set!))
-           ((and (string=? thn "__deftype-mutable-slot") (fx=? (length ti) 5))
-            (let ((avec (od-compile-arg-list (cdr ti) cctx env next-slot max-box))
-                  (cell (var-cell-lookup "clojure.core" "__deftype-slot-set!")))
-              (lambda (frame)
-                ((var-cell-deref cell)
-                 ((vector-ref avec 0) frame)
-                 ((vector-ref avec 1) frame)
-                 ((vector-ref avec 2) frame)
-                 ((vector-ref avec 3) frame)
-                 (val-fn frame)))))
            ((and (fx>? (string-length thn) 1) (char=? (string-ref thn 0) #\.))
-            (let* ((fld (if (od-field-head? thn)
-                            (substring thn 2 (string-length thn))
-                            (substring thn 1 (string-length thn))))
-                   (obj-fn (od-compile (cadr ti) cctx env next-slot max-box #f #f))
-                   (kw (keyword #f fld))
-                   (fsite (jrec-field-site-make)))
-              (lambda (frame) (jolt-set-own-field! fsite (obj-fn frame) kw (val-fn frame)))))
-           ((and (string=? thn ".") (fx>=? (length ti) 3) (symbol-t? (caddr ti)))
-            (let ((cls-tgt (od-resolve-class-target actx (cadr ti) env))
-                  (mn (symbol-t-name (caddr ti))))
+            (field-write (cadr ti) (substring thn (if (od-field-head? thn) 2 1) (string-length thn))))
+           ((and (string=? thn ".") (fx=? (length ti) 3) (symbol-t? (caddr ti)))
+            (let* ((cls-tgt (od-resolve-class-target actx (cadr ti) env))
+                   (mn (symbol-t-name (caddr ti)))
+                   (mn (if (and (fx>? (string-length mn) 1) (char=? (string-ref mn 0) #\-))
+                           (substring mn 1 (string-length mn))
+                           mn)))
               (if cls-tgt
-                  (let ((sf (var-deref "jolt.host" "set-static-field!")))
+                  (let ((sf (var-deref "jolt.host" "set-static-field!")) (val-fn (compiled-value)))
                     (lambda (frame) (sf cls-tgt mn (val-fn frame))))
-                  (let* ((fld (if (and (fx>? (string-length mn) 1) (char=? (string-ref mn 0) #\-))
-                                  (substring mn 1 (string-length mn))
-                                  mn))
-                         (obj-fn (od-compile (cadr ti) cctx env next-slot max-box #f #f))
-                         (kw (keyword #f fld))
-                         (fsite (jrec-field-site-make)))
-                    (lambda (frame) (jolt-set-own-field! fsite (obj-fn frame) kw (val-fn frame)))))))
+                  (field-write (cadr ti) mn))))
            (else (od-punt! cctx 'invalid-set!)))))
       (else (od-punt! cctx 'invalid-set!)))))
 
@@ -3521,12 +3971,15 @@
         (actx (od-cctx-actx cctx)))
     (cond
       ;; 1. Lexical local
-      ((and (jolt-nil? sns) (od-env-lookup env nm))
-       => (lambda (entry)
-            (if (pair? entry)
-                (let ((slot (car entry)))
-                  (lambda (frame) (unbox (vector-ref frame slot))))
-                (lambda (frame) (vector-ref frame entry)))))
+      ((and (jolt-nil? sns) (od-env-local env nm))
+       => (lambda (l)
+            (let ((entry (od-local-slot l)))
+              (cond
+                ((od-local-place l) (od-note-read! cctx (od-place-self l)) (od-place-read l))
+                ((pair? entry)
+                 (let ((slot (car entry)))
+                   (lambda (frame) (unbox (vector-ref frame slot)))))
+                (else (od-read-local cctx l))))))
       ;; 2. Qualified symbol ns/nm
       ((not (jolt-nil? sns))
        ;; Clojure 1.12 qualified method value or array class -> punt (rare)
@@ -3605,8 +4058,8 @@
 (define (od-constant-form? form)
   (cond
     ((hc-literal? form) #t)
-    ((or (cseq? form) (empty-list-t? form))
-     (or (empty-list-t? form) (and (ce-quoted-datum form) #t)))
+    ((empty-list-t? form) (jolt-nil? (hc-coll-meta form)))
+    ((cseq? form) (and (ce-quoted-datum form) #t))
     ((pvec? form)
      (and (jolt-nil? (hc-coll-meta form)) (for-all od-constant-form? (seq->list form))))
     ((hc-map? form)
@@ -3777,7 +4230,7 @@
       ;; Only the compiler knows a host member's actual return type.
       ((eq? kind 'boolean)
        (or (and bare? (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\.))
-           (and (not bare?) (hc-host-class-name? ns))
+           (and (not bare?) (hc-host-class-name? actx ns))
            (member nm '("boolean" "nil?" "zero?" "pos?" "neg?" "NaN?" "infinite?" "reduced?"
                         "instance?" "instance-check" "identical?" "=" "==" "<" "<=" ">" ">="))
            (and (string=? nm "if") (fx=? (length args) 3)
@@ -3798,10 +4251,6 @@
            ((member nm od-long-cast-names) #t)
            ((member nm od-cast-names) double?)
            ((member nm od-arith-names) (exists kinded? args))
-           ;; a deftype method's read of its own mutable field, (slot this :f i n)
-           ((string=? nm "__deftype-mutable-slot")
-            (and (pair? args) (pair? (cdr args)) (keyword-t? (cadr args))
-                 (od-prim-field? kind (keyword-t-name (cadr args)))))
            ((string=? nm "aget") double?)
            ((string=? nm "alength") (not double?))
            (else (and double? (eq? (hc-cell-num-ret cell) hc-kw-double))))))
@@ -3851,28 +4300,44 @@
           ((od-kinded? cctx env 'boolean init) '(boolean))
           (else #f))))
 
-;; Code compiled apart from where its locals are bound (a lazy branch, a catch,
-;; a nested fn) falls back with them as plain wrapper params, untyped. So code
-;; that names a typed local is compiled with its binding: a branch eagerly, and
-;; a catch or fn by punting the code around it.
-(define (od-kinded-names env)
-  (fold-right (lambda (l acc) (if (od-local-kind-of l) (cons (od-local-name l) acc) acc))
-              '() (od-dedup-env env)))
-(define (od-mentions-kinded-local? env form) (od-mentions-any? (od-kinded-names env) form))
+;; Code compiled apart from where its locals are bound (a lazy branch, a catch, a nested
+;; fn) falls back with them as plain wrapper params, untyped. So code that names a numeric
+;; local, or that may call a member its arguments' types pick and names a local that may be
+;; an array, is compiled with the binding: a branch eagerly, and a catch or fn by punting
+;; the code around it.
+(define (od-mentions-typed-local? cctx env form)
+  (define (names-where pred locals)
+    (fold-right (lambda (l acc) (if (pred l) (cons (od-local-name l) acc) acc)) '() locals))
+  (or (od-mentions-any? (names-where od-local-kind-of (od-dedup-env env)) form)
+      (and (od-mentions-any? (names-where (lambda (l) (eq? (od-local-tag l) 'array)) env) form)
+           (or (od-some-symbol? od-picked-member? form)
+               (od-mentions-foreign-macro? (od-cctx-actx cctx) form)))))
 (define (od-mentions-any? names form)
   (and (pair? names)
-       (let scan ((f form))
-         (cond
-           ((symbol-t? f) (and (jolt-nil? (hc-sym-ns f)) (member (symbol-t-name f) names) #t))
-           ((pair? f) (or (scan (car f)) (scan (cdr f))))
-           ((pvec? f)
-            (let ((n (pvec-count f)))
-              (let loop ((i 0))
-                (and (fx<? i n) (or (scan (pvec-nth-d f i jolt-nil)) (loop (fx+ i 1)))))))
-           ((or (cseq? f) (jolt-lazyseq? f)) (scan (seq->list f)))
-           ((pmap? f) (pmap-fold f (lambda (k v a) (or a (scan k) (scan v))) #f))
-           ((hc-set? f) (scan (hc-set-items f)))
-           (else #f)))))
+       (od-some-symbol? (lambda (s) (and (jolt-nil? (hc-sym-ns s)) (member (symbol-t-name s) names) #t))
+                        form)))
+;; Is SYM, as in .append or String/valueOf, a member with an overload that its arguments'
+;; types pick? The . and .. forms may name any member.
+(define (od-picked-member? sym)
+  (let* ((nm (symbol-t-name sym)) (n (string-length nm))
+         (dot? (and (fx>? n 1) (char=? (string-ref nm 0) #\.)))
+         (m (if dot? (substring nm 1 n) nm)))
+    (or (string=? nm ".") (string=? nm "..")
+        (and (or dot? (not (jolt-nil? (hc-sym-ns sym))))
+             (exists (lambda (argc) (method-picked-by-type? m argc)) '(1 2 3))))))
+(define (od-some-symbol? pred form)
+  (let scan ((f form))
+    (cond
+      ((symbol-t? f) (pred f))
+      ((pair? f) (or (scan (car f)) (scan (cdr f))))
+      ((pvec? f)
+       (let ((n (pvec-count f)))
+         (let loop ((i 0))
+           (and (fx<? i n) (or (scan (pvec-nth-d f i jolt-nil)) (loop (fx+ i 1)))))))
+      ((or (cseq? f) (jolt-lazyseq? f)) (scan (seq->list f)))
+      ((pmap? f) (pmap-fold f (lambda (k v a) (or a (scan k) (scan v))) #f))
+      ((hc-set? f) (scan (hc-set-items f)))
+      (else #f))))
 
 (define (od-numeric-kind-call? cctx env hname args)
   (cond
@@ -3925,6 +4390,23 @@
                          (and (or (jolt-nil? iar)
                                   (jolt-truthy? (jolt-invoke iar (->num (length args)))))
                               (list (apply jolt-invoke inl args)))))))))))
+
+;; (HEAD . ARGS), a call of more than two arguments to an op clojure.core inlines as
+;; left-nested pairs, as those pairs, or #f when one call answers the same: no argument
+;; from the third on is a form whose evaluation could show that it comes after the
+;; first pair's (jolt.op-registry :paired?, calls.clj paired-call).
+(define od-op-registry (var-deref "jolt.op-registry" "op-registry"))
+(define od-kw-paired? (keyword #f "paired?"))
+(define (od-paired-form actx head args)
+  (and (pair? args) (pair? (cdr args)) (pair? (cddr args))
+       (exists (lambda (a) (or (cseq? a) (jolt-lazyseq? a) (pvec? a) (hc-map? a) (hc-set? a))) (cddr args))
+       (let ((cell (hc-resolve-cell actx head)))
+         (and cell (string=? (var-cell-ns cell) "clojure.core")
+              (jolt-truthy? (jolt-get (jolt-get od-op-registry (var-cell-name cell) jolt-nil)
+                                      od-kw-paired? jolt-nil))
+              (fold-left (lambda (acc a) (jolt-list head acc a))
+                         (jolt-list head (car args) (cadr args))
+                         (cddr args))))))
 
 ;; F, FORM's code, recording FORM's position as the current site as it runs, as
 ;; the back end brackets it (backend_scheme.clj emit): a throw leaves the innermost
@@ -4026,9 +4508,11 @@
                ((string=? sf "fn*")
                 (od-compile-fn form items cctx env next-slot #f))
                ((string=? sf "def")
-                (od-compile-def form items cctx env next-slot max-box))
+                (od-with-life cctx od-no-life
+                  (lambda () (od-compile-def form items cctx env next-slot max-box))))
                ((string=? sf "defmacro")
-                (od-compile-defmacro form items cctx env next-slot max-box))
+                (od-with-life cctx od-no-life
+                  (lambda () (od-compile-defmacro form items cctx env next-slot max-box))))
                ((string=? sf "try")
                 (for-each
                   (lambda (x)
@@ -4052,7 +4536,8 @@
                     (od-punt! cctx 'unresolved-var))
                   (lambda (frame) cell)))
                ((string=? sf "set!")
-                (od-compile-set! items cctx env next-slot max-box))
+                (od-with-life cctx od-no-life
+                  (lambda () (od-compile-set! items cctx env next-slot max-box))))
                ((string=? sf "syntax-quote")
                 (od-compile (hc-syntax-quote-lower actx (cadr items))
                             cctx env next-slot max-box recur-target tail?))
@@ -4068,7 +4553,8 @@
                 (unless (fx=? (length items) 2) (od-punt! cctx 'invalid-ltv))
                 (od-refuse-tier! cctx 'load-time-value)
                 (let* ((lmax (box 0))
-                       (efn (od-compile (cadr items) cctx '() 0 lmax #f #f))
+                       (efn (od-with-life cctx (make-od-life 0 '() #f)
+                              (lambda () (od-compile (cadr items) cctx '() 0 lmax #f #f))))
                        (slots (unbox lmax))
                        (thunk (if (fxzero? slots)
                                   (lambda () (efn od-empty-frame))
@@ -4125,8 +4611,12 @@
                (when (and cell (not (string=? (var-cell-ns cell) (od-cctx-ns cctx)))
                           (var-private? cell))
                  (od-punt! cctx 'private-macro)))
-             (let ((expanded (od-expand-1 actx form env)))
-               (od-record-expansion! (od-cctx-exp-box cctx) form expanded)
+             (let* ((cenv (od-cctx-cenv cctx))
+                    (expanded (od-with-unit cenv
+                                (lambda ()
+                                  (od-expand-recorded actx form env (od-objx-path cenv)
+                                                      (od-cctx-exp-box cctx))))))
+               (when (hc-raised? expanded) (od-punt! cctx 'macro-expand-error))
                (od-compile expanded cctx env next-slot max-box recur-target tail?)))
 
             ;; 4. FFI / native special forms -> punt to full compiler
@@ -4187,6 +4677,10 @@
             ((and is-sym? (not shadowed?) (od-var-inline actx cctx head args))
              => (lambda (hit)
                   (od-compile (car hit) cctx env next-slot max-box recur-target tail?)))
+
+            ((and is-sym? (not shadowed?) (od-paired-form actx head args))
+             => (lambda (pairs)
+                  (od-compile pairs cctx env next-slot max-box recur-target tail?)))
 
             ;; 8. Direct symbol call (native core op, protocol call, var call, or Class/static)
             ((and is-sym? (not shadowed?))
@@ -4272,7 +4766,8 @@
     ((pvec? form) (od-compile-coll od-compile-vector form cctx env next-slot max-box))
     ((hc-map? form) (od-compile-coll od-compile-map form cctx env next-slot max-box))
     ((hc-set? form) (od-compile-coll od-compile-set form cctx env next-slot max-box))
-    ((empty-list-t? form) (lambda (frame) form))
+    ((empty-list-t? form)
+     (od-wrap-coll-meta form (lambda (frame) form) cctx env next-slot max-box))
     ((or (cseq? form) (jolt-lazyseq? form))
      (od-compile-list form cctx env next-slot max-box recur-target tail?))
     ((hc-regex? form) (lambda (frame) form))
@@ -4342,14 +4837,11 @@
             (if (and cell (not (string=? (var-cell-ns cell) ns))
                      (var-private? cell))
                 (od-record-punt! 'private-macro)
-                (let ((expanded (guard (e (#t od-punt))
-                                  (ce-with-form-unit unit
-                                    (lambda () (od-expand-1 actx form '()))))))
-                  (if (eq? expanded od-punt)
+                (let ((expanded (ce-with-form-unit unit
+                                  (lambda () (od-expand-recorded actx form '() od-kw-top exp-box)))))
+                  (if (hc-raised? expanded)
                       (od-record-punt! 'macro-expand-error)
-                      (begin
-                        (od-record-expansion! exp-box form expanded)
-                        (od-eval-top-one expanded ns (or outer form) exp-box unit)))))))
+                      (od-eval-top-one expanded ns (or outer form) exp-box unit))))))
          ;; Direct compile + execute of one top-level form!
          (else
           (let* ((cenv (od-capture-compile-env ns form unit))
@@ -4358,7 +4850,7 @@
                  (res
                   (call/1cc
                     (lambda (punt-k)
-                      (let* ((cctx (make-od-cctx punt-k cenv actx '() exp-box))
+                      (let* ((cctx (make-od-cctx punt-k cenv actx '() exp-box (make-od-life 0 '() #f)))
                              (_ (when (and (cseq? form) (not (empty-list-t? form)))
                                   (let ((h (seq-first form)))
                                     (when (and (symbol-t? h)

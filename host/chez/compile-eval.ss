@@ -43,15 +43,15 @@
 ;; Thread-local: a future/agent worker tracks its own form. Holds #f or a
 ;; {:line :column :file?} position map (jolt.host/form-position's shape).
 ;; Top-level granularity — one set per top-level form, nothing per call.
-(define jolt-current-source (make-thread-parameter #f))
+(define jolt-current-source (sa-make-fresh-parameter #f))
 ;; A namespace load can capture emitted text for a build (an output port),
 ;; or compile each form once for both execution and caching (a procedure).
-(define jolt-aot-capture (make-thread-parameter #f))
+(define jolt-aot-capture (sa-make-fresh-parameter #f))
 ;; The file that capture port was opened FOR. load-jolt-file* tees only while
 ;; loading that file: a nested load must not append its forms to the requiring
 ;; namespace's artifact, because the artifact already re-runs the require that
 ;; pulls it in. See load-jolt-file* for what leaked before this existed.
-(define jolt-aot-capture-file (make-thread-parameter #f))
+(define jolt-aot-capture-file (sa-make-fresh-parameter #f))
 ;; A def that replaces a refer warns at analysis (host-contract.ss hc-intern!);
 ;; the captured Scheme carries the same line so a cached load prints it too.
 (set-hc-replacement-recorder!
@@ -186,7 +186,7 @@
 ;; position simply stayed put on a throw, a data_readers namespace that failed
 ;; on a Joda class put "at .../clj_time/core.clj:254:1" under every later,
 ;; unrelated error in the process, the CLI's own argument errors included.
-(define jolt-throw-source (make-thread-parameter #f))
+(define jolt-throw-source (sa-make-fresh-parameter #f))
 (define (jolt-note-throw-source! raw)
   (let ((cur (jolt-throw-source)))
     ;; a load's CompilerException wrapper keeps the position of the throw it
@@ -502,7 +502,7 @@
 (define (jolt-check-init!)
   (unless jolt-check-form-fn
     (let ((f (var-deref "jolt.passes.types" "check-form"))
-          (r (var-deref "jolt.passes.types" "raise-check-errors!"))
+          (r (var-deref "jolt.passes.types.check" "raise-check-errors!"))
           (u ((var-deref "jolt.passes.types" "new-unit"))))
       (set! jolt-check-raise-fn r)
       (set! jolt-check-unit u)
@@ -537,11 +537,13 @@
 ;; through jolt-check-node! but prints nothing (a namespace the AOT cache
 ;; supplies is not compiled at all, so warnings there would come and go); the
 ;; emit walk (ei-emit-ns-records) checks every app form and prints them, once each.
-(define jolt-check-in-build (make-parameter #f))
+(define jolt-check-in-build
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 ;; What a build checks its forms by once it has them all (bld-program-check): a
 ;; procedure from a form's node to its diagnostics. #f where there is no more to go
 ;; by than the form.
-(define jolt-check-program (make-parameter #f))
+(define jolt-check-program
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 (define jolt-check-printed (make-hashtable string-hash string=?))
 
 (define (jolt-print-diags! diags warn?)
@@ -598,7 +600,7 @@
 ;; A top-level def's own site (its DefExpr wrap), which its run's box starts at
 ;; instead of the back end recording it: negated, as a def's site is (backend
 ;; emit). 0 for anything else. Set as a sited form compiles, read as it runs.
-(define ce-form-site (make-thread-parameter 0))
+(define ce-form-site (sa-make-fresh-parameter 0))
 (define ce-kw-op (keyword #f "op"))
 (define ce-kw-def (keyword #f "def"))
 (define ce-kw-eval-site (keyword #f "eval-site"))
@@ -642,7 +644,7 @@
 ;; many distinct forms holds nothing per form; the same program run again still
 ;; draws the same numbers in the same order. A compile with nothing bound (the
 ;; compiler's own callers) counts 0.
-(define jolt-form-occurrences (make-thread-parameter #f))
+(define jolt-form-occurrences (sa-make-fresh-parameter #f))
 (define jolt-form-eval-count 0)
 (define jolt-form-eval-count-mutex (make-mutex))
 (define (jolt-form-name-base h ns tag)
@@ -943,7 +945,10 @@
          (split (ce-macro-trail-attr a2))
          (after-meta (car split))
          (trail (cdr split))
-         (fn-sym (jolt-symbol "clojure.core" "fn")))
+         ;; the head carries the macro's name, which the analyzer gives the fn's
+         ;; class (analyzer.clj baked-def-name), as a runtime defmacro's fn has it
+         (fn-sym (jolt-with-meta (jolt-symbol "clojure.core" "fn")
+                                 (jolt-hash-map (keyword "jolt" "def-name") (symbol-t-name name-sym)))))
     (values (symbol-t-name name-sym)
             (apply jolt-list (cons fn-sym (ce-macro-arities after-meta)))
             (ce-with-form-position (ce-defmacro-meta name-sym after-meta attr doc trail) f))))
@@ -969,20 +974,19 @@
 ;; (hc-probe-expansions): a non-do form still goes to the analyzer unchanged,
 ;; keeping def position stamping and the rest of its macro arm, but each
 ;; expander runs once, as in Compiler.eval. They run through the analyzer's own
-;; jolt.analyzer/expand-1-top (looked up once the analyzer is loaded), so in the
-;; context it would run them in. An expander that throws ends the chain short,
-;; and the analyzer runs it again to report the error with its source position.
+;; jolt.analyzer.objx/expand-1-top (looked up once the analyzer is loaded), so in the
+;; context it would run them in. An expander that throws ends the chain, with what
+;; it raised for its expansion (hc-raised): the analyzer raises that in turn, to
+;; report the error with its source position.
 ;; The expansion runs in a name frame of its own, seeded from the form: what it
 ;; mints (defrecord's gensyms) ends up in the children's text, which must not
 ;; depend on what ran before. Only the expansion: the children compile in frames
 ;; of their own and run outside any.
 (define ce-expand-1-top-cell #f)
-;; Returned for an expander that threw: a macro may expand to #f itself.
-(define ce-expand-failed (list 'expand-failed))
 (define (ce-expand-1-top ctx f)
   (unless ce-expand-1-top-cell
-    (set! ce-expand-1-top-cell (var-cell-lookup "jolt.analyzer" "expand-1-top")))
-  (guard (e (#t ce-expand-failed))
+    (set! ce-expand-1-top-cell (var-cell-lookup "jolt.analyzer.objx" "expand-1-top")))
+  (guard (e (#t (make-hc-raised e)))
     (if ce-expand-1-top-cell
         (jolt-invoke (var-cell-root ce-expand-1-top-cell) ctx f)
         (hc-expand-1 ctx f))))
@@ -1002,10 +1006,8 @@
                 (and (symbol-t? h)
                      (not (hc-special? (symbol-t-name h)))
                      (hc-macro? ctx h))))
-         (let ((x (ce-expand-1-top ctx f)))
-           (if (eq? x ce-expand-failed)
-               chain
-               (loop x (+ n 1) (cons (cons f x) chain)))))
+         (let* ((x (ce-expand-1-top ctx f)) (chain (cons (cons f x) chain)))
+           (if (hc-raised? x) chain (loop x (+ n 1) chain))))
         (else chain)))))
 
 ;; Compile + eval ONE already-read form in ns `ns`; returns the value.
@@ -1159,7 +1161,7 @@
 ;; names (reify) is told apart like the rest. ce-punted-unit is the unit of a form
 ;; the on-demand compiler started and handed over (ondemand.ss od-fallback-eval).
 (define (ce-new-form-unit form) (cons form (jolt-form-occurrences)))
-(define ce-punted-unit (make-thread-parameter #f))
+(define ce-punted-unit (sa-make-fresh-parameter #f))
 (define (ce-with-form-unit unit thunk)
   (parameterize ((jolt-emit-line-base (ce-unit-line-base (car unit))) (jolt-emit-form unit))
     (thunk)))
@@ -1216,13 +1218,7 @@
 ;; commas but not comments (Compiler.load's consumeWhitespaces then
 ;; LINE_BEFORE). A compile diagnostic (it carries :clojure.error/phase) and a
 ;; CompilerException a nested load raised go through as they are.
-(define ce-kw-ref-phase (keyword "clojure.error" "phase"))
-(define ce-kw-ref-line (keyword "clojure.error" "line"))
-(define ce-kw-ref-column (keyword "clojure.error" "column"))
-(define ce-kw-ref-source (keyword "clojure.error" "source"))
-(define ce-kw-ref-symbol (keyword "clojure.error" "symbol"))
 (define ce-kw-execution (keyword #f "execution"))
-(define ce-compiler-exception "clojure.lang.Compiler$CompilerException")
 ;; Reader position bookkeeping, incremental so a load stays linear: the
 ;; (line . col) at offset TO, given LINE/COL at FROM. \r\n and a lone \r end a
 ;; line, as LineNumberingPushbackReader counts them.
@@ -1258,12 +1254,21 @@
 ;; (line . col) at an index of S, advancing from the last index asked for, so a
 ;; load that asks once per unpositioned form scans its text at most once.
 (define (make-ce-locator s)
-  (let ((at 0) (pos '(1 . 1)))
+  (let* ((from (rdr-text-start s))
+         (start (cons (vector-ref from 2) (vector-ref from 3)))
+         (at 0) (pos start))
     (lambda (k)
-      (when (fx<? k at) (set! at 0) (set! pos '(1 . 1)))
+      (when (fx<? k at) (set! at 0) (set! pos start))
       (set! pos (ce-advance s at k (car pos) (cdr pos)))
       (set! at k)
       pos)))
+;; PROC of the text of SOURCE, an answer of -read-source, the positions in it counted on
+;; from where the text began in its stream. One that does not read raises its error.
+(define (ce-with-source source proc)
+  (let ((text (jolt-nth source 0)) (error (jolt-nth source 3)))
+    (unless (jolt-nil? error) (jolt-throw error))
+    (parameterize ((rdr-piece (vector text 0 (jolt-nth source 1) (jolt-nth source 2))))
+      (proc text))))
 (define (ce-enter-unpositioned! form locate s i end path)
   (unless (pmap? (hc-form-position form))
     (let ((p (locate (ce-skip-ws+comments s i end))))
@@ -1275,21 +1280,14 @@
   (and (or (jolt-throw-condition? raw) (serious-condition? raw))
        (let ((v (jolt-unwrap-throw raw)))
          (not (and (jolt-ex-info-record? v)
-                   (or (equal? (jolt-ex-info-record-class-name v) ce-compiler-exception)
+                   (or (equal? (jolt-ex-info-record-class-name v) compiler-exception-class)
                        (let ((d (jolt-ex-info-record-data v)))
                          (and (pmap? d)
-                              (not (jolt-nil? (jolt-get d ce-kw-ref-phase jolt-nil)))))))))))
+                              (not (jolt-nil? (jolt-get d exc-kw-phase jolt-nil)))))))))))
 (define (ce-load-exception raw source line col . sym)
-  (let* ((v (jolt-unwrap-throw raw))
-         (sym (and (pair? sym) (car sym)))
-         (msg (string-append "Syntax error macroexpanding " (if sym (string-append sym " ") "") "at ("
-                             (if source (string-append source ":") "")
-                             (number->string line) ":" (number->string col) ")."))
-         (data (let ((m (jolt-hash-map ce-kw-ref-phase ce-kw-execution
-                                       ce-kw-ref-line line ce-kw-ref-column col)))
-                 (let ((m (if source (jolt-assoc m ce-kw-ref-source source) m)))
-                   (if sym (jolt-assoc m ce-kw-ref-symbol (jolt-symbol #f sym)) m))))
-         (t (jolt-capture-throwable! (make-jolt-ex-info-record ce-compiler-exception msg v data 0))))
+  (let ((t (compiler-exception (or source jolt-nil) line col
+                               (if (and (pair? sym) (car sym)) (jolt-symbol #f (car sym)) jolt-nil)
+                               ce-kw-execution (jolt-unwrap-throw raw))))
     (jolt-with-mutex jolt-load-wrap-mutex
       (hashtable-set! jolt-load-wrap-origins t raw))
     t))
@@ -1308,8 +1306,8 @@
 ;; and not what that form runs: analysis and the run see it off, so a macro's
 ;; eval compiles as it would anywhere. An eval the run makes is sited on its own
 ;; (ce-eval-sited), with a box of its own, as Compiler.eval is re-entered.
-(define jolt-eval-site-armed (make-thread-parameter #f))
-(define jolt-eval-site-cell (make-thread-parameter #f))
+(define jolt-eval-site-armed (sa-make-fresh-parameter #f))
+(define jolt-eval-site-cell (sa-make-fresh-parameter #f))
 (define (jolt-eval-site-in k)
   (let ((c (jolt-eval-site-cell))) (when c (set-box! c k))))
 (define (jolt-eval-site-out k v)
@@ -1379,78 +1377,102 @@
 (define (ce-eval-sited form ns)
   (ce-run-eval-sited (lambda () (jolt-compile-eval-form form ns))))
 
-(define ls-file-cells #f)
+;; The frame of a load that is of no file: *file* nil and *source-path* NO_SOURCE_FILE.
+;; Resolved once the vars exist (a bootstrap context may run this first), the way
+;; ldr-with-file-vars resolves the loader's; until then no frame.
+(define ls-file-cells '())
+(define (ls-file-frame)
+  (when (null? ls-file-cells)
+    (let ((f (var-cell-lookup "clojure.core" "*file*"))
+          (sp (var-cell-lookup "clojure.core" "*source-path*")))
+      (when (and f sp)
+        (set! ls-file-cells (list (cons f jolt-nil) (cons sp "NO_SOURCE_FILE"))))))
+  ls-file-cells)
 (define (ls-file-name path)
   (let loop ((i (- (string-length path) 1)))
     (cond ((< i 0) path)
           ((char=? (string-ref path i) #\/) (substring path (+ i 1) (string-length path)))
           (else (loop (- i 1))))))
-(define (jolt-eval-string s . source)
+;; ...of a text evaluated under PATH, with NAME for *source-path*. A REPL's entry that has
+;; no path leaves both as the session has them.
+(define (ls-text-frame load? path name)
+  (let ((cells (ls-file-frame)))
+    (cond ((and path (pair? cells))
+           (list (cons (car (car cells)) path) (cons (car (cadr cells)) name)))
+          (load? cells)
+          (else '()))))
+;; The same frame ldr-with-file-vars gives a file and the loader gives a
+;; compiled namespace, from the one definition of which vars that is — this
+;; site listed two of the three by hand, so a (set! *unchecked-math* true)
+;; inside a load-string escaped into the caller and changed what its later
+;; arithmetic compiled to. It scopes through jolt-with-ns-load-vars rather
+;; than a hand-rolled (dynamic-wind push! body pop!): a throw mid-load must
+;; still unwind the frame, and so must a PARK — dyn-binding.ss documents why
+;; the winder shape pushes a second frame when a fiber resumes inside it.
+;; A REPL's entry is no load, and what it set!s stays for the next one.
+(define (jolt-with-text-frames load? path name thunk)
+  ((if load? jolt-with-ns-load-vars jolt-with-repl-vars)
+    (lambda ()
+      (dyn-with-frame (ls-text-frame load? path name)
+        (lambda ()
+          (parameterize ((rdr-source-file path) (jolt-load-wrap #f)
+                         ;; a text of no file compiles in memory, as an eval
+                         ;; does, and its literals last as long as they are used
+                         (fn-forms-transient? (or (not path) (fn-forms-transient?)))
+                         (jolt-form-occurrences (if path (make-hashtable string-hash string=?)
+                                                     (jolt-form-entry-occurrences))))
+            (thunk)))))))
+;; Evaluate the forms of S in turn, answering the last one's value. SOURCE is its path and
+;; its *source-path*, either left out. EACH is #f, or a function called for each form with
+;; one of no arguments that evaluates it, whose answer is the form's value: it may catch
+;; what that throws, and the forms after it are evaluated all the same, except past a text
+;; that does not read, where what it is given raises the read error. The names keep the
+;; frames out of a program's trace (source-registry.ss srcreg-plumbing-name?).
+(define (jolt-eval-text s each source)
   (let ((end (string-length s))
         (path (and (pair? source) (string? (car source)) (car source)))
-        (named? (and (pair? source) (pair? (cdr source))))
         ;; a load-string's Compiler.load wrap, for this load's own forms only
         (w (jolt-load-wrap))
-        ;; a diagnostic's snippet in it reads this text, not the file on disk
-        (noted (when (and (pair? source) (string? (car source)))
-             (jolt-eval-source-text-set! (car source) s)))
+        (locate (make-ce-locator s))
         ;; asked before each form: one may set! *data-readers* for the next
         (drl? (guard (_ (#t (lambda () #f))) ldr-data-readers?)))
-    ;; Resolved once the vars exist (a bootstrap context may run this first),
-    ;; the way ldr-with-file-vars resolves the loader's; until then no frame.
-    (unless ls-file-cells
-      (let ((f (var-cell-lookup "clojure.core" "*file*"))
-            (sp (var-cell-lookup "clojure.core" "*source-path*")))
-        (when (and f sp)
-          (set! ls-file-cells (list (cons f jolt-nil) (cons sp "NO_SOURCE_FILE"))))))
-    ;; The same frame ldr-with-file-vars gives a file and the loader gives a
-    ;; compiled namespace, from the one definition of which vars that is — this
-    ;; site listed two of the three by hand, so a (set! *unchecked-math* true)
-    ;; inside a load-string escaped into the caller and changed what its later
-    ;; arithmetic compiled to. It scopes through jolt-with-ns-load-vars rather
-    ;; than a hand-rolled (dynamic-wind push! body pop!): a throw mid-load must
-    ;; still unwind the frame, and so must a PARK — dyn-binding.ss documents why
-    ;; the winder shape pushes a second frame when a fiber resumes inside it.
-    (jolt-with-ns-load-vars
-      (lambda ()
-        (dyn-with-frame (cond ((not ls-file-cells) '())
-                              (path (list (cons (car (car ls-file-cells)) path)
-                                          (cons (car (cadr ls-file-cells))
-                                                (if named? (cadr source) (ls-file-name path)))))
-                              (else ls-file-cells))
-          (lambda ()
-            (parameterize ((rdr-source-file path) (jolt-load-wrap #f)
-                           ;; a text of no file compiles in memory, as an eval
-                           ;; does, and its literals last as long as they are used
-                           (fn-forms-transient? (or (not path) (fn-forms-transient?)))
-                           (jolt-form-occurrences (if path (make-hashtable string-hash string=?)
-                                                       (jolt-form-entry-occurrences))))
-             (let ((locate (make-ce-locator s)))
-              ;; rdr-read-top, not rdr-read-form: a stray close delimiter is
-              ;; "Unmatched delimiter", raised when the read reaches it, after the
-              ;; forms before it have run (Compiler.load). rdr-read-form hands it
-              ;; back unconsumed, and the loop took that for the end of input.
-              ;; pos is the reader's (line . col) at i, kept only for a wrap.
-              (let loop ((i 0) (result jolt-nil) (pos '(1 . 1)))
-                (if (>= i end)
-                    result
-                    (let* ((k (if w (ce-skip-ws s i end) i))
-                           (pos (if w (ce-advance s i k (car pos) (cdr pos)) pos)))
-                      (let-values (((form j) (jolt-read-stable s k (chez-current-ns)
-                                                             (lambda () (rdr-read-top s k end)))))
-                        (if (> j k)
-                            (loop j
-                                  (if (rdr-eof? form)
-                                      result
-                                      ;; data readers run at the read, outside the wrap
-                                      (let ((form (if (drl?) (ldr-apply-readers form) form)))
-                                        (let ((run (lambda ()
-                                                     (ce-enter-unpositioned! form locate s k end path)
-                                                     (jolt-compile-eval-form form (chez-current-ns)))))
-                                          ;; no wrap: eval-string (a REPL entry) evaluates
-                                          (if w (jolt-load-run-form w pos run) (ce-run-eval-sited run)))))
-                                  (if w (ce-advance s k j (car pos) (cdr pos)) pos))
-                            result)))))))))))))
+    ;; rdr-read-top, not rdr-read-form: a stray close delimiter is
+    ;; "Unmatched delimiter", raised when the read reaches it, after the
+    ;; forms before it have run (Compiler.load). rdr-read-form hands it
+    ;; back unconsumed, and the loop took that for the end of input.
+    (define (jolt-read-at k)
+      (let-values (((form j) (jolt-read-stable s k (chez-current-ns) (lambda () (rdr-read-top s k end)))))
+        ;; data readers run at the read, outside the wrap
+        (values (if (and (not (rdr-eof? form)) (drl?)) (ldr-apply-readers form) form) j)))
+    (define (jolt-read-for-each k)
+      (guard (e (#t (jolt-invoke each (lambda () (raise e))) (values rdr-eof end)))
+        (jolt-read-at k)))
+    ;; no wrap: eval-string (a REPL entry) evaluates
+    (define (jolt-run-read form k pos)
+      (define (jolt-eval-read)
+        (ce-enter-unpositioned! form locate s k end path)
+        (jolt-compile-eval-form form (chez-current-ns)))
+      (cond (w (jolt-load-run-form w pos jolt-eval-read))
+            (each (jolt-invoke each (lambda () (ce-run-eval-sited jolt-eval-read))))
+            (else (ce-run-eval-sited jolt-eval-read))))
+    ;; pos is the reader's (line . col) at i, kept only for a wrap.
+    (define (jolt-run-from i result pos)
+      (if (>= i end)
+          result
+          (let* ((k (if w (ce-skip-ws s i end) i))
+                 (pos (if w (ce-advance s i k (car pos) (cdr pos)) pos)))
+            (let-values (((form j) ((if each jolt-read-for-each jolt-read-at) k)))
+              (if (> j k)
+                  (jolt-run-from j
+                                 (if (rdr-eof? form) result (jolt-run-read form k pos))
+                                 (if w (ce-advance s k j (car pos) (cdr pos)) pos))
+                  result)))))
+    ;; a diagnostic's snippet in it reads this text, not the file on disk
+    (when path (jolt-eval-source-text-set! path s))
+    (jolt-with-text-frames w path
+      (and path (if (pair? (cdr source)) (cadr source) (ls-file-name path)))
+      (lambda () (jolt-run-from 0 jolt-nil '(1 . 1))))))
+(define (jolt-eval-string s . source) (jolt-eval-text s #f source))
 
 ;; eval / load-string are FUNCTIONS on the spine (the compiler image is resident
 ;; at runtime). eval takes an already-read FORM (e.g. from quote / list); it and
@@ -1509,6 +1531,7 @@
 (def-var! "clojure.core" "load-string" (lambda (s) (jolt-load-string s)))
 (def-var! "jolt.host" "load-string" jolt-load-string)
 (def-var! "jolt.host" "eval-string" jolt-eval-string)
+(def-var! "jolt.host" "eval-forms" (lambda (s each . source) (jolt-eval-text s each source)))
 ;; load-reader: read the reader to its end and load that, as load-string does.
 (def-var! "clojure.core" "load-reader"
   (lambda (rdr) (jolt-load-string ((var-deref "clojure.core" "slurp") rdr))))

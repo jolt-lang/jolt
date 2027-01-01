@@ -141,10 +141,12 @@
   (let [{:keys [fields tags]} (get (:shapes sol) ck)]
     (cons (str "  record " ck)
           (mapcat (fn [i fw]
-                    (if-let [tag (nth tags i nil)]
-                      [(str "    field " fw ": declared " tag)]
-                      (slot-lines (str "field " fw) (get-in sol [:ftypes ck fw])
-                                  (fn [] (field-reason sol ck fw i)))))
+                    (let [tag (nth tags i nil)]
+                      ;; a record hint is no proof: such a field has the type its writes have
+                      (if (and tag (not (get (:shapes sol) tag)))
+                        [(str "    field " fw ": declared " tag)]
+                        (slot-lines (str "field " fw) (get-in sol [:ftypes ck fw])
+                                    (fn [] (field-reason sol ck fw i))))))
                   (range) fields))))
 
 (defn- program-records

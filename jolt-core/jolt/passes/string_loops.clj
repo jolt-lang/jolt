@@ -18,12 +18,7 @@
 (defn- local-named? [node nm]
   (and (= :local (get node :op)) (= nm (get node :name))))
 
-(defn- uses-local? [node nm]
-  (let [op (get node :op)]
-    (cond
-      (= op :local) (= nm (get node :name))
-      (= op :quote) false
-      :else (reduce-ir-children (fn [hit c] (or hit (uses-local? c nm))) false node))))
+(defn- uses-local? [node nm] (ir/reads-local? node #(= nm %)))
 
 (defn- binds-name? [node nm]
   (let [op (get node :op)]

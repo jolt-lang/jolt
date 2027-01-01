@@ -51,6 +51,14 @@ const cases = [
   // fold on this target, equal?-hash being unlinked
   ['[(str (reify Object (toString [_] "r1"))) (str (reify Object (toString [_] "r2")))]', 'result', '["r1" "r2"]'],
   ['(bit-and 1392991556 255)', 'result', '68'],
+  // what an entry set!s, or the namespace it changes to, the next one finds
+  ['(set! *print-length* 2)', 'result', '2'],
+  ['(range 5)', 'result', '(0 1 ...)'],
+  ['(set! *print-length* nil)', 'result', 'nil'],
+  ['{:a/b 1 :a/c 2}', 'result', '#:a{:b 1, :c 2}'],
+  ["(do (in-ns 'zork) nil)", 'result', 'nil'],
+  ['(clojure.core/str clojure.core/*ns*)', 'result', '"zork"'],
+  ["(do (clojure.core/in-ns 'user) nil)", 'result', 'nil'],
   ['(hash :kw)', 'result', '1158308175'],
   ['(sorted-map :b 2 :a 1 :c 3)', 'result', '{:a 1, :b 2, :c 3}'],
   ['(into [] (comp (filter odd?) (map inc)) (range 10))', 'result', '[2 4 6 8 10]'],

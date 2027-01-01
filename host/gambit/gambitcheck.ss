@@ -12,7 +12,7 @@
 ;;   (b) unit-tests every shim group: record round-trip incl. the parent
 ;;       clause family, hashtable CRUD + entries + weak-eq, fx + bitwise
 ;;       aliases, condition accessors on a caught error, condvar wait/signal,
-;;       parameter fork-inheritance, with-mutex, hasheq known-answer rows
+;;       what a new thread starts with, with-mutex, hasheq known-answer rows
 ;;       (captured from the Chez build via bin/jolt), and the sa-* raise
 ;;       surface (message-carrying conditions).
 ;;
@@ -157,7 +157,9 @@
     sa-ubytevector-ieee-single-ref sa-ubytevector-ieee-single-set!
     sa-ubytevector-ieee-double-ref sa-ubytevector-ieee-double-set!
     ;; define-syntax here: only Chez's annotations carry source positions
-    sa-define-sourced-syntax))
+    sa-define-sourced-syntax
+    ;; syntax, to demand the reason
+    sa-make-inherited-parameter sa-make-process-parameter))
 
 ;; a macro defined through the seam behaves as define-syntax's would
 (sa-define-sourced-syntax gc-sourced-probe
@@ -199,6 +201,13 @@
   (check "child predicate excludes base instance" (dog? (make-animal "rex")) #f)
   (check "parent accessor on child" (animal-name (make-dog "rex" 3)) "rex")
   (check "mutable field set!" (let ((d (make-dog "rex" 3))) (dog-age-set! d 4) (dog-age d)) 4)
+  (check "sa-record-rtd is one object per record type, #f for no record"
+         (let ((type sa-record-rtd))
+           (list (and (type (make-dog "rex" 3)) #t)
+                 (eq? (type (make-dog "rex" 3)) (type (make-dog "ace" 4)))
+                 (eq? (type (make-dog "rex" 3)) (type (make-animal "rex")))
+                 (type 1) (type "s") (type (vector "a")) (type (vector))))
+         '(#t #t #f #f #f #f #f))
   (check "immutable field has no setter (unbound)" (not (guard (e (#t #f)) (eval 'animal-name-set! (interaction-environment)) #t)) #t)
   (check "wrong-arity ctor raises" (guard (e (#t (condition-message e))) (make-dog "rex") "no-raise") "wrong number of arguments"))
 
@@ -346,7 +355,21 @@
   (check "condition? on non-error" (condition? 42) #f)
   (check "message-condition? on non-error" (message-condition? 42) #f)
   (check "condition-message on non-error -> #f" (condition-message 42) #f)
-  (check "condition-irritants on non-error -> '()" (condition-irritants 42) '()))
+  (check "condition-irritants on non-error -> '()" (condition-irritants 42) '())
+  ;; a handler that raises, or passes its exception on, reaches the one outside it
+  (let ((calls 0))
+    (define (seen raise-on)
+      (set! calls 0)
+      (call/cc
+        (lambda (k)
+          (guard (e (#t (list e calls)))
+            (with-exception-handler
+              (lambda (e)
+                (set! calls (+ calls 1))
+                (if (> calls 3) (k 'called-itself) (raise-on e)))
+              (lambda () (raise 'x)))))))
+    (check "a handler's own raise goes to the handler outside" (seen (lambda (e) (raise (list 'from e)))) '((from x) 1))
+    (check "raise-continuable in a handler goes to the handler outside" (seen raise-continuable) '(x 1))))
 
 (define (test-threads)
   (printf "== thread mappings ==\n")
@@ -382,13 +405,23 @@
   ;; with-mutex macro: body value + no deadlock
   (check "with-mutex returns body value"
          (with-mutex (make-mutex) 42) 42)
-  ;; parameter fork-inheritance (the G0 pin)
-  (let ((p (make-thread-parameter 1))
-        (result (make-thread-parameter #f)))
-    (p 2)
-    (let ((t (fork-thread (lambda () (result (p))))))
+  ;; what a new thread starts with, and that it has cells of its own
+  (let ((fresh (sa-make-fresh-parameter 'start))
+        (other (sa-make-fresh-parameter 'here 'there))
+        (inherited (sa-make-inherited-parameter 'made "the row is about it"))
+        (seen #f))
+    (fresh 'parent)
+    (inherited 'parent)
+    (let ((t (fork-thread
+               (lambda ()
+                 (sa-call-with-adopted-thread
+                   (lambda ()
+                     (set! seen (list (fresh) (other) (inherited)))
+                     (fresh 'child)))))))
       (thread-join! t)
-      (check "parameter fork-inheritance: child sees parent's current value" (result) 2)))
+      (check "an adopted thread's parameters: fresh, fresh with a start, inherited"
+             seen '(start there parent))
+      (check "a child's assignment does not reach its creator" (fresh) 'parent)))
   ;; virtual registers are PER THREAD and a fresh thread starts every slot at
   ;; fixnum 0 -- Chez's contract, which the runtime leans on for anything a
   ;; child must not inherit (an interrupt box, a per-thread cache). Probed on

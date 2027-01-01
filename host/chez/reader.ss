@@ -1,12 +1,12 @@
 ;; Chez-side Clojure data reader.
 ;;
 ;; The data half of runtime read/eval: a recursive-descent reader that parses
-;; ONE Clojure form off a string and produces jolt runtime values. Two host
+;; ONE Clojure form off a string and produces jolt runtime values. Three host
 ;; seams hang off it:
-;;   read-string  : string -> first form (clojure.core seam, src 772)
-;;   __parse-next : string -> [form rest] | nil  (the *in* family seam, src 801)
-;; read / read+string / with-in-str / line-seq / clojure.edn are Clojure over
-;; these (jolt-core/clojure/core/50-io.clj, stdlib/clojure/edn.clj).
+;;   read-string       a string -> its first form
+;;   rdr-read-off      a stream -> its next form: java.io's readers (java/io.ss), and
+;;   the text reader   what *in* is over (jolt-core/clojure/core/50-io.clj)
+;; clojure.edn is Clojure over these (stdlib/clojure/edn.clj).
 ;;
 ;; Form shapes:
 ;;   sets     -> {:jolt/type :jolt/set :value [...]}        (a FORM, not a set)
@@ -26,26 +26,42 @@
 (define rdr-kw-tag   (keyword #f "tag"))
 (define rdr-kw-param-tags (keyword #f "param-tags"))
 (define rdr-kw-form  (keyword #f "form"))
+(define rdr-kw-bigdec (keyword #f "bigdec"))
+(define rdr-kw-inst (keyword #f "#inst"))
+(define rdr-kw-uuid (keyword #f "#uuid"))
+(define rdr-kw-regex (keyword #f "regex"))
+(define rdr-kw-map-ns (keyword #f "map-ns"))
 
 ;; A unique sentinel meaning "no form here" (EOF, or a close delimiter that the
 ;; caller — read-seq — must consume). Never a legal jolt value, so unambiguous.
 (define rdr-eof (list 'reader-eof))
 (define (rdr-eof? x) (eq? x rdr-eof))
 
-;; A splicing reader conditional #?@(...) yields this wrapper; the enclosing
-;; sequence reader splices its items in place (never a legal jolt value).
-(define-record-type rdr-splice-t (fields items) (nongenerative rdr-splice-v1))
+;; What a read of one form answers when it has forms left over, which whatever reads next
+;; takes before the text (LispReader's pendingForms). A #?@(...) is its ITEMS alone, OWN #f.
+;; A reader macro that took its form from one answers the form it made as OWN and the rest
+;; as ITEMS; #_ makes none, rdr-eof. Never a legal jolt value.
+(define-record-type rdr-splice-t (fields own items) (nongenerative rdr-splice-v2))
 
+;; The JVM's reader asks Character/isWhitespace, and takes a comma for blank.
 (define (rdr-ws? c)
-  (or (char-whitespace? c) (char=? c #\,)))
+  (or (char=? c #\space) (char=? c #\,)
+      (and (not (char<=? #\- c #\~)) (java-whitespace? c))))
 
 ;; `'` (apostrophe) is a NON-terminating macro char in Clojure (isTerminatingMacro
 ;; is false for it), so it's a valid symbol constituent after the first char:
 ;; inc'/+'/foo' read as single symbols. A LEADING ' still dispatches as quote
 ;; (handled before token reading begins). Omit it from the terminator set.
+;; Asked of every character of a token, so ASCII has a table.
+(define rdr-ascii-terminators
+  (let ((t (make-vector 128 #f)))
+    (do ((n 0 (fx+ n 1))) ((fx=? n 128) t)
+      (let ((c (integer->char n)))
+        (when (or (rdr-ws? c) (memv c '(#\( #\) #\[ #\] #\{ #\} #\" #\; #\@ #\^ #\` #\~ #\\)))
+          (vector-set! t n #t))))))
 (define (rdr-terminator? c)
-  (or (rdr-ws? c)
-      (memv c '(#\( #\) #\[ #\] #\{ #\} #\" #\; #\@ #\^ #\` #\~ #\\))))
+  (let ((n (char->integer c)))
+    (if (fx<? n 128) (vector-ref rdr-ascii-terminators n) (rdr-ws? c))))
 
 ;; @ ` ~ end a token above because they are reader MACRO characters in source.
 ;; EDN has no macros for them at all, and Clojure's EdnReader goes further: they
@@ -77,21 +93,24 @@
        (let loop ((i from)) (cond ((fx=? i to) #t) ((rdr-octal? (string-ref s i)) (loop (fx+ i 1))) (else #f)))))
 
 ;; Advance past whitespace, commas, and ;-to-end-of-line comments.
-;; EDN strict mode (clojure.edn): auto-resolved keywords are invalid, and each
-;; discarded (#_) form is handed to rdr-discard-cb so the edn layer validates
-;; its tagged elements through :readers/:default like the JVM.
-;; Thread parameters, these and the two below: a plain parameter is one value
-;; shared by every thread, so an edn read on one thread put every other
-;; thread's reader into edn mode for its duration, and a #$ interpolation
-;; dropped the positions off the lists another thread was loading just then.
-(define rdr-edn-mode (make-thread-parameter #f))
-(define rdr-discard-cb (make-thread-parameter #f))
+;; What the read under way is of: #f for source text, #t for data, or, for data off a
+;; stream and for clojure.edn, an origin (rdr-make-origin), which carries whatever else
+;; such a read needs: a read loop pays for the binding per form, so one has to do, and
+;; that one is a cell.
+;; A value per thread, this and the two below: with one value shared by every
+;; thread an edn read on one put every other thread's reader into edn mode for
+;; its duration, and a #$ interpolation dropped the positions off the lists
+;; another thread was loading just then.
+(define rdr-data-read (sa-make-fresh-cell #f))
+;; EDN strict mode (clojure.edn): auto-resolved keywords are invalid. What is here is how
+;; a tagged element is made, a procedure of its tag's symbol and the element.
+(define (rdr-edn-mode) (let ((o (rdr-data-read))) (and (vector? o) (vector-ref o 13))))
 ;; Scan mode: reading source BEFORE any namespace is loaded (the build's
 ;; require scanner). An auto keyword whose alias isn't registered yet can't
 ;; resolve — in scan mode keep the alias text as the keyword's ns instead of
 ;; erroring; the scanner only extracts require clauses and discards every
 ;; other form, so the placeholder value is never observed.
-(define rdr-scan-mode (make-thread-parameter #f))
+(define rdr-scan-mode (sa-make-fresh-parameter #f))
 ;; Suppress the :line/:column/:file metadata a list form carries. Set while
 ;; reading a form out of a string that is NOT the source being read — the
 ;; ~(…) inside a #$ interpolation, whose offsets are into the string literal.
@@ -99,15 +118,7 @@
 ;; interpolated form, and would thrash rdr-line-col-at's per-string cursor back
 ;; and forth between the two strings. With no position of its own the form
 ;; inherits the enclosing form's, which is the right answer.
-(define rdr-suppress-pos (make-thread-parameter #f))
-;; Chez copies thread parameters at fork, so a thread forked from inside a read
-;; -- an edn :readers fn that sends to an agent, spawns the first fiber, starts
-;; a future -- inherits the switches of a read it is not part of, and a pooled
-;; thread (an agent worker, a fiber carrier) keeps them for the rest of its
-;; life. Every thread jolt forks resets them first (java/concurrency.ss,
-;; fibers.ss): the switches describe the read in progress on the FORKING thread.
-(define (rdr-default-modes!)
-  (rdr-edn-mode #f) (rdr-discard-cb #f) (rdr-scan-mode #f) (rdr-suppress-pos #f))
+(define rdr-suppress-pos (sa-make-fresh-parameter #f))
 
 (define (rdr-skip-ws s i end)
   (let loop ((i i))
@@ -294,6 +305,20 @@
                                (else #f))))
                  (and d (< d radix) (loop (+ i 1) (+ (* acc radix) d)))))))))
 
+;; Are the first N characters of BODY, which starts with a digit, digits with an optional
+;; fraction and exponent, as in the JVM's floatPat? string->number takes more: Scheme's
+;; other exponent markers (1d2), a mantissa width (1|2), a complex number (1+0i).
+(define (rdr-float-text? body n)
+  (define (digits k) (if (and (fx<? k n) (rdr-digit? (string-ref body k))) (digits (fx+ k 1)) k))
+  (define (at? k c1 c2)
+    (and (fx<? k n) (let ((c (string-ref body k))) (or (char=? c c1) (char=? c c2)))))
+  (let* ((k (digits 0))
+         (k (if (at? k #\. #\.) (digits (fx+ k 1)) k)))
+    (or (fx=? k n)
+        (and (at? k #\e #\E)
+             (let* ((from (if (at? (fx+ k 1) #\+ #\-) (fx+ k 2) (fx+ k 1)))
+                    (end (digits from)))
+               (and (fx>? end from) (fx=? end n)))))))
 ;; What a ratio over 0 parses to: rdr-token->value, which has the token's place,
 ;; raises it.
 (define rdr-zero-denominator (list 'zero-denominator))
@@ -370,18 +395,15 @@
        #f)
       ;; bigint suffix N — must be an exact integer (reject floats like 1e2N)
       ((and (> blen 1) (char=? (string-ref body (- blen 1)) #\N))
-       (let ((n (string->number (substring body 0 (- blen 1)))))
-         (and n (exact? n) (integer? n) (* sign n))))
+       (and (rdr-all-digits? body 0 (- blen 1))
+            (* sign (string->number (substring body 0 (- blen 1))))))
       ;; bigdecimal suffix M -> a :bigdec form carrying the numeric text; the back
       ;; end lowers it to a runtime jbigdec.
       ((and (> blen 1) (char=? (string-ref body (- blen 1)) #\M))
-       (let ((n (string->number (substring body 0 (- blen 1)))))
-         (and n (real? n)
-              (rdr-make-tagged (keyword #f "bigdec") (substring tok 0 (- len 1))))))
-      (else
-       (let ((n (string->number tok)))   ; tok carries its own sign
-         ;; keep exactness: "42" -> exact int, "3.14"/"1e3" -> flonum.
-         (and (number? n) (real? n) n))))))
+       (and (rdr-float-text? body (- blen 1))
+            (rdr-make-tagged (keyword #f "bigdec") (substring tok 0 (- len 1)))))
+      ;; keep exactness: "42" -> exact int, "3.14"/"1e3" -> flonum; tok carries its own sign
+      (else (and (rdr-float-text? body blen) (string->number tok))))))
 
 ;; --- string / char literals -------------------------------------------------
 (define (rdr-hex->int s i n)            ; n hex digits at i -> (values int j)
@@ -500,7 +522,7 @@
   ;; one-character token is that character and a longer one must be a name, so
   ;; \12 and \a-b are refused whole rather than read as \1 2 and \a -b.
   (let-values (((c0 past) (rdr-literal-char s i end)))
-    (let loop ((j (+ i 1)))
+    (let loop ((j past))
       (if (and (< j end) (not (rdr-terminator? (string-ref s j))))
           (loop (+ j 1))
           (begin
@@ -514,28 +536,29 @@
                                (keyword "read" "invalid-constituent")
                                (string-append "Invalid constituent character: "
                                               (string (string-ref s j)))))
-            (if (= j (+ i 1))
+            (if (= j past)
                 (values c0 j)
-                (values (rdr-named-char (substring s i j) s start) j)))))))
+                (values (rdr-named-char (string-append (string c0) (substring s past j)) s start j)
+                        j)))))))
 
 ;; The digits of a \u / \o character name after its letter, in BASE; a
 ;; non-digit is the JVM's IllegalArgumentException, named by that character.
-(define (rdr-char-token-digits name s start base)
+(define (rdr-char-token-digits name s start j base)
   (let loop ((k 1) (acc 0))
     (if (= k (string-length name))
         acc
         (let* ((c (string-ref name k)) (d (rdr-hexdigit c)))
           (unless (and d (< d base))
-            (rdr-char-name-error name s start "java.lang.IllegalArgumentException"
+            (rdr-char-name-error s start j "java.lang.IllegalArgumentException"
                              (keyword "read" "invalid-unicode")
                              (string-append "Invalid digit: " (string c))))
           (loop (+ k 1) (+ (* acc base) d))))))
 
 ;; START is the backslash's own index, threaded from the dispatch so every
-;; raise below names the literal that was written. A character name is parsed out
+;; raise below names the literal that was written, and J the end of its name. A character name is parsed out
 ;; of the source and then judged, so without it these are the reader's only errors
 ;; that know what is wrong and not where.
-(define (rdr-named-char name s start)
+(define (rdr-named-char name s start j)
   (cond
     ((string=? name "newline") #\newline)
     ((string=? name "space") #\space)
@@ -547,30 +570,30 @@
     ;; a surrogate is refused by the code it names, in lowercase hex.
     ((char=? (string-ref name 0) #\u)
      (unless (= (string-length name) 5)
-       (rdr-char-name-error name s start "java.lang.IllegalArgumentException"
+       (rdr-char-name-error s start j "java.lang.IllegalArgumentException"
                         (keyword "read" "invalid-unicode")
                         (string-append "Invalid unicode character: \\" name)))
-     (let ((cp (rdr-char-token-digits name s start 16)))
+     (let ((cp (rdr-char-token-digits name s start j 16)))
        (when (and (>= cp #xD800) (<= cp #xDFFF))
-         (rdr-char-name-error name s start "java.lang.RuntimeException" (keyword "read" "invalid-unicode")
+         (rdr-char-name-error s start j "java.lang.RuntimeException" (keyword "read" "invalid-unicode")
                          (string-append "Invalid character constant: \\u" (string-downcase (number->string cp 16)))))
        (integer->char cp)))
     ((char=? (string-ref name 0) #\o)
      (let ((len (- (string-length name) 1)))
        (when (> len 3)
-         (rdr-char-name-error name s start "java.lang.RuntimeException" (keyword "read" "invalid-character")
+         (rdr-char-name-error s start j "java.lang.RuntimeException" (keyword "read" "invalid-character")
                          (string-append "Invalid octal escape sequence length: "
                                         (number->string len))))
-       (let ((v (rdr-char-token-digits name s start 8)))
+       (let ((v (rdr-char-token-digits name s start j 8)))
          (when (> v 255)
-           (rdr-char-name-error name s start "java.lang.RuntimeException" (keyword "read" "invalid-character")
+           (rdr-char-name-error s start j "java.lang.RuntimeException" (keyword "read" "invalid-character")
                            "Octal escape sequence must be in range [0, 377]."))
          (integer->char v))))
-    (else (rdr-char-name-error name s start "java.lang.RuntimeException" (keyword "read" "invalid-character")
+    (else (rdr-char-name-error s start j "java.lang.RuntimeException" (keyword "read" "invalid-character")
                           (string-append "Unsupported character: \\" name)))))
 ;; judged with the whole name read
-(define (rdr-char-name-error name s start class kind msg)
-  (rdr-stop-at! s (+ start 1 (string-length name)) #t)
+(define (rdr-char-name-error s start j class kind msg)
+  (rdr-stop-at! s j #t)
   (rdr-raise s start class kind msg))
 
 ;; --- token (symbol / keyword / number / nil|true|false) ---------------------
@@ -704,7 +727,8 @@
     (cond
       ((eq? n rdr-zero-denominator)
        (rdr-stop-past! s i)
-       (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
+       (rdr-literal-at s i (keyword "read" "invalid-number")
+                       (lambda () (throw-jvm 'ArithmeticException "Divide by zero"))))
       (n n)
       ;; a token that starts like a number but doesn't parse as one is an
       ;; invalid number (1a, 08, 0x2g, 2r2), never a symbol — like the JVM.
@@ -730,7 +754,19 @@
                              (not (and (> len 2) (char=? (string-ref tok (- len 2)) #\/))))))
            (rdr-invalid-token s i tok))
          (when (rdr-colon-invalid? tok) (rdr-invalid-token s i tok))
-         (let-values (((ns name) (rdr-sym-parts tok))) (jolt-symbol ns name)))))))
+         (let-values (((ns name) (rdr-sym-parts tok)))
+           (when (and ns (rdr-digit-name? tok) (not (rdr-array-name? tok)))
+             (rdr-invalid-token s i tok))
+           (when (and (char=? (string-ref tok 0) #\%) (rdr-anon-discards) (not (rdr-pct-index tok)))
+             (rdr-error-class s i "java.lang.IllegalStateException" (keyword "read" "invalid-syntax")
+                              "arg literal must be %, %& or %integer"))
+           (jolt-symbol/cut ns name)))))))
+;; Component/N, one digit from 1, is the class of an array to every reader but edn's.
+(define (rdr-array-name? t)
+  (let ((n (string-length t)))
+    (and (not (rdr-edn-mode))
+         (char=? (string-ref t (- n 2)) #\/)
+         (char<=? #\1 (string-ref t (- n 1)) #\9))))
 
 ;; --- collections ------------------------------------------------------------
 ;; Read forms until the close delimiter; returns (values reversed?-no list j).
@@ -753,9 +789,26 @@
              ((and (rdr-eof? form) (= j i))
               (rdr-unmatched-error s i))
              ((rdr-eof? form) (loop j acc))   ; a #_ discard or no-match #? — re-check at j
-             ((rdr-splice-t? form)            ; #?@ — splice the matched collection's items
-              (loop j (append (reverse (rdr-splice-t-items form)) acc)))
+             ((rdr-splice-t? form)
+              (let ((own (rdr-splice-t-own form)))
+                (loop j (append (reverse (rdr-splice-t-items form))
+                                (if (or (not own) (rdr-eof? own)) acc (cons own acc))))))
              (else (loop j (cons form acc))))))))))
+;; The form that a reader macro at AT takes: the first of PENDING, the forms left over by the
+;; one before it, or the next in S from K. -> (values form j pending)
+(define (rdr-take-form s at k end pending)
+  (if (pair? pending)
+      (values (car pending) k (cdr pending))
+      (let-values (((form j) (rdr-read-form s k end)))
+        (cond
+          ((rdr-eof? form) (rdr-missing-form s at j))
+          ((not (rdr-splice-t? form)) (values form j '()))
+          ((let ((own (rdr-splice-t-own form))) (and own (not (rdr-eof? own)) own))
+           => (lambda (own) (values own j (rdr-splice-t-items form))))
+          (else (rdr-take-form s at j end (rdr-splice-t-items form)))))))
+;; What a reader macro answers for the FORM it made: OWN of a splice when PENDING are left.
+(define (rdr-made form j pending)
+  (values (if (null? pending) form (make-rdr-splice-t form pending)) j))
 
 ;; Map literals must preserve SOURCE key order so the analyzer emits the value
 ;; expressions in source order (Clojure guarantees left-to-right map-literal eval).
@@ -777,6 +830,12 @@
 (define rdr-map-order (make-weak-eq-hashtable))
 (define (rdr-map-order-ref m) (jolt-with-mutex rdr-side-mu (hashtable-ref rdr-map-order m #f)))
 (define (rdr-map-order-set! m es) (jolt-with-mutex rdr-side-mu (hashtable-set! rdr-map-order m es)))
+;; Where an #inst or #uuid literal of source stands: its tagged form -> (line . column).
+;; The compiler judges the text (host-contract.ss hc-read-literal), once it is known that
+;; no data reader of the program's own takes it, and reports a bad one there.
+(define rdr-literal-pos (make-weak-eq-hashtable))
+(define (rdr-literal-pos-ref x) (jolt-with-mutex rdr-side-mu (hashtable-ref rdr-literal-pos x #f)))
+(define (rdr-literal-pos-set! x pos) (jolt-with-mutex rdr-side-mu (hashtable-set! rdr-literal-pos x pos)))
 (define (rdr-make-map es)
   ;; An odd literal is the READER's error, reported here rather than left to the
   ;; map constructor. Deferring to it gave "odd number of map literal entries"
@@ -788,27 +847,17 @@
     (rdr-error-here* "java.lang.RuntimeException"
                      (keyword "read" "odd-entries-in-map")
                      "Map literal must contain an even number of forms"))
-  ;; the JVM reader rejects duplicate literal keys before building the map.
-  (let dupchk ((kvs (and (not (rdr-scan-mode)) es)) (seen empty-pset))
-    (when (and (pair? kvs) (pair? (cdr kvs)))
-      (let ((k (car kvs)))
-        (when (jolt-truthy? (jolt-contains? seen k))
-          (rdr-error-here* "java.lang.IllegalArgumentException"
-                           (keyword "read" "duplicate-key")
-                           (string-append "Duplicate key: " (java-string-of k))))
-        (dupchk (cddr kvs) (pset-conj seen k)))))
+  (rdr-check-distinct! es cddr)
   (let ((m (apply jolt-hash-map es)))
     (when (pair? es) (rdr-map-order-set! m es))
     m))
 
-;; Same guard as rdr-make-map, for the same reason: the JVM reader rejects a
-;; duplicate literal element before building the set (PersistentHashSet
-;; .createWithCheck), so `#{1 1}` is a read error, not a one-element set. Only the
-;; DATA path checked here, in rdr-form->data, so `#{1 1}` read as data threw while
-;; the same literal compiled in a source file quietly became #{1} — and a build,
-;; which re-reads every file as data to scan its requires, then failed on a file
-;; that had loaded fine. Elements are compared as read, like the JVM: two symbols
-;; are distinct, two equal lists are not.
+;; The JVM reader rejects a duplicate key of a map and a duplicate element of a set before
+;; it builds either (createWithCheck), so `#{1 1}` is a read error, not a one-element set:
+;; XS holds them, each at the head of what NEXT answers. They are compared as read, two
+;; symbols distinct and two equal lists not, and by their values: one that a data reader
+;; makes is compared once it has, when the collection is made of the values
+;; (rdr-form->data).
 ;;
 ;; Never in scan mode. There an auto keyword whose alias can't resolve yet keeps
 ;; the ALIAS TEXT as its namespace, so `#{::o/x :o/x}` reads as two copies of
@@ -816,14 +865,57 @@
 ;; :app.other/x and :o/x. The scanner discards every form but the require clauses,
 ;; so checking there rejects a program that is perfectly good; it is why a build
 ;; of exactly that set literal failed while the namespace loaded fine.
+(define (rdr-check-distinct! xs next)
+  (unless (rdr-scan-mode)
+    (let loop ((l xs) (seen empty-pset))
+      (when (pair? l)
+        (let ((v (rdr-judged (car l))))
+          (when (jolt-truthy? (jolt-contains? seen v))
+            ;; an array map's check names the first key that comes again, any other the first
+            ;; that has come before
+            (let ((x (car (if (and (eq? next cddr) (fx<=? (length xs) 16)) (rdr-first-again xs next) l))))
+              (rdr-error-here* "java.lang.IllegalArgumentException"
+                               (keyword "read" "duplicate-key")
+                               (string-append "Duplicate key: " (java-string-of (rdr-form->data x))))))
+          (loop (next l) (if (eq? v rdr-eof) seen (pset-conj seen v))))))))
+(define (rdr-first-again l next)
+  (let ((v (rdr-judged (car l))))
+    (let again? ((m (next l)))
+      (cond ((null? m) (rdr-first-again (next l) next))
+            ((and (not (eq? v rdr-eof)) (jolt= v (rdr-judged (car m)))) l)
+            (else (again? (next m)))))))
+;; What a key or an element X is compared as: its value, or rdr-eof while a data reader has
+;; still to make that. ##NaN is one object in the reference, and so equal to itself here.
+(define rdr-nan (list 'nan))
+(define (rdr-judged x)
+  (cond
+    ((or (keyword? x) (symbol-t? x) (string? x) (fixnum? x)) x)
+    ((flonum? x) (if (= x x) x rdr-nan))
+    ((rdr-tagged-form? x)
+     (let ((tag (jolt-get x rdr-kw-tag)))
+       (cond ((eq? tag rdr-kw-bigdec) (rdr-form->data x))
+             ;; in source it stays a literal, whose error is the compiler's to report
+             ((and (not (rdr-data-read)) (memq tag rdr-built-in-tags) (not (rdr-data-reader tag)))
+              (guard (e (#t rdr-eof)) (rdr-form->data x)))
+             (else rdr-eof))))
+    ((or (pmap? x) (pvec? x) (cseq? x)) (if (rdr-settled? x) (rdr-form->data x) rdr-eof))
+    (else x)))
+(define rdr-built-in-tags (list rdr-kw-inst rdr-kw-uuid))
+;; Has the form X, metadata and all, no tag in it that a data reader is still to make the
+;; value of? A BigDecimal's is the reader's own.
+(define (rdr-settled? x)
+  (define (all? xs) (or (null? xs) (and (rdr-settled? (car xs)) (all? (cdr xs)))))
+  (define (entries m) (pmap-fold m (lambda (k v a) (cons k (cons v a))) '()))
+  (and (cond
+         ((rdr-tagged-form? x) (eq? (jolt-get x rdr-kw-tag) rdr-kw-bigdec))
+         ((pvec? x) (all? (vector->list (pvec-v x))))
+         ((pmap? x) (all? (entries x)))
+         ((cseq? x) (all? (seq->list x)))
+         (else #t))
+       (or (not (rdr-meta-carrier? x))
+           (let ((m (jolt-meta x))) (or (not (pmap? m)) (all? (entries m)))))))
 (define (rdr-make-set elems)
-  (let dupchk ((xs (and (not (rdr-scan-mode)) elems)) (seen empty-pset))
-    (when (pair? xs)
-      (when (jolt-truthy? (jolt-contains? seen (car xs)))
-        (rdr-error-here* "java.lang.IllegalArgumentException"
-                         (keyword "read" "duplicate-key")
-                         (string-append "Duplicate key: " (java-string-of (car xs)))))
-      (dupchk (cdr xs) (pset-conj seen (car xs)))))
+  (rdr-check-distinct! elems cdr)
   (jolt-hash-map rdr-kw-jolt-type rdr-kw-jolt-set
                  rdr-kw-value (apply jolt-vector elems)))
 
@@ -857,19 +949,27 @@
       new))
 
 ;; Read and validate the metadata form right after reading it, before the
-;; target form is read: MetaReader judges the first before reading the second.
+;; target form is read: MetaReader judges the first before reading the second. A tagged
+;; one is judged by what its reader makes.
 (define (rdr-meta-read s i mform j)
   (if (or (keyword? mform) (symbol-t? mform))
       (rdr-meta-map mform)
-      (rdr-at s i j (lambda () (rdr-meta-map mform)))))
+      (rdr-at s i j
+        (lambda ()
+          (rdr-meta-map (if (and (rdr-tagged-form? mform) (not (rdr-scan-mode)))
+                            (or (rdr-put-off) (rdr-form->data mform))
+                            mform))))))
 ;; Whether a target takes metadata: MetaReader asks instanceof IMeta, so a var or an
-;; atom does. A BigDecimal and a regex are tagged forms here, not yet their values; any
-;; other tag's value is judged when its reader has made it (rdr-form->data).
+;; atom does. A BigDecimal and a regex are tagged forms here, not yet their values, and so
+;; are an #inst and a #uuid in source text; any other tag's value is judged when its reader
+;; has made it (rdr-form->data, loader.ss ldr-apply-readers).
 (define (rdr-meta-attachable? x)
   (cond
     ((rdr-tagged-form? x)
      (let ((tag (jolt-get x rdr-kw-tag)))
-       (not (or (eq? tag (keyword #f "bigdec")) (eq? tag (keyword #f "regex"))))))
+       (not (or (eq? tag rdr-kw-bigdec) (eq? tag rdr-kw-regex)
+                (and (memq tag rdr-built-in-tags)
+                     (not (rdr-data-read)) (not (rdr-scan-mode)) (not (rdr-data-reader tag)))))))
     ((or (symbol-t? x) (cseq? x) (pmap? x) (pset? x) (empty-list-t? x)) #t)
     ((pvec? x) (not (jolt-map-entry? x)))
     (else (jolt-truthy? (instance-check "clojure.lang.IMeta" x)))))
@@ -878,6 +978,7 @@
 (define (rdr-meta-form s i pos meta target k)
   (unless (rdr-meta-attachable? target)
     (rdr-stop-at! s k 'token)
+    (when (rdr-tagged-form? target) (rdr-form->data target))   ; its own error comes first
     (rdr-raise s i "java.lang.IllegalArgumentException" (keyword "read" "invalid-metadata")
                "Metadata can only be applied to IMetas"))
   (rdr-attach-meta target (rdr-caret-meta pos target meta)))
@@ -911,16 +1012,17 @@
        ;; carry the order entry over to the copy.
        (let ((order (and (pmap? target) (rdr-map-order-ref target))))
          (when order (rdr-map-order-set! c order)))
-       ;; same for the record-literal ctor mark (^:foo #ns.Type[1] copies the form).
+       ;; same for the record-literal ctor mark (^:foo #ns.Type[1] copies the form),
+       ;; and for where a tagged form ended.
        (when (rdr-ctor-call? target) (rdr-mark-ctor-form c))
-       c))))
+       (if (rdr-tagged-form? target) (rdr-copied-tag target c) c)))))
 
 ;; --- source position --------------------------------------------------------
 ;; List forms (code) carry 1-based :line/:column, plus :file when the compiler
 ;; bound rdr-source-file. read-string leaves the file unset. The analyzer reads
 ;; this back via jolt.host/form-position to stamp :pos on call nodes; macros and
 ;; (meta (read-string "(…)")) see it too.
-(define rdr-source-file (make-thread-parameter #f))
+(define rdr-source-file (sa-make-fresh-parameter #f))
 ;; The NAME a position carries for the file being read, which is not always its
 ;; path. A namespace a require found on a root is named by its classpath name
 ;; ("mylib/where.clj"), as on the JVM, whatever the root's spelling ("./src",
@@ -947,16 +1049,20 @@
 ;; Forms are read left-to-right, so the indices queried are non-decreasing within
 ;; one source string — keep a cursor and count newlines only over the delta
 ;; (O(n) total, not O(n^2)). A different string or a backward index resets it.
-(define rdr-pos-cursor (make-thread-parameter #f))   ; #f | (vector s i line col)
+(define rdr-pos-cursor (sa-make-fresh-parameter #f))   ; #f | (vector s i line col)
+;; The cursor at the start of S: line 1, column 1, unless S is a piece of a longer text,
+;; which rdr-piece then holds the start of in the same way.
+(define rdr-piece (sa-make-fresh-parameter #f))
+(define (rdr-text-start s)
+  (let ((p (rdr-piece)))
+    (if (and p (eq? (vector-ref p 0) s)) p (vector s 0 1 1))))
 (define (rdr-line-col-at s i)
   (let* ((n (string-length s))
          (cur (rdr-pos-cursor))
-         (reuse (and (vector? cur) (eq? (vector-ref cur 0) s)
-                     (fx<=? (vector-ref cur 1) i)))
-         (k0 (if reuse (vector-ref cur 1) 0))
-         (l0 (if reuse (vector-ref cur 2) 1))
-         (c0 (if reuse (vector-ref cur 3) 1)))
-    (let loop ((k k0) (line l0) (col c0))
+         (from (if (and (vector? cur) (eq? (vector-ref cur 0) s) (fx<=? (vector-ref cur 1) i))
+                   cur
+                   (rdr-text-start s))))
+    (let loop ((k (vector-ref from 1)) (line (vector-ref from 2)) (col (vector-ref from 3)))
       (if (fx>=? k i)
           (begin (rdr-pos-cursor (vector s k line col)) (values line col))
           (if (rdr-line-end-at? s k n)
@@ -964,7 +1070,7 @@
               (loop (fx+ k 1) line (fx+ col 1)))))))
 
 (define (rdr-pos-meta line col)
-  (let ((f (let ((p (rdr-source-file))) (and p (rdr-file-name-of p)))))
+  (let ((f (rdr-file-name)))
     (if f
         (jolt-hash-map rdr-kw-line line rdr-kw-column col rdr-kw-file f)
         (jolt-hash-map rdr-kw-line line rdr-kw-column col))))
@@ -1003,19 +1109,22 @@
 (define rdr-kw-ref-source (keyword "clojure.error" "source"))
 (define rdr-kw-read-source (keyword #f "read-source"))
 
-;; A read of DATA — read-string, edn, a Reader's read — as against the SOURCE
+;; A read of DATA (rdr-data-read) — read-string, edn, a Reader's read — as against the SOURCE
 ;; the loader, load-string, -e and the mint read. Two things differ for data,
 ;; and the one seam binds both so a new data entry cannot get one without the
-;; other. The string is not the file being loaded, so the reader's file is off:
-;; a (read-string s) a loaded file's own code ran at runtime came back tagged
-;; :file "app.clj", and a read error carried a position into the string
+;; other. The string is not the file being loaded, so the reader's file is off
+;; (rdr-file-name): a (read-string s) a loaded file's own code ran at runtime came
+;; back tagged :file "app.clj", and a read error carried a position into the string
 ;; rendered against app.clj's lines. And a read error carries no
 ;; :clojure.error/phase, because the phase is the CONSUMER's, not the reader's:
 ;; the reference's read-string raises a bare RuntimeException that ex-triage
 ;; files under :execution — the program's own error — and only Compiler.load
 ;; and clojure.main/repl, reading source, wrap one under :read-source. The
 ;; position keys stay on either kind of read.
-(define rdr-data-read (make-thread-parameter #f))
+;; The name of the file being read, or #f.
+(define (rdr-file-name)
+  (and (not (rdr-data-read))
+       (let ((p (rdr-source-file))) (and p (rdr-file-name-of p)))))
 ;; Whether a list form carries :line/:column. The reference's LispReader stamps
 ;; them only when its reader counts lines: a LineNumberingPushbackReader (a REPL,
 ;; Compiler.load over a file or a string, with-in-str) does, and read-string,
@@ -1025,14 +1134,36 @@
 ;; caller is reading source text through the data seam (rdr-data-pos, the
 ;; compile-eval spine's jolt-ce-read) and wants the positions a Compiler.load of
 ;; that text would give.
-(define rdr-data-pos (make-thread-parameter #f))
+(define rdr-data-pos (sa-make-fresh-parameter #f))
 (define (rdr-stamps-pos?)
   (and (not (rdr-suppress-pos))
        ;; clojure.edn's reader stamps none, off a line-numbering reader too
        (or (not (rdr-data-read)) (and (rdr-numbering) (not (rdr-edn-mode))) (rdr-data-pos))
        #t))
-(define (rdr-call-as-data thunk)
-  (parameterize ((rdr-source-file #f) (rdr-data-read #t)) (thunk)))
+(define (rdr-call-as-data thunk) (rdr-reading #t thunk))
+;; THUNK with DATA for rdr-data-read: a parameterize, which costs twice this.
+(define (rdr-reading data thunk)
+  (let ((outer (rdr-data-read)))
+    (dynamic-wind (lambda () (rdr-data-read data)) thunk (lambda () (rdr-data-read outer)))))
+;; Run THUNK, code of the program's that a read calls: a #= form, the reader of a tag,
+;; the constructor of a record. No read is under way for that code, nor for a thread it
+;; starts, so what it reads or loads has none of this read's options.
+(define (rdr-call-program thunk)
+  (let ((data? (rdr-data-read)))
+    (cond
+      ((or (rdr-scan-mode) (rdr-suppress-pos) (rdr-data-pos)
+           (rdr-anon-discards) (rdr-keep-tags) (rdr-read-cond-preserve) (pair? (rdr-read-features)))
+       (parameterize ((rdr-data-read #f)
+                      (rdr-source-file (if data? #f (rdr-source-file)))
+                      (rdr-scan-mode #f) (rdr-suppress-pos #f)
+                      (rdr-data-pos #f) (rdr-anon-discards #f) (rdr-keep-tags #f)
+                      (rdr-read-cond-preserve #f) (rdr-read-features '()))
+         (thunk)))
+      ;; data that the code of a file being loaded reads: one read with no option
+      ((and data? (rdr-source-file))
+       (parameterize ((rdr-data-read #f) (rdr-source-file #f)) (thunk)))
+      (data? (rdr-reading #f thunk))
+      (else (thunk)))))
 (define (rdr-phase-keys m)
   (if (rdr-data-read) m (jolt-assoc m rdr-kw-ref-phase rdr-kw-read-source)))
 
@@ -1042,7 +1173,7 @@
 ;; step with the first. The reference spells its own the same way
 ;; (:clojure.error/line) — and those keys ride along, see above.
 (define (rdr-diagnostic-data kind line col)
-  (let* ((f (let ((p (rdr-source-file))) (and p (rdr-file-name-of p))))
+  (let* ((f (rdr-file-name))
          (m (rdr-phase-keys
              (jolt-hash-map rdr-kw-err-kind kind
                             rdr-kw-err-type rdr-kw-read-error
@@ -1129,25 +1260,33 @@
 
 ;; Run THUNK, and if it raises a read diagnostic with no position, fill in the one
 ;; at index I, the reader standing at K (rdr-stop). Used at the collection-literal
-;; and metadata sites only — a `guard` captures
+;; and metadata sites only — catching captures
 ;; a continuation on every call, so paying it per map and per set is a different
 ;; proposition from paying it per keyword, and the token readers thread the index
 ;; instead.
 (define (rdr-at s i k thunk)
-  (guard (e ((rdr-positionless-read-error? e)
-             (rdr-stop-at! s k 'token)
-             (let-values (((line col) (rdr-line-col-at s i)))
-               (let ((v (jolt-unwrap-throw e)))
-                 ;; The CLASS is carried over, not rebuilt as an ExceptionInfo:
-                 ;; adding a position must not change what a catch clause matches.
-                 (jolt-throw
-                  (make-jolt-ex-info-record
-                   (jolt-ex-info-record-class-name v)
-                   (jolt-ex-info-record-message v)
-                   (jolt-ex-info-record-cause v)
-                   (rdr-diagnostic-data (rdr-read-error-kind e) line col)
-                   0))))))
+  (jolt-catch-when (e ((rdr-positionless-read-error? e)
+                       (rdr-stop-at! s k 'token)
+                       (rdr-throw-at s i (jolt-unwrap-throw e) (rdr-read-error-kind e))))
     (thunk)))
+;; The throwable V as a read error of KIND at index I. The CLASS is carried over, not
+;; rebuilt as an ExceptionInfo, and so is what its accessors answer (.getIndex): adding a
+;; position must not change what a catch clause matches or finds.
+(define (rdr-throw-at s i v kind)
+  (let-values (((line col) (rdr-line-col-at s i)))
+    (jolt-throw (make-jolt-ex-info-record
+                 (jolt-ex-info-record-class-name v) (jolt-ex-info-record-message v)
+                 (jolt-ex-info-record-cause v) (rdr-diagnostic-data kind line col)
+                 (jolt-ex-info-record-error-offset v)))))
+;; The value that MAKE builds of the literal at index I. One it refuses, a pattern that does
+;; not compile, is a read error there when it is in source; a read of data throws what MAKE
+;; does, as the JVM's read-string does.
+(define (rdr-literal-at s i kind make)
+  (if (rdr-data-read)
+      (make)
+      (jolt-catch-when (e ((jolt-ex-info-record? (jolt-unwrap-throw e))
+                           (rdr-throw-at s i (jolt-unwrap-throw e) kind)))
+        (make))))
 
 (define (rdr-read-error-of e)
   (let ((v (jolt-unwrap-throw e)))
@@ -1203,9 +1342,9 @@
                                         (set! rdr-anon-counter (+ rdr-anon-counter 1))
                                         rdr-anon-counter)))
                                  "#")))
-;; % ->1, %& ->'rest, %N ->N, any other %-token ->'bad, a non-% name ->#f. The
-;; reference's ArgReader matches %(?:(&)|([1-9][0-9]*))? and raises on anything
-;; else (CLJ-2813), so %a, %0 and %01 are errors rather than plain symbols.
+;; % ->1, %& ->'rest, %N ->N, any other name ->#f. The reference's ArgReader matches
+;; %(?:(&)|([1-9][0-9]*))? and raises on anything else (CLJ-2813), so in a #() the tokens
+;; %a, %0 and %01 are errors rather than plain symbols (rdr-token->value).
 (define (rdr-pct-index nm)
   (let ((n (string-length nm)))
     (cond ((not (and (fx>? n 0) (char=? (string-ref nm 0) #\%))) #f)
@@ -1215,7 +1354,7 @@
                 (let loop ((k 2))
                   (or (fx=? k n) (and (char-numeric? (string-ref nm k)) (loop (fx+ k 1))))))
            (string->number (substring nm 1 n)))
-          (else 'bad))))
+          (else #f))))
 (define (rdr-anon-set? f) (and (pmap? f) (eq? (jolt-get f rdr-kw-jolt-type) rdr-kw-jolt-set)))
 ;; ArgReader registers a % when it reads one, wherever that is, so the scan
 ;; walks what the reader keeps beside the form as well: the metadata of a
@@ -1231,13 +1370,14 @@
   (cond
     ((symbol-t? f)
      (let ((idx (and (not (symbol-t-ns f)) (rdr-pct-index (symbol-t-name f)))))
-       (cond ((eq? idx 'bad) (set-box! rest-box 'bad))
-             ((eq? idx 'rest) (unless (eq? (unbox rest-box) 'bad) (set-box! rest-box #t)))
+       (cond ((eq? idx 'rest) (set-box! rest-box #t))
              ((and idx (> idx (unbox max-box))) (set-box! max-box idx)))))
     ((or (pvec? f) (cseq? f) (empty-list-t? f))
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (seq->list f)))
     ((rdr-anon-set? f)
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (seq->list (jolt-get f rdr-kw-value))))
+    ((rdr-tagged-form? f) (rdr-anon-scan (jolt-get f rdr-kw-form) max-box rest-box))
+    ((jtagged? f) (rdr-anon-scan (jtagged-form f) max-box rest-box))
     ((pmap? f)
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (or (rdr-map-order-ref f) '())))
     ((jolt-reader-conditional-record? f)
@@ -1247,7 +1387,8 @@
 ;; #() therefore stripped ^meta from every vector/map/set in its body at any
 ;; depth, which is how #((fn ^long [x] x) v) lost its return hint: the ^long
 ;; lives on the arglist VECTOR, and that vector got rebuilt. (meta ^{:a 1} [1 2])
-;; read nil inside #() and {:a 1} outside it.
+;; read nil inside #() and {:a 1} outside it. The name a % becomes is no copy of it
+;; either, and takes its ^String the same way.
 ;;
 ;; Carry the metadata across as a FORM — unlike rdr-carry-meta, which converts it
 ;; to data for a value position; here the body is still code to be analyzed. A
@@ -1260,7 +1401,7 @@
         (let ((c (jolt-with-meta dst m)))
           (let ((order (and (pmap? dst) (rdr-map-order-ref dst))))
             (when order (rdr-map-order-set! c order)))
-          c))))
+          (if (rdr-tagged-form? dst) (rdr-copied-tag dst c) c)))))
 
 ;; The metadata with its values replaced; the same map when none held a %.
 (define (rdr-anon-replace-meta m slots rest-sym)
@@ -1274,8 +1415,8 @@
   (cond
     ((symbol-t? f)
      (let ((idx (and (not (symbol-t-ns f)) (rdr-pct-index (symbol-t-name f)))))
-       (cond ((eq? idx 'rest) rest-sym)
-             (idx (vector-ref slots (- idx 1)))
+       (cond ((eq? idx 'rest) (rdr-anon-keep-meta f rest-sym slots rest-sym))
+             (idx (rdr-anon-keep-meta f (vector-ref slots (- idx 1)) slots rest-sym))
              (else
               (let* ((m (symbol-t-meta f)) (m2 (rdr-anon-replace-meta m slots rest-sym)))
                 (if (eq? m m2) f (symbol-t-with-meta f m2)))))))
@@ -1285,6 +1426,10 @@
      (rdr-anon-keep-meta f (apply jolt-list (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f))) slots rest-sym))
     ((rdr-anon-set? f)
      (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value)))) slots rest-sym))
+    ((rdr-tagged-form? f)
+     (rdr-anon-keep-meta f (rdr-copied-tag f (jolt-assoc1 f rdr-kw-form (rdr-anon-replace (jolt-get f rdr-kw-form) slots rest-sym)))
+                         slots rest-sym))
+    ((jtagged? f) (jolt-tagged-literal (jtagged-tag f) (rdr-anon-replace (jtagged-form f) slots rest-sym)))
     ((pmap? f)
      (let ((kv (rdr-map-order-ref f)))
        (rdr-anon-keep-meta f (if kv (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv)) f) slots rest-sym)))
@@ -1293,20 +1438,19 @@
       (rdr-anon-replace (jolt-reader-conditional-record-form f) slots rest-sym)
       (jolt-reader-conditional-record-splicing? f)))
     (else f)))
-;; The forms #_ discards inside the #() body being read, newest first, or #f
-;; outside one. A discarded % still counts, as on the JVM: #(vector %1 #_%&)
-;; takes any number of args.
-(define rdr-anon-discards (make-thread-parameter #f))
+;; The forms #_ and the branches of a #? not taken discard inside the #() body being
+;; read, newest first, or #f outside one. A discarded % still counts, as on the JVM:
+;; #(vector %1 #_%&) takes any number of args.
+(define rdr-anon-discards (sa-make-fresh-parameter #f))
+(define (rdr-note-discard! form)
+  (let ((ds (rdr-anon-discards)))
+    (when ds (set-box! ds (cons form (unbox ds))))))
 (define (rdr-read-anon-fn s i end)       ; i at the '(' after '#'
   (let*-values (((discards) (box '()))
                 ((form j) (parameterize ((rdr-anon-discards discards)) (rdr-read-form s i end))))
     (let ((max-box (box 0)) (rest-box (box #f)))
       (rdr-anon-scan form max-box rest-box)
       (for-each (lambda (d) (rdr-anon-scan d max-box rest-box)) (unbox discards))
-      (when (eq? (unbox rest-box) 'bad)
-        (rdr-stop-at! s j #f)
-        (rdr-raise s i "java.lang.IllegalStateException" (keyword "read" "invalid-syntax")
-                         "arg literal must be %, %& or %integer"))
       (let* ((n (unbox max-box))
              (slots (make-vector n)))
         (let loop ((k 0)) (when (< k n) (vector-set! slots k (rdr-anon-gensym)) (loop (+ k 1))))
@@ -1344,8 +1488,8 @@
 ;; reads 2, as it does on the JVM, since the first branch whose feature is on
 ;; wins. :read-cond :preserve hands each #? and #?@ back unresolved, as a
 ;; reader-conditional of its list.
-(define rdr-read-features (make-thread-parameter '()))
-(define rdr-read-cond-preserve (make-thread-parameter #f))
+(define rdr-read-features (sa-make-fresh-parameter '()))
+(define rdr-read-cond-preserve (sa-make-fresh-parameter #f))
 (define (rdr-feature? kw)
   (and (keyword? kw) (jolt-nil? (let ((n (keyword-t-ns kw))) (if n n jolt-nil)))
        (let ((name (keyword-t-name kw)))
@@ -1363,43 +1507,81 @@
     (when (>= start end) (rdr-eof-error s start "EOF while reading character"))
     (unless (char=? (string-ref s start) #\()
       (rdr-error-at s start (+ start 1) #f "read-cond body must be a list"))
-    (let-values (((form j) (rdr-read-form s start end)))
-      (if (rdr-read-cond-preserve)
-          (values (make-jolt-reader-conditional-record (rdr-form->data form) splice) j)
-      (let ((items (seq->list form)))
-        (let loop ((xs items))
-          (cond ((null? xs) (values rdr-eof j))  ; no match -> discard
-                ((memq (car xs) rdr-reserved-features)
-                 (rdr-error-at s start j #f (string-append "Feature name " (jolt-pr-str (car xs))
-                                                   " is reserved.")))
-                ((and (null? (cdr xs)) (rdr-feature? (car xs)))
-                 (let ((line (rdr-numbered-line s (+ start 1))))
-                   (rdr-error-at s start j #f
-                              (if line
-                                  (string-append "read-cond starting on line " (number->string line)
-                                                 " requires an even number of forms")
-                                  "read-cond requires an even number of forms."))))
-                ((null? (cdr xs)) (values rdr-eof j))
-                ((rdr-feature? (car xs))
-                 (if splice
-                     ;; #?@ — the matched value is a collection whose ITEMS splice
-                     ;; into the enclosing sequence (read-seq expands the wrapper).
-                     (let ((v (cadr xs)))
-                       (values (make-rdr-splice-t
-                                 (cond ((pvec? v) (seq->list v))
-                                       ((or (cseq? v) (empty-list-t? v)) (seq->list v))
-                                       (else (list v))))
-                               j))
-                     (values (cadr xs) j)))
-                (else (loop (cddr xs))))))))))
+    (if (rdr-read-cond-preserve)
+        (let-values (((form j) (parameterize ((rdr-keep-tags #t)) (rdr-read-form s start end))))
+          (values (make-jolt-reader-conditional-record (rdr-form->data form) splice) j))
+        (rdr-read-branches s start end splice))))
+;; The form of the first branch whose feature is on, in the list at START, or rdr-eof when
+;; there is none. Each feature is checked up to that one. The form of a feature that is off,
+;; and all there is after the form taken, is read for its end alone.
+(define (rdr-read-branches s start end splice)
+  (define open (+ start 1))
+  (define (skip i pending)
+    (let-values (((form j pending) (parameterize ((rdr-keep-tags #t)) (rdr-next-in s open i end #\) pending))))
+      (unless (rdr-eof? form) (rdr-note-discard! form))
+      (values form j pending)))
+  (let features ((i open) (pending '()))
+    (let-values (((feature j pending) (rdr-next-in s open i end #\) pending)))
+      (define (refuse msg) (rdr-error-at s start j 'token msg))
+      (cond
+        ((rdr-eof? feature) (values rdr-eof j))
+        ((memq feature rdr-reserved-features)
+         (refuse (string-append "Feature name " (jolt-pr-str feature) " is reserved.")))
+        ((not (keyword? feature))
+         (refuse (string-append "Feature should be a keyword: " (java-string-of (rdr-form->data feature)))))
+        ((not (rdr-feature? feature))
+         (let-values (((form k pending) (skip j pending)))
+           (if (rdr-eof? form) (values rdr-eof k) (features k pending))))
+        (else
+         (let-values (((form k pending) (rdr-next-in s open j end #\) pending)))
+           (when (rdr-eof? form)
+             (let ((line (rdr-numbered-line s open)))
+               (rdr-error-at s start k #f
+                             (if line
+                                 (string-append "read-cond starting on line " (number->string line)
+                                                " requires an even number of forms")
+                                 "read-cond requires an even number of forms."))))
+           (let finish ((k k) (pending pending))
+             (let-values (((extra k pending) (skip k pending)))
+               (cond ((not (rdr-eof? extra)) (finish k pending))
+                     (splice (values (rdr-splice-of s start k form) k))
+                     (else (values form k)))))))))))
+;; The next form of the list at OPEN that CLOSE ends, from I, or rdr-eof at its end
+;; -> (values form j pending), PENDING as rdr-take-form has it.
+(define (rdr-next-in s open i end close pending)
+  (let ((i (if (pair? pending) i (rdr-skip-ws s i end))))
+    (cond
+      ((pair? pending) (values (car pending) i (cdr pending)))
+      ((>= i end) (rdr-eof-error s i (rdr-starting-at s open "EOF while reading")))
+      ((char=? (string-ref s i) close) (values rdr-eof (+ i 1) '()))
+      (else
+       (let-values (((form j) (rdr-read-form s i end)))
+         (cond
+           ((and (rdr-eof? form) (= j i)) (rdr-unmatched-error s i))
+           ((rdr-eof? form) (rdr-next-in s open j end close '()))   ; what was left out was the last
+           ((not (rdr-splice-t? form)) (values form j '()))
+           ((let ((own (rdr-splice-t-own form))) (and own (not (rdr-eof? own)) own))
+            => (lambda (own) (values own j (rdr-splice-t-items form))))
+           (else (rdr-next-in s open j end close (rdr-splice-t-items form)))))))))
+;; The splice of V, what a #?@ has for this platform, which has to be a list.
+(define (rdr-splice-of s start j v)
+  (let ((v (if (rdr-tagged-form? v) (or (rdr-put-off) (rdr-form->data v)) v)))
+    (if (or (pvec? v) (cseq? v) (empty-list-t? v) (jolt-lazyseq? v))
+        (make-rdr-splice-t #f (seq->list v))
+        (rdr-error-at s start j #f "Spliced form list in read-cond-splicing must implement java.util.List"))))
+;; Set over a branch that is not taken, where LispReader binds *suppress-read*, and over a
+;; conditional that is preserved: a tag there reads as a tagged literal, and neither its
+;; reader nor a record's constructor runs.
+(define rdr-keep-tags (sa-make-fresh-parameter #f))
 
 (define (rdr-string-rindex-char str c)
   (let loop ((i (- (string-length str) 1)))
     (cond ((< i 0) #f) ((char=? (string-ref str i) c) i) (else (loop (- i 1))))))
 
-;; A record/type literal tag (#ns.Type{..} / #ns.Type[..]) is any tag containing
-;; a dot — Clojure routes those to a constructor instead of a data reader.
-(define (rdr-record-tag? tok) (and (rdr-string-rindex-char tok #\.) #t))
+;; A record/type literal tag (#ns.Type{..} / #ns.Type[..]) is any tag SYM whose name has
+;; a dot: Clojure routes those to a constructor instead of a data reader. One in the
+;; namespace (#my.app/tag) makes none.
+(define (rdr-record-tag? sym) (and (rdr-string-rindex-char (symbol-t-name sym) #\.) #t))
 
 ;; Is v a factory-call form the reader itself built for a #ns.Type{...}/[...]
 ;; literal? Recorded by identity in a weak side-table, NOT recognized by the head
@@ -1482,28 +1664,42 @@
                               #f))
         ((cseq? v) (exists rdr-holds-ctor-call? (seq->list v)))
         (else #f)))
-;; A deftype has only the positional form, #ns.T[...], built through its ->T:
-;; the JVM's CtorReader calls the class's constructor for a vector and the static
-;; create(IPersistentMap) for a map, which only a record has.
-(define (rdr-record-literal-value ns simple form)
+(define (rdr-record-literal-value cls form)
   (and (not (rdr-scan-mode)) (not (rdr-edn-mode))
-       (or (pmap? form) (pvec? form))
        (not (rdr-holds-ctor-call? form))
-       (let ((ctor (rdr-bound-fn ns (string-append "->" simple))))
-         (cond ((rdr-bound-fn ns (string-append "map->" simple))
-                => (lambda (mapf)
-                     (if (pmap? form)
-                         (list (mapf (rdr-form->data form)))
-                         (and ctor (list (apply ctor (map-flat rdr-form->data (vector->list (pvec-v form)))))))))
-               ((and ctor (pvec? form)
-                     (hashtable-ref chez-deftype-tag-set (string-append ns "." simple) #f))
-                (list (apply ctor (map-flat rdr-form->data (vector->list (pvec-v form))))))
-               ;; No record or deftype by that name, but a host class: CtorReader
-               ;; calls any class's constructor, so #java.util.Date[0] is a Date.
-               ((and (not ctor) (pvec? form) (host-class-known? (string-append ns "." simple)))
-                (list (apply host-new (string-append ns "." simple)
-                             (map-flat rdr-form->data (vector->list (pvec-v form))))))
-               (else #f)))))
+       (host-class-known? cls)
+       (begin
+         (when (rdr-map-form? form) (rdr-record-check-keys form))
+         (list (rdr-construct cls (rdr-form->data form))))))
+;; The instance of the class CLS that the value V of a literal makes, as CtorReader does:
+;; a vector goes through the constructor of that many arguments, any class's
+;; (#java.util.Date[0] is a Date), and a map, a record too, through the static create,
+;; which only a record has.
+(define (rdr-construct cls v)
+  (define (refuse class msg) (jolt-throw (jolt-host-throwable class msg)))
+  (cond
+    ((not (host-class-known? cls)) (refuse "java.lang.ClassNotFoundException" cls))
+    ((pvec? v)
+     (let* ((vals (vector->list (pvec-v v))) (n (length vals)) (ctor (host-ctor-for cls n)))
+       (if ctor
+           (rdr-call-program (lambda () (apply ctor vals)))
+           (refuse "java.lang.RuntimeException"
+                   (string-append "Unexpected number of constructor arguments to class "
+                                  (jch-jvm-spelling cls) ": got " (number->string n))))))
+    ((jolt-map? v)
+     (let-values (((ns simple) (rdr-class-parts cls)))
+       (let ((mapf (rdr-bound-fn ns (string-append "map->" simple))))
+         (if mapf
+             (rdr-call-program (lambda () (mapf v)))
+             (refuse "java.lang.IllegalArgumentException"
+                     "No matching method create found taking 1 args")))))
+    (else (rdr-unreadable-record cls))))
+(define (rdr-unreadable-record cls)
+  (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
+                (string-append "Unreadable constructor form starting with \"#" (jch-jvm-spelling cls) "\""))))
+(define (rdr-class-parts cls)
+  (let ((di (rdr-string-rindex-char cls #\.)))
+    (values (substring cls 0 di) (substring cls (fx+ di 1) (string-length cls)))))
 
 ;; A record literal's keys are keywords: CtorReader refuses any other key
 ;; before it builds anything, where map->T would take "a" as an extra key.
@@ -1524,26 +1720,25 @@
   ;; of a type in a dashed namespace is munged (#my_app.core.Foo{…} — what the
   ;; JVM printed it as). The class graph maps that back to the registered name,
   ;; whose namespace holds the factory; a name it does not know (the type's ns
-  ;; not loaded yet) is taken as written, as before.
-  (let* ((tok (or (jch-registered-name tok) tok))
-         (di (rdr-string-rindex-char tok #\.))
-         (ns (substring tok 0 di))
-         (simple (substring tok (+ di 1) (string-length tok)))
-         (value (begin (when (and (pmap? form) (not (rdr-scan-mode))) (rdr-record-check-keys form))
-                       (rdr-record-literal-value ns simple form))))
-    (cond
-      (value (car value))
-      ((pmap? form)
-       (rdr-mark-ctor-form
-        (jolt-list (jolt-symbol ns (string-append "map->" simple))
-                   (rdr-datafy form))))
-      ((pvec? form)
-       (rdr-mark-ctor-form
-        (apply jolt-list (jolt-symbol ns (string-append "->" simple))
-               (map-flat rdr-datafy (vector->list (pvec-v form))))))
-      (else (jolt-throw (jolt-ex-info
-                         (string-append "Unreadable constructor form: #" tok)
-                         empty-pmap))))))
+  ;; not loaded yet) is taken as written.
+  (let ((cls (or (jch-registered-name tok) tok)))
+    ;; code may come to have the class before it runs; data is refused here, as on the JVM
+    (when (and (rdr-data-read) (not (rdr-data-pos)) (not (host-class-known? cls))) (rdr-class-named cls))
+    (let-values (((value) (rdr-record-literal-value cls form))
+                 ((ns simple) (rdr-class-parts cls)))
+      (cond
+        (value (car value))
+        ((rdr-map-form? form)
+         (unless (rdr-scan-mode) (rdr-record-check-keys form))
+         (rdr-mark-ctor-form
+          (jolt-list (jolt-symbol ns (string-append "map->" simple))
+                     (rdr-datafy form))))
+        ((pvec? form)
+         (rdr-mark-ctor-form
+          (apply jolt-list (jolt-symbol ns (string-append "->" simple))
+                 (map-flat rdr-datafy (vector->list (pvec-v form))))))
+        ((or (rdr-scan-mode) (host-class-known? cls)) (rdr-unreadable-record cls))
+        (else (rdr-class-named cls))))))
 
 ;; #:ns{…} namespaced map literal: a bare keyword/symbol key gets `ns`, a `:_/x`
 ;; key is un-namespaced, an already-qualified key stays. #::{…} uses the current
@@ -1560,109 +1755,132 @@
        (cond ((and (string? kns) (string=? kns "_")) (jolt-symbol #f kn))
              (kns k)
              (else (jolt-symbol mapns kn)))))
+    ;; what a data reader is still to make
+    ((rdr-tagged-form? k) (rdr-copied-tag k (jolt-assoc1 k rdr-kw-map-ns mapns)))
     (else k)))
+;; V, made of the tagged form X, as the key that X is.
+(define (rdr-tagged-value x v)
+  (let ((mapns (jolt-get x rdr-kw-map-ns)))
+    (if (jolt-nil? mapns) v (rdr-nsmap-key mapns v))))
 (define (rdr-nsmap-kvs mapns es)
   (cond ((null? es) '())
         ((null? (cdr es)) es)
         (else (cons (rdr-nsmap-key mapns (car es))
                     (cons (cadr es) (rdr-nsmap-kvs mapns (cddr es)))))))
-(define (rdr-simple-symbol-token? tok s i)
-  (guard (e (#t #f))
-    (let ((v (rdr-token->value tok s i)))
-      (and (symbol-t? v) (not (symbol-t-ns v))))))
-(define (rdr-read-ns-map s i end)        ; i points just past "#:"
+;; #:ns{…}, #::alias{…} and #::{…}, I just past the first colon. LispReader's reads the
+;; namespace as a form like any other, and judges it once it has seen the { of the map.
+;; Blank text or a { where the namespace would be is none at all, which #:: alone goes without.
+(define (rdr-read-ns-map s i end)
   (let* ((auto? (and (< i end) (char=? (string-ref s i) #\:)))
-         (i2 (if auto? (+ i 1) i))
-         ;; Reader whitespace (a comma included) directly after the prefix means
-         ;; no namespace token was written at all. Only `#::` may still reach a
-         ;; map from there, naming the current namespace.
-         (spaced? (and (< i2 end) (rdr-ws? (string-ref s i2)))))
-    ;; The namespace is a token, not every byte up to the opening brace.
-    ;; Whitespace may separate that token from the map; anything else at the
-    ;; boundary is an error rather than part of the namespace or a non-map
-    ;; payload borrowing a later opening brace.
-    (let-values (((nstok j) (rdr-read-token s i2 end)))
-      (when (and spaced? (not auto?))
-        (rdr-error-at s i2 i2 #t "Namespaced map must specify a namespace"))
-      ;; nothing at all after #: or #:: — the reference reads a namespace FORM
-      ;; there and meets the end of input
-      (when (and (string=? nstok "") (>= j end))
-        (rdr-eof-error s j "EOF while reading"))
-      ;; The reference READS the namespace (LispReader NamespaceMapReader) before
-      ;; it looks for the map or judges the namespace, so a token the reader
-      ;; refuses fails as itself: #:a:{} is "Invalid token: a:", not a bad
-      ;; namespace. rdr-simple-symbol-token? below swallows that error, so the
-      ;; token is read here first, unguarded.
-      (unless (string=? nstok "")
-        (rdr-token->value nstok s i2))
-      (let skip-boundary ((k j))
-        (cond
-          ((and (< k end) (rdr-ws? (string-ref s k)))
-           (skip-boundary (+ k 1)))
-          ((or (>= k end) (not (char=? (string-ref s k) #\{)))
-           ;; A comment is a reader macro rather than whitespace at this exact
-           ;; boundary on the JVM, so do not use rdr-skip-ws (which skips it).
-           ;; A missing map is also reported BEFORE the namespace token is
-           ;; judged, which is the order the JVM reports these two in.
-           (rdr-error-at s k (+ k 1) #f (if spaced?
-                                            "Namespaced map must specify a namespace"
-                                            "Namespaced map must specify a map")))
-          (else
-           ;; Both prefix forms require a simple, unqualified symbol here; only
-           ;; the auto form may leave the token out, naming the current ns.
-           ;; The JVM renders the offending namespace the way Java prints the
-           ;; object it read, so an absent one reads as "null" there and as
-           ;; "nil" here. Reading a TOKEN rather than a whole form is what
-           ;; makes a non-map payload fail closed, and it is why the two
-           ;; cannot agree on every degenerate spelling (`#:"s"{}` names the
-           ;; string on the JVM and no token at all here) — so report the
-           ;; value jolt actually has rather than imitate Java's printer.
-           (when (if (string=? nstok "")
-                     (not auto?)
-                     (not (rdr-simple-symbol-token? nstok s i2)))
-             (rdr-error-at s i2 (+ k 1) #f (string-append "Namespaced map must specify a valid namespace: "
-                                            (if (string=? nstok "") "nil" nstok))))
-           (let ((mapns (if auto?
-                            (if (string=? nstok "")
-                                (let ((r (rdr-resolver)))
-                                  (if r
-                                      ;; LispReader reads currentNS().name, so a
-                                      ;; resolver answering nil is an NPE there
-                                      (or (rdr-resolver-current-ns r)
-                                          (rdr-error-class s i2 "java.lang.NullPointerException"
-                                                           (keyword "read" "invalid-syntax")
-                                                           "Cannot read field \"name\" because the return value of \"clojure.lang.LispReader$Resolver.currentNS()\" is null"))
-                                      (chez-current-ns)))
-                                (let ((a (let ((r (rdr-resolver)))
-                                           (if r (rdr-resolver-alias r nstok)
-                                               (chez-resolve-alias (chez-current-ns) nstok)))))
-                                  (cond (a a)
-                                        ;; The build's require/class-provider scans
-                                        ;; read every top-level form before the ns
-                                        ;; declaration has installed its aliases.
-                                        ;; Preserve the alias spelling just as the
-                                        ;; ::alias/keyword reader does below; scan
-                                        ;; mode discards the value after extracting
-                                        ;; dependency names.
-                                        ((rdr-scan-mode) nstok)
-                                        (else
-                                         (rdr-error-at s i2 (+ k 1) #f (string-append
-                                                          "Unknown auto-resolved namespace alias: " nstok))))))
-                            nstok)))
-             (let-values (((es next) (rdr-read-seq s (+ k 1) end #\})))
-               (when (and (not (rdr-scan-mode)) (odd? (length es)))
-                 (rdr-error-at s k next #f "Namespaced map literal must contain an even number of forms"))
-               (values (rdr-at s k next (lambda () (rdr-make-map (rdr-nsmap-kvs mapns es)))) next)))))))))
+         (i (if auto? (+ i 1) i))
+         (blank? (and (< i end) (rdr-ws? (string-ref s i))))
+         (none? (or blank? (and (< i end) (char=? (string-ref s i) #\{))))
+         (nowhere "Namespaced map must specify a namespace"))
+    (when (and blank? (not auto?)) (rdr-error-at s i i #t nowhere))
+    (let-values (((ns j pending) (if none? (values jolt-nil i '()) (rdr-take-form s i i end '()))))
+      (rdr-read-nsmap-body s j end (if blank? nowhere "Namespaced map must specify a map") pending
+        (lambda (k)
+          (cond
+            ((and auto? (jolt-nil? ns)) (rdr-current-ns s i))
+            ((not (and (symbol-t? ns) (not (symbol-t-ns ns)))) (rdr-bad-map-ns s i k #f ns))
+            ((not auto?) (symbol-t-name ns))
+            ((let ((r (rdr-resolver)) (nm (symbol-t-name ns)))
+               (if r (rdr-resolver-alias r nm) (chez-resolve-alias (chez-current-ns) nm))))
+            ;; a scan reads a file's forms before its ns form has made the aliases, and
+            ;; looks at no key
+            ((rdr-scan-mode) (symbol-t-name ns))
+            (else (rdr-error-at s i k #f (string-append "Unknown auto-resolved namespace alias: "
+                                                        (symbol-t-name ns))))))))))
+;; EdnReader's judges the namespace, which it has to have, before it looks for the map.
+(define (rdr-read-edn-ns-map s i end)
+  (let-values (((ns j) (rdr-read-form s i end)))
+    (when (rdr-eof? ns) (rdr-missing-form s i j))
+    (unless (and (symbol-t? ns) (not (symbol-t-ns ns))) (rdr-bad-map-ns s i j 'token ns))
+    (rdr-read-nsmap-body s j end "Namespaced map must specify a map" '()
+                         (lambda (k) (symbol-t-name ns)))))
+(define (rdr-bad-map-ns s i j peek? ns)
+  (rdr-error-at s i j peek? (string-append "Namespaced map must specify a valid namespace: "
+                                            (java-string-of (rdr-form->data ns)))))
+;; The map that starts at J, or past the blank text there, FORMS its first entries. (NS-OF
+;; k) answers the namespace of its keys, K the place past its {.
+(define (rdr-read-nsmap-body s j end missing forms ns-of)
+  (let ((k (let skip ((k j)) (if (and (< k end) (rdr-ws? (string-ref s k))) (skip (+ k 1)) k))))
+    (unless (and (< k end) (char=? (string-ref s k) #\{))
+      (rdr-error-at s k (+ k 1) (>= k end) missing))
+    (let*-values (((ns) (ns-of (+ k 1)))
+                  ((more next) (rdr-read-seq s (+ k 1) end #\}))
+                  ((es) (append forms more)))
+      (when (and (not (rdr-scan-mode)) (odd? (length es)))
+        (rdr-error-at s k next #f "Namespaced map literal must contain an even number of forms"))
+      (values (rdr-at s k next (lambda () (rdr-make-map (rdr-nsmap-kvs ns es)))) next))))
+;; The current namespace, or the one *reader-resolver* says is, whose .name LispReader reads.
+(define (rdr-current-ns s i)
+  (let ((r (rdr-resolver)))
+    (if r
+        (or (rdr-resolver-current-ns r)
+            (rdr-error-class s i "java.lang.NullPointerException" (keyword "read" "invalid-syntax")
+                             "Cannot read field \"name\" because the return value of \"clojure.lang.LispReader$Resolver.currentNS()\" is null"))
+        (chez-current-ns))))
 
 ;; *read-eval* gate for #= — the cell is captured lazily (the var is def'd
 ;; after this file loads) and the value read per use, so a
 ;; (binding [*read-eval* false] (read-string ...)) holds.
 (define rdr-read-eval-cell #f)
-(define (rdr-read-eval?)
+(define (rdr-read-eval)
   (unless rdr-read-eval-cell
     (set! rdr-read-eval-cell (jolt-var "clojure.core" "*read-eval*")))
-  (let ((v (jolt-var-get rdr-read-eval-cell)))
-    (and v (not (jolt-nil? v)))))
+  (jolt-var-get rdr-read-eval-cell))
+(define (rdr-read-eval?) (jolt-truthy? (rdr-read-eval)))
+;; Asked by read and read-string before they take anything: :unknown refuses every read.
+;; A load and a REPL's reads bind the var to true over it, and clojure.edn never asks.
+(define rdr-kw-unknown (keyword #f "unknown"))
+(define (rdr-check-read-eval)
+  (when (eq? (rdr-read-eval) rdr-kw-unknown)
+    (rdr-error-here* "java.lang.RuntimeException" (keyword "read" "invalid-syntax")
+                     "Reading disallowed - *read-eval* bound to :unknown")))
+;; What #=FORM reads as, as LispReader's EvalReader has it, I the index of the =. A symbol
+;; is the class of that name. A list calls what its head names with the forms after it as
+;; they were read, which are not evaluated: a static method (pkg.Class/member …), a
+;; constructor (pkg.Class. …) or a var; (var ns/name) is the var itself.
+(define (rdr-eval-value s i form)
+  (define (symbol x) (unless (symbol-t? x)
+                       (jolt-cast-throw x "clojure.lang.Symbol"
+                                        (jolt-null-invoke "clojure.lang.Symbol.equals(Object)" "fs")))
+                     x)
+  (define (refuse class msg) (rdr-raise s i class (keyword "read" "invalid-syntax") msg))
+  (cond
+    ((symbol-t? form) (rdr-class-named (jolt-str-piece form)))
+    ((or (cseq? form) (empty-list-t? form))
+     (let* ((items (seq->list form))
+            (head (symbol (if (null? items) jolt-nil (car items))))
+            (ns (and (string? (symbol-t-ns head)) (symbol-t-ns head)))
+            (name (symbol-t-name head)) (end (fx- (string-length name) 1))
+            (args (map-flat rdr-form->data (cdr items))))
+       (cond
+         ((and (not ns) (string=? name "var"))
+          (let ((v (symbol (if (null? args) jolt-nil (car args)))))
+            (unless (string? (symbol-t-ns v))
+              (throw-jvm 'NullPointerException (jolt-null-invoke "String.hashCode()" "this.name")))
+            (jolt-var (symbol-t-ns v) (symbol-t-name v))))
+         ((char=? (string-ref name end) #\.)
+          (let ((cls (substring name 0 end)))
+            ;; a fn's own class, which *print-dup* writes, is one host-new alone knows
+            (unless (rdr-string-rindex-char cls #\$) (rdr-class-named cls))
+            (rdr-call-program (lambda () (apply host-new cls args)))))
+         ((and ns (not (chez-resolve-alias (chez-current-ns) ns)) (not (chez-ns-exists? ns)))
+          (rdr-class-named ns)
+          (rdr-call-program (lambda () (apply host-static-call ns name args))))
+         (else
+          (let ((v (jolt-resolve-1 head)))
+            (when (or (jolt-nil? v) (ns-cell-class-mapping? v))
+              (refuse "java.lang.RuntimeException" (string-append "Can't resolve " (jolt-str-piece head))))
+            (rdr-call-program (lambda () (apply jolt-invoke v args))))))))
+    (else (refuse "java.lang.IllegalArgumentException" "Unsupported #= form"))))
+;; The class of the name NM, as Class.forName has it: a full name, of a class there is.
+(define (rdr-class-named nm)
+  (if (and (rdr-string-rindex-char nm #\.) (or (host-class-known? nm) (jch-registered-name nm)))
+      (jolt-class-for nm)
+      (jolt-throw (jolt-host-throwable "java.lang.ClassNotFoundException" nm))))
 
 ;; *suppress-read*: LispReader's CtorReader answers a TaggedLiteral for every
 ;; #sym form while it is set, a record literal included, so a tool that reads
@@ -1694,7 +1912,7 @@
     (unless m
       (rdr-error-here* "java.lang.RuntimeException" (keyword "read" "invalid-syntax")
                        (string-append "*reader-resolver* does not implement " method)))
-    (apply jolt-invoke m r args)))
+    (rdr-call-program (lambda () (apply jolt-invoke m r args)))))
 ;; the namespace NAME the resolver answered, #f for nil
 (define (rdr-resolver-ns v) (and (symbol-t? v) (symbol-t-name v)))
 (define (rdr-resolver-current-ns r) (rdr-resolver-ns (rdr-resolver-call r "currentNS")))
@@ -1796,9 +2014,11 @@
                                             " returned an out-of-range end-index: "
                                             (jolt-pr-str j))))
             (values (vector-ref (pvec-v res) 0) j)))
-        (let-values (((form j) (rdr-read-form s (+ i 1) end)))
-          (when (rdr-eof? form) (rdr-missing-form s i j))
-          (values (jolt-invoke fn form) j)))))
+        (let-values (((form j pending) (rdr-take-form s i (+ i 1) end '())))
+          (rdr-made (if (eq? fn rdr-interpolate) ; this reader's own, under the read's options
+                        (rdr-interpolate form)
+                        (or (rdr-put-off) (rdr-call-program (lambda () (jolt-invoke fn form)))))
+                    j pending)))))
 
 ;; --- #$"…" — string interpolation -------------------------------------------
 ;; clojure.core.strint's ~{form} / ~(form) markers, applied to a string LITERAL
@@ -1831,6 +2051,8 @@
                                       (rdr-read-form str (if brace? (+ i 2) (+ i 1)) n))))
                (when (rdr-eof? form)
                  (rdr-interp-error "EOF in an interpolated form" str))
+               (when (rdr-splice-t? form)
+                 (rdr-interp-error "a #?@ in an interpolated form" str))
                (let ((k (if brace?
                             (let ((k (rdr-skip-ws str j n)))
                               (unless (and (< k n) (char=? (string-ref str k) #\}))
@@ -1893,17 +2115,18 @@
        ;; source string.
        (let-values (((src j) (rdr-read-regex s (+ i 1) end)))
          (rdr-stop-at! s j #f)           ; the pattern may not compile
-         (values (jolt-re-pattern src) j)))
+         (values (rdr-literal-at s (- i 1) (keyword "read" "invalid-regex")
+                                 (lambda () (jolt-re-pattern src)))
+                 j)))
       ((char=? c #\_)                    ; #_ discard the next form
-        (let-values (((d j) (rdr-read-form s (+ i 1) end)))
-          (when (rdr-eof? d) (rdr-missing-form s i j))
-          ;; edn validates the discarded element (its tags go through the same
-          ;; :readers/:default pipeline; an unreadable one throws)
-          (let ((cb (rdr-discard-cb)))
-            (when cb (jolt-invoke cb d)))
-          (let ((ds (rdr-anon-discards)))
-            (when ds (set-box! ds (cons d (unbox ds)))))
-          (rdr-read-form s j end)))
+        (let-values (((d j pending) (rdr-take-form s i (+ i 1) end '())))
+          ;; what is discarded is read like the rest: its tags' readers run, and what they
+          ;; refuse throws
+          (when (and (rdr-data-read) (not (rdr-settled? d)) (not (rdr-put-off))) (rdr-form->data d))
+          (rdr-note-discard! d)
+          (cond ((pair? pending) (rdr-made rdr-eof j pending))
+                (else (rdr-pass! s (- i 1) j)
+                      (rdr-read-form s j end)))))
        ((char=? c #\!)                    ; #! shebang line comment — skip to EOL
         ;; a clojure-reader extension only; the edn gate above rejects it there
         (let eol ((j (+ i 1)))
@@ -1918,43 +2141,34 @@
       ((char=? c #\')                    ; #'x var-quote -> (var x)
        (rdr-wrap s (+ i 1) end (jolt-symbol #f "var")))
       ((char=? c #\^)                    ; #^meta — deprecated metadata syntax = ^meta
-       (let ((start (fx- i 1))
-             (pos (rdr-caret-pos s i)))
-         (let-values (((mform j) (rdr-read-form s (+ i 1) end)))
-           (when (rdr-eof? mform) (rdr-missing-form s start j))
-           (let ((meta (rdr-meta-read s start mform j)))
-             (let-values (((target k) (rdr-read-form s j end)))
-               (when (rdr-eof? target) (rdr-missing-form s j k))
-               (values (rdr-meta-form s start pos meta target k) k))))))
+       (rdr-read-caret s (fx- i 1) (rdr-caret-pos s i) (+ i 1) end))
       ((char=? c #\#)                    ; ## symbolic value: ##Inf / ##-Inf / ##NaN
        ;; the reference reads a whole FORM here, so what follows ## may be any
        ;; form, and only a symbol can name a symbolic value
-       (let-values (((o j) (rdr-read-form s (+ i 1) end)))
-         (when (rdr-eof? o) (rdr-missing-form s (- i 1) j))
+       (let-values (((o j pending) (rdr-take-form s (- i 1) (+ i 1) end '())))
          (let ((name (and (symbol-t? o) (not (symbol-t-ns o)) (symbol-t-name o))))
-           (values (cond ((equal? name "Inf") +inf.0)
-                         ((equal? name "-Inf") -inf.0)
-                         ((equal? name "NaN") +nan.0)
-                         ((symbol-t? o)
-                          (rdr-error-at s (+ i 1) j 'token (string-append "Unknown symbolic value: ##"
-                                                              (jolt-str-render-one o))))
-                         (else
-                          (rdr-error-at s (+ i 1) j 'token (string-append "Invalid token: ##"
-                                                              (jolt-str-piece o)))))
-                   j))))
-      ((char=? c #\=)                    ; #=form read-eval: evaluate at READ time
-       ;; The clojure reader's EvalReader, gated by *read-eval* (clj-uuid
-       ;; computes its bit masks with #=). EDN has no = dispatch. The var cell
-       ;; and the eval entry point live in later-loaded files; both resolve at
-       ;; call time, and by the time user source is read the runtime is up.
+           (rdr-made
+             (cond ((equal? name "Inf") +inf.0)
+                   ((equal? name "-Inf") -inf.0)
+                   ((equal? name "NaN") +nan.0)
+                   ((symbol-t? o)
+                    (rdr-error-at s (+ i 1) j 'token (string-append "Unknown symbolic value: ##"
+                                                        (jolt-str-render-one o))))
+                   (else
+                    (rdr-error-at s (+ i 1) j 'token (string-append "Invalid token: ##"
+                                                        (jolt-str-piece o)))))
+             j pending))))
+      ((char=? c #\=)                    ; #=form, for its value (rdr-eval-value)
        ;; EDN has no = dispatch; the gate above rejects it there.
        (unless (rdr-read-eval?)
          (rdr-error-at s i (+ i 1) #f "EvalReader not allowed when *read-eval* is false."))
-       (let-values (((form j) (rdr-read-form s (+ i 1) end)))
-         (when (rdr-eof? form) (rdr-missing-form s i j))
-         (note-compile-input! #f)
-         (rdr-stop-at! s j 'token)       ; the form is run here, and may throw
-         (values (rdr-mark-eval-result (jolt-compile-eval-form form (chez-current-ns))) j)))
+       (let-values (((form j pending) (rdr-take-form s i (+ i 1) end '())))
+         (rdr-made (or (rdr-put-off)
+                       (begin
+                         (note-compile-input! #f)
+                         (rdr-stop-at! s j 'token)     ; what it calls may throw
+                         (rdr-mark-eval-result (rdr-eval-value s i form))))
+                   j pending)))
       ;; #?(...) / #?@(...) reader conditional. One with no branch for this
       ;; platform reads as nothing, so the read goes on to the next form, as #_
       ;; does above: LispReader's ConditionalReader answers its no-op marker and
@@ -1964,33 +2178,46 @@
       ((char=? c #\?)
        (let-values (((form j) (rdr-read-reader-cond s (+ i 1) end)))
          (if (rdr-eof? form)
-             (rdr-read-form s j end)
+             (begin
+               (rdr-pass! s (- i 1) j)
+               (rdr-read-form s j end))
              (values form j))))
       ((char=? c #\:)                    ; #:ns{...} namespaced map literal
-       (rdr-read-ns-map s (+ i 1) end))
+       ((if (rdr-edn-mode) rdr-read-edn-ns-map rdr-read-ns-map) s (+ i 1) end))
       ;; a registered reader macro (see the table above). EDN has a closed
       ;; grammar and no user extension point, so clojure.edn never consults it —
       ;; a #$ there stays the unreadable tag it already was.
       ((and (not (rdr-edn-mode)) (rdr-dispatch-macro-ref c))
        => (lambda (entry) (rdr-apply-dispatch-macro entry s i end)))
       (else                              ; #tag form -> tagged {:tag :#tag :form ...}
-       (let-values (((tok j) (rdr-read-token s i end)))
-         (let-values (((form k) (rdr-read-form s j end)))
-           (when (rdr-eof? form) (rdr-missing-form s j k))
-           ;; A record literal runs the type's factory, so it is code execution
-           ;; at read time and the JVM's CtorReader refuses it under
-           ;; *read-eval* false, as #= is refused above. Without this, a read
-           ;; that promised not to run the source called a loaded ns/map->T.
-           (when (and (rdr-record-tag? tok) (not (rdr-edn-mode)) (not (rdr-read-eval?))
-                      (not (rdr-suppress-read?)))
-             (rdr-error-at s i k 'token "Record construction syntax can only be used when *read-eval* == true"))
-           (if (and (rdr-record-tag? tok) (not (rdr-edn-mode)) (not (rdr-suppress-read?)))
-               ;; #ns.Type{..}/[..] source record literal. EDN passes dotted
-               ;; tags to its data readers just like any other tag.
-               (begin
-                 (rdr-stop-at! s k 'token)
-                 (values (rdr-record-ctor-form tok form) k))
-               (values (rdr-note-tag! s (rdr-make-tagged (keyword #f (string-append "#" tok)) form) k) k))))))))
+       ;; the tag is a form like any other, which has to be a symbol
+       (let*-values (((pos) (and (rdr-stamps-pos?)
+                                 (let-values (((line col) (rdr-form-line-col s (- i 1))))
+                                   (cons line col))))
+                     ((tag j pending) (rdr-take-form s i i end '())))
+         (unless (symbol-t? tag) (rdr-error-at s i j 'token "Reader tag must be a symbol"))
+         (let-values (((form k pending) (rdr-take-form s j j end pending)))
+           (rdr-made (rdr-tagged s i k pos tag form) k pending)))))))
+;; The FORM ending at K under TAG, whose # stood at POS and before I.
+(define (rdr-tagged s i k pos tag form)
+  (cond
+    ((rdr-keep-tags) (jolt-tagged-literal tag (rdr-form->data form)))
+    ;; #ns.Type{..}/[..], a record literal. EDN passes dotted tags to its data readers
+    ;; just like any other tag.
+    ((and (rdr-record-tag? tag) (not (rdr-edn-mode)) (not (rdr-suppress-read?)))
+     ;; It runs the type's factory, so it is code execution at read time and the JVM's
+     ;; CtorReader refuses it under *read-eval* false, as #= is.
+     (unless (rdr-read-eval?)
+       (rdr-error-at s i k 'token "Record construction syntax can only be used when *read-eval* == true"))
+     (or (rdr-put-off)
+         (begin
+           (rdr-stop-at! s k 'token)
+           (rdr-record-ctor-form (jolt-str-piece tag) form))))
+    (else
+     (let* ((name (jolt-str-piece tag))
+            (x (rdr-make-tagged (keyword #f (string-append "#" name)) form)))
+       (when (and pos (member name '("inst" "uuid"))) (rdr-literal-pos-set! x pos))
+       (rdr-note-tag! s x k)))))
 
 ;; regex literal source: raw chars to the closing quote; \" is an escaped quote,
 ;; every other backslash sequence is kept verbatim (regex engine semantics).
@@ -2113,12 +2340,11 @@
             ;; or local called syntax-quote is legal there and must stay legal here
             ;; — edamame names its own resolver that and :refers it in.
             ((char=? c #\`)
-             (let-values (((form j) (rdr-read-form s (+ i 1) end)))
-               (when (rdr-eof? form) (rdr-missing-form s i j))
-               (values (if (rdr-self-eval-literal? form)
-                           form
-                           (jolt-list (jolt-symbol "clojure.core" "syntax-quote") form))
-                       j)))
+             (let-values (((form j pending) (rdr-take-form s i (+ i 1) end '())))
+               (rdr-made (cond ((rdr-sq-literal? form) form)
+                               ((or (jolt-nil? form) (boolean? form)) (jolt-list (jolt-symbol #f "quote") form))
+                               (else (jolt-list (jolt-symbol "clojure.core" "syntax-quote") form)))
+                         j pending)))
             ((char=? c #\@) (rdr-wrap s (+ i 1) end (jolt-symbol "clojure.core" "deref")))
             ;; ~ / ~@ read as clojure.core/unquote(-splicing), like the JVM reader —
             ;; so code that inspects pattern/template data (core.logic's defne) sees
@@ -2131,28 +2357,21 @@
              (if (and (< (+ i 1) end) (char=? (string-ref s (+ i 1)) #\@))
                  (rdr-wrap s (+ i 2) end (jolt-symbol "clojure.core" "unquote-splicing"))
                  (rdr-wrap s (+ i 1) end (jolt-symbol "clojure.core" "unquote"))))
-            ((char=? c #\^)
-             (let ((pos (rdr-caret-pos s i)))
-               (let-values (((mform j) (rdr-read-form s (+ i 1) end)))
-                 (when (rdr-eof? mform) (rdr-missing-form s i j))
-                 (let ((meta (rdr-meta-read s i mform j)))
-                   (let-values (((target k) (rdr-read-form s j end)))
-                     (when (rdr-eof? target) (rdr-missing-form s i k))
-                     (values (rdr-meta-form s i pos meta target k) k))))))
+            ((char=? c #\^) (rdr-read-caret s i (rdr-caret-pos s i) (+ i 1) end))
             (else
              (let-values (((tok j) (rdr-read-token-lead s i end)))
                (values (rdr-token->value tok s i) j))))))))
 
 ;; wrap the next form in a 2-element list (READER-MACRO form)
-;; self-evaluating literals (NOT symbols/collections) — syntax-quote passes these
-;; through unchanged, collapsed at read time.
-(define (rdr-self-eval-literal? x)
-  (or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x) (char? x)))
-
 (define (rdr-wrap s i end head)
-  (let-values (((form j) (rdr-read-form s i end)))
-    (when (rdr-eof? form) (rdr-missing-form s i j))
-    (values (jolt-list head form) j)))
+  (let-values (((form j pending) (rdr-take-form s i i end '())))
+    (rdr-made (jolt-list head form) j pending)))
+;; ^meta target, from K past the ^; AT is where it starts, POS its position.
+(define (rdr-read-caret s at pos k end)
+  (let*-values (((mform j pending) (rdr-take-form s at k end '()))
+                ((meta) (rdr-meta-read s at mform j))
+                ((target k pending) (rdr-take-form s at j end pending)))
+    (rdr-made (rdr-meta-form s at pos meta target k) k pending)))
 
 ;; --- form -> data -----------------------------------------------------------
 ;; read-string/read return DATA, so set literal FORMS ({:jolt/type :jolt/set
@@ -2163,6 +2382,8 @@
 (define (rdr-set-form? x)
   (and (pmap? x) (eq? (jolt-get x rdr-kw-jolt-type) rdr-kw-jolt-set)
        (not (jolt-nil? (jolt-get x rdr-kw-value)))))
+(define (rdr-map-form? x)
+  (and (pmap? x) (not (rdr-set-form? x)) (not (rdr-tagged-form? x))))
 
 (define (rdr-conv-each xs)         ; (values converted-list changed?)
   (let loop ((xs xs) (acc '()) (changed #f))
@@ -2183,35 +2404,6 @@
   (let ((m (if (rdr-meta-carrier? src) (jolt-meta src) jolt-nil)))
     (if (jolt-nil? m) dst (jolt-with-meta dst (rdr-form->data m)))))
 
-;; tag keyword (:#time/date) -> its *data-readers* reader fn, or #f. The fn's
-;; namespace must already be loaded (the loader requires them when a project's
-;; data_readers.{clj,cljc} registers a tag).
-(define (rdr-data-reader-fn tag)
-  (and (keyword? tag)
-       (let ((nm (keyword-t-name tag)))
-         (and (> (string-length nm) 0) (char=? (string-ref nm 0) #\#)
-              (let* ((bare (substring nm 1 (string-length nm)))
-                     (slash (let loop ((i 0))
-                              (cond ((>= i (string-length bare)) #f)
-                                    ((char=? (string-ref bare i) #\/) i)
-                                    (else (loop (+ i 1))))))
-                     (sym (if slash
-                              (jolt-symbol (substring bare 0 slash) (substring bare (+ slash 1) (string-length bare)))
-                              (jolt-symbol #f bare)))
-                     (dr (var-deref "clojure.core" "*data-readers*"))
-                     (v (and (pmap? dr) (jolt-get dr sym))))
-                ;; *data-readers* maps a tag to a var or a fn (JVM). A fn value is
-                ;; applied as-is; a var yields its root fn; a qualified symbol is
-                ;; resolved to its var, as before.
-                (cond
-                  ((or (not v) (jolt-nil? v)) #f)
-                  ((procedure? v) v)
-                  ((var-cell? v) (let ((fn (var-cell-root v))) (and (procedure? fn) fn)))
-                  ((and (symbol-t? v) (not (jolt-nil? (symbol-t-ns v))))
-                   (guard (e (#t #f))
-                     (let ((fn (var-deref (symbol-t-ns v) (symbol-t-name v))))
-                       (and (procedure? fn) fn))))
-                  (else #f)))))))
 ;; the bare tag SYMBOL for a :#name / :#ns/name reader keyword (strip the leading
 ;; #, split a qualified tag on /). *default-data-reader-fn* receives it.
 (define (rdr-tag->symbol tag)
@@ -2223,92 +2415,134 @@
             ((char=? (string-ref bare i) #\/)
              (jolt-symbol (substring bare 0 i) (substring bare (+ i 1) (string-length bare))))
             (else (loop (+ i 1)))))))
-;; *default-data-reader-fn* — a (fn [tag value]) consulted for an unregistered
-;; tag, or #f when unset/nil. Honors a `binding` (var-deref reads the stack).
+;; What *data-readers* has for the tag keyword :#time/date, or #f. The table's values
+;; are vars (loader.ss load-data-readers!), or whatever the program put there; the JVM
+;; casts one to IFn and calls it, so callers jolt-invoke what they get.
+(define rdr-data-readers-cell #f)
+(define (rdr-data-reader tag)
+  (unless rdr-data-readers-cell
+    (set! rdr-data-readers-cell (jolt-var "clojure.core" "*data-readers*")))
+  (and (rdr-data-tag? tag)
+       (rdr-reader-var-value rdr-data-readers-cell
+         (lambda (table)
+           (and (not (eq? table empty-pmap))
+                (rdr-non-nil (jolt-get table (rdr-tag->symbol tag) jolt-nil)))))))
+(define (rdr-data-tag? tag)              ; not one of the reader's own (:regex, :bigdec)
+  (and (keyword? tag)
+       (let ((nm (keyword-t-name tag)))
+         (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\#)))))
+(define (rdr-non-nil v) (and (not (jolt-nil? v)) (or v (jolt-invoke v))))  ; a call refuses false
+;; (F value) of the var of CELL, or #f where that is nil or not defined yet
+(define (rdr-reader-var-value cell f)
+  (let ((v (jolt-var-get cell)))
+    (and (not (jolt-nil? v)) (not (jolt-var-unbound? v)) (f v))))
+;; *default-data-reader-fn*, called with the tag and the value for a tag that has no
+;; reader, or #f when nil.
+(define rdr-default-reader-cell #f)
 (define (rdr-default-data-reader-fn)
-  (guard (e (#t #f))
-    (let ((v (var-deref "clojure.core" "*default-data-reader-fn*")))
-      (and (not (jolt-nil? v)) (procedure? v) v))))
+  (unless rdr-default-reader-cell
+    (set! rdr-default-reader-cell (jolt-var "clojure.core" "*default-data-reader-fn*")))
+  (rdr-reader-var-value rdr-default-reader-cell values))
 
-;; strict #inst validation: RFC-3339 calendar fields must be real (month 1-12,
-;; day valid for the month incl. leap years, hour < 24, minute/second < 60).
+;; --- the text of an #inst ----------------------------------------------------
 (define (rdr-2dig s i)
-  (and (< (+ i 1) (string-length s))
-       (rdr-digit? (string-ref s i)) (rdr-digit? (string-ref s (+ i 1)))
-       (+ (* 10 (- (char->integer (string-ref s i)) 48))
-          (- (char->integer (string-ref s (+ i 1))) 48))))
+  (and (fx<? (fx+ i 1) (string-length s))
+       (let ((a (string-ref s i)) (b (string-ref s (fx+ i 1))))
+         (and (rdr-digit? a) (rdr-digit? b) (fx+ (fx* 10 (rdr-digit-value a)) (rdr-digit-value b))))))
+(define (rdr-digit-value c) (fx- (char->integer c) 48))
 (define (rdr-leap? y) (and (= 0 (modulo y 4)) (or (not (= 0 (modulo y 100))) (= 0 (modulo y 400)))))
-(define (rdr-inst-throw s)
-  (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
-                                   (string-append "Unrecognized date/time syntax: " s))))
-;; An offset (Z or ±hh:mm) starts at I. clojure.instant's regex lets one follow
-;; ANY prefix, so "2020Z", "2020-01-01-05:00" and even "2020-05:00" (2020 at
-;; -05:00, not May) read; the ':' is what tells "-05:00" from a "-05" field.
-(define (rdr-inst-offset-at? s i)
-  (let ((len (string-length s)))
-    (and (< i len)
-         (let ((c (string-ref s i)))
-           (or (char=? c #\Z)
-               (and (or (char=? c #\+) (char=? c #\-))
-                    (rdr-2dig s (+ i 1))
-                    (< (+ i 3) len) (char=? (string-ref s (+ i 3)) #\:)))))))
-(define (rdr-validate-inst! s)
-  ;; progressive RFC-3339 like clojure.instant: yyyy[-MM[-dd[Thh[:mm[:ss[.f]]]]]]
-  ;; with an optional Z/±hh:mm offset after any of them; each present field must
-  ;; be in range (months 1-12, day valid for the month incl. leap years, hour <
-  ;; 24, min < 60).
-  (let* ((len (string-length s))
-         (y (and (>= len 4) (rdr-all-digits? s 0 4) (string->number (substring s 0 4)))))
-    (unless y (rdr-inst-throw s))
-    (when (and (>= len 5) (not (rdr-inst-offset-at? s 4)))
-      (unless (char=? (string-ref s 4) #\-) (rdr-inst-throw s))
-      (let ((mo (rdr-2dig s 5)))
-        (unless (and mo (>= mo 1) (<= mo 12)) (rdr-inst-throw s))
-        (when (and (>= len 8) (not (rdr-inst-offset-at? s 7)))
-          (unless (char=? (string-ref s 7) #\-) (rdr-inst-throw s))
-          (let ((d (rdr-2dig s 8)))
-            (unless (and d (>= d 1)
-                         (<= d (vector-ref (if (rdr-leap? y)
-                                               '#(31 29 31 30 31 30 31 31 30 31 30 31)
-                                               '#(31 28 31 30 31 30 31 31 30 31 30 31))
-                                           (- mo 1))))
-              (rdr-inst-throw s))
-            (when (and (>= len 11) (not (rdr-inst-offset-at? s 10)))
-              (unless (char=? (string-ref s 10) #\T) (rdr-inst-throw s))
-              (let ((h (rdr-2dig s 11)))
-                (unless (and h (<= h 23)) (rdr-inst-throw s))
-                (when (>= len 14)
-                  (when (char=? (string-ref s 13) #\:)
-                    (let ((mi (rdr-2dig s 14)))
-                      (unless (and mi (<= mi 59)) (rdr-inst-throw s)))))))))))))
+;; What clojure.instant reads: yyyy[-MM[-dd[Thh[:mm[:ss[.f+]]]]]] with Z, ±hh:mm or
+;; nothing after whichever field is the last, so "2020Z", "2020-01-01-05:00" and even
+;; "2020-05:00" (2020 at -05:00, not May) read. Its value is that of (K year month day
+;; hours minutes seconds milliseconds offset-seconds). Throws what clojure.instant does for
+;; a text of another shape and, once the shape is right, for a field out of its range.
+;; WIDE? also takes the years of a Date that it does not, "12345" and "-0001".
+(define (rdr-inst-fields s wide? k)
+  (define len (string-length s))
+  (define (fail msg) (jolt-throw (jolt-host-throwable "java.lang.RuntimeException" msg)))
+  (define (syntax) (fail (string-append "Unrecognized date/time syntax: " s)))
+  (define (verify ok? test) (unless ok? (fail (string-append "failed: " test))))
+  (define (at? i c) (and (fx<? i len) (char=? (string-ref s i) c)))
+  ;; the two digits after SEP at I, or #f when the fields stop before it, as they do at
+  ;; an offset: the ':' is what tells "-05:00" from a "-05" field
+  (define (field i sep)
+    (and (at? i sep)
+         (let ((n (or (rdr-2dig s (fx+ i 1)) (syntax))))
+           (and (not (and (char=? sep #\-) (at? (fx+ i 3) #\:))) n))))
+  ;; the year is read, up to I
+  (define (from-year y i)
+    (let* ((mo (field i #\-))
+           (d (and mo (field (fx+ i 3) #\-)))
+           (h (and d (field (fx+ i 6) #\T)))
+           (mi (and h (field (fx+ i 9) #\:)))
+           (se (and mi (field (fx+ i 12) #\:)))
+           (i (fx+ i (cond (se 15) (mi 12) (h 9) (d 6) (mo 3) (else 0)))))
+      (if (and se (at? i #\.))
+          (let loop ((j (fx+ i 1)) (ms 0) (unit 100))
+            (cond ((and (fx<? j len) (rdr-digit? (string-ref s j)))
+                   (loop (fx+ j 1) (fx+ ms (fx* unit (rdr-digit-value (string-ref s j)))) (fxquotient unit 10)))
+                  ((fx=? j (fx+ i 1)) (syntax))
+                  (else (from-offset j y mo d h mi se ms))))
+          (from-offset i y mo d h mi se 0))))
+  (define (from-offset i y mo d h mi se ms)
+    (let* ((c (and (fx<? i len) (string-ref s i)))
+           (signed? (and c (or (char=? c #\-) (char=? c #\+))))
+           (oh (and signed? (rdr-2dig s (fx+ i 1))))
+           (om (and oh (at? (fx+ i 3) #\:) (rdr-2dig s (fx+ i 4)))))
+      (unless (or (not c)
+                  (fx=? len (cond (om (fx+ i 6)) ((char=? c #\Z) (fx+ i 1)) (else -1))))
+        (syntax))
+      (when mo (verify (and (fx<=? 1 mo) (fx<=? mo 12)) "(<= 1 months 12)"))
+      (when d
+        (verify (and (fx<=? 1 d)
+                     (or (fx<=? d 28)
+                         (fx<=? d (case mo ((2) (if (rdr-leap? y) 29 28)) ((4 6 9 11) 30) (else 31)))))
+                "(<= 1 days (days-in-month months (leap-year? years)))"))
+      (when h (verify (fx<=? h 23) "(<= 0 hours 23)"))
+      (when mi (verify (fx<=? mi 59) "(<= 0 minutes 59)"))
+      (when se (verify (fx<=? se (if (fx=? mi 59) 60 59)) "(<= 0 seconds (if (= minutes 59) 60 59))"))
+      (when om
+        (verify (fx<=? oh 23) "(<= 0 offset-hours 23)")
+        (verify (fx<=? om 59) "(<= 0 offset-minutes 59)"))
+      (k y (or mo 1) (or d 1) (or h 0) (or mi 0) (or se 0) ms
+         (if om (fx* (if (char=? c #\-) -60 60) (fx+ (fx* 60 oh) om)) 0))))
+  (if wide?
+      (let ((start (if (at? 0 #\-) 1 0)))
+        (let loop ((i start) (y 0))
+          (cond ((and (fx<? i len) (rdr-digit? (string-ref s i)))
+                 (loop (fx+ i 1) (+ (* 10 y) (rdr-digit-value (string-ref s i)))))
+                ((fx<? (fx- i start) 4) (syntax))
+                (else (from-year (if (fx=? start 1) (- y) y) i)))))
+      (let ((c (rdr-2dig s 0)) (y (rdr-2dig s 2)))
+        (if (and c y) (from-year (fx+ (fx* 100 c) y) 4) (syntax)))))
+
+;; The value of a built-in tag's element, or of an M literal's digits.
+(define (rdr-built-in-value tag x)
+  (cond ((eq? tag rdr-kw-bigdec) (jolt-bigdec-from-string x))
+        ((eq? tag rdr-kw-uuid) (jolt-uuid-from-string x))
+        (else (jolt-read-inst x))))
 ;; read-string / read data seam: construct the value for a #tag literal. #inst,
 ;; #uuid and #"regex" are built in; any other tag is applied from *data-readers*,
 ;; then *default-data-reader-fn*. An unregistered tag with no default handler stays
 ;; a tagged FORM (lenient — clojure.edn raises instead).
 (define (rdr-construct-tag tag inner)
   (cond
+    ;; the reader's own forms, not #tags: a regex, and an M literal by its numeric text
+    ((eq? tag rdr-kw-regex) (jolt-re-pattern inner))
+    ((eq? tag rdr-kw-bigdec) (rdr-built-in-value tag inner))
+    ((rdr-edn-mode) => (lambda (make) (rdr-call-program (lambda () (make (rdr-tag->symbol tag) inner)))))
     ;; *suppress-read*: LispReader's CtorReader answers a TaggedLiteral for
-    ;; every #tag without consulting a reader, #inst and #uuid included. The
-    ;; regex and bigdec tags are the reader's own internal forms, not #tags.
-    ((and (not (rdr-edn-mode)) (rdr-suppress-read?)
-          (let ((nm (keyword-t-name tag)))
-            (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\#))))
-     (jolt-tagged-literal (rdr-tag->symbol tag) inner))
-    ((eq? tag (keyword #f "regex")) (jolt-re-pattern inner))
-    ;; the M-literal form: construct the BigDecimal from its numeric text
-    ((eq? tag (keyword #f "bigdec")) (jolt-bigdec-from-string inner))
+    ;; every #tag without consulting a reader, #inst and #uuid included.
+    ((rdr-suppress-read?) (jolt-tagged-literal (rdr-tag->symbol tag) inner))
     ;; *data-readers* comes first, for #inst and #uuid too
-    ((rdr-data-reader-fn tag) => (lambda (fn) (jolt-invoke fn inner)))
-    ((eq? tag (keyword #f "#inst"))
-     (when (string? inner) (rdr-validate-inst! inner))
-     (jolt-inst-from-string inner))
-    ((eq? tag (keyword #f "#uuid"))
-     (jolt-uuid-from-string inner))
-    ((rdr-default-data-reader-fn) => (lambda (dfn) (jolt-invoke dfn (rdr-tag->symbol tag) inner)))
+    ((rdr-data-reader tag)
+     => (lambda (rdr) (rdr-call-program (lambda () (jolt-invoke rdr inner)))))
+    ((memq tag rdr-built-in-tags) (rdr-built-in-value tag inner))
+    ((rdr-default-data-reader-fn)
+     => (lambda (dfn) (rdr-call-program (lambda () (jolt-invoke dfn (rdr-tag->symbol tag) inner)))))
     ;; no reader for the tag: a proper tagged-literal value, like Clojure's
     ;; *default-data-reader-fn* (tagged-literal), so tagged-literal? / :tag / :form /
-    ;; printing all work — not the internal reader form. clojure.edn reads raw forms
-    ;; via __read-form-raw, so its :readers/:default path is unaffected.
+    ;; printing all work — not the internal reader form.
     (else (jolt-tagged-literal (rdr-tag->symbol tag) inner))))
 
 ;; --- syntax-quote lowering for the data path ---------------------------------
@@ -2331,14 +2565,14 @@
 
 ;; special forms / interop heads stay bare in backquote, like the JVM reader
 ;; The one list of names a syntax-quote leaves BARE (not namespace-qualified):
-;; the special-form heads plus the reader-macro markers. Shared by the data path
-;; (rdr-sq-symbol) and the compile path (host-contract.ss hc-sq-symbol), so a
-;; special added here is honored by both `read-string and a compiled `.
-;; NOT here: "syntax-quote". It names no Clojure special form, so `syntax-quote
-;; qualifies to the current ns like any other symbol; jolt's own ` marker is
-;; already clojure.core-qualified and so is never a candidate for qualification.
+;; the special-form heads. Shared by the data path (rdr-sq-symbol) and the compile
+;; path (host-contract.ss hc-sq-symbol), so a special added here is honored by both
+;; `read-string and a compiled `.
+;; NOT here: the names of the reader's markers, syntax-quote, unquote and
+;; unquote-splicing. They are no special forms, so each qualifies like any other
+;; symbol; a marker is written with its namespace already.
 (define jsq-specials
-  '("quote" "unquote" "unquote-splicing" "do" "if" "def"
+  '("quote" "do" "if" "def"
     "fn*" "let*" "loop*" "recur" "throw" "try" "set!" "var" "new" "."
     "&" "catch" "finally" "case*" "letfn*" "monitor-enter" "monitor-exit"
     "reify*" "deftype*"))
@@ -2357,23 +2591,12 @@
 ;; implicit clojure.core, so an explicit :refer shadows core; then clojure.core
 ;; unless the name is :refer-clojure-excluded or ns-unmapped; else qualify to cns.
 (define (jsq-class-symbol cell)
-  ;; A var holding a Class object is jolt's model of an import — syntax-quote
-  ;; renders it as the class's FQN (ns=nil), like the JVM. A deftype/defrecord
-  ;; name is the var of that name holding the type's class token, which
-  ;; renders as its class name (munged, as (class x) reports it): the JVM maps
-  ;; the name to the class itself.
+  ;; A var holding a Class object is jolt's model of an import, and of the name of
+  ;; a type its namespace defines — syntax-quote renders it as the class's FQN
+  ;; (ns=nil), like the JVM.
   (and (var-cell? cell)
        (let ((v (var-cell-root cell)))
-         (cond ((jclass? v) (jolt-symbol #f (jclass-jvm-name v)))
-               ((and (procedure? v) (deftype-ctor-tag v))
-                => (lambda (tag)
-                     (let ((i (rdr-string-rindex-char tag #\.)))
-                       (and i
-                            (string=? (substring tag (fx+ i 1) (string-length tag))
-                                      (var-cell-name cell))
-                            (let ((c (jolt-class-for tag)))
-                              (and (jclass? c) (jolt-symbol #f (jclass-jvm-name c))))))))
-               (else #f)))))
+         (and (jclass? v) (jolt-symbol #f (jclass-jvm-name v))))))
 
 ;; The symbol `Base. reads as: Base's class FQN plus the dot when Base names a
 ;; class (jsq-class-symbol, a deftype included), else SYM unchanged.
@@ -2465,13 +2688,18 @@
                         (else #f))))
          (and sym (symbol-t-name sym)))))
 
-(define (rdr-sq-head-is? x nm)
-  (and (cseq? x)
-       (let ((h (seq-first x)))
+;; Is FORM a list headed by clojure.core's NM, which is how the reader writes a `, a ~ and
+;; a ~@? One a macro made of a template with map or for, a lazy seq, is too. The bare names
+;; are the program's: `(unquote x) is a list of two symbols, as on the JVM.
+(define (rdr-marker? form nm)
+  (and (or (cseq? form) (jolt-lazyseq? form))
+       (let ((h (jolt-first form)))
          (and (symbol-t? h) (string=? (symbol-t-name h) nm)
-              (let ((ns (symbol-t-ns h)))
-                (or (jolt-nil? ns) (null? ns) (not ns)
-                    (and (string? ns) (string=? ns "clojure.core"))))))))
+              (equal? (symbol-t-ns h) "clojure.core")))))
+;; What the marker stands before, nil when a typed one has nothing.
+(define (rdr-marked form) (jolt-first (jolt-next form)))
+(define (rdr-splice-outside-list)
+  (throw-jvm 'IllegalStateException "splice not in list"))
 
 ;; What syntaxQuote passes through bare: keywords, numbers, characters and
 ;; strings. nil, true and false are quoted, as LispReader quotes them.
@@ -2490,7 +2718,7 @@
   (let* ((form (if (rdr-tagged-form? form0) (rdr-form->data form0) form0))   ; 1.5M, #tag: its value
          (out (rdr-sq-lower-bare form gsmap))
          (m (if (and (or (symbol-t? form) (cseq? form) (pvec? form) (pmap? form))
-                     (not (rdr-sq-head-is? form "unquote")))
+                     (not (rdr-marker? form "unquote")))
                 (jolt-meta form) jolt-nil))
          (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-file))))
     (if (or (jolt-nil? m)
@@ -2500,11 +2728,8 @@
 
 (define (rdr-sq-lower-bare form gsmap)
   (cond
-    ((rdr-sq-head-is? form "unquote")
-     (seq-first (seq-more form)))
-    ((rdr-sq-head-is? form "unquote-splicing")
-     (jolt-throw (jolt-ex-info "~@ used outside of a list or vector in syntax-quote"
-                               empty-pmap)))
+    ((rdr-marker? form "unquote") (rdr-marked form))
+    ((rdr-marker? form "unquote-splicing") (rdr-splice-outside-list))
     ((rdr-sq-literal? form) form)
     ((symbol-t? form)
      (jolt-list (jolt-symbol #f "quote")
@@ -2514,11 +2739,11 @@
     ((empty-list-t? form)
      (jolt-list (jolt-symbol "clojure.core" "list")))
     ((cseq? form)
-     (if (rdr-syntax-quote-form? form)
+     (if (rdr-marker? form "syntax-quote")
          ;; nested backquote: lower it first (with a fresh gsmap — auto-gensyms in
          ;; the nested backquote are independent), then reprocess the result through
          ;; the outer lowering.
-         (rdr-sq-lower (rdr-syntax-quote-lower (seq-first (seq-more form))) gsmap)
+         (rdr-sq-lower (rdr-syntax-quote-lower (rdr-marked form)) gsmap)
          (jolt-list (jolt-symbol "clojure.core" "seq")
                     (apply jolt-list (jolt-symbol "clojure.core" "concat")
                            (map (lambda (it) (rdr-sq-lower-part it gsmap))
@@ -2562,23 +2787,13 @@
      (jolt-list (jolt-symbol #f "quote") form))))
 
 (define (rdr-sq-lower-part item gsmap)
-  (if (rdr-sq-head-is? item "unquote-splicing")
-      (seq-first (seq-more item))
+  (if (rdr-marker? item "unquote-splicing")
+      (rdr-marked item)
       (jolt-list (jolt-symbol "clojure.core" "list")
                  (rdr-sq-lower item gsmap))))
 
 (define (rdr-syntax-quote-lower form)
   (rdr-sq-lower form (make-hashtable string-hash string=?)))
-
-;; Check if a cseq form is (clojure.core/syntax-quote ...) — the raw form the
-;; reader emits for `. The qualification is the point: a BARE (syntax-quote x) is
-;; an ordinary call to whatever the program means by that name, not a marker.
-(define (rdr-syntax-quote-form? x)
-  (and (cseq? x)
-       (let ((h (seq-first x)))
-         (and (symbol-t? h) (string=? (symbol-t-name h) "syntax-quote")
-              (let ((ns (symbol-t-ns h)))
-                (and (string? ns) (string=? ns "clojure.core")))))))
 
 ;; rdr-un-datafy: reverse rdr-datafy. (quote x) → x, (clojure.core/vector ...)
 ;; → vector, (clojure.core/list ...) → list. pmap args (from jolt-hash-map) are
@@ -2609,24 +2824,18 @@
 ;; wrapper below adds the metadata, so the unchanged branches return x bare.
 (define (rdr-form->data* x)
   (cond
-    ((rdr-syntax-quote-form? x)
+    ((and (cseq? x) (rdr-marker? x "syntax-quote") (not (rdr-edn-mode)))
      ;; Lower (syntax-quote FORM) to JVM-compatible data and convert the result.
-     (rdr-form->data (rdr-syntax-quote-lower (seq-first (seq-more x)))))
-    ((and (pmap? x) (eq? (jolt-get x rdr-kw-jolt-type) rdr-kw-jolt-tagged))
+     (rdr-form->data (rdr-syntax-quote-lower (rdr-marked x))))
+    ((rdr-tagged-form? x)
      (let ((inner (rdr-form->data (jolt-get x rdr-kw-form))))
-       (rdr-reading-tag x (lambda () (rdr-construct-tag (jolt-get x rdr-kw-tag) inner)))))
+       (rdr-tagged-value x
+         (rdr-reading-tag x (lambda () (rdr-construct-tag (jolt-get x rdr-kw-tag) inner))))))
     ((rdr-set-form? x)
-     (let ((items (jolt-get x rdr-kw-value)))
-       (let loop ((i 0) (s empty-pset))
-         (if (fx>=? i (pvec-count items)) s
-             (let ((v (rdr-form->data (pvec-nth-d items i jolt-nil))))
-               ;; not in scan mode — see rdr-make-set: an unresolvable auto keyword
-               ;; keeps its alias text there, so two placeholders can collide where
-               ;; the real values do not, and the scanner discards these forms anyway.
-               (when (and (not (rdr-scan-mode)) (jolt-truthy? (jolt-contains? s v)))
-                 (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                                  (string-append "Duplicate key: " (java-string-of v)))))
-               (loop (fx+ i 1) (pset-conj s v)))))))
+     (let-values (((items changed) (rdr-conv-each (vector->list (pvec-v (jolt-get x rdr-kw-value))))))
+       (when changed (rdr-check-distinct! items cdr))
+       (let loop ((xs items) (s empty-pset))
+         (if (null? xs) s (loop (cdr xs) (pset-conj s (car xs)))))))
     ((pvec? x)
      (let-values (((items changed) (rdr-conv-each (vector->list (pvec-v x)))))
        (if changed (apply jolt-vector items) x)))
@@ -2640,12 +2849,14 @@
               (if changed (apply jolt-hash-map kvs) x)))))
      ((cseq? x)
       (if (rdr-ctor-call? x)
-          ;; Record/type literal: resolve constructor and apply to data-converted args
+          ;; a record literal kept as its call, (ns/->T x ...) or (ns/map->T m),
+          ;; that is now read as data
           (let* ((lst (seq->list x))
-                 (ctor-sym (car lst))
-                 (ctor (var-deref (symbol-t-ns ctor-sym) (symbol-t-name ctor-sym)))
-                 (args (map rdr-un-datafy (cdr lst))))
-            (apply ctor args))
+                 (args (map rdr-un-datafy (cdr lst)))
+                 (ns (symbol-t-ns (car lst))) (factory (symbol-t-name (car lst)))
+                 (map? (char=? (string-ref factory 0) #\m)))
+            (rdr-construct (string-append ns "." (substring factory (if map? 5 2) (string-length factory)))
+                           (if map? (car args) (apply jolt-vector args))))
           (let-values (((items changed) (rdr-conv-each (seq->list x))))
             (if changed (apply jolt-list items) x))))
      (else x)))
@@ -2662,7 +2873,6 @@
 ;; ^M #tag form: M goes on V, what the tag's reader made, over any of V's own
 (define (rdr-meta-onto v m)
   (if (rdr-meta-attachable? v) (rdr-attach-meta v m) (rdr-not-imeta-throw)))
-(def-var! "clojure.core" "__meta-onto" rdr-meta-onto)
 (define (rdr-not-imeta-throw)
   (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
                                    "Metadata can only be applied to IMetas")))
@@ -2678,9 +2888,15 @@
     ;; the file is unbalanced somewhere. Tested after the read: what comes before
     ;; the delimiter can be a #_ discard or a #? with no branch taken.
     (when (and (rdr-eof? form) (< j end)) (rdr-unmatched-error s j))
-    (when (rdr-splice-t? form)
-      (rdr-error-at s (rdr-skip-ws s i end) j #f "Reader conditional splicing not allowed at the top level."))
-    (values form j)))
+    (if (rdr-splice-t? form)
+        ;; there is nothing here for the forms left over to go into
+        (let ((own (rdr-splice-t-own form)))
+          (cond ((not own)
+                 (rdr-error-at s (rdr-skip-ws s i end) j #f
+                               "Reader conditional splicing not allowed at the top level."))
+                ((rdr-eof? own) (rdr-read-top s j end))
+                (else (values own j))))
+        (values form j))))
 
 ;; clojure.core/read-string: first form, or nil for blank / comment-only input
 ;; (parse-string wart, matched deliberately). jolt-read-form-raw keeps set FORMS
@@ -2699,18 +2915,17 @@
      (let-values (((form j) (rdr-read-top s 0 (string-length s))))
        form))))
 
-;; the edn seam: strict mode (no auto-resolved keywords), each #_ discard handed
-;; to the callback for tag validation, and a distinct EOF sentinel so the edn
-;; layer can honor its :eof option (nil input is a plain EOF).
-(define (jolt-read-form-edn s cb)
-  (if (jolt-nil? s)
-      (keyword "jolt" "reader-eof")
-      (parameterize ((rdr-edn-mode #t)
-                     (rdr-discard-cb (if (jolt-nil? cb) #f cb)))
-        (rdr-call-as-data
-         (lambda ()
-           (let-values (((form j) (rdr-read-top s 0 (string-length s))))
-             (if (rdr-eof? form) (keyword "jolt" "reader-eof") form)))))))
+;; clojure.edn/read-string: MAKE is how a tagged element is made (rdr-edn-mode), and
+;; EOF-VALUE answers the end of the input unless EOF-ERROR? makes that an error.
+(define (jolt-read-edn-string s make eof-error? eof-value)
+  (unless (string? s)
+    (jolt-cast-throw s "java.lang.String" (jolt-null-invoke "String.length()" "s")))
+  (rdr-under (rdr-make-origin #f 0 #f #f #f #f) (rdr-edn-maker make)
+    (lambda ()
+      (let-values (((form j) (rdr-read-raw s 0 #f (jolt-truthy? eof-error?))))
+        (if (rdr-eof? form) eof-value (rdr-form->value form))))))
+(define (rdr-edn-maker make) (lambda (tag x) (jolt-invoke make tag x)))
+(def-var! "clojure.core" "__read-edn-string" jolt-read-edn-string)
 ;; Run THUNK with an opts map's :features and :read-cond in force for the reads
 ;; it makes: :features (keywords, added to the platform's) and :read-cond
 ;; :preserve. :read-cond :allow, or none, resolves #? as every read here does;
@@ -2722,21 +2937,24 @@
   (if (pmap? opts)
       (let ((fs (jolt-get opts rdr-kw-features))
             (rc (jolt-get opts rdr-kw-read-cond)))
-        (parameterize ((rdr-read-features
-                         (if (jolt-nil? fs)
-                             '()
-                             ;; a branch's feature is a plain keyword
-                             ;; (rdr-feature?), and the JVM compares features
-                             ;; by equality, so only a plain keyword can match
-                             (let loop ((ks (seq->list (jolt-seq fs))) (acc '()))
-                               (cond
-                                 ((null? ks) acc)
-                                 ((and (keyword? (car ks))
-                                       (let ((n (keyword-t-ns (car ks)))) (or (not n) (jolt-nil? n))))
-                                  (loop (cdr ks) (cons (keyword-t-name (car ks)) acc)))
-                                 (else (loop (cdr ks) acc))))))
-                       (rdr-read-cond-preserve (eq? rc rdr-kw-preserve)))
-          (thunk)))
+        (if (and (jolt-nil? fs) (not (eq? rc rdr-kw-preserve))
+                 (null? (rdr-read-features)) (not (rdr-read-cond-preserve)))
+            (thunk)                      ; there is nothing to bind, as in {:eof x}
+            (parameterize ((rdr-read-features
+                             (if (jolt-nil? fs)
+                                 '()
+                                 ;; a branch's feature is a plain keyword
+                                 ;; (rdr-feature?), and the JVM compares features
+                                 ;; by equality, so only a plain keyword can match
+                                 (let loop ((ks (seq->list (jolt-seq fs))) (acc '()))
+                                   (cond
+                                     ((null? ks) acc)
+                                     ((and (keyword? (car ks))
+                                           (let ((n (keyword-t-ns (car ks)))) (or (not n) (jolt-nil? n))))
+                                      (loop (cdr ks) (cons (keyword-t-name (car ks)) acc)))
+                                     (else (loop (cdr ks) acc))))))
+                           (rdr-read-cond-preserve (eq? rc rdr-kw-preserve)))
+              (thunk))))
       (thunk)))
 ;; read-string: the 1-arity returns nil at end of input (the documented seed
 ;; wart, src 18); the (opts s) arity is the reference's, where :eof sets the
@@ -2746,11 +2964,13 @@
 (define rdr-kw-eof (keyword #f "eof"))
 (define jolt-read-string
   (case-lambda
-    ((s) (let ((form (jolt-read-form-raw
+    ((s) (rdr-check-read-eval)
+         (let ((form (jolt-read-form-raw
                        (if (string? s) s
                            (jolt-cast-throw s "java.lang.String" (jolt-null-invoke "String.length()" "s"))))))
            (if (jolt-nil? form) form (rdr-form->data form))))
     ((opts s)
+     (rdr-check-read-eval)
      (let ((form (if (jolt-nil? s) rdr-eof
                      (rdr-call-with-read-opts opts (lambda () (rdr-read-top-data s))))))
        (cond ((not (rdr-eof? form)) (rdr-form->data form))
@@ -2760,25 +2980,6 @@
               (let ((s (if (string? s) s "")))
                 (rdr-call-as-data
                  (lambda () (rdr-eof-error s (string-length s) "EOF while reading"))))))))))
-
-;; __parse-next: [form rest-of-string] or nil when only whitespace/comments left.
-(define (jolt-parse-next s)
-  (rdr-call-as-data
-   (lambda ()
-     (let ((end (string-length s)))
-       (let-values (((form j) (rdr-read-top s 0 end)))
-         (if (rdr-eof? form)
-             jolt-nil
-             (jolt-vector (rdr-form->data form) (substring s j end))))))))
-
-;; The same read, at an INDEX into s rather than off the front: (form . next-index),
-;; or #f when only whitespace/comments remain. Handing back an index instead of the
-;; rest of the string is what keeps a caller that reads a source file form by form
-;; linear — jolt-parse-next copies the whole remaining input on every call, and a
-;; host reader read that way (java/io.ss host-reader-read-form) was quadratic.
-;; Scheme-level, for that one caller: the jolt-visible __parse-next is unchanged.
-(define (rdr-parse-at s i)
-  (rdr-read-one s i #f #f #f #f))
 
 ;; --- reading for a LineNumberingPushbackReader ------------------------------
 ;; A read from a clojure.lang.LineNumberingPushbackReader (a REPL's *in*,
@@ -2792,17 +2993,17 @@
 ;;
 ;; The reader here works over a string, so a line-numbering read hands it an
 ;; ORIGIN: the string, an index into it, and the stream's counters at that index
-;; — #(s index line column skip-lf pending cached-origin-position stop peek? tags).
-;; Every line and column is derived from the text past the origin.
+;; — #(s index line column skip-lf pending cached-origin-position stop peek? tags
+;; put-off passed taken edn-mode). Every line and column is derived from the text past the origin.
 ;;
-;; A read off a stream that counts no lines has one too, its counters #f, for the
-;; last two: where the reader stood when it gave up (rdr-stop).
+;; A read off a stream that counts no lines has one too, its counters #f, for what
+;; the read leaves in it: where the reader stood when it gave up (rdr-stop), and, for
+;; one that only looks, what it put off, passed and has taken (rdr-look).
 ;;
-;; The origin rides in rdr-data-read — #t for a data read off no stream, truthy
-;; either way — rather than a parameter of its own: a read loop pays a thread
-;; parameter's binding per form (~60ns), and the data read binds that one already.
+;; clojure.edn/read-string, of a string and no stream, has one without a string, for its
+;; edn mode alone.
 (define (rdr-make-origin s i line col skip-lf pending)
-  (vector s i line col skip-lf pending #f #f #f #f))
+  (vector s i line col skip-lf pending #f #f #f #f #f i '() #f))
 (define (rdr-numbering)
   (let ((d (rdr-data-read))) (and (vector? d) (vector-ref d 2) d)))
 
@@ -2827,13 +3028,25 @@
 ;; tagged form V ended (TAGS, an eq hashtable), and one that throws stops there.
 (define (rdr-note-tag! s v k)
   (let ((o (rdr-data-read)))
-    (when (and (vector? o) (eq? (vector-ref o 0) s))
-      (unless (vector-ref o 9) (vector-set! o 9 (make-eq-hashtable)))
-      (hashtable-set! (vector-ref o 9) v k))
+    ;; one in a string that is not the origin's, the code of an interpolation, has no place
+    ;; in it, and is noted all the same: rdr-look asks whether there was a tag
+    (when (and (vector? o) (vector-ref o 0)) (rdr-tag-ends-at! v (and (eq? (vector-ref o 0) s) k)))
     v))
+(define (rdr-tag-ends-at! v k)
+  (let ((o (rdr-data-read)))
+    (unless (vector-ref o 9) (vector-set! o 9 (make-eq-hashtable)))
+    (hashtable-set! (vector-ref o 9) v k)))
+;; TO, a copy of the tagged form FROM, stands where that does.
+(define (rdr-copied-tag from to)
+  (let ((end (rdr-tag-end from)) (pos (rdr-literal-pos-ref from)))
+    (when end (rdr-tag-ends-at! to end))
+    (when pos (rdr-literal-pos-set! to pos))
+    to))
+(define (rdr-tag-end v)
+  (let ((o (rdr-data-read)))
+    (and (vector? o) (vector-ref o 9) (hashtable-ref (vector-ref o 9) v #f))))
 (define (rdr-reading-tag v construct)
-  (let* ((o (rdr-data-read))
-         (k (and (vector? o) (vector-ref o 9) (hashtable-ref (vector-ref o 9) v #f))))
+  (let ((o (rdr-data-read)) (k (rdr-tag-end v)))
     (if k
         (let ((stop (vector-ref o 7)) (peek? (vector-ref o 8)))
           (rdr-stop-at! (vector-ref o 0) k 'token)
@@ -2842,7 +3055,6 @@
             (vector-set! o 8 peek?)
             x))
         (construct))))
-(def-var! "clojure.core" "__reading-tag" (lambda (v f) (rdr-reading-tag v (lambda () (jolt-invoke f)))))
 ;; ...past the delimiter at I, or the token that starts there.
 (define (rdr-stop-past! s i)
   (let ((n (string-length s)))
@@ -2891,13 +3103,16 @@
   (lnpr-advance (vector-ref o 0) (vector-ref o 1) (fxmax k (vector-ref o 1))
                 (vector-ref o 2) (vector-ref o 3) (vector-ref o 4) (vector-ref o 5)))
 
-;; The stream's line at index K of s, when this read numbers lines — the line
-;; the reference's reader stood on after reading the character before K. #f for
-;; any other read, and for a nested read of some other string.
+;; The line the reference's reader stood on after reading the character before
+;; index K of s, when it is one that numbers lines: the stream's, or for source
+;; (Compiler.load reads it through such a reader) the text's own. #f for any other
+;; read, and for a nested read of some other string.
 (define (rdr-numbered-line s k)
-  (let ((o (rdr-numbering)))
-    (and o (eq? (vector-ref o 0) s)
-         (let-values (((line col skip-lf pending) (rdr-origin-advance o k))) line))))
+  (if (rdr-data-read)
+      (let ((o (rdr-numbering)))
+        (and o (eq? (vector-ref o 0) s)
+             (let-values (((line col skip-lf pending) (rdr-origin-advance o k))) line)))
+      (let-values (((line col) (rdr-line-col-at s k))) line)))
 
 ;; The :line/:column a form read at index I carries. From a line-numbering
 ;; reader that is the STREAM's position, as LispReader takes it from the reader's
@@ -2958,93 +3173,175 @@
        (if edn? jolt-nil (jolt-hash-map rdr-kw-clj-line line rdr-kw-clj-column col))
        0))))
 
-;; Is E an EOF read error — bare, or the cause of a ReaderException?
+;; The data of the read error E is — bare, or the cause of a ReaderException — or #f.
+(define (rdr-error-data e)
+  (let ((v (jolt-unwrap-throw e)))
+    (rdr-read-error-of
+      (if (and (jolt-ex-info-record? v)
+               (member (jolt-ex-info-record-class-name v)
+                       '("clojure.lang.LispReader$ReaderException"
+                         "clojure.lang.EdnReader$ReaderException")))
+          (jolt-ex-info-record-cause v)
+          v))))
 (define (rdr-eof-error? e)
-  (let* ((v (jolt-unwrap-throw e))
-         (v (if (and (jolt-ex-info-record? v)
-                     (member (jolt-ex-info-record-class-name v)
-                             '("clojure.lang.LispReader$ReaderException"
-                               "clojure.lang.EdnReader$ReaderException")))
-                (jolt-ex-info-record-cause v)
-                v))
-         (d (rdr-read-error-of v)))
+  (let ((d (rdr-error-data e)))
     (and d (eq? (jolt-get d rdr-kw-err-kind jolt-nil) rdr-kw-eof-kind))))
 
-;; ONE form of s at index i, as DATA -> (form . next-index), or #f at end of
-;; input when EOF-ERROR? is false (true raises "EOF while reading" there). EDN?
-;; reads clojure.edn's grammar, CB validating each #_ discard, and is clojure.edn's
-;; own tag pass, a procedure from the raw form to its value. ORIGIN numbers the read (see above),
-;; and with one every error that escapes is raised as a ReaderException. ON-ERROR,
-;; when passed, is told where a failed read leaves the stream (rdr-stop), as
-;; (on-error k peek?).
-(define (rdr-read-one s i origin edn? cb eof-error? . on-error)
-  ;; with-exception-handler, not guard: a guard captures a continuation on every
-  ;; read, which a read loop pays per form whether anything fails or not. The
-  ;; handler runs where the error was raised — inside the read, rdr-numbering
-  ;; still bound — and raises the wrapper from there.
-  (if (or origin (pair? on-error))
-      (let ((o (or origin (rdr-make-origin s i #f #f #f #f))))
-        (with-exception-handler
-          (lambda (e)
-            (when (or (jolt-throw-condition? e) (error? e) (violation? e))
-              (when (pair? on-error)
-                (let-values (((k peek?) (rdr-stop o))) ((car on-error) k peek?)))
-              (when origin (jolt-throw (rdr-reader-exception o e edn?))))
-            (raise-continuable e))
-          (lambda () (rdr-read-one-mode s i o edn? cb eof-error?))))
-      (rdr-read-one-mode s i #f edn? cb eof-error?)))
-(define (rdr-read-one-mode s i origin edn? cb eof-error?)
-  (if edn?
-      (parameterize ((rdr-edn-mode #t) (rdr-discard-cb cb))
-        (rdr-read-one-data s i origin edn? eof-error?))
-      (rdr-read-one-data s i origin edn? eof-error?)))
-;; rdr-call-as-data's bindings, the origin carried in rdr-data-read (see
-;; rdr-numbering).
-(define (rdr-read-one-data s i origin edn? eof-error?)
-  (parameterize ((rdr-source-file #f) (rdr-data-read (or origin #t)))
-    (when (rdr-numbering) (rdr-origin-string-pos origin s))
-    (let ((end (string-length s)))
-      (let-values (((form j) (rdr-read-top s i end)))
-        ;; the form is read; a data reader that throws says where (rdr-reading-tag)
-        (when origin (vector-set! origin 7 j) (vector-set! origin 8 (rdr-token-end? s i j)))
-        (cond ((not (rdr-eof? form)) (cons (if edn?
-                                                  (parameterize ((rdr-edn-mode #f) (rdr-discard-cb #f))
-                                                    (edn? form))
-                                                  (rdr-form->data form))
-                                              j))
-              (eof-error? (rdr-eof-error s end "EOF while reading"))
-              (else #f))))))
+;; THUNK as a read of data under the origin O; as clojure.edn's when EDN is rdr-edn-mode's
+;; procedure, and not #f.
+(define (rdr-under o edn thunk)
+  (vector-set! o 13 edn)
+  (rdr-reading o thunk))
+;; Run THUNK, a read under the origin (O) answers. A read error that leaves it is first
+;; given to STAND!, as (stand! o k peek?), for the stream to be left where the read
+;; stopped (rdr-stop); off a reader that counts lines it goes on as a ReaderException.
+;; with-exception-handler, not guard: a guard captures a continuation on every read,
+;; which a read loop pays per form whether anything fails or not. The handler runs
+;; where the error was raised, and raises the wrapper from there.
+(define (rdr-call-standing o stand! edn thunk)
+  (with-exception-handler
+    (lambda (e)
+      (when (or (jolt-throw-condition? e) (error? e) (violation? e))
+        (let ((o (o)))
+          (let-values (((k peek?) (rdr-stop o))) (stand! o k peek?))
+          (when (vector-ref o 2) (jolt-throw (rdr-reader-exception o e edn)))))
+      (raise-continuable e))
+    thunk))
 
-;; __read-tagged: apply a built-in data reader to an already-read form. The tag
-;; is the :#name keyword the reader produced; #uuid/#inst reuse the inst-time ctors.
-(define (jolt-read-tagged tag form)
+;; The first form of S from I on, its tags and sets still forms, or rdr-eof, which
+;; EOF-ERROR? makes "EOF while reading" -> (values form j). DATA is what rdr-data-read
+;; holds: an origin is left standing past the form.
+(define (rdr-read-raw s i data eof-error?)
+  (let ((end (string-length s)) (o (and (vector? data) data)))
+    (when (and o (vector-ref o 2)) (rdr-origin-string-pos o s))
+    (let-values (((form j) (rdr-read-top s i end)))
+      ;; the form is read; a data reader that throws says where (rdr-reading-tag)
+      (when o (vector-set! o 7 j) (vector-set! o 8 (rdr-token-end? s i j)))
+      (when (and eof-error? (rdr-eof? form)) (rdr-eof-error s end "EOF while reading"))
+      (values form j))))
+;; The value of a raw FORM. A scalar has nothing to make.
+(define (rdr-scalar? form)
+  (or (fixnum? form) (string? form) (keyword? form) (jolt-nil? form) (char? form)
+      (boolean? form) (flonum? form)
+      (and (symbol-t? form) (not (pmap? (symbol-t-meta form))))))
+(define (rdr-form->value form) (if (rdr-scalar? form) form (rdr-form->data form)))
+;; --- a read that only looks ---------------------------------------------------
+;; Whether a text that is still arriving holds a whole form is found by reading it, and
+;; a read that may be done again must not run the program's code: what a #= or a record
+;; literal, or a tag in what a #_ discards, would run is put off. A keyword stands in
+;; for its value, each another one so that no two are a duplicate key, and the count of
+;; them in the origin says that the form has still to be read for good.
+(define (rdr-put-off)
+  (let ((o (rdr-data-read)))
+    (and (vector? o) (fixnum? (vector-ref o 10))
+         (let ((n (fx+ (vector-ref o 10) 1)))
+           (vector-set! o 10 n)
+           (keyword "jolt.reader" (string-append "later" (number->string n)))))))
+(define (rdr-put-off? o) (let ((n (vector-ref o 10))) (and (fixnum? n) (fx>? n 0))))
+;; What a look has passed at its top level -- blank text, a #_ and its form, a #? with no
+;; branch for this platform -- the next one need not read again, unless it put something
+;; off. The # stands at I, and what it began ends at J.
+(define (rdr-pass! s i j)
+  (let ((o (rdr-data-read)))
+    (when (and (vector? o) (eqv? (vector-ref o 10) 0) (eq? (vector-ref o 0) s))
+      (let ((from (rdr-skip-ws s (vector-ref o 11) i)))
+        (vector-set! o 11 (if (fx=? from i) j from))))))
+;; The first form of O's text, raw as rdr-read-raw has it, rdr-eof when there is none, or
+;; rdr-again when only a read that runs the program's code can tell. MORE? says the text
+;; may go on: then the answer is rdr-more when it ends before a form does, or right after
+;; a token. VALUE? asks for the form's value, which a form with no tag in it has without
+;; the program's code: the origin says so (rdr-looked-value?).
+(define rdr-more (list 'more))
+(define rdr-again (list 'again))
+(define (rdr-look o more? edn eof-error? value?)
+  (let ((s (vector-ref o 0)) (i (vector-ref o 1)) (made #f))
+    (define (look)
+      (let-values (((form j) (rdr-read-raw s i o (and eof-error? (not more?)))))
+        (cond ((and more? (fx=? j (string-length s))
+                    (or (rdr-eof? form) (vector-ref o 8)))
+               rdr-more)
+              ((rdr-put-off? o) rdr-again)
+              ((or (not value?) (rdr-eof? form) (vector-ref o 9)) form)
+              (else (let ((v (rdr-form->value form))) (set! made 'made) v)))))
+    (vector-set! o 7 #f)
+    (vector-set! o 8 #f)
+    (vector-set! o 9 #f)
+    (vector-set! o 10 0)
+    (vector-set! o 11 i)
+    (let ((form
+            (rdr-under o edn
+              (lambda ()
+                (if more?
+                    (jolt-catch-when (e ((rdr-eof-error? e) rdr-more)
+                                        ((rdr-put-off? o) rdr-again))
+                      (look))
+                    (look))))))
+      (vector-set! o 10 made)
+      form)))
+(define (rdr-looked-value? o) (eq? (vector-ref o 10) 'made))
+;; Run LOOK, which looks at the text of the origin (O) answers and -> (values form o), as
+;; rdr-call-standing runs a read. An error after something was put off says nothing about
+;; the text: a read that runs the program's code will tell.
+(define (rdr-call-looking o stand! edn look)
+  (sa-call-with-escape-continuation
+    (lambda (k)
+      (rdr-call-standing o
+        (lambda (o at peek?)
+          (when (rdr-put-off? o) (vector-set! o 10 #f) (k rdr-again o))
+          (stand! o at peek?))
+        edn look))))
+;; The value of the FORM a look at O found, which is where the program's code runs, once.
+(define (rdr-look-value form o stand! edn eof-error?)
+  (define (value o read)
+    (rdr-call-standing (lambda () o) stand! edn
+      (lambda () (rdr-under o edn (lambda () (rdr-form->value (read)))))))
   (cond
-    ((eq? tag (keyword #f "#uuid"))
-     (jolt-uuid-from-string form))
-    ((eq? tag (keyword #f "#inst"))
-     (when (string? form) (rdr-validate-inst! form))
-     (jolt-inst-from-string form))
-    ((eq? tag (keyword #f "bigdec")) (jolt-bigdec-from-string form))
-    ;; No registered reader: consult *default-data-reader-fn*, else throw a clean,
-    ;; catchable ex-info naming the tag, like the JVM's "No reader function for tag
-    ;; foobar" (empty-pmap is a VALUE — the old (empty-pmap) applied it as a
-    ;; procedure and crashed the Chez VM).
-    (else (let ((dfn (rdr-default-data-reader-fn)))
-            (if dfn (jolt-invoke dfn (rdr-tag->symbol tag) form)
-                (let* ((nm (keyword-t-name tag))
-                       (bare (if (and (> (string-length nm) 0) (char=? (string-ref nm 0) #\#))
-                                 (substring nm 1 (string-length nm)) nm)))
-                  (jolt-throw (jolt-ex-info (string-append "No reader function for tag " bare) empty-pmap))))))))
+    ((eq? form rdr-again)
+     (let ((s (vector-ref o 0)) (i (vector-ref o 1)))
+       (let ((o (rdr-make-origin s i (vector-ref o 2) (vector-ref o 3) (vector-ref o 4) (vector-ref o 5))))
+         (value o (lambda ()
+                    (let-values (((form j) (rdr-read-raw s i o eof-error?)))
+                      form))))))
+    (else (value o (lambda () form)))))
 
-;; The jolt seam for rdr-parse-at: [form next-index] at an index into s, or nil
-;; when only whitespace/comments remain. The IReader cursors in clojure.core
-;; (50-io.clj) read at their offset through this, so draining a string form by
-;; form stays linear — __parse-next below returns [form rest-of-string] and
-;; copies the whole remaining input per call; it is kept for compatibility.
-(define (jolt-parse-next-from s i)
-  (let ((r (rdr-parse-at s i)))
-    (if r (jolt-vector (car r) (cdr r)) jolt-nil)))
-
+;; The look for a form off a stream, which is left standing past it: START is rdr-read-off's.
+;; -> #(form o k stand! unmoved?), FORM as rdr-look has it.
+(define (rdr-look-off start edn eof-error? value?)
+  (let-values (((o more! waits? stand! unmoved?) (start)))
+    (let*-values (((form o)
+                   (if more!
+                       (rdr-arrive o more! waits? stand! edn eof-error? value?)
+                       (rdr-call-looking (lambda () o) stand! edn
+                         (lambda () (values (rdr-look o #f edn eof-error? value?) o)))))
+                  ((k peek?) (if (rdr-eof? form)
+                                 (values (string-length (vector-ref o 0)) #t)
+                                 (rdr-stop o))))
+      (stand! o k peek?)
+      (vector form o k stand! unmoved?))))
+;; ONE form off a stream, as data. LOCKED runs a thunk with the stream to itself: START,
+;; the look for the form, and what leaves the stream standing past it. A value that runs the
+;; program's code is made after that, as that code may well wait for another thread that reads.
+;;
+;; START -> (values o more! waits? stand! unmoved?): the first three are rdr-arrive's, or O
+;; has all of the text and MORE! is #f. (STAND! o k peek?) leaves the stream at K (rdr-stop),
+;; whether it has done so before or not: a value that raises takes the stream back to where
+;; the JVM's reader would have stopped, unless something has read on (UNMOVED?). EDN is
+;; rdr-under's; EOF-ERROR? makes the end of the input an error. RESULT is called with the
+;; value, whether there was one, and the origin and index that rdr-taken answers the text for.
+(define (rdr-read-off locked start edn eof-error? result)
+  (unless edn (rdr-check-read-eval))
+  (let* ((found (locked (lambda () (rdr-look-off start edn eof-error? #t))))
+         (form (vector-ref found 0)) (o (vector-ref found 1)) (k (vector-ref found 2)))
+    (cond
+      ((rdr-eof? form) (result jolt-nil #f o k))
+      ((rdr-looked-value? o) (result form #t o k))
+      (else
+       (let ((stand! (vector-ref found 3)) (unmoved? (vector-ref found 4)))
+         (result (rdr-look-value form o
+                                 (lambda (o k peek?)
+                                   (locked (lambda () (when (unmoved?) (stand! o k peek?)))))
+                                 edn eof-error?)
+                 #t o k))))))
 
 ;; --- the reader-extension seam (stdlib/jolt/reader.clj wraps these) ----------
 ;; raw? picks the tier: #f hands the fn the next FORM, #t hands it the source
@@ -3056,113 +3353,149 @@
 ;; exactly the same grammar instead of a second copy of it.
 (def-var! "jolt.host" "interpolate-parts" rdr-interpolate-parts)
 (def-var! "clojure.core" "read-string" jolt-read-string)
-(def-var! "clojure.core" "__parse-next" jolt-parse-next)
-(def-var! "clojure.core" "__parse-next-from" jolt-parse-next-from)
 
-;; The *in* readers of 50-io.clj stand in for the LineNumberingPushbackReader a
-;; JVM *in* is (stdin, with-in-str), so they number their reads the same way. A
-;; reader keeps a numbering: the counters its buffer's index 0 stands at, as a
-;; mutable #(line column skip-lf pending), advanced over whatever text it drops.
-(define (jolt-numbering) (vector 1 1 #f #f))
-(define (numbering-origin n s)
-  (rdr-make-origin s 0 (vector-ref n 0) (vector-ref n 1) (vector-ref n 2) (vector-ref n 3)))
-(define (jolt-numbering-advance! n s a b)
-  (let-values (((line col skip-lf pending)
-                (lnpr-advance s a b (vector-ref n 0) (vector-ref n 1) (vector-ref n 2) (vector-ref n 3))))
-    (vector-set! n 0 line) (vector-set! n 1 col) (vector-set! n 2 skip-lf) (vector-set! n 3 pending)
-    jolt-nil))
-;; __parse-next-from, numbered: [form next-index], nil at end of input, and any
-;; error a LispReader$ReaderException — after RESUME! is handed the index the
-;; stream stands at past the error (rdr-stop).
-(define (jolt-parse-next-numbered s i n resume!)
-  (let ((r (rdr-read-one s i (numbering-origin n s) #f #f #f
-                         (lambda (k peek?) (jolt-invoke resume! k)))))
-    (if r (jolt-vector (car r) (cdr r)) jolt-nil)))
-;; ...where S is the input so far and NEXT-LINE! gives the line after it, terminator
-;; and all, or nil at the end. S takes in lines until the form is whole, and the
-;; answer is [S end form], END nil when the input holds no form. RESUME! gets S too.
-;; Parsing at each line would be quadratic over a long form, so once the form is past
-;; ARRIVING-SMALL it waits for a line that may close it, or for its text to double.
+;; --- a form that is still arriving ---------------------------------------------
+;; A read off standard input or a Reader of the program's has to take its text a piece at
+;; a time, and no more of it than the form needs, since waiting for more may never end. A
+;; small scan of the pieces says when to look for a whole form (rdr-look): once a bracket
+;; or a string has closed, or a token ended, outside of any bracket. It knows nothing of
+;; the text a dispatch macro of the program's reads, so where the next piece would have to
+;; be waited for a line that holds code is looked at as well: every one while the text is
+;; short, and past ARRIVING-SMALL when it has doubled, since a look reads it all again.
 (define arriving-small 4096)
-(define (jolt-parse-next-arriving s i n resume! next-line!)
-  ;; #f when S ends before a form does, and there may be more
-  (define (parse s ended?)
-    (let ((stop (string-length s)))
-      (guard (e ((and (not ended?) (rdr-eof-error? e)) #f)
-                ;; no clause: the error goes on from where it was raised
-                ((begin (jolt-invoke resume! s stop) #f) #f))
-        (let ((r (rdr-read-one s i (numbering-origin n s) #f #f #f
-                               (lambda (k peek?) (set! stop k)))))
-          (cond (r (jolt-vector s (cdr r) (car r)))
-                (ended? (jolt-vector s jolt-nil jolt-nil))
-                (else #f))))))
-  (let try ((s s) (depth 0) (mode 'code) (from i))
-    (or (parse s #f)
-        (let-values (((depth mode closed?) (arriving-scan s from depth mode)))
-          (let gather ((lines (list s)) (len (string-length s)) (depth depth) (mode mode))
-            (let ((line (jolt-invoke next-line!)))
-              (if (jolt-nil? line)
-                  (parse (apply string-append (reverse lines)) #t)
-                  (let-values (((d m closed?) (arriving-scan line 0 depth mode)))
-                    (let ((lines (cons line lines)) (len (fx+ len (string-length line))))
-                      (if (or closed?
-                              (and (fx<=? d 0) (eq? m 'code))
-                              (fx<? (fx- len i) arriving-small)
-                              (fx>? (fx- len i) (fx* 2 (fx- (string-length s) i))))
-                          (try (apply string-append (reverse lines)) d m len)
-                          (gather lines len d m)))))))))))
-;; How deep in brackets S leaves off, from index K on, and in what: code, a comment, a
-;; string, or just past the backslash of a character (escape) or in a string.
-;; CLOSED? says depth crossed <= 0 in code mode at some point in this scan: a
-;; form may have closed mid-line even though a later form reopened brackets.
-(define (arriving-scan s k depth mode)
+;; Moves Z over S from FROM on. Z is #(depth mode whole? code?): how deep in brackets the
+;; text leaves off, and in what: code, a token, a comment, a string, right after a # that
+;; starts something, or right after the backslash of a character (escape) or in a string;
+;; whether a form may have ended, and whether there was code at all, since the two were
+;; last cleared.
+(define (arriving-scan! z s from)
   (let ((end (string-length s)))
-    (let loop ((k k) (depth depth) (mode mode) (closed? #f))
+    (let loop ((k from) (depth (vector-ref z 0)) (mode (vector-ref z 1))
+               (whole? (vector-ref z 2)) (code? (vector-ref z 3)))
+      (define (code c whole?)
+        (case c
+          ((#\( #\[ #\{) (loop (fx+ k 1) (fx+ depth 1) 'code whole? #t))
+          ((#\) #\] #\}) (loop (fx+ k 1) (fx- depth 1) 'code (or whole? (fx<=? depth 1)) #t))
+          ((#\") (loop (fx+ k 1) depth 'string whole? #t))
+          ((#\\) (loop (fx+ k 1) depth 'escape whole? #t))
+          ((#\#) (loop (fx+ k 1) depth 'hash whole? #t))
+          ((#\' #\@ #\^ #\` #\~) (loop (fx+ k 1) depth 'code whole? #t))
+          ((#\;) (loop (fx+ k 1) depth 'comment whole? code?))
+          (else (if (rdr-ws? c)
+                    (loop (fx+ k 1) depth 'code whole? code?)
+                    (loop (fx+ k 1) depth 'token whole? #t)))))
       (if (fx>=? k end)
-          (values depth mode closed?)
+          (begin (vector-set! z 0 depth) (vector-set! z 1 mode)
+                 (vector-set! z 2 whole?) (vector-set! z 3 code?))
           (let ((c (string-ref s k)))
             (case mode
-              ((code)
-               (case c
-                 ((#\( #\[ #\{) (loop (fx+ k 1) (fx+ depth 1) 'code closed?))
-                 ((#\) #\] #\})
-                  (let ((d (fx- depth 1)))
-                    (loop (fx+ k 1) d 'code (or closed? (fx<=? d 0)))))
-                 ((#\;) (loop (fx+ k 1) depth 'comment closed?))
-                 ((#\#)      ; #! starts a comment too, but not inside a token
-                  (loop (fx+ k 1) depth
-                        (if (and (fx<? (fx+ k 1) end) (char=? (string-ref s (fx+ k 1)) #\!)
-                                 (or (fx=? k 0) (rdr-terminator? (string-ref s (fx- k 1)))))
-                            'comment
-                            'code)
-                        closed?))
-                 ((#\") (loop (fx+ k 1) depth 'string closed?))
-                 ((#\\) (loop (fx+ k 1) depth 'escape closed?))
-                 (else (loop (fx+ k 1) depth 'code closed?))))
-              ((escape) (loop (fx+ k 1) depth 'code closed?))
-              ((string-escape) (loop (fx+ k 1) depth 'string closed?))
-              ((string)
-               (loop (fx+ k 1) depth
-                     (case c ((#\") 'code) ((#\\) 'string-escape) (else 'string))
-                     (or closed?
-                         (and (char=? c #\") (fx<=? depth 0)))))
-              (else
-               (loop (fx+ k 1) depth
-                     (if (memv c '(#\newline #\return)) 'code 'comment)
-                     closed?))))))))
-(def-var! "clojure.core" "__parse-next-arriving" jolt-parse-next-arriving)
-;; Raise end of input for a reader whose buffer is s: the reference's
-;; ReaderException, standing past the whole input.
-(define (jolt-read-eof s n)
-  (rdr-read-one s (string-length s) (numbering-origin n s) #f #f #t))
-(def-var! "clojure.core" "__numbering" jolt-numbering)
-(def-var! "clojure.core" "__numbering-advance!" jolt-numbering-advance!)
-(def-var! "clojure.core" "__parse-next-numbered" jolt-parse-next-numbered)
-(def-var! "clojure.core" "__read-eof" jolt-read-eof)
-;; Did the read of S from I through K stop at a token's end, on a \r it looked at?
-(def-var! "clojure.core" "__read-ahead-cr?"
-  (lambda (s i k)
-    (and (fx<? k (string-length s)) (char=? (string-ref s k) #\return) (rdr-token-end? s i k))))
+              ((code) (code c whole?))
+              ((token) (if (rdr-terminator? c)
+                           (code c (or whole? (fx<=? depth 0)))
+                           (loop (fx+ k 1) depth 'token whole? code?)))
+              ((hash) (case c
+                        ((#\!) (loop (fx+ k 1) depth 'comment whole? code?))
+                        ((#\_ #\= #\?) (loop (fx+ k 1) depth 'code whole? code?))
+                        ((#\#) (loop (fx+ k 1) depth 'token whole? code?))
+                        (else (code c whole?))))
+              ((string) (case c
+                          ((#\") (loop (fx+ k 1) depth 'code (or whole? (fx<=? depth 0)) code?))
+                          ((#\\) (loop (fx+ k 1) depth 'string-escape whole? code?))
+                          (else (loop (fx+ k 1) depth 'string whole? code?))))
+              ((string-escape) (loop (fx+ k 1) depth 'string whole? code?))
+              ((escape) (loop (fx+ k 1) depth 'token whole? code?))
+              (else (loop (fx+ k 1) depth (if (memv c '(#\newline #\return)) 'code 'comment)
+                          whole? code?))))))))
+
+;; O past what a look at it has passed, which it keeps the text of (rdr-taken).
+(define (rdr-origin-drop! o)
+  (let ((i (vector-ref o 1)) (k (vector-ref o 11)))
+    (when (fx>? k i)
+      (when (vector-ref o 2)
+        (let-values (((line col skip-lf pending) (rdr-origin-advance o k)))
+          (vector-set! o 2 line) (vector-set! o 3 col)
+          (vector-set! o 4 skip-lf) (vector-set! o 5 pending)
+          (vector-set! o 6 #f)))
+      (vector-set! o 12 (cons (substring (vector-ref o 0) i k) (vector-ref o 12)))
+      (vector-set! o 1 k))))
+;; An origin like O with PIECES, the newest first, after the text O has left. It stands at
+;; the end of it all.
+(define (rdr-origin-grow o pieces)
+  (let* ((s (vector-ref o 0))
+         (t (string-join-back (append pieces (list (substring s (vector-ref o 1) (string-length s))))))
+         (g (rdr-make-origin t 0 (vector-ref o 2) (vector-ref o 3) (vector-ref o 4) (vector-ref o 5))))
+    (vector-set! g 7 (string-length t))
+    (vector-set! g 12 (vector-ref o 12))
+    g))
+;; The strings of L, which are in the order last to first, as one.
+(define (string-join-back l)
+  (if (and (pair? l) (null? (cdr l)))
+      (car l)
+      (let* ((n (let sum ((l l) (n 0)) (if (null? l) n (sum (cdr l) (fx+ n (string-length (car l)))))))
+             (out (make-string n)))
+        (let next ((l l) (end n))
+          (if (null? l)
+              out
+              (let* ((s (car l)) (start (fx- end (string-length s))))
+                (let copy ((k 0))
+                  (when (fx<? k (string-length s))
+                    (string-set! out (fx+ start k) (string-ref s k))
+                    (copy (fx+ k 1))))
+                (next (cdr l) start)))))))
+;; What the read that O is of took of its stream, up to K.
+(define (rdr-taken o k)
+  (string-join-back (cons (substring (vector-ref o 0) (vector-ref o 1) k) (vector-ref o 12))))
+(define (rdr-taken-before o)
+  (let sum ((l (vector-ref o 12)) (n 0))
+    (if (null? l) n (sum (cdr l) (fx+ n (string-length (car l)))))))
+
+;; The first form in the text of O and what MORE! adds to it: MORE! answers the next piece,
+;; not empty, or #f at the end. -> (values form o), FORM as rdr-look has it and O the origin
+;; it was found under. WAITS? answers whether the next piece would have to be waited for.
+;; The rest are rdr-look's and rdr-call-standing's; a MORE! that raises leaves the stream
+;; past all there was.
+(define (rdr-arrive o more! waits? stand! edn eof-error? value?)
+  (define scan (vector 0 'code #f #f))
+  (define fresh? #t)
+  (define pieces '())
+  (define len 0)
+  (define (look more?) (rdr-look o more? edn eof-error? value?))
+  (define (left) (fx- (string-length (vector-ref o 0)) (vector-ref o 1)))
+  (define (gathered)
+    (unless (null? pieces)
+      (set! o (rdr-origin-grow o pieces))
+      (set! pieces '())
+      (set! len 0))
+    o)
+  (define (try)
+    (let ((form (if (fx=? (left) 0) rdr-more (look #t))))
+      (cond
+        ((not (eq? form rdr-more)) (values form o))
+        (else
+         (when (vector-ref o 11) (rdr-origin-drop! o))
+         (vector-set! o 7 (string-length (vector-ref o 0)))
+         (vector-set! o 8 #f)
+         (when fresh? (set! fresh? #f) (arriving-scan! scan (vector-ref o 0) (vector-ref o 1)))
+         (vector-set! scan 2 #f)
+         (vector-set! scan 3 #f)
+         (gather)))))
+  (define (gather)
+    (let ((piece (more!)))
+      (cond
+        ((not piece) (gathered) (let ((form (look #f))) (values form o)))
+        (else
+         (set! pieces (cons piece pieces))
+         (set! len (fx+ len (string-length piece)))
+         (arriving-scan! scan piece 0)
+         (cond ((or (vector-ref scan 2) (line-to-look-at? piece)) (gathered) (try))
+               (else (gather)))))))
+  (define (line-to-look-at? piece)
+    (and (vector-ref scan 3)
+         (memv (string-ref piece (fx- (string-length piece) 1)) '(#\newline #\return))
+         (or (fx<? (fx+ (left) len) arriving-small) (fx>=? len (left)))
+         (waits?)))
+  (rdr-call-looking gathered stand! edn try))
+
 ;; Text as a java.io.LineNumberReader hands it over, each \r and \r\n a \n: the
 ;; string itself when it has no \r.
 (define (fold-line-endings s)
@@ -3183,7 +3516,6 @@
                              (fx+ k 2)
                              (fx+ k 1))
                          (fx+ j 1)))))))))))
-(def-var! "clojure.core" "__fold-line-endings" fold-line-endings)
 ;; java.lang.String.trim: strips every char at or below U+0020 from both ends.
 ;; read+string trims the text it returns with it.
 (define (jstring-trim s)
@@ -3191,11 +3523,491 @@
          (a (let loop ((k 0)) (if (and (fx<? k n) (char<=? (string-ref s k) #\space)) (loop (fx+ k 1)) k)))
          (b (let loop ((k n)) (if (and (fx>? k a) (char<=? (string-ref s (fx- k 1)) #\space)) (loop (fx- k 1)) k))))
     (substring s a b)))
-(def-var! "clojure.core" "__jtrim" jstring-trim)
-(def-var! "clojure.core" "__read-tagged" jolt-read-tagged)
-;; __read-form-raw: the read form WITHOUT building values — set/tagged literals
-;; stay FORMS. clojure.edn reads this so it applies a #tag through its :readers/
-;; :default (a #inst can be overridden to defer), rather than read-string building
-;; the built-in #inst eagerly (which fails on a non-string like #inst ^:ref […]).
-(def-var! "clojure.core" "__read-form-raw" jolt-read-form-raw)
-(def-var! "clojure.core" "__read-form-edn" jolt-read-form-edn)
+
+;; --- the reader *in* is ---------------------------------------------------------
+;; Standard input and with-in-str's string alike: 50-io.clj's *in* is a thin reify over
+;; one of these. A JVM *in* is a LineNumberingPushbackReader, one pushed-back character
+;; above a LineNumberReader that folds \r, \n and \r\n to one \n, and this is one over text
+;; it holds. Its state:
+;;   text, pos   what is held, as it came, \r and all, and how far that has been read
+;;   ahead       what is known of the next character, or #f:
+;;               lf      it may be the \n of a \r\n whose \r a character read has folded:
+;;                       passed over, but handed on by a bulk read, which folds nothing
+;;               line    the same after a readLine, and passed over by any read
+;;               peeked  it is in the pushback: read, its line end folded, and unread
+;;   pushed      the code of another character that is, one the program unread, or #f
+;;   start? was-start?   atLineStart, and what an unread puts it back to
+;;   line col skip-lf pending   lnpr-advance's counters, as they stand at the character
+;;               AT, which POS may have left behind: they are moved on when they are needed
+;;   capture     the strings read since captureString, the newest first, or #f
+;;   stdin?      more text comes from standard input: from its three seams, the next line
+;;               without its end, the characters that have arrived, and whether some have
+;; What reads or moves it runs under its monitor, which a fiber parks for: a line, a form
+;; or a character goes to one thread whole. A form's data readers, and its #=, run once
+;; that is over, as the program's code may well wait for another thread that reads.
+(define-record-type txr
+  (fields (mutable text) (mutable pos) (mutable ahead) (mutable pushed)
+          (mutable start?) (mutable was-start?) (mutable closed?)
+          (mutable line) (mutable col) (mutable skip-lf) (mutable pending) (mutable at)
+          (mutable capture) stdin? monitor)
+  (nongenerative jolt-text-reader-v1))
+(define (make-text-reader s stdin?)
+  (make-txr s 0 #f #f #t #t #f 1 1 #f #f 0 #f stdin? (make-lazy-monitor)))
+;; Nothing but another thread can come between, and a string's reader calls no code that
+;; could start the first.
+(define-syntax txr-locked
+  (syntax-rules ()
+    ((_ t e1 e2 ...)
+     (if (or jolt-mt? (txr-stdin? t))
+         (jolt-call-with-monitor (txr-monitor t) (lambda () e1 e2 ...))
+         (let () e1 e2 ...)))))
+(define (txr-throw-io msg) (jolt-throw (jolt-host-throwable "java.io.IOException" msg)))
+(define (txr-open! t) (when (txr-closed? t) (txr-throw-io "Stream closed")))
+(define (txr-peeked? t) (eq? (txr-ahead t) 'peeked))
+(define (txr-owes-lf? t) (or (eq? (txr-ahead t) 'lf) (eq? (txr-ahead t) 'line)))
+(define (txr-fold c) (if (char=? c #\return) #\newline c))
+;; The code an unread is given, as a char or an int: the JVM keeps 16 bits of one, and
+;; here, where a char is a whole code point, any that is one stays whole.
+(define (txr-code x)
+  (if (number? x)
+      (let ((n (jnum->exact x)))
+        (if (and (fixnum? n) (fx<=? 0 n #x10FFFF)) n (bitwise-and n #xffff)))
+      (char-or-unit->integer x)))
+;; ...as text, which can't hold half of a surrogate pair
+(define (txr-code-string n)
+  (string (integer->char (if (fx<=? #xD800 n #xDFFF) #xFFFD n))))
+
+;; the seams of standard input, late: the host defines them after this file, and a
+;; program may rebind them
+(define txr-seam-line (jolt-var "clojure.core" "__stdin-read-line"))
+(define txr-seam-chunk (jolt-var "clojure.core" "__stdin-read-chunk"))
+(define txr-seam-ready (jolt-var "clojure.core" "__stdin-ready?"))
+(define (txr-seam v)
+  (let ((x (jolt-invoke (jolt-var-get v))))
+    (if (jolt-nil? x) #f x)))
+;; More text after what is held, all of which has been read. -> is there any?
+(define (txr-fill! t)
+  (let ((more (and (txr-stdin? t) (txr-seam txr-seam-chunk))))
+    (when more
+      (txr-count! t)
+      (txr-text-set! t more)
+      (txr-pos-set! t 0)
+      (txr-at-set! t 0))
+    (and more #t)))
+
+;; The counters, moved on to where the reading is.
+(define (txr-count! t)
+  (let ((at (txr-at t)) (p (txr-pos t)))
+    (when (fx<? at p)
+      (let-values (((line col skip-lf pending)
+                    (lnpr-advance (txr-text t) at p (txr-line t) (txr-col t) (txr-skip-lf t) (txr-pending t))))
+        (txr-line-set! t line)
+        (txr-col-set! t col)
+        (txr-skip-lf-set! t skip-lf)
+        (txr-pending-set! t pending)
+        (txr-at-set! t p)))))
+;; The end of the input ends the line it is in, once.
+(define (txr-end-line! t)
+  (txr-count! t)
+  (when (txr-pending t)
+    (txr-line-set! t (+ (txr-line t) 1))
+    (txr-pending-set! t #f)))
+;; -> (values line column): a peeked character's line end is counted, and its column not.
+(define (txr-position t)
+  (txr-count! t)
+  (if (txr-peeked? t)
+      (let*-values (((p) (txr-pos t))
+                    ((line col skip-lf pending)
+                     (lnpr-advance (txr-text t) p (fx+ p 1) (txr-line t) (txr-col t) (txr-skip-lf t) #f)))
+        (values line (- col 1)))
+      (values (txr-line t) (txr-col t))))
+
+(define (txr-capture! t s)
+  (when (txr-capture t) (txr-capture-set! t (cons s (txr-capture t)))))
+(define (txr-captured t) (string-join-back (txr-capture t)))
+;; ...without its last character, which an unread takes back
+(define (txr-uncapture! t)
+  (when (txr-capture t)
+    (let* ((s (txr-captured t)) (n (string-length s)))
+      (when (fx=? n 0)
+        (jolt-throw (jolt-host-throwable "java.lang.StringIndexOutOfBoundsException" "Index -1 out of bounds for length 0")))
+      (txr-capture-set! t (list (substring s 0 (fx- n 1)))))))
+
+(define (txr-now-start! t start?)
+  (txr-was-start?-set! t (txr-start? t))
+  (txr-start?-set! t start?))
+;; The code of the next character, folded, or #f at the end of the input.
+(define (txr-next! t)
+  (let ((pushed (txr-pushed t)))
+    (if pushed
+        (begin
+          (txr-pushed-set! t #f)
+          (txr-col-set! t (if (fx=? pushed 10) 1 (+ (txr-col t) 1)))
+          pushed)
+        (let loop ()
+          (let ((s (txr-text t)) (p (txr-pos t)))
+            (cond
+              ((fx<? p (string-length s))
+               (let ((c (string-ref s p)))
+                 (txr-pos-set! t (fx+ p 1))
+                 (cond
+                   ((and (char=? c #\newline) (txr-owes-lf? t)) (txr-ahead-set! t #f) (loop))
+                   ((char=? c #\return) (txr-ahead-set! t 'lf) 10)
+                   (else (txr-ahead-set! t #f) (char->integer c)))))
+              ((txr-fill! t) (loop))
+              (else (txr-end-line! t) (txr-col-set! t 1) #f)))))))
+;; read()
+(define (txr-read-char t)
+  (txr-locked t
+    (txr-open! t)
+    (let ((c (txr-next! t)))
+      (txr-now-start! t (or (not c) (fx=? c 10)))
+      (when (and c (txr-capture t)) (txr-capture! t (txr-code-string c)))
+      (or c -1))))
+
+;; unread(int), of a code. The character just read is the usual one, and that is a step back.
+(define (txr-room! t n)
+  (when (fx>? (fx+ n (if (or (txr-pushed t) (txr-peeked? t)) 1 0)) 1)
+    (txr-throw-io "Pushback buffer overflow")))
+(define (txr-unread-char! t c)
+  (txr-locked t
+    (txr-open! t)
+    (txr-room! t 1)
+    (let ((p (txr-pos t)))
+      (cond
+        ((and (fx<? (txr-at t) p)
+              (fx=? c (char->integer (txr-fold (string-ref (txr-text t) (fx- p 1))))))
+         (txr-pos-set! t (fx- p 1))
+         (txr-ahead-set! t 'peeked))
+        (else
+         (txr-count! t)
+         (txr-col-set! t (- (txr-col t) 1))
+         (txr-pushed-set! t c))))
+    (txr-start?-set! t (txr-was-start? t))
+    (txr-uncapture! t)
+    jolt-nil))
+;; unread(char[]) is PushbackReader's own, which knows of no column, line start or capture.
+(define (txr-unread-text! t s)
+  (txr-locked t
+    (txr-open! t)
+    (txr-room! t (string-length s))
+    (txr-count! t)
+    (when (fx=? (string-length s) 1) (txr-pushed-set! t (char->integer (string-ref s 0))))
+    jolt-nil))
+
+;; readLine(): the first character is read as read() does, the rest by the
+;; LineNumberReader below the pushback.
+(define (txr-read-line t)
+  (txr-locked t
+    (txr-open! t)
+    (let ((pushed (txr-pushed t)) (held (fx- (string-length (txr-text t)) (txr-pos t))))
+      (if (and (txr-stdin? t) (not pushed) (not (txr-ahead t)) (fx=? held 0))
+          (txr-stdin-line! t)
+          (let ((c (txr-next! t)))
+            (cond
+              ((not c) (txr-now-start! t #t) jolt-nil)
+              ((fx=? c 10) (txr-now-start! t #t) (txr-capture! t "\n") "")
+              (else (txr-rest-of-line! t c pushed))))))))
+;; ...with nothing held: the line as standard input's seam has it.
+(define (txr-stdin-line! t)
+  (let ((line (txr-seam txr-seam-line)))
+    (cond
+      ((not line) (txr-now-start! t #t) (txr-end-line! t) (txr-col-set! t 1) jolt-nil)
+      ((string=? line "") (txr-now-start! t #t) (txr-line-over! t) (txr-capture! t "\n") "")
+      ;; an empty line that a \r ends comes with its end, whose \r alone has been read
+      ((bare-cr-line? line)
+       (txr-now-start! t #t)
+       (txr-count! t)
+       (txr-text-set! t line)
+       (txr-at-set! t 0)
+       (txr-pos-set! t 1)
+       (txr-ahead-set! t 'lf)
+       (txr-capture! t "\n")
+       "")
+      (else
+       (txr-line-over! t)
+       (txr-was-start?-set! t #f)
+       (txr-start?-set! t #t)
+       (txr-capture! t line)
+       (txr-capture! t "\n")
+       line))))
+;; A line that was never held has been read.
+(define (txr-line-over! t)
+  (txr-count! t)
+  (txr-line-set! t (+ (txr-line t) 1))
+  (txr-col-set! t 1)
+  (txr-skip-lf-set! t #f)
+  (txr-pending-set! t #f))
+;; The line that starts with C, just read, which was PUSHED or is the last of the text.
+(define (txr-rest-of-line! t c pushed)
+  (when (and pushed (txr-owes-lf? t))
+    (when (and (or (fx<? (txr-pos t) (string-length (txr-text t))) (txr-fill! t))
+               (char=? (string-ref (txr-text t) (txr-pos t)) #\newline))
+      (txr-pos-set! t (fx+ (txr-pos t) 1)))
+    (txr-ahead-set! t #f))
+  (let* ((s (txr-text t)) (n (string-length s)) (from (txr-pos t))
+         (e (let loop ((e from))
+              (if (or (fx=? e n) (memv (string-ref s e) '(#\newline #\return))) e (loop (fx+ e 1)))))
+         (head (if pushed
+                   (string-append (txr-code-string c) (substring s from e))
+                   (substring s (fx- from 1) e)))
+         (more (and (fx=? e n) (txr-stdin? t) (txr-seam txr-seam-line)))
+         (line (if (and more (not (bare-cr-line? more))) (string-append head more) head)))
+    (cond
+      ((fx<? e n)
+       (let* ((cr? (char=? (string-ref s e) #\return))
+              (lf? (and cr? (fx<? (fx+ e 1) n) (char=? (string-ref s (fx+ e 1)) #\newline))))
+         (txr-pos-set! t (fx+ e (if lf? 2 1)))
+         (when (and cr? (not lf?)) (txr-ahead-set! t 'line))
+         (txr-count! t)))
+      (else
+       (txr-pos-set! t n)
+       (cond
+         (more (txr-line-over! t)
+               (when (string=? more "\r") (txr-ahead-set! t 'line)))
+         (else (txr-end-line! t) (txr-col-set! t 1)))))
+    (txr-was-start?-set! t #f)
+    (txr-start?-set! t #t)
+    ;; readLine is nil for what is left when nothing is
+    (txr-capture! t (string-append line (if (and (fx=? from n) (not more)) "null\n" "\n")))
+    line))
+;; Standard input's seam has the end with an empty line that a \r ends.
+(define (bare-cr-line? line) (and (fx>? (string-length line) 0) (char=? (string-ref line 0) #\return)))
+
+;; What the bulk reads take: up to N characters, #f at the end of the input. The first is
+;; waited for, and the rest are what is held. A line is counted, and a column is not.
+(define (txr-take! t n)
+  (let ((pushed (txr-pushed t)))
+    (cond
+      (pushed
+       (txr-pushed-set! t #f)
+       (string-append (txr-code-string pushed) (txr-take-after! t (- n 1))))
+      ((txr-peeked? t)
+       (let-values (((line col) (txr-position t)))
+         (let ((c (string-ref (txr-text t) (txr-pos t))))
+           (txr-pos-set! t (fx+ (txr-pos t) 1))
+           (txr-count! t)
+           (txr-col-set! t col)
+           (txr-ahead-set! t (and (char=? c #\return) 'lf))
+           (string-append (string (txr-fold c)) (txr-take-after! t (- n 1))))))
+      (else
+       (let loop ()
+         (let ((s (txr-take-held! t n)))
+           (cond ((fx>? (string-length s) 0) s)
+                 ((txr-fill! t) (loop))
+                 (else (txr-end-line! t) #f))))))))
+;; ...after one that was pushed back: a string found at its end has ended its line.
+(define (txr-take-after! t n)
+  (let ((s (txr-take-held! t n)))
+    (when (and (> n 0) (string=? s "") (not (txr-stdin? t))) (txr-end-line! t))
+    s))
+(define (txr-take-held! t n)
+  (let ((s (txr-text t)) (col (begin (txr-count! t) (txr-col t))))
+    (when (and (eq? (txr-ahead t) 'line) (fx<? (txr-pos t) (string-length s)))
+      (when (char=? (string-ref s (txr-pos t)) #\newline) (txr-pos-set! t (fx+ (txr-pos t) 1)))
+      (txr-ahead-set! t #f))
+    (let* ((p (txr-pos t)) (e (fx+ p (min n (fx- (string-length s) p)))))
+      (when (fx<? p e)
+        (txr-pos-set! t e)
+        (txr-ahead-set! t (and (char=? (string-ref s (fx- e 1)) #\return) 'lf)))
+      (txr-count! t)
+      (txr-col-set! t col)
+      (substring s p e))))
+;; read(char[]) and what is made of it, N > 0
+(define (txr-read-text t n)
+  (txr-locked t (txr-open! t) (or (txr-take! t n) jolt-nil)))
+(define (txr-skip t n)
+  (let ((n (jnum->exact n)))
+    (when (< n 0) (throw-jvm 'IllegalArgumentException "skip value is negative"))
+    (txr-locked t
+      (txr-open! t)
+      (let loop ((left n))
+        (let ((s (and (> left 0) (txr-take! t (min left 8192)))))
+          (if s (loop (- left (string-length s))) (- n left)))))))
+
+;; ready() and close() do not wait for a read that is waiting, so they take no lock:
+;; the one looks at what was held a moment ago, and the other sets a flag.
+(define (txr-ready? t)
+  (txr-open! t)
+  (or (not (txr-stdin? t))
+      (and (txr-pushed t) #t)
+      (let ((s (txr-text t)) (p (txr-pos t)))
+        (or (fx<? (if (and (txr-owes-lf? t) (fx<? p (string-length s)) (char=? (string-ref s p) #\newline))
+                      (fx+ p 1)
+                      p)
+                  (string-length s))
+            (and (txr-seam txr-seam-ready) #t)))))
+
+;; --- its forms
+;; What a form read reads: an origin for the text left, a pushed character put in front.
+;; That one was counted by whoever read it: it moves the column on, unless it is a \n.
+(define (txr-origin t)
+  (let ((s (txr-text t)) (p (txr-pos t)) (pushed (txr-pushed t)))
+    (txr-count! t)
+    (let ((p (if (and (txr-owes-lf? t) (fx<? p (string-length s)) (char=? (string-ref s p) #\newline))
+                 (fx+ p 1)
+                 p)))
+      (if pushed
+          (rdr-make-origin (string-append (if (fx=? pushed 13) " " (txr-code-string pushed))
+                                          (substring s p (string-length s)))
+                           0
+                           (if (fx=? pushed 10) (- (txr-line t) 1) (txr-line t))
+                           (txr-col t) #f (txr-pending t))
+          (rdr-make-origin s p (txr-line t) (txr-col t) (txr-skip-lf t) (txr-pending t))))))
+;; ...and what it takes when that does not do, passing over the \n of a \r\n that is read.
+(define (txr-more! t)
+  (and (txr-stdin? t)
+       (let ((lf? (and (txr-owes-lf? t) (fx=? (txr-pos t) (string-length (txr-text t))))))
+         (define (more!)
+           (let ((s (txr-seam txr-seam-chunk)))
+             (cond
+               ((not (and s lf?)) s)
+               ((char=? (string-ref s 0) #\newline)
+                (set! lf? #f)
+                (if (fx=? (string-length s) 1) (more!) (substring s 1 (string-length s))))
+               (else (set! lf? #f) s))))
+         more!)))
+;; A read under O leaves T at K, having seen the character there when PEEK?.
+(define (txr-stand! t o k peek?)
+  (let* ((s (vector-ref o 0)) (i (vector-ref o 1)) (n (string-length s)) (end? (and peek? (fx=? k n))))
+    (txr-text-set! t s)
+    (txr-at-set! t i)
+    (txr-line-set! t (vector-ref o 2))
+    (txr-col-set! t (vector-ref o 3))
+    (txr-skip-lf-set! t (vector-ref o 4))
+    (txr-pending-set! t (vector-ref o 5))
+    (txr-pos-set! t k)
+    (txr-pushed-set! t #f)
+    (txr-ahead-set! t (cond ((and peek? (fx<? k n)) 'peeked)
+                            ((and (fx>? k i) (char=? (string-ref s (fx- k 1)) #\return)) 'lf)
+                            (else #f)))
+    (txr-was-start?-set! t (and (not peek?) (fx>? k (fx+ i 1))
+                                (memv (string-ref s (fx- k 2)) '(#\newline #\return))
+                                #t))
+    (txr-start?-set! t end?)
+    (when end? (txr-end-line! t) (txr-col-set! t 1))
+    (when (txr-capture t) (txr-capture! t (fold-line-endings (rdr-taken o k))))))
+;; One form off T: RESULT is called with its value, whether there was one, and, when TEXT?,
+;; what the read took, as read+string has it: with captureString before the read, and
+;; getString after it. EDN and EOF-ERROR? are rdr-read-off's.
+(define (txr-read t edn eof-error? text? result)
+  (rdr-read-off (lambda (thunk) (txr-locked t (thunk)))
+                (lambda () (txr-start-look t edn (if text? '() (txr-capture t))))
+                edn eof-error?
+    (lambda (v found? o k)
+      (when text? (txr-capture-set! t #f))
+      (result v found? (if text? (jstring-trim (fold-line-endings (rdr-taken o k))) "")))))
+;; What rdr-read-off's START answers for a look at T, CAPTURED being what captureString has
+;; kept before it.
+(define (txr-start-look t edn captured)
+  (define stood '())
+  (when (txr-closed? t)
+    (jolt-throw (rdr-reader-exception (txr-origin t)
+                                      (jolt-host-throwable "java.io.IOException" "Stream closed") edn)))
+  (values (txr-origin t) (txr-more! t) (lambda () (not (txr-seam txr-seam-ready)))
+          (lambda (o k peek?)
+            (txr-capture-set! t captured)
+            (txr-stand! t o k peek?)
+            (set! stood (txr-place t)))
+          (lambda () (for-all eqv? stood (txr-place t)))))
+;; What moves when T is read.
+(define (txr-place t) (list (txr-text t) (txr-at t) (txr-pos t) (txr-ahead t) (txr-pushed t)))
+;; Take the blank text T stands before. An owed \n is part of it.
+(define (txr-skip-blank! t)
+  (let ((c (txr-read-char t)))
+    (cond ((eqv? c -1) (void))
+          ((rdr-ws? (integer->char c)) (txr-skip-blank! t))
+          (else (txr-unread-char! t c)))))
+;; The next form off T as text for the compiler to read, or nil when there is no other:
+;; [text line column error], where LINE and COLUMN are the text's in the stream and ERROR
+;; is nil or the exception of a form that does not read. T is left where a read of the form
+;; leaves it, past the blank text after it when BLANK?.
+;; WAITING is nil or a function called each time the rest of a form has to be waited for.
+(define (txr-read-source t blank? waiting)
+  (define text "")
+  (define (start)
+    (let-values (((o more! waits? stand! unmoved?) (txr-start-look t #f (txr-capture t))))
+      (values o
+              (and more! (lambda ()
+                           (when (and (not (jolt-nil? waiting)) (waits?)) (jolt-invoke waiting))
+                           (more!)))
+              waits?
+              (lambda (o k peek?) (set! text (rdr-taken o k)) (stand! o k peek?))
+              unmoved?)))
+  (define at #f)
+  (define found #f)
+  (define error
+    (txr-locked t
+      (txr-skip-blank! t)
+      (set! at (txr-origin t))
+      (let ((e (jolt-catch-when (e ((rdr-error-data e) e))
+                 (set! found (rdr-look-off start #f #f #f))
+                 #f)))
+        (when (jolt-truthy? blank?) (txr-skip-blank! t))
+        e)))
+  (cond ((and found (rdr-eof? (vector-ref found 0))) jolt-nil)
+        (else (jolt-vector text (vector-ref at 2) (vector-ref at 3)
+                           (if error (txr-source-error error text at) jolt-nil)))))
+;; The exception that TEXT raises when it is read as source, its positions counted on from
+;; the origin AT. E is what the look for its form raised.
+(define (txr-source-error e text at)
+  (jolt-unwrap-throw
+    (guard (again (#t again))
+      (parameterize ((rdr-piece (vector text 0 (vector-ref at 2) (vector-ref at 3)))
+                     (rdr-source-file #f))       ; it is no file's
+        (rdr-read-top text 0 (string-length text)))
+      e)))
+
+(define (txr-read-form t eof-error? eof-value)
+  (txr-read t #f (jolt-truthy? eof-error?) #f (lambda (v found? text) (if found? v eof-value))))
+(define (txr-read-edn t make eof-error? eof-value)   ; jolt-read-edn-string's MAKE
+  (txr-read t (rdr-edn-maker make) (jolt-truthy? eof-error?) #f
+            (lambda (v found? text) (if found? v eof-value))))
+(define (txr-read+string t eof-error? eof-value)
+  (txr-read t #f (jolt-truthy? eof-error?) #t
+            (lambda (v found? text) (jolt-vector (if found? v eof-value) text))))
+(define (txr-get-string! t)
+  (if (txr-capture t)
+      (let ((s (txr-captured t))) (txr-capture-set! t #f) s)
+      jolt-nil))
+
+;; A reader of standard input that has read nothing yet. *in* is over the first one made
+;; (50-io.clj), which is txr-of-stdin.
+(define txr-of-stdin #f)
+(def-var! "clojure.core" "__stdin-reader"
+  (lambda ()
+    (let ((t (make-text-reader "" #t)))
+      (unless txr-of-stdin (set! txr-of-stdin t))
+      t)))
+(def-var! "clojure.core" "__text-reader"
+  (lambda (s)
+    (make-text-reader (if (string? s) s (jolt-cast-throw s "java.lang.String" (jolt-null-invoke "String.length()" "s")))
+                      #f)))
+(def-var! "clojure.core" "__text-read-source" txr-read-source)
+(def-var! "clojure.core" "__text-read-char" txr-read-char)
+(def-var! "clojure.core" "__text-unread"
+  (lambda (t c)
+    (when (jolt-nil? c)
+      (throw-jvm 'NullPointerException "Cannot read the array length because \"cbuf\" is null"))
+    (txr-unread-char! t (txr-code c))))
+(def-var! "clojure.core" "__text-read-line" txr-read-line)
+(def-var! "clojure.core" "__text-read-form" txr-read-form)
+(def-var! "clojure.core" "__text-read-edn" txr-read-edn)
+(def-var! "clojure.core" "__text-read+string" txr-read+string)
+(def-var! "clojure.core" "__text-skip" txr-skip)
+(def-var! "clojure.core" "__text-ready?" txr-ready?)
+(def-var! "clojure.core" "__text-close" (lambda (t) (txr-closed?-set! t #t) jolt-nil))
+(def-var! "clojure.core" "__text-line-start?" txr-start?)
+(def-var! "clojure.core" "__text-line"
+  (lambda (t) (txr-locked t (let-values (((line col) (txr-position t))) line))))
+(def-var! "clojure.core" "__text-column"
+  (lambda (t) (txr-locked t (let-values (((line col) (txr-position t))) col))))
+;; the next getLineNumber answers N, whatever has been read and unread
+(def-var! "clojure.core" "__text-set-line"
+  (lambda (t n)
+    (txr-locked t
+      (let-values (((line col) (txr-position t)))
+        (txr-line-set! t (+ (txr-line t) (- (jnum->exact n) line)))
+        jolt-nil))))
+(def-var! "clojure.core" "__text-capture" (lambda (t) (txr-capture-set! t '()) jolt-nil))
+(def-var! "clojure.core" "__text-get-string" (lambda (t) (txr-locked t (txr-get-string! t))))

@@ -157,7 +157,8 @@
   (:refer-clojure :exclude [find resolve load])
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [jolt.fs :as fs]))
+            [jolt.fs :as fs]
+            [jolt.scope :as scope]))
 
 ;; ─── Requests, hits, state ─────────────────────────────────────────────────
 
@@ -1793,27 +1794,27 @@
           (if reload?
             (claim-private! l ns-name)
             (mark-private! l ns-name))
-          (try
-            (let [plan (cache-plan l ns-name file text form-deps)
-                  k (if (and (:key plan) (load-artifact! l ns-name file plan reload?))
-                      (:key plan)
-                      (evaluate-source! l ns-name file r prefix form-deps plan))
-                  n (find-ns (symbol ns-name))]
-              (when-not n
-                (unreadable! l ns-name (str "the source did not define it (" file ")")))
-              (if k (record-key! ns-name k) (forget-key! ns-name n))
-              {:handle n :vars (ns-interns n)})
-            (catch :default e
-              ;; A failed load leaves no partial namespace behind: the claim is
-              ;; held, so whatever is installed under the name was installed by
-              ;; this evaluation. A failed :reload is the exception — it was
-              ;; re-evaluating the INSTALLED namespace in place, and that
-              ;; namespace is what already-linked code is holding, so dropping
-              ;; the registration would be the destructive choice.
+          (scope/unless-answered
+            ;; A failed load leaves no partial namespace behind: the claim is
+            ;; held, so whatever is installed under the name was installed by
+            ;; this evaluation. A failed :reload is the exception — it was
+            ;; re-evaluating the INSTALLED namespace in place, and that
+            ;; namespace is what already-linked code is holding, so dropping
+            ;; the registration would be the destructive choice.
+            (fn []
               (when-not reload?
                 (when (find-ns (symbol ns-name))
-                  (remove-ns (symbol ns-name))))
-              (throw e))))))))
+                  (remove-ns (symbol ns-name)))))
+            (fn []
+              (let [plan (cache-plan l ns-name file text form-deps)
+                    k (if (and (:key plan) (load-artifact! l ns-name file plan reload?))
+                        (:key plan)
+                        (evaluate-source! l ns-name file r prefix form-deps plan))
+                    n (find-ns (symbol ns-name))]
+                (when-not n
+                  (unreadable! l ns-name (str "the source did not define it (" file ")")))
+                (if k (record-key! ns-name k) (forget-key! ns-name n))
+                {:handle n :vars (ns-interns n)}))))))))
 
 (defn- eval-namespace-source
   "Read FILE, evaluate it as NS-NAME in the host namespace space, and answer
@@ -2173,34 +2174,33 @@
              (when-not installed (claim-private! owner ns-name))
              (let [n (or installed (create-ns sym))
                    fresh? (nil? installed)]
-               (try
+               (scope/unless-answered
+                 #(when fresh? (remove-ns sym))
                  ;; the compiler flags are bracketed as a source load and
                  ;; load-string bracket them, so a (set! *warn-on-reflection*
                  ;; true) in SOURCE ends with the evaluation
-                 (binding [*ns* n
-                           *file* file
-                           *warn-on-reflection* *warn-on-reflection*
-                           *assert* *assert*
-                           *unchecked-math* *unchecked-math*
-                           jolt.host/*invoke-rewrite*
-                           (context-rewriter (str (:id l)) ns-name)]
-                   (let [result (eval-source-forms r prefix ns-name)
-                         ;; the ns link and its var links, as a source load
-                         ;; installs them: the value is the handle map the code
-                         ;; backend's ns-vars-fn reads, so `unload!` can unmap
-                         ;; the namespace, and the vars resolve even when OWNER
-                         ;; has no snapshot fn of its own.
-                         handle {:handle n :vars (ns-interns n)}
-                         hit {:kind :ns :name ns-name :loader owner}]
-                     (install-link! owner [:ns ns-name] hit handle)
-                     (doseq [[vname cell] (:vars handle)]
-                       (let [nm (str ns-name "/" vname)
-                             vhit {:kind :var :name nm :cell cell :loader owner}]
-                         (install-link! owner [:var nm] vhit cell)))
-                     result))
-                 (catch :default e
-                   (when fresh? (remove-ns sym))
-                   (throw e)))))))))))
+                 (fn []
+                   (binding [*ns* n
+                             *file* file
+                             *warn-on-reflection* *warn-on-reflection*
+                             *assert* *assert*
+                             *unchecked-math* *unchecked-math*
+                             jolt.host/*invoke-rewrite*
+                             (context-rewriter (str (:id l)) ns-name)]
+                     (let [result (eval-source-forms r prefix ns-name)
+                           ;; the ns link and its var links, as a source load
+                           ;; installs them: the value is the handle map the code
+                           ;; backend's ns-vars-fn reads, so `unload!` can unmap
+                           ;; the namespace, and the vars resolve even when OWNER
+                           ;; has no snapshot fn of its own.
+                           handle {:handle n :vars (ns-interns n)}
+                           hit {:kind :ns :name ns-name :loader owner}]
+                       (install-link! owner [:ns ns-name] hit handle)
+                       (doseq [[vname cell] (:vars handle)]
+                         (let [nm (str ns-name "/" vname)
+                               vhit {:kind :var :name nm :cell cell :loader owner}]
+                           (install-link! owner [:var nm] vhit cell)))
+                       result))))))))))))
 
 ;; --- constructors ---------------------------------------------------------
 

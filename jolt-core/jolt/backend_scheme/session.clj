@@ -178,6 +178,9 @@
   (if-let [l (and (trace-frames?) (node-line node))]
     (str "#|" (marker-head l) (or (inline-chain-suffix node) "") "|# " s)
     s))
+;; Is S, emitted code, an expression that runs, and not a name or a constant? One starts
+;; with a parenthesis, or with the marker with-site writes before it.
+(defn expression-text? [s] (or (str/starts-with? s "(") (str/starts-with? s "#|")))
 ;; NODE's call, whose operands BINDS, the text of a let*'s bindings, evaluates ahead of
 ;; it. The calls among them carry markers of their own, so the call takes its line again:
 ;; the nearest marker behind it would be the last operand's.

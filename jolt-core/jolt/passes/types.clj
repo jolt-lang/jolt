@@ -10,7 +10,6 @@
                               assoc-ir ann-ir keep-mapped keep-bindings keep-pair]]
             [jolt.host :refer [protocol-method-var? form-sym? form-list? form-vec?
                                form-map? form-set?]]
-            [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.fold :refer [const-fold scalar-const? kw-callee? get-callee?]]
             [jolt.passes.loop-vars :refer [settle]]
@@ -28,11 +27,11 @@
             [jolt.passes.types.signatures :refer [signature core-fn core answer items-of cast-names callable]]
             [jolt.passes.types.colls :refer [edited]]
             [jolt.passes.types.records :refer
-             [*field-type-box* factory-shape record-type-from-entry record-t? map->-self-for-record? class-ctor-key]]
-            [jolt.passes.types.fields :refer [call-writes new-writes method-writes every-record]]
+             [*field-type-box* factory-shape record-type-from-entry record-t? class-ctor-key]]
+            [jolt.passes.types.fields :refer [call-writes new-writes method-writes]]
             [jolt.passes.types.program :refer [var-key dl-call-mark held-vars mark-held]]
             [jolt.passes.types.params :refer [rebound-params param-types arity-ret nhint-seeded-doubles]]
-            [jolt.passes.types.impls :refer [method-impls register-impl-invoke?]]
+            [jolt.passes.types.impls :refer [method-impls registered-impls]]
             [jolt.passes.types.narrow :refer [class-on pure-node? refined]]
             [jolt.passes.types.constraint :as c]
             [jolt.passes.types.summary :as summary]))
@@ -597,25 +596,14 @@
 (defn- arg-tys [ares] (mapv (fn [r] (erase-decl (ty r))) ares))
 (defn- note-call-writes! [node args ares env]
   (note-field-writes! env node
-    ;; what a map->T body does to its own T is T's caller's doing: calling
-    ;; map->T, or passing it, demotes the record. Its assoc of a computed key is
-    ;; behind a case that takes the field keys out, so it writes no record's field
-    (fn [shapes]
-      (remove (fn [w]
-                (let [x (nth w 1)]
-                  (if (= every-record x)
-                    (some? (get env :map->-ctor-key))
-                    (and (string? x)
-                       (or (= (get env :map->-ctor-key) x)
-                           (map->-self-for-record? (get env :self-name) x))))))
-              (call-writes (get node :fn) args (arg-tys ares) shapes)))))
+    (fn [shapes] (call-writes (get node :fn) args (arg-tys ares) shapes))))
 
 ;; A parameter carrying a primitive tag jolt acts on nowhere (analyzer
 ;; dead-hint-of) becomes a JOLT_CHECK warning, so the difference between a
 ;; load-bearing hint and decoration is visible in the source rather than only in
 ;; the emitted Scheme. Warning-level and opt-in: nothing about the compile changes.
 (def ^:private honoured-prim-tags
-  "^long ^double ^int ^doubles ^floats ^longs ^ints ^bytes ^objects")
+  "^long ^double ^int ^doubles ^floats ^longs ^ints ^shorts ^bytes ^chars ^booleans ^objects")
 (defn- report-dead-hints! [a node env]
   (run! (fn [pr]
           (swap! (get env :diags) conj
@@ -1100,18 +1088,7 @@
 (defn- infer-fn [node tenv env] [fn-t (nd (infer-fn-seeded node nil tenv env))])
 
 (defn- infer-def [node tenv env]
-  (let [nm (get node :name)
-        ;; a defrecord emits (def map->Name (fn [m] (->Name (get m :f) ...)))
-        ;; whose body is the untyped-map ctor path. Mark it so note-call-writes!
-        ;; skips that template site (a CALLED/escaped map->Name demotes the
-        ;; record separately — see jolt.passes.types.fields/derive-field-types), else a
-        ;; never-called map-> would poison every field to :any.
-        env' (if (and nm (.startsWith ^String nm "map->"))
-               (let [ck (str (get node :ns) "/->" (.substring ^String nm 5))
-                     shapes (get env :record-shapes)]
-                 (if (contains? shapes ck) (assoc env :map->-ctor-key ck) env))
-               env)
-        ir (infer (get node :init) tenv (assoc env' :defining (var-key node)))
+  (let [ir (infer (get node :init) tenv (assoc env :defining (var-key node)))
         n (assoc-ir node :init (nd ir))]
     ;; evaluated metadata is code too (a :test fn): infer it like the init
     [object-t (if-let [me (get node :meta-expr)] (assoc-ir n :meta-expr (nd (infer me tenv env))) n) (fs ir)]))
@@ -1193,13 +1170,14 @@
 ;; field took the unsafe fl ops.
 (defn- infer-coerce [node tenv env]
   (let [r (infer (get node :expr) tenv env)
-        k (get node :kind) cast (get cast-names (get node :cast-fn))
+        k (get node :kind) cf (get node :cast-fn) cast (get cast-names cf)
         c (when cast {:sig (get core cast) :fnode {:op :var :ns "clojure.core" :name cast}
                       :args [(get node :expr)] :node node})]
     (when cast (check-args! c [(ty r)] tenv env))
     [(after [r] (cond (= :double k) :double
-                      (or (= :long k) (= :float k)) :num
-                      cast char-t
+                      (or (= :long k) (= :float k) (= "jolt-rec-float" cf)) :num
+                      (= "jolt-rec-boolean" cf) boolean-t
+                      (or cast (= "jolt-rec-char" cf)) char-t
                       :else (nth r 0)))
      (assoc-ir node :expr (nth r 1))
      (said (when (and cast (not (bottom? (ty r)))) (answered tenv c (:sig c))) [r])]))
@@ -1325,25 +1303,6 @@
           held (when (seq found) (held-vars [node] [] false))]
       (if (seq held) (check (mark-held held node)) found))))
 
-;; A check's :error diagnostics are a compile error. The first one is the
-;; message and names the position; the rest are listed under it, so one compile
-;; reports every call in the form that can never succeed.
-(defn- pos-str [pos]
-  (if (and pos (:line pos)) (str (:line pos) ":" (or (:column pos) "?") ": ") ""))
-
-(defn raise-check-errors!
-  "Throw the positioned :analyze/type-error for the :error-level entries of
-  `diags` (a check-form result), if there are any; else nil."
-  [diags]
-  (let [errs (filterv (fn [d] (= :error (:level d))) diags)]
-    (when (seq errs)
-      (let [d (first errs)
-            msg (apply str (:msg d)
-                       (map (fn [e] (str "\n  also at " (pos-str (:pos e)) (:msg e))) (rest errs)))]
-        (throw (ex-info msg (diagnostic-data :analyze/type-error (:pos d)
-                                             {:jolt.error/errors
-                                              (mapv (fn [e] (select-keys e [:op :argpos :type :msg :pos])) errs)})))))))
-
 (defn infer-body
   "Type `body` under tenv (local-name -> type). Returns [ret-type node' calls],
   where calls is the [[\"ns/name\" [arg-types...] pos] ...] this body invokes (for
@@ -1403,12 +1362,12 @@
 ;; A defrecord/deftype inline method body reads its fields via (get this :field).
 ;; With the receiver param seeded as the record type, those reads resolve to
 ;; jrec-field-at (bare index) instead of jolt-get. The receiver-typed node is
-;; spliced into the register-inline-method's fn arg so the backend emits the
+;; spliced into the registration's fn arg so the backend emits the
 ;; fast-path body. See also collect-pm-rets! (return-type inference only).
 
 (defn- inline-impl-receiver-type
-  "Given the type-name string from args[0] of register-inline-method (e.g.
-  \"Circle\") and the fn's param names, return the record type for seeding
+  "Given the type-name string a registration passes (e.g. \"Circle\" or
+  \"user.Circle\") and the fn's param names, return the record type for seeding
   param 0, or nil if type-name is not a known record (e.g. a host type name
   from extend-type)."
   [unit ns type-name params]
@@ -1428,30 +1387,36 @@
       (when ctor-key
         (record-type-from-entry (get shapes ctor-key) ctor-key type-depth shapes)))))
 
+(defn- reinfer-impl
+  "The impl `fnn` of the type `type-name` with every arity re-inferred under param 0
+  (the receiver) seeded as the record type, or nil when the type is no known record."
+  [unit ns type-name fnn]
+  (when (seq (get fnn :arities))
+    (let [rtype (inline-impl-receiver-type unit ns type-name
+                   (get (first (get fnn :arities)) :params))
+          rebound (rebound-params fnn)
+          env (mk-env unit false)]
+      (when rtype
+        (assoc fnn :arities
+               (vec (map-indexed
+                      (fn [i arity]
+                        (assoc arity :body
+                               (nth (infer (get arity :body) (impl-param-types fnn i rtype rebound) env) 1)))
+                      (get fnn :arities))))))))
+
 (defn- reinfer-impl-registration
-  "The register-(inline-)method invoke `n` with every arity of its fn re-inferred
-  under param 0 (the receiver) seeded as the record type, or nil when `n` is no
-  such registration or its type name is no known record."
+  "The registration invoke `n` (registered-impls) with each impl re-inferred, or nil
+  when `n` is no such registration or its type name is no known record."
   [unit ns n]
-  (when-some [[type-name _ _ fnn] (register-impl-invoke? n)]
-    (when (seq (get fnn :arities))
-      (let [rtype (inline-impl-receiver-type unit ns type-name
-                     (get (first (get fnn :arities)) :params))
-            rebound (rebound-params fnn)
-            env (mk-env unit false)
-            args (:args n)]
-        (when rtype
-          ;; re-infer every arity with param 0 seeded as record type
-          (let [annotated (vec (map-indexed
-                                 (fn [i arity]
-                                   (assoc arity :body
-                                          (nth (infer (get arity :body) (impl-param-types fnn i rtype rebound) env) 1)))
-                                 (get fnn :arities)))]
-            (assoc n :args (assoc args 3 (assoc fnn :arities annotated)))))))))
+  (reduce (fn [r [type-name _ _ fnn i]]
+            (if-some [f (reinfer-impl unit ns type-name fnn)]
+              (assoc-in (or r n) [:args i] f)
+              r))
+          nil (registered-impls n)))
 
 (defn reinfer-inline-method-bodies
   "Walk node and re-infer the fn bodies of register-inline-method and
-  register-method invocations with param 0 (the receiver) seeded as the
+  register-extension! invocations with param 0 (the receiver) seeded as the
   record type. This lets field reads in inline method bodies emit
   jrec-field-at (bare index) instead of jolt-get + keyword.
   Must be called after record-shapes are installed (set-record-shapes!).
@@ -1586,6 +1551,7 @@
 (defn param-num-seeds-for
   "The param-name -> :double seed map for a def's hintless flonum params, or nil."
   [unit k] (get @(:wp-num-seeds unit) k))
+
 
 (defn run-inference
   "Type-infer the optimized node (the inference walk specializes struct-safe lookups)."

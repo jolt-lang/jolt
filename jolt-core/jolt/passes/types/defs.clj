@@ -62,14 +62,26 @@
     {:kinds (reduce (fn [m tag] (bit-or m (get kinds tag))) mask tags) :types [mask tags]
      :need (str "a value that implements `" method "` of `" proto "`")}))
 
+(defn- map-factory? [init]
+  (let [f (get init :fn)]
+    (and (= :invoke (get init :op)) (= :var (get f :op))
+         (= "clojure.core" (get f :ns)) (= "record-map-factory" (get f :name)))))
+(defn- map-factory [shape ck shapes]
+  {:arities [{:params ["m"] :sig {:takes [nil]} :forall [] :arrow [:any]
+              :ret (record-type-from-entry shape ck type-depth shapes)}]})
+
 (defn- munged [s] (apply str (map (fn [c] (if (= c \-) \_ c)) s)))
 (defn- know-type!
   "Register on UNIT what makes one of the type that the def D belongs to: its factory, or the
   class that a constructor call names."
   [unit d shapes]
-  (let [key (var-key d) class (str (get d :ns) "." (get d :name)) ck (str (get d :ns) "/->" (get d :name))
+  (let [key (var-key d) nm (get d :name) class (str (get d :ns) "." nm) ck (str (get d :ns) "/->" nm)
         know! (fn [k ck] (swap! (:fn-summaries unit) assoc k (constructor (get shapes ck) ck shapes)))]
     (when (contains? shapes key) (know! key key))
+    (when (and (map-factory? (get d :init)) (.startsWith ^String nm "map->"))
+      (let [mck (str (get d :ns) "/->" (.substring ^String nm 5))]
+        (when-let [s (get shapes mck)]
+          (swap! (:fn-summaries unit) assoc key (map-factory s mck shapes)))))
     (when (= class (get (get shapes ck) :type))
       (know! class ck)
       (let [mc (munged class)]
@@ -109,7 +121,8 @@
               (know-type! unit d shapes)
               (let [init (get d :init) fn? (= :fn (get init :op))]
                 (when fn? (know-fn! unit d (domain-of d)))
-                (let [t (if fn? fn-t (nth (infer-body unit init {} {:report-only? true}) 0))
+                (let [t (if (or fn? (map-factory? init)) fn-t
+                            (nth (infer-body unit init {} {:report-only? true}) 0))
                       vtypes (assoc vtypes (var-key d) t)]
                   (set-vtypes! unit vtypes)
                   vtypes)))

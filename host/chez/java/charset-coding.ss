@@ -79,12 +79,10 @@
 ;; a caller catching CharacterCodingException expects to catch both.
 (define (coder-result-throw r)
   (case (coder-result-kind r)
-    ((malformed) (throw-jvm (quote java.nio.charset.MalformedInputException)
-                            (string-append "Input length = " (number->string (coder-result-length r)))))
-    ((unmappable) (throw-jvm (quote java.nio.charset.UnmappableCharacterException)
-                             (string-append "Input length = " (number->string (coder-result-length r)))))
-    ((overflow) (throw-jvm (quote java.nio.BufferOverflowException) "OVERFLOW"))
-    (else (throw-jvm (quote java.nio.BufferUnderflowException) "UNDERFLOW"))))
+    ((malformed) (throw-exc "java.nio.charset.MalformedInputException" (coder-result-length r)))
+    ((unmappable) (throw-exc "java.nio.charset.UnmappableCharacterException" (coder-result-length r)))
+    ((overflow) (throw-exc "java.nio.BufferOverflowException"))
+    (else (throw-exc "java.nio.BufferUnderflowException"))))
 
 ;; --- the decode loop ---------------------------------------------------------
 ;; A decoder reads bytes out of a ByteBuffer through the byte-buffer accessors,
@@ -272,8 +270,7 @@
   (if (and (string=? (charset-canonical-down cs-name) "utf-8") (%utf8-java-plain? bv))
       (utf8->string bv)
       (let* ((decoder (make-jhost "charset-decoder" (vector (charset-for-name cs-name) #f #f "\xFFFD;")))
-             (decoded (decoder-decode-all decoder
-                                          (nb-wrap-bytes (na-bv->bytearray bv) 0 (bytevector-length bv)))))
+             (decoded (decoder-decode-all decoder (bytes->byte-buffer bv))))
         (nb-char-string decoded (bb-pos decoded) (bb-limit decoded)))))
 (define (charset-report-malformed n) (coder-result-throw (coder-malformed n)))
 (define (charset-report-unmappable c)
@@ -322,7 +319,8 @@
   (if (nb? x)
       (let ((s (nb-char-string x (bb-pos x) (bb-limit x)))) (bb-pos! x (bb-limit x)) s)
       (jolt-str-piece x)))
-(define (charset-bytes-out bv) (nb-wrap-bytes (na-bv->bytearray bv) 0 (bytevector-length bv)))
+;; a heap buffer holding the bytes of BV, from position 0 to its end
+(define (bytes->byte-buffer bv) (nb-wrap-bytes (na-bv->bytearray bv) 0 (bytevector-length bv)))
 (define (charset-replacing-decoder c)
   (make-jhost "charset-decoder" (vector c (coding-error-action "REPLACE") (coding-error-action "REPLACE") "\xFFFD;")))
 ;; The charsets each one contains (Charset.contains), as JDK 21's say: a Unicode
@@ -337,7 +335,7 @@
   (let ((row (assoc (charset-name c) charset-table)))
     (apply jolt-hash-set (if row (cddr row) '()))))
 (register-host-methods! "charset"
-  (list (cons "encode" (lambda (c x) (charset-bytes-out (charset-encode-bv (charset-chars-in x) (charset-name c)))))
+  (list (cons "encode" (lambda (c x) (bytes->byte-buffer (charset-encode-bv (charset-chars-in x) (charset-name c)))))
         (cons "decode" (lambda (c b) (decoder-decode-all (charset-replacing-decoder c) b)))
         (cons "aliases" charset-aliases)
         (cons "contains" (lambda (c o)
@@ -351,4 +349,4 @@
 (register-host-methods! "charset-encoder"
   (list (cons "encode" (lambda (e x)
                          (let ((c (vector-ref (jhost-state e) 0)))
-                           (charset-bytes-out (charset-encode-report (charset-chars-in x) (charset-name c))))))))
+                           (bytes->byte-buffer (charset-encode-report (charset-chars-in x) (charset-name c))))))))

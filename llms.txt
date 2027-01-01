@@ -12,16 +12,17 @@ Jolt targets Clojure semantics, and most portable Clojure runs unchanged, but
 nothing below the language is a JVM. Do not reason about JVM behaviour when
 debugging jolt code:
 
-- **No Java interop.** No reflection, no `gen-class`, no `proxy`. Interop syntax
-  (`Class.`, `Class/staticMethod`, `.method`) resolves against a hand-written
-  subset of `java.*` implemented in Scheme under `host/chez/java/`. A class token
-  is a name, not a loaded class.
+- **Java interop is emulated.** Interop syntax (`Class.`, `Class/staticMethod`,
+  `.method`) resolves against a hand-written subset of `java.*` implemented in
+  Scheme under `host/chez/java/`. A class is a name with tables behind it, not
+  loaded bytecode. `proxy` and `reify` work over interfaces and over the classes
+  of that subset. `gen-class` is accepted and makes no class. Reflection answers
+  from the same tables, so for most `java.*` classes it lists some of the members.
 - **The `java.*` shims are convincing but shallow.** A shim implements its JVM
-  counterpart's API; it does not bring the JVM's runtime with it. There are no
-  classloaders, no JVM GC or heap tuning, and no JVM process-lifetime rules — a
-  `java.lang.Thread` does not keep the process alive after the main thread
-  returns, and `.setDaemon` is accepted and ignored. If a diagnosis depends on
-  JVM runtime semantics, the diagnosis is wrong.
+  counterpart's API; it does not bring the JVM's runtime with it. There is no
+  class loading, and there are no JVM GC or heap settings. If a diagnosis depends
+  on those, the diagnosis is wrong. Threads do follow the JVM's rules: the process
+  ends once no non-daemon thread is left, and `.setDaemon` is honoured.
 - **Strings are codepoint-indexed** Chez strings. `(count "😀")` is 1, not 2.
 - **Regexes** compile through vendored irregex, not `java.util.regex`.
 - **`clojure.core` coverage is broad but not total.** A namespace can load with a
@@ -87,7 +88,7 @@ and on a stale entry.
   `smoke`, `sci`, `ffi`, `transient`, `certify`, `libconformance`.
 - `make remint`: re-mint the bootstrap seed to a byte-fixpoint. Required after
   any change to the reader, the analyzer/IR/backend, `clojure.core`, or one of
-  the seven seed-embedded stdlib namespaces.
+  the stdlib namespaces in the seed (listed below).
 - `make build`: the standalone `target/release/jolt` binary.
 
 ## Gotchas that cost time
@@ -96,8 +97,8 @@ and on a stale entry.
   re-minted. Any make target that loads the seed re-mints it first (`make seed`
   compares its inputs' hash with `host/chez/seed/.stamp`); `make remint` forces
   it. This
-  covers `host/chez/reader.ss`, `jolt-core/**`, and the nine `stdlib/`
-  namespaces listed in `ei-prelude-ns-files` (`host/chez/emit-image.ss`):
+  covers `host/chez/reader.ss`, `jolt-core/**`, and the `stdlib/` namespaces
+  listed in `ei-prelude-ns-files` (`host/chez/emit-image.ss`):
   `clojure.core.protocols`, `clojure.string`, `clojure.walk`,
   `clojure.template`, `clojure.edn`, `clojure.set`, `clojure.pprint`,
   `clojure.repl`, `clojure.main`.

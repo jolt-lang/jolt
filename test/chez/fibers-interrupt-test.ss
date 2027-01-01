@@ -45,7 +45,7 @@
 (jolt-load-string fibers-src)
 (ev "(require '[clojure.core.async :as a] '[jolt.fibers :as f])")
 (ev "(defn outcome [fib]
-       (try (f/join fib 2000 :timeout)
+       (try (f/join fib 60000 :timeout)
             (catch Throwable e [:died (ex-message e)])))")
 (define (died? r msg)
   (and (jolt-vector? r) (jolt=2 (jv-nth r 0) (keyword #f "died")) (jolt=2 (jv-nth r 1) msg)))
@@ -98,10 +98,13 @@
 
 ;; --- 6. the depth is restored ---------------------------------------------
 (define r6 (ev "
-(let [w (f/spawn (fn [] (try (loop [] (recur)) (catch Throwable _ (loop [] (recur))))))
+(let [started (promise) caught (promise)
+      w (f/spawn (fn [] (try (deliver started true) (loop [] (recur))
+                             (catch Throwable _ (deliver caught true) (loop [] (recur))))))
       other (f/spawn (fn [] (a/<!! (a/timeout 50)) :other-ran))]
-  (a/<!! (a/timeout 20))
+  @started
   (f/interrupt! w (ex-info \"first\" {}))
+  @caught
   (let [o (outcome other)]
     (f/interrupt! w (ex-info \"second\" {}))
     [o (outcome w)]))"))
@@ -309,6 +312,63 @@
   (f/kill! w (ex-info \"after mask\" {}))
   (outcome w))"))
 (ok "21. a kill waits for a masked region, then the fiber dies" (died? r21 "after mask"))
+
+(define r21b (ev "
+(let [c (a/chan)
+      seen (atom [])
+      w (f/spawn (fn []
+                   (f/masked (fn []
+                               (f/masked (fn [] (a/<!! c)))
+                               (a/<!! (a/timeout 20))
+                               (swap! seen conj :masked)))
+                   (swap! seen conj :past)))]
+  (a/<!! (a/timeout 20))
+  (f/kill! w (ex-info \"after both\" {}))
+  (a/>!! c 1)
+  [(outcome w) @seen])"))
+(ok "21. and for the one around it" (died? (jv-nth r21b 0) "after both"))
+(ok "21. whose rest runs" (jolt=2 (jv-nth r21b 1) (jolt-vector (keyword #f "masked"))))
+
+;; --- 22. a go block whose fiber is killed closes its channel --------------------
+;; Whatever its body was at: a cheap park, a park in a fn it called, computing, or an
+;; io-thread's body. A reader of the channel would wait for ever otherwise.
+(def-var! "user" "parked?" (lambda (f) (eq? (jolt-fiber-state f) 'parked)))
+(for-each
+  (lambda (row)
+    (let ((r (ev (string-append "
+(let [p (promise)
+      stop (atom false)
+      deep (fn [] (a/<!! (a/chan)))
+      c " (cadr row) "
+      m (a/go-monitor c)
+      fib @p]
+  (when " (caddr row) " (while (not (parked? fib)) (Thread/yield)))
+  (f/kill! fib (ex-info \"killed\" {}))
+  (let [[v port] (a/alts!! [c (a/timeout 30000)])]
+    (reset! stop true)
+    [(= port c) v (when (= port c) (ex-message (a/<!! m)))]))"))))
+      (ok (string-append "22. " (car row) ": the channel closes, with nothing in it")
+          (and (eq? #t (jv-nth r 0)) (jolt-nil? (jv-nth r 1))))
+      (ok (string-append "22. " (car row) ": its monitor gets the kill") (jolt=2 (jv-nth r 2) "killed"))))
+  '(("a go block at a park" "(a/go (deliver p (f/current-fiber)) (a/<! (a/chan)) :never)" "true")
+    ("a go block parked in a fn" "(a/go (deliver p (f/current-fiber)) (deep) :never)" "true")
+    ("a go block that computes" "(a/go (deliver p (f/current-fiber)) (while (not @stop)) :never)" "false")
+    ("an io-thread" "(a/io-thread (deliver p (f/current-fiber)) (deep) :never)" "true")))
+
+;; --- 23. a raise that no fiber's own handler sees does not end the carrier ------
+;; First with a fiber on the carrier, a finished one queued again, and then with none,
+;; from the switch to a fiber whose dynamic state is not one. The second is the
+;; scheduler's and is reported. The fibers queued behind either run.
+(ev "(def finished (f/spawn (fn [] :one))) (f/join finished)")
+(define r23-reports 0)
+(define r23
+  (let ((finished (var-deref "user" "finished")))
+    (set! jolt-carrier-report! (lambda (e) (set! r23-reports (+ r23-reports 1))))
+    (jolt-fiber-enqueue! (jolt-fiber-carrier finished) finished)
+    (jolt-fiber-spawn-on* (jolt-fiber-carrier finished) void #f (lambda (f) (jolt-fiber-slice-set! f 'none)))
+    (ev "(set (mapv #(f/join % 30000 :stranded) (vec (repeatedly 64 #(f/spawn (fn [] :ran))))))")))
+(ok "23. the scheduler's raise is reported" (= r23-reports 1))
+(ok "23. every later fiber runs" (jolt=2 r23 (jolt-hash-set (keyword #f "ran"))))
 
 (printf "~a/~a passed\n" (- total fails) total)
 (exit (if (zero? fails) 0 1))

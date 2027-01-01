@@ -1,0 +1,9 @@
+error[analyze/invalid-fn-parameters]: Can't use qualified name as parameter: input/n
+  --> ./test/errors/analyze/fn-qualified-param/input.clj:7:3
+   |
+ 5 | 
+ 6 | (def twice
+ 7 |   (doubled 21))
+   |   ^^^^^^^^^^^^
+   = note: raised while expanding the `doubled` macro
+exit: 1

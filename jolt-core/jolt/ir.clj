@@ -112,9 +112,14 @@
   ([kind expr] {:op :coerce :kind kind :expr expr})
   ([kind expr cast-fn] {:op :coerce :kind kind :expr expr :cast-fn cast-fn}))
 
-;; The kind a record field's declared tag (the shape registry's :tags) casts what
-;; is stored in it to, or nil: records.ss jrec-prim-coerce's compile-time twin.
-(def field-cast-kinds {"double" :double "long" :long})
+;; What a record field's declared tag (the shape registry's :tags) casts a value
+;; stored in it with, by the tag: the numeric kind the value then has, and the runtime's
+;; cast where the kind's own coercion is not it. records.ss jrec-prim-coerce's
+;; compile-time twin.
+(def field-casts
+  {"double" [:double] "long" [:long]
+   "int" [:long "jolt-rec-int"] "short" [:long "jolt-rec-short"] "byte" [:long "jolt-rec-byte"]
+   "float" [nil "jolt-rec-float"] "char" [nil "jolt-rec-char"] "boolean" [nil "jolt-rec-boolean"]})
 
 ;; A :fn node with exactly one fixed (non-variadic) arity — the shape several
 ;; passes gate on (inline eligibility, whole-program param specialization, the
@@ -133,6 +138,16 @@
   [node]
   (when-let [names (or (:live-names node) (:free-names node))]
     (vec (distinct (filter string? names)))))
+
+(defn site-names
+  "The names a :fn literal NODE's site reads from the scope around it, whether or
+  not its body still does: the image's maker is called with them and a ^:once
+  literal boxes them (backend_scheme/lambda.clj register-fn-literal, fn-once-box).
+  A pass that drops or moves a binding counts them as reads of it (reads-local?),
+  or the site is left naming nothing. A spliced copy has no maker and boxes only
+  what its body reads, so it adds none."
+  [node]
+  (when-not (:live-names node) (:free-names node)))
 
 ;; A :def whose init is a single-fixed-arity :fn.
 (defn single-fixed-arity-fn-def? [node]
@@ -283,6 +298,13 @@
 ;;   :arg-casts              the parameter classes of the one method such a call
 ;;                           resolves to (the runtime's signature table), which
 ;;                           the back end casts or unboxes each argument to.
+;;   :entry                  on a :host-call or a :host-static head, the row of the
+;;                           overload it resolves to where that is not the
+;;                           member's own ("remove(int)", "abs(int)").
+;;   :int-entry              on a :host-call, the row an integer argument takes, any
+;;                           other the method by name: the analyzer cannot tell
+;;                           which overload the JVM resolves (hints.clj
+;;                           host-call-resolution).
 ;;   :devirt-type :devirt-*  a monomorphic protocol call's resolved impl (backend).
 ;;   :num-ret                a ^double/^long declared return, on a :var node
 ;;   :jvm-long-ret           every arglist tagged ^long, on a :var node: the JVM
@@ -326,6 +348,9 @@
 ;;                           replaced the param (a spliced body has no arity).
 ;;   :src-form :free-names   a :fn literal's source and captured names, the pair
 ;;                           the state image rebuilds a closure from (analyzer).
+;;   :class :method          a :fn literal's class as Compiler names it; with :method,
+;;                           the type it is a method of and the method's name, which
+;;                           a stack trace names its frame by (analyzer).
 ;;   :prim-captures          on a ^:once :fn, the captures the JVM holds as a
 ;;                           primitive long/double. It never nulls those, so a
 ;;                           rerun still reads them (jolt.passes.numeric an-fn ->
@@ -343,6 +368,10 @@
 ;;   :runtime-ref            internal :host value reference emitted as the named
 ;;                           runtime procedure (the string-loop canonical str).
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).
+;;   :captures-places        a :let the analyzer put around what makes a closure in
+;;                           a deftype's method, of the mutable fields the closure
+;;                           captures: its inits only read them (analyzer
+;;                           capture-places).
 ;;   :unread                 a :local standing as a statement (analyzer): the
 ;;                           reference compiles it to nothing.
 ;;   :case-arm               a :throw standing as an arm of a case (analyzer): the
@@ -602,6 +631,15 @@
                  (if (and (identical? shape :opt) (not v))
                    acc
                    (reduce-ir-child f acc shape v))))))))
+
+(defn reads-local?
+  "Does this tree read a local whose name matches? A fn literal's site-names are
+  reads. Includes reads under binders, so a scope change may conservatively refuse
+  a shadowed read."
+  [node matches?]
+  (or (and (= :local (get node :op)) (boolean (matches? (get node :name))))
+      (and (= :fn (get node :op)) (boolean (some matches? (site-names node))))
+      (reduce-ir-children (fn [hit child] (or hit (reads-local? child matches?))) false node)))
 
 (defn reduce-ir-children-with-path
   "Fold f (acc child path) over the same children as reduce-ir-children.

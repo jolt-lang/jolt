@@ -181,6 +181,170 @@
   (a/close! gate)
   (fib/join parked))
 
+;; jolt.scope, which the standard library's own code holds foreign memory, fds and
+;; buffers with. Whatever ends the body, each thing is released once, the last
+;; made first, and a release that waits is not cut short.
+(require '[jolt.scope :as scope])
+(defn scoped
+  "What a fiber ends with that holds :a, :b and :c in the scope under and ends as
+  how says, and the order they were released in."
+  [under how]
+  (let [released (atom [])
+        waiting  (promise)
+        go       (promise)
+        release  (fn [x] (Thread/sleep 1) (swap! released conj x))
+        fiber    (fib/spawn (fn []
+                              (under (fn [hold]
+                                       (doseq [x [:a :b]] (hold (constantly x) release))
+                                       ;; stopped as it is made: held all the same
+                                       (hold (fn [] (deliver waiting true) @go :c) release)
+                                       (when (= how :raise) (throw (ex-info "raised" {})))
+                                       :answer))))]
+    @waiting
+    (case how
+      :kill      (fib/kill! fiber (ex-info "killed" {}))
+      :interrupt (fib/interrupt! fiber (ex-info "interrupted" {}))
+      nil)
+    (deliver go true)
+    [(try (fib/join fiber) (catch Throwable e (ex-message e))) @released]))
+(doseq [[how ending] [[:answer :answer] [:raise "raised"] [:kill "killed"] [:interrupt "interrupted"]]]
+  (check-eq (str "scope/holding releases what it holds, on " (name how))
+            (scoped scope/holding how) [ending [:c :b :a]])
+  (check-eq (str "scope/keeping releases what it holds only without an answer, on " (name how))
+            (scoped scope/keeping how) [ending (if (= how :answer) [] [:c :b :a])]))
+(check-eq "a release that raises does not keep the others from theirs"
+          (let [released (atom [])]
+            [(try (scope/holding (fn [hold]
+                                   (doseq [x [:a :b :c]]
+                                     (hold (constantly x) (fn [x] (swap! released conj x)
+                                                            (when (= x :b) (throw (ex-info "b" {}))))))))
+                  (catch Throwable e (ex-message e)))
+             @released])
+          ["b" [:c :b :a]])
+;; What a catch clause releases before it throws again, a kill leaks.
+(check-eq "no catch-all clause under stdlib/jolt releases and rethrows"
+          (for [file (file-seq (java.io.File. "stdlib/jolt"))
+                :when (re-find #"\.cljc?$" (str file))
+                :let [forms (with-open [r (java.io.PushbackReader. (java.io.FileReader. file))]
+                              (doall (take-while #(not= % ::end)
+                                                 (repeatedly #(read {:read-cond :allow :eof ::end} r)))))]
+                x (tree-seq coll? seq forms)
+                :when (and (seq? x) (= 'catch (first x)) (#{'Throwable 'Exception :default} (second x))
+                           (< 4 (count x)) (= (last x) (list 'throw (nth x 2))))]
+            [(str file) x])
+          [])
+
+;; The runtime cleans up after the program in guards of its own, and a kill gets to
+;; those as an interrupt does: it is the program's catch clauses that do not see it.
+;; So what a stopped fiber waited in, or ran for somebody else, is the same after
+;; either.
+(import '(java.util.concurrent BrokenBarrierException Callable CompletableFuture CyclicBarrier
+                               ExecutorService Executors Future FutureTask Semaphore
+                               SynchronousQueue TimeUnit)
+        '(java.util.function Function Supplier))
+(defn soon
+  "What f answers, a throw's messages down to its root, or :hung."
+  [f]
+  (let [p (promise)
+        messages (fn [e] (mapv ex-message (take-while some? (iterate ex-cause e))))]
+    (doto (Thread. (fn [] (deliver p (try (f) (catch Throwable e (messages e))))))
+      (.setDaemon true)
+      (.start))
+    (deref p 20000 :hung)))
+(defn root "The last of a throw's messages." [r] (if (vector? r) (peek r) r))
+(def ways {"killed" fib/kill! "interrupted" fib/interrupt!})
+(defn stop-in
+  "Stop a fiber as it waits in f, on nothing but f's own doing, and once begun, if given,
+  is delivered. What it ended with, and what its catch-all clause caught."
+  [how f & [begun]]
+  (let [ready (promise) caught (atom [])
+        fiber (fib/spawn (fn []
+                           (deliver ready true)
+                           (try (f) (catch Throwable e (swap! caught conj (ex-message e)) (throw e)))))]
+    @(or begun ready)
+    (Thread/sleep 20)
+    ((ways how) fiber (ex-info how {}))
+    [(soon #(fib/join fiber)) @caught]))
+(defn stop-task
+  "Have start run a task that waits, on whatever fiber it does, and stop that fiber.
+  What start answered."
+  [how start]
+  (let [on (promise)
+        started (start (fn [] (deliver on (fib/current-fiber)) (deref (promise))))]
+    ((ways how) @on (ex-info how {}))
+    started))
+(doseq [how (keys ways)
+        :let [ended [[how] (if (= how "killed") [] [how])]
+              row (fn [what got want] (check-eq (str "a fiber " how " " what) got want))]]
+  (let [q (SynchronousQueue.)]
+    (row "in SynchronousQueue.take is nobody's taker"
+         [(stop-in how #(.take q)) (.offer q 1)] [ended false])
+    (row "in a timed SynchronousQueue.poll is nobody's taker"
+         [(stop-in how #(.poll q 60 TimeUnit/SECONDS)) (.offer q 1)] [ended false])
+    (row "in SynchronousQueue.put takes its element back"
+         [(stop-in how #(.put q :gone)) (.poll q)] [ended nil]))
+  (let [s (Semaphore. 0)]
+    (row "in Semaphore.acquire waits no more" [(stop-in how #(.acquire s)) (.getQueueLength s)] [ended 0]))
+  (let [b (CyclicBarrier. 2)]
+    (row "in CyclicBarrier.await breaks the barrier"
+         [(stop-in how #(.await b)) (.isBroken b) (.getNumberWaiting b)] [ended true 0]))
+  (let [pool (Executors/newFixedThreadPool 1) started (promise) ended-by (promise)
+        task (fn [] (deliver started true)
+               (try (Thread/sleep 60000) (deliver ended-by :itself)
+                    (catch InterruptedException _ (deliver ended-by :cancelled))))]
+    (row "in invokeAll cancels the tasks"
+         [(stop-in how #(do (.invokeAll pool [task])) started) (soon #(deref ended-by))] [ended :cancelled])
+    (.shutdownNow pool))
+  (let [o (Object.)]
+    (row "in Object.wait lets go of the monitor"
+         [(stop-in how #(locking o (.wait o))) (soon #(locking o :free))] [ended :free]))
+  (let [ex (Executors/newVirtualThreadPerTaskExecutor)
+        f (stop-task how #(.submit ex ^Callable %))]
+    (row "in a submitted task fails its Future" (soon #(.get ^Future f)) [(str "clojure.lang.ExceptionInfo: " how " {}") how])
+    (row "in a task is no longer counted" (soon #(do (.close ex) (.isTerminated ex))) true))
+  (let [ex (Executors/newVirtualThreadPerTaskExecutor)]
+    (stop-task how #(.submit ex ^Runnable (fn [] (%))))
+    (row "in a Runnable is no longer counted" (soon #(do (.close ex) (.isTerminated ex))) true))
+  ;; the task after it runs on another worker, or on this one once it is done with that
+  (let [pool (Executors/newFixedThreadPool 1 (.factory (.name (Thread/ofVirtual) "w-" 0)))
+        f (stop-task how #(.submit pool ^Callable %))
+        g (.submit pool ^Callable (fn [] (Thread/sleep 5) :next))]
+    (row "in a pool's task fails that task only"
+         [(root (soon #(.get ^Future f))) (soon #(.get ^Future g))] [how :next])
+    (row "in a pool's task leaves a pool that ends"
+         (soon #(do (.shutdown pool) (.awaitTermination pool 20 TimeUnit/SECONDS))) true))
+  (let [ex (Executors/newVirtualThreadPerTaskExecutor)
+        c (stop-task how #(CompletableFuture/supplyAsync (reify Supplier (get [_] (%))) ex))
+        on (.thenApply ^CompletableFuture c (reify Function (apply [_ x] x)))]
+    (row "in a CompletableFuture's supplier fails it and what follows"
+         [(root (soon #(.get ^CompletableFuture c))) (root (soon #(.get ^CompletableFuture on)))] [how how]))
+  (let [t (stop-task how #(let [t (FutureTask. ^Callable %)] (fib/spawn (fn [] (.run t))) t))]
+    (row "in a FutureTask fails it" (root (soon #(.get ^FutureTask t))) how))
+  (let [ex (Executors/newVirtualThreadPerTaskExecutor)
+        a (stop-task how #(let [a (agent 0)] (send-via ex a (fn [_] (%))) a))]
+    (row "in an action fails the agent"
+         (some (fn [_] (Thread/sleep 5) (some-> (agent-error a) ex-message)) (range 4000)) how)))
+;; What the runtime made of the kill does not save the fiber: it dies at its next wait,
+;; or where its body ends.
+(let [ran (atom []) t (promise)
+      waits (fn [] (deref (promise)))
+      dies (fn [after]
+             (let [on (promise)
+                   fiber (fib/spawn (fn []
+                                      (deliver on true)
+                                      (.run (FutureTask. ^Callable waits))
+                                      (after)))]
+               @on
+               (Thread/sleep 20)
+               (fib/kill! fiber (ex-info "killed" {}))
+               (soon #(fib/join fiber))))]
+  (check-eq "a killed fiber dies though a FutureTask took the kill for its own" (dies (fn [] :lived)) ["killed"])
+  (check-eq "...and at its next wait"
+            (dies (fn [] (try (Thread/sleep 1) (swap! ran conj :slept)
+                              (catch Throwable _ (swap! ran conj :caught)))))
+            ["killed"])
+  (check-eq "...which runs none of what comes after" @ran []))
+
 ;; the knobs
 (check-eq "carrier-count is positive" (pos? (fib/carrier-count)) true)
 (check-eq "preempt-ticks is positive" (pos? (fib/preempt-ticks)) true)

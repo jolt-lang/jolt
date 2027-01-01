@@ -34,6 +34,7 @@
 (ffi/defcfn svc-call-blocking "svc_call" [:pointer :int] :int :blocking)
 
 (def served (atom []))
+(def on-request (atom (fn [])))
 
 ;; The handler collects, which is the half of the round trip that needs the world
 ;; stopped. It asks for the collection: allocating towards a trip point only
@@ -43,6 +44,7 @@
     (dorun (map str (range 2000)))
     (System/gc)
     (swap! served conj path)
+    (@on-request)
     200))
 
 (def callback (ffi/foreign-callable handle [:pointer] :int :collect-safe))
@@ -70,6 +72,24 @@
 ;; row-1 timeout is a STALL, not a callback that never arrived.
 (check "both requests reached the callback"
        (= ["/users/1/profile" "/users/1/profile"] @served))
+
+;; ROW 3 — what the callback starts with. Chez hands a thread C started the main
+;; thread's parameters as they are at that moment: its bindings, its namespace, the
+;; output a with-out-str is collecting. A JVM thread attached through JNI has none of
+;; them, only the roots.
+(def ^:dynamic *who* :root)
+(def seen (atom nil))
+(reset! on-request (fn []
+                     (println "from the library's thread")
+                     (reset! seen [*who* (str *ns*)])))
+(def captured
+  (with-out-str
+    (binding [*who* :main]
+      (svc-call-blocking path 60000))))
+(check (str "a callback on the library's thread sees the roots, not the main thread's bindings: " @seen)
+       (= [:root "clojure.core"] @seen))
+(check (str "...and prints to the console, not into the main thread's capture: " (pr-str captured))
+       (= "" captured))
 
 (if (empty? @failures)
   (do (println "FFI-FOREIGN-THREAD-TEST OK") (flush) (System/exit 0))

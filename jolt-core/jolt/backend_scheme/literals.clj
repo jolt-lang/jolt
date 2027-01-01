@@ -8,9 +8,12 @@
              :refer [form-sym? form-sym-name form-sym-ns form-sym-meta form-list? form-vec? form-map? form-set? form-char? form-literal? form-elements form-vec-items form-map-pairs form-set-items form-char-code form-regex? form-regex-source form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec? form-bigdec-source form-class-value? form-class-value-name form-coll-meta
                      form-bigdec-value? form-bigdec-value-source form-inst-value? form-inst-value-source
                      form-uuid-value? form-uuid-value-source form-float-value? form-float-value-double]]
+            [jolt.ir :as ir]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
             [jolt.backend-scheme.calls :refer [ordered-call row-orderer]]
-            [jolt.backend-scheme.hoist :refer [hoist-const hoisted-line-text]]))
+            [jolt.backend-scheme.hoist :refer [hoist-coll-literal hoist-const hoist-const-for
+                                               hoist-const-per-site hoisted-line-text site-const
+                                               unique-keyword-key-literal?]]))
 
 (defn emit-const [v]
   (cond
@@ -453,3 +456,45 @@
            :map (quoted-items-same? (mapcat identity (form-map-pairs a))
                                     (mapcat identity (form-map-pairs b)))
            (= (emit-quoted a) (emit-quoted b))))))
+
+;; Collection literals (vector, set, map) evaluated left-to-right and hoisted
+;; when constant.
+(defn- emit-ordered [emit ctor nodes]
+  (ordered-literal ctor (vec nodes) (mapv emit nodes)))
+
+(defn- emit-map-literal [emit node]
+  (let [kvs (mapcat (fn [p] [(nth p 0) (nth p 1)]) (:pairs node))]
+    (if (unique-keyword-key-literal? node)
+      (ordered-call node kvs (mapv emit kvs)
+        (fn [strs] (str "(amap-slots->pmap (vector " (str/join " " strs) "))")))
+      (emit-ordered emit
+                    (if (ir/distinct-const-keys? (map first (:pairs node)))
+                      "jolt-hash-map"
+                      "jolt-hash-map-checked")
+                    kvs))))
+
+(defn emit-coll-literal [emit node]
+  (let [s (case (:op node)
+            :vector (emit-ordered emit "jolt-vector" (:items node))
+            :set (emit-ordered emit
+                               (if (ir/distinct-const-keys? (:items node))
+                                 "jolt-hash-set"
+                                 "jolt-hash-set-checked")
+                               (:items node))
+            :map (emit-map-literal emit node))]
+    (hoist-coll-literal node s)))
+
+;; Literal data the reader built: quoted forms, and the regex, #inst, #uuid,
+;; bigdec and namespace leaves.
+(defn emit-data-node [node]
+  (case (:op node)
+    :quote (let [f (:form node)
+                 s (emit-quoted-positioned f)]
+             (if (or (form-char? f) (form-literal? f))
+               s
+               (hoist-const-for f (site-const node s))))
+    :regex (hoist-const-per-site (site-const node (str "(jolt-regex " (chez-str-lit (:source node)) ")")))
+    :inst (str "(jolt-inst-from-string " (chez-str-lit (:source node)) ")")
+    :uuid (str "(jolt-uuid-from-string " (chez-str-lit (:source node)) ")")
+    :bigdec (str "(jolt-bigdec-from-string " (chez-str-lit (:source node)) ")")
+    :the-ns (str "(intern-ns! " (chez-str-lit (:name node)) ")")))

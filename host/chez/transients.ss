@@ -88,11 +88,11 @@
      (let ((m (pset-m coll)))
        (thash-new 'set (pmap-root m) (pmap-cnt m)
          (if (stable-set-map? m) stable-set-marker #t))))
-    ;; a deftype/reify implementing clojure.lang.IEditableCollection.asTransient
+    ;; a deftype or reify implementing clojure.lang.IEditableCollection.asTransient
     ;; (flatland's OrderedMap/OrderedSet) returns its OWN transient type, which
     ;; drives its declared ITransient* methods.
-    ((user-trans-method coll "clojure.lang.IEditableCollection" "asTransient")
-     => (lambda (m) (jolt-invoke m coll)))
+    ;; iface-method is a forward ref to records-coll.ss (bound by call time).
+    ((iface-method coll "asTransient" 1) => (lambda (m) (jolt-invoke m coll)))
     (else
      (jolt-cast-throw coll "clojure.lang.IEditableCollection"
                       (jolt-null-invoke "clojure.lang.IEditableCollection.asTransient()" "coll")))))
@@ -257,15 +257,9 @@
                   (string-append who ": transient used after persistent!")))))
 
 ;; --- persistent! : snapshot back to the immutable collection -----------------
-;; A deftype or reify implementing the clojure.lang.ITransient* interfaces (flatland's
-;; TransientOrderedMap/Set) is no jolt-transient: a transient op takes it when it
-;; declares IFACE, the interface the op casts to on the JVM, and runs its method NAME.
-;; A persistent collection type has methods of the same names (assoc, without, pop) and
-;; is refused. jrec?, jreify? and what follows them are forward refs bound by call time.
-(define (user-trans-method t iface name)
-  (cond ((jrec? t) (and (jrec-type-isa? t iface) (jrec-method t name)))
-        ((jreify? t) (and (reify-isa? t iface) (reify-method-ref t name)))
-        (else #f)))
+;; A deftype or reify implementing the clojure.lang.ITransient* interfaces
+;; (flatland's TransientOrderedMap/Set) is not a jolt-transient — the transient ops
+;; route to its method NAME of IFACE (records-coll.ss own-iface-method).
 
 (define (jolt-persistent! t)
   (cond
@@ -310,7 +304,7 @@
           (let ((buf (jolt-transient-buf t)))
             (make-proved-pset (make-pmap (if (enode? buf) (enode-freeze buf) buf) (jolt-transient-n t))
                               (eq? active stable-set-marker)))))))
-    ((user-trans-method t "clojure.lang.ITransientCollection" "persistent") => (lambda (m) (jolt-invoke m t)))
+    ((own-iface-method t "clojure.lang.ITransientCollection" "persistent" 1) => (lambda (m) (jolt-invoke m t)))
     (else (jolt-trans-check t "persistent!"))))
 
 ;; --- in-place mutation -------------------------------------------------------
@@ -451,7 +445,7 @@
        ((set) (tset-put! t x) t)
        ((map) (tmap-conj-entry! t x) t)
        ((fun) (fun-conj t x))))
-    ((user-trans-method t "clojure.lang.ITransientCollection" "conj") => (lambda (m) (jolt-invoke m t x)))
+    ((own-iface-method t "clojure.lang.ITransientCollection" "conj" 2) => (lambda (m) (jolt-invoke m t x)))
     (else (jolt-trans-check t "conj!") t)))
 (define jolt-conj!
   (case-lambda
@@ -476,17 +470,17 @@
        ((vec) (tvec-assoc1! t k v) t)
        ((fun) (fun-shape-check t "assoc!" 'map 'vec) (make-fun-transient (jolt-assoc (fun-coll! t) k v)))
        (else (jolt-trans-cast-throw t "assoc!"))))
-    ((user-trans-method t "clojure.lang.ITransientAssociative" "assoc") => (lambda (m) (jolt-invoke m t k v)))
+    ((own-iface-method t "clojure.lang.ITransientAssociative" "assoc" 3) => (lambda (m) (jolt-invoke m t k v)))
     (else (jolt-trans-check t "assoc!") t)))
 (define jolt-assoc!
   (case-lambda
     ((t)
-     (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/assoc!"))
+     (jolt-arity-error-name "clojure.core/assoc!" 1))
     ((t k v) (jolt-assoc-one! t k v))
     ((t k1 v1 k2 v2) (jolt-assoc-one! (jolt-assoc-one! t k1 v1) k2 v2))
     ((t . kvs0)
      (cond
-       ((user-trans-method t "clojure.lang.ITransientAssociative" "assoc")
+       ((own-iface-method t "clojure.lang.ITransientAssociative" "assoc" 3)
         (let ((kvs (assoc-pad kvs0)))
           (when (odd? (length kvs))
             (throw-jvm (quote IllegalArgumentException) "assoc!: no value supplied for key"))
@@ -496,9 +490,7 @@
         (jolt-trans-check t "assoc!")
         (let ((kvs (assoc-pad kvs0)))
           (when (odd? (length kvs))
-            (throw-jvm (quote ArityException)
-                       (string-append "Wrong number of args (" (jvm-arity-count (fx+ 1 (length kvs0)))
-                                      ") passed to: clojure.core/assoc!")))
+            (jolt-arity-error-name "clojure.core/assoc!" (fx+ 1 (length kvs0))))
           (case (jolt-transient-kind t)
             ((map) (let lp ((xs kvs)) (unless (null? xs) (tmap-put! t (car xs) (cadr xs)) (lp (cddr xs)))) t)
             ((vec) (let lp ((xs kvs)) (unless (null? xs) (tvec-assoc1! t (car xs) (cadr xs)) (lp (cddr xs)))) t)
@@ -516,13 +508,13 @@
        ((map) (tmap-del! t k) t)
        ((fun) (fun-shape-check t "dissoc!" 'map) (make-fun-transient (jolt-dissoc (fun-coll! t) k)))
        (else (jolt-trans-cast-throw t "dissoc!"))))
-    ((user-trans-method t "clojure.lang.ITransientMap" "without") => (lambda (m) (jolt-invoke m t k)))
+    ((own-iface-method t "clojure.lang.ITransientMap" "without" 2) => (lambda (m) (jolt-invoke m t k)))
     (else (jolt-trans-check t "dissoc!") t)))
 (define (jolt-dissoc! t . ks)
   (cond
     ((null? ks)
-     (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/dissoc!"))
-    ((user-trans-method t "clojure.lang.ITransientMap" "without")
+     (jolt-arity-error-name "clojure.core/dissoc!" 1))
+    ((own-iface-method t "clojure.lang.ITransientMap" "without" 2)
      (fold-left jolt-dissoc-one! t ks))
     (else
   (jolt-trans-check t "dissoc!")
@@ -538,11 +530,11 @@
        ((set) (thash-del! t x) t)
        ((fun) (fun-shape-check t "disj!" 'set) (make-fun-transient (jolt-disj (fun-coll! t) x)))
        (else (jolt-trans-cast-throw t "disj!"))))
-    ((user-trans-method t "clojure.lang.ITransientSet" "disjoin") => (lambda (m) (jolt-invoke m t x)))
+    ((own-iface-method t "clojure.lang.ITransientSet" "disjoin" 2) => (lambda (m) (jolt-invoke m t x)))
     (else (jolt-trans-check t "disj!") t)))
 (define (jolt-disj! t . xs)
   (cond
-    ((user-trans-method t "clojure.lang.ITransientSet" "disjoin")
+    ((own-iface-method t "clojure.lang.ITransientSet" "disjoin" 2)
      (fold-left jolt-disj-one! t xs))
     (else
   (jolt-trans-check t "disj!")
@@ -552,7 +544,7 @@
     (else (jolt-trans-cast-throw t "disj!"))))))
 (define (jolt-pop! t)
   (cond
-    ((user-trans-method t "clojure.lang.ITransientVector" "pop") => (lambda (m) (jolt-invoke m t)))
+    ((own-iface-method t "clojure.lang.ITransientVector" "pop" 1) => (lambda (m) (jolt-invoke m t)))
     (else
   (jolt-trans-check t "pop!")
   (case (jolt-transient-kind t)

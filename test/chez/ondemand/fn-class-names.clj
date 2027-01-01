@@ -20,3 +20,14 @@
 (println (= (class (:f in-a)) (class (:f in-b))) (= (class (:r in-a)) (class (:r in-b)))
          (instance? Runnable (:r in-b)))
 (println (class (:f in-a)) (class (:f in-b)) (class (:f in-c)))
+;; A reify names its class after the code it sits in, and so does a fn in a type's
+;; method, whose class is the type's.
+(defprotocol Named (nm [_]))
+(defn in-fn [] (reify Named (nm [_] 1)))
+(defn in-fn-fn [] (fn [] (reify Named (nm [_] 1))))
+(deftype OfType [a] Named (nm [_] [(fn [] 1) (reify Named (nm [_] 2)) (fn [] (reify Named (nm [_] 3)))]))
+(defrecord OfRecord [a] Named (nm [_] [(fn [] 1) (reify Named (nm [_] 2))]))
+(defn in-reify [] (reify Named (nm [_] (reify Named (nm [_] (fn [] 1))))))
+(println (class (in-fn)) (class ((in-fn-fn))) (class (reify Named (nm [_] 1))))
+(println (mapv class (nm (->OfType 1))) (class ((nth (nm (->OfType 1)) 2))) (mapv class (nm (->OfRecord 1))))
+(println (class (nm (in-reify))) (class (nm (nm (in-reify)))) (= (class (in-fn)) (class (in-fn))))

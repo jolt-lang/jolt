@@ -166,8 +166,11 @@
 
 ;; --- byte elements stay signed, whichever door they came in -------------------
 (is "byte narrowing at every entry point"
-    "[(vec (byte-array [200 -1 127])) (let [a (byte-array 2)] (aset a 0 200) (aset a 1 300) (vec a)) (vec (into-array Byte/TYPE [200])) (let [a (byte-array 1)] (java.util.Arrays/fill a 200) (vec a))]"
-    "[[-56 -1 127] [-56 44] [-56] [-56]]")
+    "[(vec (byte-array [200 -1 127])) (let [a (byte-array 2)] (aset a 0 200) (aset a 1 300) (vec a)) (let [a (byte-array 1)] (java.util.Arrays/fill a 200) (vec a))]"
+    "[[-56 -1 127] [-56 44] [-56]]")
+(is "into-array casts to a byte, which 200 is not"
+    "[(vec (into-array Byte/TYPE [-56 -1 127])) (try (into-array Byte/TYPE [200]) (catch IllegalArgumentException e (ex-message e)))]"
+    "[[-56 -1 127] Value out of range for byte: 200]")
 (is "and round-trip through a String and back"
     "(let [bs (byte-array [-1 0 127 -128 65])] (vec (.getBytes (String. bs \"ISO-8859-1\") \"ISO-8859-1\")))"
     "[-1 0 127 -128 65]")
@@ -254,7 +257,7 @@
 ;; Long literal falls to its seq branch) — the :permissive divergence already on
 ;; record for the byte store, recorded again for this door in known-divergences.
 (is "a scalar byte init narrows"          "(vec (byte-array 3 200))"             "[-56 -56 -56]")
-;; The seq form must not box a typed backing: it packs through na-list->backing,
+;; The seq form must not box a typed backing: it packs through na-fill,
 ;; the same door (T-array coll) uses, so the representation is the kind's own.
 (backing "char-array with a scalar init"  "(char-array 3 \\.)"       'string)
 (backing "char-array with a seq init"     "(char-array 3 [\\a \\b])" 'string)

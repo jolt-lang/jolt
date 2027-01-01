@@ -82,8 +82,10 @@ inline-body 21
 regexanchorprims 21
 zlibunit 21
 corpustraced 130
+corpusbuilt 250
 unittraced 165
 ondemand 20
+ondemandreads 25
 guardedinline 20
 hostnilprim 20
 numwp 20
@@ -140,7 +142,7 @@ vfaslceiling 11
 winplatform 11
 buildscaling 10
 gosm 10
-lazyretain 10
+lazyretain 28
 oparity 10
 arithsource 10
 loopsource 13
@@ -202,11 +204,13 @@ loadercache 2
 noexecsmoke 2
 nsaudit 2
 readscaling 2
+tablelockcheck 2
 winpath 2
 adaptercheck 1
 chunkscaling 1
 errorkinds 1
 gambitgencheck 1
+guardcheck 1
 ioerrno 1
 irvalidate 1
 lockcheck 1
@@ -235,6 +239,7 @@ hostprops 0
 manifestcheck 0
 mirrordrift 0
 mmepochcheck 0
+threadparamcheck 0
 noticecheck 0
 readmecheck 0
 regexdfacheck 0

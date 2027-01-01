@@ -50,38 +50,36 @@
                  (loop (cdr bvs) (+ off (bytevector-length (car bvs)))))))))
 
 ;; A name or comment in the archive's charset (ZipCoder.getBytes): UTF-8, or the
-;; charset the constructor was given, through the String encoder.
+;; charset the constructor was given, which must have every character of it: two names
+;; would be one otherwise.
 (define (zipout-encode st s)
   (if (zipout-coder st)
-      (charset-encode-bv s (zipout-coder st))
+      (jolt-catch-when (e ((zip-thrown? e "java.nio.charset.CharacterCodingException")
+                           (throw-exc "java.lang.IllegalArgumentException" (jolt-throw-condition-value e))))
+        (charset-encode-report s (zipout-coder st)))
       (string->utf8 s)))
 
-;; The entry's extra field as written: the bytes it carries, less any Zip64 or
-;; timestamp block, plus the extended-timestamp block (0x5455) for an entry
-;; whose time was set as an mtime (lines 490-518, 592-612; ZipUtils lines
-;; 217-245). The JDK writes the block in the local header with the flag and
-;; mtime only, and the same in the central directory.
+;; The entry's extra field as written: the extended-timestamp block (0x5455) for an
+;; entry whose time was set as an mtime, then the bytes it carries, less any Zip64 or
+;; timestamp block (writeExtra); what is no block stays as it is. The JDK writes the
+;; timestamp in the local header with the flag and mtime only, and the same in the
+;; central directory.
 (define zip-extid-zip64 #x0001)
-(define zip-extid-ntfs #x000a)
 (define zip-extid-extt #x5455)
+(define (zip-extra-kept given)
+  (define n (bytevector-length given))
+  (define (u16 at) (bytevector-u16-ref given at (endianness little)))
+  (define (piece start end)
+    (let ((b (make-bytevector (- end start)))) (bytevector-copy! given start b 0 (- end start)) b))
+  (let loop ((off 0) (acc '()))
+    (let ((end (if (<= (+ off 4) n) (+ off 4 (u16 (+ off 2))) (+ n 1))))
+      (if (<= end n)
+          (loop end (if (memv (u16 off) (list zip-extid-zip64 zip-extid-extt)) acc (cons (piece off end) acc)))
+          (apply zip-cat (reverse (cons (piece off n) acc)))))))
 (define (zipout-extra-bytes e)
-  (let* ((given (let ((x (zentry-extra e)))
-                  (if (jolt-nil? x) (make-bytevector 0) (zip-bytes "extra" x))))
-         (kept (let loop ((off 0) (acc '()))
-                 (if (> (+ off 4) (bytevector-length given))
-                     (apply zip-cat (reverse acc))
-                     (let* ((tag (bytevector-u16-ref given off (endianness little)))
-                            (sz (bytevector-u16-ref given (+ off 2) (endianness little)))
-                            (end (min (bytevector-length given) (+ off 4 sz))))
-                       (loop end
-                             (if (memv tag (list zip-extid-zip64 zip-extid-ntfs zip-extid-extt))
-                                 acc
-                                 (cons (let ((b (make-bytevector (- end off))))
-                                         (bytevector-copy! given off b 0 (- end off))
-                                         b)
-                                       acc)))))))
+  (let* ((given (zentry-extra e))
+         (kept (if (jolt-nil? given) (make-bytevector 0) (zip-extra-kept (zip-bytes "extra" given))))
          (mtime (zentry-mtime e)))
-    ;; the timestamp block first, then the entry's own blocks (writeExtra)
     (if mtime
         (zip-cat (zip-le16 zip-extid-extt) (zip-le16 5) (make-bytevector 1 1)
                  (zip-le32 (file-time-to mtime 1000000000))
@@ -140,14 +138,16 @@
                         (if (> (bytevector-length bv) #xffff)
                             (let ((c (make-bytevector #xffff))) (bytevector-copy! bv 0 c 0 #xffff) c)
                             bv))))
-         (deflated? (= (zentry-method e) zip-deflated)))
+         (version (if (= (zentry-method e) zip-deflated) 20 10))
+         (mode (zentry-mode e)))
     (when (or (>= (zentry-size e) #xffffffff) (>= (zentry-csize e) #xffffffff)
               (>= (xentry-offset x) #xffffffff))
       (zip-throw "java.util.zip.ZipException" "Zip64 entries are not supported"))
     (zipout-write! z
       (zip-cat (zip-le32 zip-censig)
-               (zip-le16 (if deflated? 20 10))            ; version made by
-               (zip-le16 (if deflated? 20 10))            ; version needed to extract
+               ;; version made by, with the system whose file attributes these are
+               (zip-le16 (if mode (bitwise-ior zip-made-by-unix version) version))
+               (zip-le16 version)                         ; version needed to extract
                (zip-le16 flag)
                (zip-le16 (zentry-method e))
                (zip-le32 (zentry-xdostime e))
@@ -159,7 +159,7 @@
                (zip-le16 (bytevector-length comment))
                (zip-le16 0)                               ; starting disk number
                (zip-le16 0)                               ; internal file attributes
-               (zip-le32 0)                               ; external file attributes
+               (zip-le32 (if mode (bitwise-arithmetic-shift-left mode 16) 0)) ; external file attributes
                (zip-le32 (xentry-offset x))
                name extra comment))))
 
@@ -222,14 +222,15 @@
 ;; Not ZipOutputStream API: ZipFileSystem's copy of an entry nobody changed,
 ;; its compressed bytes RAW written as they are under its own method, sizes and
 ;; CRC (set on E), with no inflate and deflate in between. The zip filesystem's
-;; write-back (zipfs.ss) uses it. SRC-FLAG is the entry's general purpose flag
-;; in the archive it comes from: its compression option bits (1-2, the level a
-;; DEFLATED entry was made at) go with the bytes they describe, as the JDK's
-;; copy keeps them. Not bit 3: the sizes go in this local header, with no data
-;; descriptor after the bytes. Bit 11, UTF-8 names, is this writer's own.
+;; write-back (zipfs.ss) uses it. The compression option bits of the entry's
+;; general purpose flag (1-2, the level a DEFLATED entry was made at) go with the
+;; bytes they describe, as the JDK's copy keeps them. Not bit 3: the sizes go in
+;; this local header, with no data descriptor after the bytes. Bit 11, UTF-8
+;; names, is this writer's own.
 (define zip-raw-copy-flag-bits #x6)
-(define (zipout-put-raw-entry! self z e raw src-flag)
-  (let ((st (zipout-of z)) (ent (zentry-of e)))
+(define (zipout-put-raw-entry! self z e raw)
+  (let* ((st (zipout-of z)) (ent (zentry-of e))
+         (src (zentry-origin ent)) (src-flag (if src (zdirent-flag src) 0)))
     (zipout-ensure-open z)
     (when (zipout-current st) (zipout-close-entry! self z))
     (when (= (zentry-xdostime ent) -1)
@@ -378,8 +379,8 @@
    (cons "putNextEntry"
          (zipout-method-of "putNextEntry" '(1)
            (lambda (self z e)
-             (cond ((jolt-nil? e) (zip-throw "java.lang.NullPointerException" #f))
-                   ((zip-entry? e) (zipout-put-next-entry! self z e) jolt-nil)
+             (cond ((zip-entry? e) (zipout-put-next-entry! self z e) jolt-nil)
+                   ((jolt-nil? e) (zipout-ensure-open z) (zip-throw "java.lang.NullPointerException" #f))
                    (else (zip-class-cast e "java.util.zip.ZipEntry"))))))
    (cons "closeEntry"
          (zipout-method-of "closeEntry" '(0)
@@ -419,4 +420,6 @@
 ;; A zero-length write is nothing (line 331), which the frame already skips.
 
 (hashtable-set! jhost-tag->fqn "zip-output-stream" "java.util.zip.ZipOutputStream")
+(register-class-statics! "java.util.zip.ZipOutputStream"
+  (list (cons "STORED" (->num 0)) (cons "DEFLATED" (->num 8))))
 (reg-ctor! '("ZipOutputStream" "java.util.zip.ZipOutputStream") make-zip-output-stream)

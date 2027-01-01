@@ -2,7 +2,7 @@
 ;; directory index it and the loader's jar roots share.
 ;;
 ;; A zipdir is one archive's central directory, read once: every entry's name,
-;; method, sizes, CRC, times, extra field, comment and local-header offset,
+;; method, sizes, CRC, times, mode, extra field, comment and local-header offset,
 ;; keyed by name. An entry's bytes are read on demand from a fresh port on the
 ;; file, positioned at the local header, so two readers of one archive share
 ;; nothing but the index; the index itself is immutable once built. The loader
@@ -29,6 +29,7 @@
 (define zip64-lochdr 20)
 (define zip-end-maxlen (+ #xFFFF zip-endhdr))
 (define zip64-magiccount #xFFFF)
+(define zip-made-by-unix (bitwise-arithmetic-shift-left 3 8))   ; in "version made by"
 (define zip-open-read 1)
 (define zip-open-delete 4)
 
@@ -37,7 +38,7 @@
   (fields path      ; the archive's path, as opened
           coder     ; the charset's canonical name for names and comments, or #f for UTF-8
           comment   ; the archive comment's bytes, or #f — decoded when asked for
-          table     ; name -> zdirent
+          table     ; name -> zdirent, the last of its name
           order)    ; vector of zdirent, in central-directory order
   (nongenerative jolt-zipdir-v1))
 
@@ -56,9 +57,11 @@
       (zip-decode-utf8 bv)
       (zip-decode-charset bv coder)))
 
+;; MODE is the Unix mode (st_mode) in an entry made on Unix, else #f; HOME the table of
+;; the zipdir it belongs to.
 (define-record-type zdirent
-  (fields name method flag crc csize size xdostime extra comment loc-offset)
-  (nongenerative jolt-zdirent-v1))
+  (fields name method flag crc csize size xdostime mode extra comment loc-offset home)
+  (nongenerative jolt-zdirent-v2))
 
 (define (zipdir-size d) (vector-length (zipdir-order d)))
 
@@ -72,6 +75,8 @@
              (hashtable-ref (zipdir-table d) (string-append name "/") #f)))))
 
 (define (zipdir-has? d name) (and (hashtable-ref (zipdir-table d) name #f) #t))
+;; Is ENT one of D's own entries?
+(define (zipdir-holds? d ent) (eq? (zdirent-home ent) (zipdir-table d)))
 
 ;; Every entry name, in central-directory order.
 (define (zipdir-names d)
@@ -199,6 +204,8 @@
   ;; Files.readAttributes, before the open); one that is there but cannot be
   ;; opened is the RandomAccessFile's FileNotFoundException, "(Permission
   ;; denied)" as the JDK spells the EACCES it got
+  (when (file-directory? path)
+    (zip-throw "java.io.FileNotFoundException" (string-append (or name path) " (Is a directory)")))
   (let ((in (guard (e (#t (if (file-exists? path)
                               (zip-throw "java.io.FileNotFoundException"
                                          (string-append (or name path) " (Permission denied)"))
@@ -241,7 +248,8 @@
                          (zip-zerror "invalid CEN header (bad header size)"))
                        (unless (= (zip-u32 cen pos) zip-censig)
                          (zip-zerror "invalid CEN header (bad signature)"))
-                       (let* ((flag (zip-u16 cen (+ pos 8)))
+                       (let* ((made-by (zip-u16 cen (+ pos 4)))
+                              (flag (zip-u16 cen (+ pos 8)))
                               (method (zip-u16 cen (+ pos 10)))
                               (xdostime (zip-u32 cen (+ pos 12)))
                               (crc (zip-u32 cen (+ pos 16)))
@@ -250,6 +258,8 @@
                               (nlen (zip-u16 cen (+ pos 28)))
                               (elen (zip-u16 cen (+ pos 30)))
                               (clen (zip-u16 cen (+ pos 32)))
+                              (mode (and (= (bitwise-and made-by #xff00) zip-made-by-unix)
+                                         (zip-u16 cen (+ pos 40))))
                               (off (zip-u32 cen (+ pos 42)))
                               (hlen (+ zip-cenhdr nlen elen clen)))
                          (when (not (zero? (bitwise-and flag 1)))
@@ -272,18 +282,18 @@
                                          (if extra (zip64-extra-fields extra size csize off) (values #f #f #f))))
                              (let ((ent (make-zdirent name method flag crc
                                                       (or csize64 csize) (or size64 size)
-                                                      xdostime extra
+                                                      xdostime mode extra
                                                       (and comment-bv (decode comment-bv flag))
-                                                      (+ locpos (or off64 off)))))
+                                                      (+ locpos (or off64 off))
+                                                      table)))
                                ;; the local header must lie before the central
                                ;; directory (the JDK finds out when the entry is
                                ;; opened: initDataOffset's "invalid LOC header")
                                (when (> (+ (zdirent-loc-offset ent) zip-lochdr) cenpos)
                                  (zip-zerror "invalid CEN header (bad header size)"))
-                               ;; a name that appears twice keeps the first (a
-                               ;; hashtable-ref finds it); every one is enumerated
-                               (unless (hashtable-ref table name #f)
-                                 (hashtable-set! table name ent))
+                               ;; of several entries of one name a lookup finds the
+                               ;; last, as the JDK's does; every one is enumerated
+                               (hashtable-set! table name ent)
                                (loop (+ pos hlen) (cons ent acc)))))))))))))))
       (lambda () (close-port in)))))
 
@@ -364,22 +374,16 @@
 ;; The scope closes its readers on any exit but a fiber park: a preemption can
 ;; land inside a read, which resumes on the same reader.
 ;;
-;; The parameter holds (thread-id . readers) and a scope answers only on the
-;; thread that opened it. A forked thread starts with its creator's parameter
-;; values, so a thread a namespace's top level starts would otherwise share the
-;; require's unlocked table, and once the require closed it, open readers into it
-;; that nothing closes.
-(define zipdir-read-scope (make-thread-parameter #f))
-(define (zipdir-scope-readers)
-  (let ((s (zipdir-read-scope)))
-    (and s (eqv? (car s) (get-thread-id)) (cdr s))))
+;; The table of readers has no lock and is the opening thread's alone: a thread a
+;; namespace's top level starts has no scope, and reads through a reader of its own.
+(define zipdir-read-scope (sa-make-fresh-parameter #f))
 (define (call-with-zipdir-read-scope thunk)
-  (if (zipdir-scope-readers)
+  (if (zipdir-read-scope)
       (thunk)
       (let ((readers (make-eq-hashtable)))
         (dynamic-wind
           jolt-finally-in
-          (lambda () (parameterize ((zipdir-read-scope (cons (get-thread-id) readers))) (thunk)))
+          (lambda () (parameterize ((zipdir-read-scope readers)) (thunk)))
           (lambda ()
             (let-values (((ds rs) (hashtable-entries readers)))
               (hashtable-clear! readers)
@@ -397,7 +401,7 @@
 ;; The compressed bytes of ENT: through the scope's reader when one is open,
 ;; else from a reader opened for the call.
 (define (zipdir-raw-bytes d ent)
-  (let ((readers (zipdir-scope-readers)))
+  (let ((readers (zipdir-read-scope)))
     (if readers
         (zipdir-raw-bytes-via (car (zipdir-scoped-reader readers d)) ent)
         (let-values (((read-at! close!) (zipdir-file-reader (zipdir-path d))))
@@ -593,7 +597,9 @@
       (zentry-csize-set! z (zdirent-csize ent))
       (zentry-size-set! z (zdirent-size ent))
       (when (zdirent-extra ent) (zentry-set-extra0! z (zdirent-extra ent)))
-      (when (zdirent-comment ent) (zentry-comment-set! z (zdirent-comment ent))))
+      (when (zdirent-comment ent) (zentry-comment-set! z (zdirent-comment ent)))
+      (zentry-mode-set! z (zdirent-mode ent))
+      (zentry-origin-set! z ent))
     e))
 
 ;; ZipFile(String) | ZipFile(File) | ZipFile(File, int) | ZipFile(String, Charset)
@@ -632,10 +638,7 @@
                        (values (file-arg (car args)) (charset-arg (caddr args))))
                   (else (no-ctor)))))
     (let* ((path (jfile-fs name))
-           (dir (if (and (file-exists? path) (file-directory? path))
-                    (zip-throw "java.io.FileNotFoundException"
-                               (string-append name " (Is a directory)"))
-                    (zipdir-read path coder name))))
+           (dir (zipdir-read path coder name)))
       (let-values (((read-at! close!) (zipdir-file-reader path)))
         (make-jhost "zip-file" (vector dir name #f (make-weak-eq-hashtable) read-at! close! (make-mutex)))))))
 
@@ -656,19 +659,48 @@
   (when (jolt-nil? entry) (zip-throw "java.lang.NullPointerException" "entry"))
   (unless (zip-entry? entry) (zip-class-cast entry "java.util.zip.ZipEntry"))
   (zfile-ensure-open self)
-  (zfile-input-stream-named self (zentry-name (zentry-of entry))))
-(define (zfile-input-stream-named self name)
-  (let ((ent (zipdir-lookup (zfile-dir self) name)))
+  (zfile-input-stream-of self entry (zentry-name (zentry-of entry))))
+;; The stream of the archive's entry NAME for ENTRY: of the very one ENTRY was read
+;; from, when the archive holds it, since another may have the same name.
+(define (zfile-input-stream-of self entry name)
+  (let* ((dir (zfile-dir self))
+         (origin (zentry-origin (zentry-of entry)))
+         (ent (if (and origin (string=? (zdirent-name origin) name) (zipdir-holds? dir origin))
+                  origin
+                  (zipdir-lookup dir name))))
     (if (not ent)
         jolt-nil
-        (let ((s (zipdir-entry-stream (zfile-dir self) ent (zfile-reader self) (lambda () #f))))
+        (let ((s (zipdir-entry-stream dir ent (zfile-reader self) (lambda () #f))))
           (jolt-with-mutex (zfile-mutex self)
             (hashtable-set! (zfile-streams self) s #t))
           s))))
 
+;; What entries() answers for every archive: an Enumeration that is its own Iterator.
+;; It asks that the archive is open only for an element. State: #(ensure-open entry-of
+;; items mutex), an item for each entry not handed out yet, made an entry by ENTRY-OF.
+(define (zip-enumeration ensure-open entry-of items)
+  (ensure-open)
+  (make-jhost "zip-enumeration" (vector ensure-open entry-of items (make-mutex))))
+(define (zip-enum-more? self) (pair? (vector-ref (jhost-state self) 2)))
+(define (zip-enum-next! self)
+  (let ((state (jhost-state self)))
+    (jolt-with-mutex (vector-ref state 3)
+      ((vector-ref state 0))
+      (let ((items (vector-ref state 2)))
+        (when (null? items) (throw-jvm 'NoSuchElementException jolt-nil))
+        (vector-set! state 2 (cdr items))
+        ((vector-ref state 1) (car items))))))
+(register-host-methods! "zip-enumeration"
+  (list (cons "hasMoreElements" zip-enum-more?)
+        (cons "nextElement" zip-enum-next!)
+        (cons "hasNext" zip-enum-more?)
+        (cons "next" zip-enum-next!)
+        (cons "asIterator" (lambda (self) self))))
+(hashtable-set! jhost-tag->fqn "zip-enumeration" "java.util.zip.ZipFile$ZipEntryIterator")
+
 (define (zfile-entries self)
-  (zfile-ensure-open self)
-  (list->cseq (map zdirent->entry (vector->list (zipdir-order (zfile-dir self))))))
+  (zip-enumeration (lambda () (zfile-ensure-open self)) zdirent->entry
+                   (vector->list (zipdir-order (zfile-dir self)))))
 ;; stream(): the entries in the same order, read when the stream is consumed
 (define (zfile-stream self)
   (zfile-ensure-open self)
@@ -743,7 +775,7 @@
                    (bytevector-length (if (bytevector? content) content (string->utf8 content)))))
          (entry (make-jhost "jar-file-entry"
                             (make-zentry name -1 -1 size size 0 jolt-nil jolt-nil (make-file-time 0)))))
-    (hashtable-set! zentry-real-names (zentry-of entry) source)
+    (zentry-side-set! zentry-real-names (zentry-of entry) source)
     entry))
 
 
@@ -860,16 +892,19 @@
 ;; from when a multi-release lookup picked one (getName is the name asked for).
 (define zentry-jars (make-weak-eq-hashtable))
 (define (jar-entry-for self real name)
-  (let ((entry (if (jar-on-disk? self)
-                   (let ((e (zdirent->entry (zipdir-lookup (zfile-dir self) real))))
-                     (zentry-name-set! (zentry-of e) name)
-                     (make-jhost "jar-file-entry" (jhost-state e)))
-                   (let ((directory? (let ((n (string-length real)))
-                                       (and (fx>? n 0) (char=? (string-ref real (fx- n 1)) #\/)))))
-                     (make-embedded-jar-entry name directory? real)))))
-    (hashtable-set! zentry-real-names (zentry-of entry) real)
-    (hashtable-set! zentry-jars (zentry-of entry) self)
-    entry))
+  (if (jar-on-disk? self)
+      (jar-disk-entry self (zipdir-lookup (zfile-dir self) real) name)
+      (let ((directory? (let ((n (string-length real)))
+                          (and (fx>? n 0) (char=? (string-ref real (fx- n 1)) #\/)))))
+        (jar-entry-of self (make-embedded-jar-entry name directory? real) real))))
+(define (jar-disk-entry self ent name)
+  (let ((e (zdirent->entry ent)))
+    (zentry-name-set! (zentry-of e) name)
+    (jar-entry-of self (make-jhost "jar-file-entry" (jhost-state e)) (zdirent-name ent))))
+(define (jar-entry-of self entry real)
+  (zentry-side-set! zentry-real-names (zentry-of entry) real)
+  (zentry-side-set! zentry-jars (zentry-of entry) self)
+  entry)
 ;; getEntry / getJarEntry. A multi-release jar looks a null name up as a
 ;; versioned one first, which is where the JDK's NullPointerException comes from.
 (define (jar-get-entry self name)
@@ -880,7 +915,13 @@
     (jar-ensure-open self)
     (let-values (((real versioned?) (jar-selected-name self name)))
       (if real (jar-entry-for self real (if versioned? name real)) jolt-nil))))
-(define (jar-raw-entry self name) (jar-entry-for self name name))
+;; What makes an entry of an item, and an item for every entry in the archive's order:
+;; two entries of one name are two items.
+(define (jar-entry-items self)
+  (if (jar-on-disk? self)
+      (values (lambda (ent) (jar-disk-entry self ent (zdirent-name ent)))
+              (vector->list (zipdir-order (zfile-dir self))))
+      (values (lambda (name) (jar-entry-for self name name)) (jar-names self))))
 ;; getInputStream(ZipEntry): a JarFileEntry reads the entry it was read from;
 ;; any other entry reads its own name.
 (define (jar-get-input-stream self entry)
@@ -888,27 +929,23 @@
   (unless (zip-entry? entry) (zip-class-cast entry "java.util.zip.ZipEntry"))
   (jar-ensure-open self)
   (let ((name (or (and (string=? (jhost-tag entry) "jar-file-entry")
-                       (hashtable-ref zentry-real-names (zentry-of entry) #f))
+                       (zentry-side-ref zentry-real-names (zentry-of entry)))
                   (zentry-name (zentry-of entry)))))
     (if (jar-on-disk? self)
-        (zfile-input-stream-named self name)
+        (zfile-input-stream-of self entry name)
         (embedded-jar-input-stream-named self name))))
 (define (jar-entries self)
-  (jar-ensure-open self)
-  (if (jar-on-disk? self)
-      (list->cseq (map (lambda (name) (jar-raw-entry self name)) (jar-names self)))
-      (make-jhost "embedded-jar-enumeration"
-                  (vector self (map (lambda (name) (jar-raw-entry self name)) (jar-names self))))))
-;; A stream of the entries NAMES (a thunk) gives, each looked up by LOOKUP when
-;; the stream is consumed; a name it finds nothing for is dropped.
-(define (jar-lazy-stream self names lookup)
+  (let-values (((entry-of items) (jar-entry-items self)))
+    (zip-enumeration (lambda () (jar-ensure-open self)) entry-of items)))
+;; A stream of the entries the thunk ENTRIES lists when the stream is consumed.
+(define (jar-lazy-stream self entries)
   (jar-ensure-open self)
   (make-stream 'ref
     (st-lazy (lambda ()
                (jar-ensure-open self)
-               (jolt-seq (list->cseq (filter (lambda (e) (not (jolt-nil? e)))
-                                             (map (lambda (name) (lookup self name)) (names)))))))))
-(define (jar-stream self) (jar-lazy-stream self (lambda () (jar-names self)) jar-raw-entry))
+               (jolt-seq (list->cseq (entries)))))))
+(define (jar-stream self)
+  (jar-lazy-stream self (lambda () (let-values (((entry-of items) (jar-entry-items self))) (map entry-of items)))))
 ;; JarFile.versionedStream: each entry's base name (a versioned entry above the
 ;; jar's version, a malformed version or a bare version directory is dropped),
 ;; first occurrence kept, then looked up at the jar's version -- which drops a
@@ -929,7 +966,10 @@
                 (loop (cdr names) acc)))))))
 (define (jar-versioned-stream self)
   (if (jar-multi-release? self)
-      (jar-lazy-stream self (lambda () (jar-versioned-names self)) jar-get-entry)
+      (jar-lazy-stream self
+        (lambda ()
+          (filter (lambda (e) (not (jolt-nil? e)))
+                  (map (lambda (name) (jar-get-entry self name)) (jar-versioned-names self)))))
       (jar-stream self)))
 ;; META-INF/versions/N/rest -> (N . rest), #f for anything else
 (define (jar-versioned-part name)
@@ -981,24 +1021,6 @@
           (jolt-with-mutex (embedded-jar-mutex self)
             (hashtable-set! (embedded-jar-streams self) stream #t))
           stream))))
-
-(register-host-methods! "embedded-jar-enumeration"
-  (list
-   (cons "hasMoreElements"
-         (lambda (self)
-           (let ((state (jhost-state self)))
-             (embedded-jar-ensure-open (vector-ref state 0))
-             (pair? (vector-ref state 1)))))
-   (cons "nextElement"
-         (lambda (self)
-           (let ((state (jhost-state self)))
-             (embedded-jar-ensure-open (vector-ref state 0))
-             (when (null? (vector-ref state 1))
-               (zip-throw "java.util.NoSuchElementException" "embedded archive enumeration exhausted"))
-             (let ((entry (car (vector-ref state 1))))
-               (vector-set! state 1 (cdr (vector-ref state 1)))
-               entry))))))
-(hashtable-set! jhost-tag->fqn "embedded-jar-enumeration" "java.util.Enumeration")
 
 (define (embedded-jar-close self)
   (unless (embedded-jar-closed? self)
@@ -1088,14 +1110,14 @@
   (list
    (zentry-member "getAttributes"
                   (lambda (self)
-                    (let* ((jar (hashtable-ref zentry-jars (zentry-of self) #f))
+                    (let* ((jar (zentry-side-ref zentry-jars (zentry-of self)))
                            (manifest (if jar (jar-manifest jar) jolt-nil)))
                       (if (jolt-nil? manifest)
                           jolt-nil
                           (manifest-entry manifest (zentry-name (zentry-of self)))))))
    (zentry-member "getRealName"
                   (lambda (self)
-                    (or (hashtable-ref zentry-real-names (zentry-of self) #f)
+                    (or (zentry-side-ref zentry-real-names (zentry-of self))
                         (zentry-name (zentry-of self)))))))
 (register-host-methods! "embedded-jar-file"
   (append
@@ -1116,3 +1138,5 @@
         (cons "runtimeVersion" jolt-runtime-version)))
 (reg-ctor! '("JarFile" "java.util.jar.JarFile") make-jar-file)
 (reg-ctor! '("JarEntry" "java.util.jar.JarEntry") make-jar-entry)
+(register-class-statics! "java.util.jar.JarEntry"
+  (list (cons "STORED" (->num 0)) (cons "DEFLATED" (->num 8))))

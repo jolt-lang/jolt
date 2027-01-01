@@ -49,6 +49,17 @@
           n   (.read (.getInputStream client) buf 0 16)]
       (check-eq "roundtrip server->client" (String. buf 0 n "UTF-8") "pong"))))
 
+;; a nil array is refused before the stream is asked anything, closed or not
+(with-pair
+  (fn [server client conn]
+    (let [in (.getInputStream client) out (.getOutputStream client) ^bytes none nil
+          refusals (fn [] (mapv (fn [f] (try (f) (catch NullPointerException e (.getMessage e))))
+                                [#(.read in none) #(.read in none 0 1) #(.write out none) #(.write out none 0 1)]))
+          named (vec (repeat 4 "Cannot read the array length because \"b\" is null"))]
+      (check-eq "a nil array on a socket's streams" (refusals) named)
+      (.close client)
+      (check-eq "a nil array on a closed socket's streams" (refusals) named))))
+
 ;; hostname resolution (gethostbyname path)
 (let [server (java.net.ServerSocket. 0)
       client (java.net.Socket. "localhost" (.getLocalPort server))]
@@ -423,6 +434,24 @@
                (catch java.net.SocketException e (.getMessage e)))
           "Unresolved address")
 
+;; the constructors look the host up, then check the port, then connect
+(let [refusal (fn [f] (try (.close ^java.io.Closeable (f)) :opened
+                           (catch Exception e [(.getSimpleName (class e)) (.getMessage e)])))]
+  (check-eq "Socket refuses a port that is none"
+            [(refusal #(java.net.Socket. "127.0.0.1" 70000))
+             (refusal #(java.net.Socket. (java.net.InetAddress/getByName "127.0.0.1") -1))]
+            [["IllegalArgumentException" "port out of range:70000"]
+             ["IllegalArgumentException" "port out of range:-1"]])
+  (check-eq "ServerSocket refuses one too"
+            [(refusal #(java.net.ServerSocket. 131072)) (refusal #(java.net.ServerSocket. -1 5))]
+            [["IllegalArgumentException" "Port value out of range: 131072"]
+             ["IllegalArgumentException" "Port value out of range: -1"]])
+  (check-eq "a Socket to a host nobody knows says its name, once the port is one"
+            [(refusal #(java.net.Socket. "no-such-host.invalid" 80))
+             (refusal #(java.net.Socket. "no-such-host.invalid" 70000))]
+            [["UnknownHostException" "no-such-host.invalid"]
+             ["IllegalArgumentException" "port out of range:70000"]]))
+
 ;; java.net.StandardSocketOptions and the three calls that take one.
 (let [o java.net.StandardSocketOptions/SO_RCVBUF s (java.net.Socket.)]
   (check-eq "an option's name, str and type" [(.name o) (str o) (.type o)] ["SO_RCVBUF" "SO_RCVBUF" Integer])
@@ -619,8 +648,7 @@
 ;; Closing a socket is how another thread stops a blocked read or accept, and the
 ;; blocked call raises. It used to wait on in a private kqueue/epoll that close
 ;; never signalled, so it hung for good. The JVM prints
-;; [SocketException "Socket closed"] for each of these; a write stuck on a full
-;; send buffer answers "Broken pipe" there instead.
+;; [SocketException "Socket closed"] for each of these.
 (defn blocked-then-closed [call target]
   (let [p (promise)
         _ (future (deliver p (try (call) :no-throw
@@ -646,22 +674,28 @@
   (fn [server client conn]
     ;; The peer never reads, so the send buffer fills and a write blocks. A slow
     ;; machine can still be copying a chunk when close lands, and the next write
-    ;; then raises "Socket closed", which is also what the JVM does there; what
-    ;; matters is that the writer wakes and raises.
+    ;; then raises, with the same message.
     (let [out (.getOutputStream client)
-          chunk (byte-array (* 64 1024))
-          r (blocked-then-closed #(loop [] (.write out chunk) (recur)) client)]
+          chunk (byte-array (* 64 1024))]
       (check-eq "close wakes a thread blocked in write"
-                (if (contains? #{[:socket-exception "Broken pipe"]
-                                 [:socket-exception "Socket closed"]} r)
-                  :raised
-                  r)
-                :raised))))
+                (blocked-then-closed #(loop [] (.write out chunk) (recur)) client)
+                [:socket-exception "Socket closed"]))))
+
+;; A DataOutputStream's close takes no lock, so it reaches the socket.
+(with-pair
+  (fn [server client conn]
+    (let [out (java.io.DataOutputStream. (.getOutputStream client))
+          chunk (byte-array (* 64 1024))]
+      (check-eq "closing a DataOutputStream wakes a thread blocked in its write"
+                (blocked-then-closed #(loop [] (.write out chunk) (recur)) out)
+                [:socket-exception "Socket closed"]))))
 
 ;; The same on a fiber, where the woken read used to retry recv on the fd number
 ;; close had freed: B, opened right after, is handed that number, and A's read
 ;; took B's bytes. A's fd stays reserved until its read has left.
 (require '[jolt.fibers :as fib])
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 (let [server (java.net.ServerSocket. 0 50 (java.net.InetAddress/getLoopbackAddress))
       port   (.getLocalPort server)
       a      (java.net.Socket. "127.0.0.1" port)
@@ -682,6 +716,57 @@
     (check-eq "the woken fiber left the next socket's bytes alone"
               (.read (.getInputStream b)) (int \B))
     (finally (.close b-peer) (.close b) (.close a-peer) (.close server))))
+
+;; A fiber stopped while it makes a socket leaves no fd open. A kill runs no
+;; catch clause, and an interrupt raises no IOException.
+(require '[jolt.socket.native :as native])
+(defn fds-left
+  "Run f on a fiber that stop! stops in its first call of the function var v holds:
+  what the fiber ended with, and how many of the fds it made are open."
+  [stop! v f]
+  (let [open     (atom #{})
+        waiting  (promise)
+        go       (promise)
+        counted  {#'native/new-socket (fn [real] (fn [family] (let [fd (real family)] (swap! open conj fd) fd)))
+                  #'native/c-accept   (fn [real] (fn [& args] (let [[fd :as r] (apply real args)]
+                                                                (when-not (neg? fd) (swap! open conj fd))
+                                                                r)))
+                  #'native/c-close    (fn [real] (fn [fd] (swap! open disj fd) (real fd)))}
+        stopping (fn [real] (fn [& args] (deliver waiting true) @go (apply real args)))]
+    (with-redefs-fn (into {v (stopping @v)} (map (fn [[v wrap]] [v (wrap @v)])) counted)
+      (fn []
+        (let [fiber (fib/spawn f)]
+          (stopped/stop-in-wait! stop! fiber (ex-info "stopped" {}) waiting go)
+          [(try (fib/join fiber) (catch Throwable e (ex-message e))) (count @open)])))))
+
+(let [loopback (java.net.InetAddress/getLoopbackAddress)
+      at       (fn [host port] (java.net.InetSocketAddress. host port))
+      v6?      (try (.close (java.net.ServerSocket. 0 50 (java.net.InetAddress/getByName "::1"))) true
+                    (catch java.io.IOException _ false))
+      connect! #'jolt.socket/connect-fd!]
+  (with-open [server  (java.net.ServerSocket. 0 50 loopback)
+              channel (.bind (java.nio.channels.ServerSocketChannel/open) (at "127.0.0.1" 0))]
+    (doseq [[what v f]
+            (cond-> [["connects a Socket" connect! #(with-open [_ (java.net.Socket. "127.0.0.1" 9)])]
+                     ["connects a SocketChannel" connect!
+                      #(with-open [_ (java.nio.channels.SocketChannel/open (at "127.0.0.1" 9))])]
+                     ["opens a ServerSocket" #'native/c-listen
+                      #(with-open [_ (java.net.ServerSocket. 0 50 loopback)])]
+                     ["binds a ServerSocket" #'native/c-listen
+                      #(with-open [s (java.net.ServerSocket.)] (.bind s (at "127.0.0.1" 0)))]
+                     ["binds a ServerSocketChannel" #'native/c-listen
+                      #(with-open [s (java.nio.channels.ServerSocketChannel/open)] (.bind s (at "127.0.0.1" 0)))]
+                     ["accepts a Socket" #'native/guard-accepted!
+                      #(with-open [_ (.accept server)])]
+                     ["accepts a SocketChannel" #'native/guard-accepted!
+                      #(with-open [_ (.accept channel)])]]
+              v6? (conj ["moves a Socket to IPv6" #'jolt.socket/replay-options!
+                         #(with-open [s (java.net.Socket.)] (.connect s (at "::1" 9)))]))
+            [how stop!] [["killed" fib/kill!] ["interrupted" fib/interrupt!]]]
+      (with-open [_ (java.net.Socket. "127.0.0.1" (.getLocalPort server))
+                  _ (java.nio.channels.SocketChannel/open (.getLocalAddress channel))]
+        (check-eq (str "a fiber " how " while it " what " leaves no fd open")
+                  (fds-left stop! v f) ["stopped" 0])))))
 
 ;; Half-close (jolt-lang/jolt#1208): shutdownOutput sends FIN and keeps the read
 ;; direction, shutdownInput reads EOF and keeps the write direction, and the two
@@ -1182,6 +1267,18 @@
           (do (.setProperty sys-props "jolt.socket.test.wt" "through")
               (System/getProperty "jolt.socket.test.wt"))
           "through")
+(check-eq "and so is a change by any other method of the object"
+          (do (doto (System/getProperties)
+                (.putAll {"jolt.wt.a" "1" "jolt.wt.b" "2" "jolt.wt.c" "3"})
+                (.putIfAbsent "jolt.wt.d" "4")
+                (.replace "jolt.wt.a" "10") (.replace "jolt.wt.b" "2" "20") (.replace "jolt.wt.b" "2" "21")
+                (.merge "jolt.wt.c" "0" (fn [a b] (str a b)))
+                (.computeIfAbsent "jolt.wt.e" (fn [_] "5")) (.computeIfPresent "jolt.wt.d" (fn [_ v] (str v v)))
+                (.compute "jolt.wt.f" (fn [_ v] (if v "?" "6"))))
+              (.computeIfPresent (System/getProperties) "jolt.wt.e" (fn [_ _] nil))
+              (.replaceAll (System/getProperties) (fn [k v] (if (= k "jolt.wt.f") "60" v)))
+              (mapv #(System/getProperty (str "jolt.wt." %)) "abcdef"))
+          ["10" "20" "30" "44" nil "60"])
 ;; the computed values are recomputed per call, not frozen at the first one.
 (check-eq "user.dir is current, not a frozen entry"
           (.getProperty (System/getProperties) "user.dir") (System/getProperty "user.dir"))
@@ -1189,7 +1286,8 @@
 ;; A Properties built by hand carries its own defaults. The JVM is precise about
 ;; which operations span that chain — getProperty and the two name enumerations
 ;; do, the inherited Hashtable surface does not — and these pin that split.
-(def defaulted (java.util.Properties. {"only-default" "from-defaults"}))
+(defn props [m] (doto (java.util.Properties.) (.putAll m)))
+(def defaulted (java.util.Properties. (props {"only-default" "from-defaults"})))
 (check-eq "getProperty spans the defaults"
           (.getProperty defaulted "only-default") "from-defaults")
 (check-eq "propertyNames spans the defaults"
@@ -1201,7 +1299,7 @@
 (check-eq "keySet does NOT span the defaults" (vec (.keySet defaulted)) [])
 (check-eq "isEmpty does NOT span the defaults" (.isEmpty defaulted) true)
 (check-eq "an own value wins over the defaults"
-          (let [p (java.util.Properties. {"k" "default"})]
+          (let [p (java.util.Properties. (props {"k" "default"}))]
             (.setProperty p "k" "own")
             (.getProperty p "k"))
           "own")
@@ -1209,17 +1307,17 @@
 ;; value — nil when the key was only ever in the defaults, not the value it is
 ;; now shadowing.
 (check-eq "setProperty reports the own previous value, not the shadowed default"
-          (.setProperty (java.util.Properties. {"k" "default"}) "k" "own") nil)
+          (.setProperty (java.util.Properties. (props {"k" "default"})) "k" "own") nil)
 ;; the chain is walked recursively: a Properties whose defaults is a Properties.
 (check-eq "nested defaults are searched through"
-          (.getProperty (java.util.Properties. (java.util.Properties. {"deep" "found"})) "deep")
+          (.getProperty (java.util.Properties. (java.util.Properties. (props {"deep" "found"}))) "deep")
           "found")
 (check-eq "propertyNames enumerates the whole chain"
           (vec (enumeration-seq
-                 (.propertyNames (java.util.Properties. (java.util.Properties. {"deep" "found"})))))
+                 (.propertyNames (java.util.Properties. (java.util.Properties. (props {"deep" "found"}))))))
           ["deep"])
 (check-eq "removing an own value uncovers the default"
-          (let [p (java.util.Properties. {"k" "default"})]
+          (let [p (java.util.Properties. (props {"k" "default"}))]
             (.setProperty p "k" "own")
             (.remove p "k")
             (.getProperty p "k"))

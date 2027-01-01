@@ -125,6 +125,21 @@
                           (let [jolt-str-cat3 (fn [_ _ _] \"bad\")]
                             (str (str \"x\") (str \"y\") (str \"z\")))])") #t)
 
+;; --- a receiver proven by what it calls runs once ------------------------------------
+;; A build compiles with tracing on, where the text of a call starts with the marker of
+;; its line.
+((var-deref "jolt.backend-scheme" "set-trace-frames!") #t)
+(define (once? expr want)
+  (gate-check (string-append "runs its operands once: " expr)
+              (truth? (string-append "(let [n (atom []) f (fn [x] (swap! n conj x) x) r " expr "] (= [r @n] " want "))"))
+              #t))
+(once? "(inc (.length (str (f \"abc\"))))" "[4 [\"abc\"]]")
+(once? "(.toUpperCase (name (f :abc)))" "[\"ABC\" [:abc]]")
+(once? "(.indexOf (subs (f \"abc\") 1) ^String (f \"c\"))" "[1 [\"abc\" \"c\"]]")
+(once? "(.getName (keyword (f \"abc\")))" "[\"abc\" [\"abc\"]]")
+(once? "(.length (.trim (str (f \" a \"))))" "[1 [\" a \"]]")
+((var-deref "jolt.backend-scheme" "set-trace-frames!") #f)
+
 ;; --- contradiction reporting: inject invalid facts without changing globals ---
 (gate-check "verifier reports str-prim procs missing from emitted names"
             (truth? "(= 3 (count (with-redefs-fn {(var jolt.op-registry/registry-emitted-names) #{}}

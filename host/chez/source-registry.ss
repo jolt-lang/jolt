@@ -38,9 +38,12 @@
 (define (srcreg-record-for-fqn fqn)
   (and (string? fqn) (hashtable-ref source-registry-by-fqn fqn #f)))
 (define (jolt-register-source! procname ns nm file line0)
-  (define line (jolt-unit-line line0))   ; converters.ss: a unit's line may be relative
+  ;; converters.ss: a unit's line may be relative
+  (srcreg-register-record! procname (vector ns nm file (jolt-unit-line line0)))
+  jolt-nil)
+(define (srcreg-register-record! procname rec)
   (jolt-with-mutex source-registry-mu
-    (let ((rec (vector ns nm file line))
+    (let ((ns (vector-ref rec 0)) (nm (vector-ref rec 1))
           (existing (hashtable-ref source-registry procname #f)))
       (hashtable-set! source-registry-by-fqn (string-append ns "/" nm) rec)
       (cond
@@ -48,8 +51,28 @@
         ((and (vector? existing)
               (or (not (equal? (vector-ref existing 0) ns))
                   (not (equal? (vector-ref existing 1) nm))))
-         (hashtable-set! source-registry procname 'ambiguous)))))
-  jolt-nil)
+         (hashtable-set! source-registry procname 'ambiguous))))))
+;; The file the defs of namespace NS were read from, when all of them name one: that of
+;; a fn in NS which registered none of its own. Worked out for every namespace at once,
+;; when a trace asks, and kept until another def registers.
+(define srcreg-ns-files (cons -1 #f))    ; (count of records . ns -> file, or #f)
+(define (srcreg-ns-file ns)
+  (let ((memo srcreg-ns-files)
+        (n (hashtable-size source-registry-by-fqn)))
+    (if (fx=? n (car memo))
+        (hashtable-ref (cdr memo) ns #f)
+        (let ((t (make-hashtable string-hash string=?)))
+          (vector-for-each
+            (lambda (r)
+              (let ((file (vector-ref r 2)))
+                (when (string? file)
+                  (let ((seen (hashtable-ref t (vector-ref r 0) file)))
+                    (hashtable-set! t (vector-ref r 0) (and (equal? seen file) file))))))
+            (let-values (((ks recs) (jolt-with-mutex source-registry-mu
+                                      (hashtable-entries source-registry-by-fqn))))
+              recs))
+          (set! srcreg-ns-files (cons n t))
+          (hashtable-ref t ns #f)))))
 (def-var! "jolt.host" "register-source!" jolt-register-source!)
 
 ;; The continuation to walk for an uncaught value: the one jolt-throw captured for
@@ -71,12 +94,31 @@
        => (lambda (c) (and (continuation-condition? c) (jolt-condition-frames c))))
       (else #f))))
 
+;; Is NM the label of a fn literal, jfn$<ns>/... (fnsrc.clj fnsrc-name)?
+(define (srcreg-literal? nm)
+  (and (string? nm) (fx>? (string-length nm) 4) (string=? (substring nm 0 4) "jfn$")))
+;; The namespace a literal's label names; its parts are munge-chars output.
+(define (srcreg-literal-ns nm)
+  (let find ((i 4))
+    (if (or (fx=? i (string-length nm)) (char=? (string-ref nm i) #\/))
+        (let ((ns (substring nm 4 i))) (or (jolt-debug-demunge ns) ns))
+        (find (fx+ i 1)))))
+;; The file a literal in the code of NS was read from, or #f. DEF-FILE is that of the def
+;; it is in, #f outside one. A copy the inline pass made is of the namespace its source
+;; was written in, which its registration names. Positions with no file are those of a
+;; form evaluated with none.
+(define (srcreg-literal-file nm ns def-file)
+  (let ((pos (fn-pos-lookup nm)) (reg (fn-form-ref nm)))
+    (cond ((and reg (not (equal? (vector-ref reg 1) ns))) (srcreg-ns-file (vector-ref reg 1)))
+          ((string? def-file) def-file)
+          (pos (and (string? (car pos)) (car pos)))
+          (else (srcreg-ns-file ns)))))
+
 ;; An anonymous fn inside a def is emitted as jfn$<ns>/<def>$<n>: (ns def n) when
 ;; nm is one and the def is registered, else #f. The JVM names the same fn
 ;; ns$def$fn__n, which is what a StackTraceElement reports for it.
 (define (srcreg-jfn-parts nm)
-  (and (fx>? (string-length nm) 4)
-       (string=? (substring nm 0 4) "jfn$")
+  (and (srcreg-literal? nm)
        (let* ((body (substring nm 4 (string-length nm)))
               (n (string-length body))
               (dollar (let loop ((i (fx- n 1)))
@@ -93,14 +135,46 @@
 ;; jfn$<ns>/$<n>. It has no registered source, but the literal is registered
 ;; with the class it compiles into: (ns class file) for one, else #f.
 (define (srcreg-top-literal nm)
-  (and (string? nm)
-       (fx>? (string-length nm) 4)
-       (string=? (substring nm 0 4) "jfn$")
-       (let ((cls (fn-literal-class-of-name nm))
-             (reg (fn-form-ref nm))
-             (pos (fn-pos-lookup nm)))
-         (and (string? cls) reg
-              (list (vector-ref reg 1) cls (and pos (car pos)))))))
+  (let ((cls (and (srcreg-literal? nm) (fn-literal-class-of-name nm))))
+    (and cls
+         (let ((ns (srcreg-literal-ns nm)))
+           (list ns cls (srcreg-literal-file nm ns #f))))))
+
+;; The record of a type's method, a literal no def covers: ns/Type.method, as
+;; jolt.debug and jolt.profile name one, or ns/def/reify.method, at the line its source
+;; starts on, with the class and method the reference names its frame by in a fifth
+;; slot. #f for any other fn.
+(define (srcreg-method-record nm)
+  (let ((m (and (srcreg-literal? nm) (fn-literal-method nm))))
+    (and m
+         (let ((ns (srcreg-literal-ns nm)) (pos (fn-pos-lookup nm)))
+           (vector ns
+                   (string-append (srcreg-class-display (car m) ns) "." (cdr m))
+                   (or (srcreg-literal-file nm ns #f) jolt-nil)
+                   (fn-pos-first-line pos)
+                   m)))))
+;; A generated class CLS as a name in namespace NS: a type's own name, or the classes a
+;; reify sits in and "reify", without the number that tells it from its neighbours.
+(define (srcreg-class-display cls ns)
+  (let* ((pre (string-length (class-munge-name ns)))
+         (n (string-length cls))
+         (from (if (and (fx<? pre n) (string=? (substring cls 0 pre) (class-munge-name ns))
+                        (memv (string-ref cls pre) '(#\. #\$)))
+                   (fx+ pre 1)
+                   0))
+         (to (let back ((i n))
+               (cond ((and (fx>? i from) (char<=? #\0 (string-ref cls (fx- i 1)) #\9)) (back (fx- i 1)))
+                     ((and (fx<? i n) (fx>? i (fx+ from 2))
+                           (string=? (substring cls (fx- i 2) i) "__"))
+                      (fx- i 2))
+                     (else n))))
+         (type (let find ((i from))
+                 (cond ((or (fx=? i to) (char=? (string-ref cls i) #\$)) i)
+                       (else (find (fx+ i 1)))))))
+    (if (char=? (string-ref cls (fxmax 0 (fx- from 1))) #\.)
+        ;; a type's name is spelled as written, the classes in it are munged
+        (string-append (substring cls from type) (compiler-demunge (substring cls type to)))
+        (compiler-demunge (substring cls from to)))))
 
 ;; A frame inspector's procedure name as a string, or #f for a non-frame / unnamed.
 (define (srcreg-frame-name io)
@@ -131,6 +205,8 @@
                 "call-with-values" "call/cc" "call-with-current-continuation"
                 "raise" "raise-continuable" "with-exception-handler" "guard"
                 "eval" "compile" "interpret" "expand" "read" "load"
+                ;; Scheme's; clojure.core's map runs as map-seq
+                "map" "for-each"
                 ;; host dispatch/coercion helpers (not `jolt-` prefixed) that carry
                 ;; no Clojure meaning in a trace
                 "record-method-dispatch" "protocol-resolve" "devirt-resolve"
@@ -141,9 +217,10 @@
                 ;; FILE`, an alias's :main-opts), so it sits directly under the
                 ;; program's own frames on every script trace.
                 "cmd-run" "run-script!" "load-jolt-file*" "jolt-cli-run"
+                "run-command" "apply-project!" "load-data-readers!"
                 ;; the namespace cache's, between a namespace and its requirer
                 "aot-compile-namespace" "aot-safe-load-or-recompile"
-                "aot-load-compiled" "aot-replay-forms" "ldr-load-body"
+                "aot-load-compiled" "aot-replay-forms"
                 "ns-require+use" "do-load-binary"))
     h))
 ;; The `jolt-` prefix rule is also what BOUNDS A FIBER BACKTRACE, which is not
@@ -160,17 +237,19 @@
 ;; a scheduler procedure be named without the prefix, puts carrier internals back
 ;; into every go-block trace.
 ;;
-;; The reader's own procedures (reader.ss, every one rdr-) are plumbing by the
-;; same kind of rule. A read error used to print ten of them — rdr-read-form,
+;; The reader's own procedures (reader.ss: rdr-, txr- for a stream, jsq- for a syntax
+;; quote) are plumbing by the same kind of rule, and run-traceeval.ss checks that each has
+;; such a name. A read error used to print ten of them — rdr-read-form,
 ;; rdr-read-seq, rdr-read-form … — above the one line that said what was wrong;
 ;; they name the parser's shape, never anything in the program being read. A
 ;; list of them went stale the first time a raise moved out of tail position in
-;; a helper nobody had listed.
+;; a helper nobody had listed. The loader's (loader.ss, ldr-) are the same.
 (define (srcreg-plumbing-name? nm)
-  (or (hashtable-ref srcreg-plumbing-names nm #f)
-      (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\$))
-      (and (fx>=? (string-length nm) 5) (string=? (substring nm 0 5) "jolt-"))
-      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))))
+  (let ((named? (lambda (prefix)
+                  (let ((n (string-length prefix)))
+                    (and (fx>=? (string-length nm) n) (string=? (substring nm 0 n) prefix))))))
+    (or (hashtable-ref srcreg-plumbing-names nm #f)
+        (named? "$") (named? "jolt-") (named? "rdr-") (named? "txr-") (named? "jsq-") (named? "ldr-"))))
 
 ;; An inspector message that may return ZERO values (e.g. 'source-path when a
 ;; frame carries no source) — read it as one value or #f. `guard` alone cannot
@@ -267,7 +346,6 @@
                          (old (hashtable-ref seen code #f)))
                     (cond
                       ((not code))
-                      ((deftype-ctor-tag v) (hashtable-set! seen code 'shared))
                       ((not old) (hashtable-set! seen code (cons v nm)))
                       ((eq? old 'shared))
                       ((not (eq? (car old) v)) (hashtable-set! seen code 'shared))
@@ -290,7 +368,7 @@
   (case-lambda
     ((nm source-pair) (srcreg-logical-frames nm source-pair #f))
     ((nm source-pair code)
-     (let ((src (and nm (hashtable-ref source-registry nm #f))))
+     (let ((src (and nm (or (hashtable-ref source-registry nm #f) (srcreg-method-record nm)))))
        (if (not (and nm (or src (not (srcreg-plumbing-name? nm)))))
            '()
            (let* ((parts (and (not src) (srcreg-jfn-parts nm)))
@@ -317,7 +395,8 @@
 ;; namespace is its fn's, which the walk already has.
 (define jolt-baked-marker-tables (make-hashtable string-hash string=?))   ; ns -> table
 (define (jolt-register-marker-table! nses table)
-  (for-each (lambda (ns) (hashtable-set! jolt-baked-marker-tables ns table)) nses))
+  (jolt-with-mutex source-registry-mu
+    (for-each (lambda (ns) (hashtable-set! jolt-baked-marker-tables ns table)) nses)))
 (define (jolt-baked-marker-table ns)
   (and (string? ns) (hashtable-ref jolt-baked-marker-tables ns #f)))
 
@@ -363,7 +442,7 @@
 ;; jolt-frame-records puts each frame's locals in it, keyed by the logical frame
 ;; vector the trace pipeline then carries through (gap fills add frames of their
 ;; own, which have none). #f the rest of the time, so a trace pays nothing.
-(define jolt-debug-locals-sink (make-thread-parameter #f))
+(define jolt-debug-locals-sink (sa-make-fresh-parameter #f))
 
 ;; The Clojure name back-end munge-name made IDENT from, or #f when munge-name
 ;; cannot have made it: one of the back end's own temporaries (_ss$12, _dr$3),
@@ -407,8 +486,7 @@
 ;; :debug, its form's labels name it as jolt.profile does (ns/Type.method,
 ;; ns/mm[dispatch]), else ns/fn--n, at the line the frame is at. #f otherwise.
 (define (jolt-debug-unnamed-frame nm io)
-  (and (string? nm)
-       (fx>? (string-length nm) 4) (string=? (substring nm 0 4) "jfn$")
+  (and (srcreg-literal? nm)
        (let* ((pair (srcreg-frame-source-pair io))
               (entry (and pair (hashtable-ref jolt-debug-sources (car pair) #f))))
          (and entry
@@ -554,13 +632,22 @@
 (define jolt-marker-cache-text (make-hashtable string-hash string=?))
 (define jolt-marker-cache-file (make-hashtable string-hash string=?))
 
-;; Forward scan -> sorted vector of (start . line) pairs, one per real marker.
+;; Forward scan -> sorted vector of (start . line) pairs, one per real marker, and one
+;; where the code of an outer marked call goes on after a call among its operands.
 ;; BASE is the line a unit's relative markers count from (see the scan).
 (define (jolt-marker-table text . base)
-  (apply jolt-marker-scan text (lambda (start end entry) (cons start entry)) base))
+  (apply jolt-marker-scan text (lambda (start end entry) (cons start entry)) cons base))
 
 ;; The scan itself: (keep start end entry) for each real marker, in text order,
 ;; into a vector. end is the offset just past the marker's closing |#.
+;;
+;; A marker stands for the expression right after it. A call is often a let that binds
+;; its operands and then applies the callee (calls.clj linked-call), so the application
+;; comes after the operands' own markers, and the nearest marker before it is that of
+;; the last call in an operand. RESUME, when given, is called as (resume offset entry)
+;; at the first ( after a marked expression ends inside another one, with the outer
+;; one's entry, unless that is the entry already in force; its answers go in the vector
+;; too. Code that no marked expression is around stays with the nearest marker before it.
 ;;
 ;; A unit compiled on the runtime load path writes its markers relative to the
 ;; line the unit starts on: #|l<k>|# (k may be negative) is line BASE+k, where
@@ -568,7 +655,7 @@
 ;; with) and is replaced by each (jolt-unit-line-base-set! N) the text holds,
 ;; which is how a namespace cache file, one unit after another, says where each
 ;; starts (compile-eval.ss ce-compile-eval-one). #|L<n>|# is absolute.
-(define (jolt-marker-scan text keep . base0)
+(define (jolt-marker-scan text keep resume . base0)
   (define n (string-length text))
   (define base (if (pair? base0) (car base0) #f))
   (define set-prefix "(jolt-unit-line-base-set! ")
@@ -576,7 +663,9 @@
   ;; at i, a base statement? -> the offset past it, having set base
   (define (base-set-at i)
     (and (<= (+ i set-len) n)
-         (string=? (substring text i (+ i set-len)) set-prefix)
+         (let same ((k 1))
+           (or (fx=? k set-len)
+               (and (char=? (string-ref text (fx+ i k)) (string-ref set-prefix k)) (same (fx+ k 1)))))
          (let loop ((j (+ i set-len)) (acc 0) (digits? #f))
            (cond
              ((and (< j n) (char<=? #\0 (string-ref text j) #\9))
@@ -649,71 +738,89 @@
                        (else (fqn (+ k 1))))))
                   (else #f))))
              (else #f))))))
-  (let scan ((i 0) (out '()))
+  ;; Is what follows a marker, from j on, a parenthesized expression, and not an atom,
+  ;; which has no call in it for the marker to go on covering?
+  (define (marks-call? j)
+    (and (< j n)
+         (let ((c (string-ref text j)))
+           (cond ((char=? c #\() #t)
+                 ((char-whitespace? c) (marks-call? (+ j 1)))
+                 ((marker-at? j) => (lambda (m) (marks-call? (cdr m))))
+                 (else #f)))))
+  ;; The offset past the #\ char literal at i, consumed whole so #\" etc. can't
+  ;; mislead the scan.
+  (define (char-literal-end i)
+    (define (past j member?)
+      (if (and (< j n) (member? (string-ref text j))) (past (+ j 1) member?) j))
     (cond
-      ((>= i n) (list->vector (reverse out)))
-      ;; string literal: \" stays inside, \\ does not escape a later quote
-      ((char=? (string-ref text i) #\")
-       (let skip ((j (+ i 1)))
-         (cond
-           ((>= j n) (scan n out))
-           ((char=? (string-ref text j) #\\)
-            (if (< (+ j 1) n) (skip (+ j 2)) (scan n out)))
-           ((char=? (string-ref text j) #\") (scan (+ j 1) out))
-           (else (skip (+ j 1))))))
-      ;; #\ char literal: consume it whole so #\" etc. can't mislead the scan
-      ((and (char=? (string-ref text i) #\#)
-            (< (+ i 1) n)
-            (char=? (string-ref text (+ i 1)) #\\))
-       (cond
-         ((>= (+ i 2) n) (scan n out))
-         ((let ((c (string-ref text (+ i 2))))
-            (or (char=? c #\x) (char=? c #\u)))
-          ;; hex codepoint: #\x41, #\u0041, #\x(41), #\u(41)
-          (if (and (< (+ i 3) n) (char=? (string-ref text (+ i 3)) #\())
-              (let inner ((k (+ i 4)))
-                (cond
-                  ((and (< k n) (hex-digit? (string-ref text k))) (inner (+ k 1)))
-                  ((and (< k n) (char=? (string-ref text k) #\))) (scan (+ k 1) out))
-                  (else (scan (+ i 3) out))))
-              (let skip ((j (+ i 3)))
-                (cond ((and (< j n) (hex-digit? (string-ref text j))) (skip (+ j 1)))
-                      (else (scan j out))))))
-         ((alpha? (string-ref text (+ i 2)))
-          ;; named char: #\space, #\newline, ...
-          (let skip ((j (+ i 3)))
-            (cond ((and (< j n) (alpha? (string-ref text j))) (skip (+ j 1)))
-                  (else (scan j out)))))
-         (else (scan (+ i 3) out))))
-      ;; #| block comment (nests); our markers are exactly such comments
-      ((and (char=? (string-ref text i) #\#)
-            (< (+ i 1) n)
-            (char=? (string-ref text (+ i 1)) #\|))
-       (let ((m (marker-at? i)))
-         (if m
-             (scan (cdr m) (cons (keep i (cdr m) (car m)) out))
-             (let skip ((j (+ i 2)) (depth 1))
-               (cond
-                 ((>= j n) (scan n out))
-                 ((and (char=? (string-ref text j) #\#)
-                       (< (+ j 1) n)
-                       (char=? (string-ref text (+ j 1)) #\|))
-                  (skip (+ j 2) (+ depth 1)))
-                 ((and (char=? (string-ref text j) #\|)
-                       (< (+ j 1) n)
-                       (char=? (string-ref text (+ j 1)) #\#))
-                  (if (= depth 1) (scan (+ j 2) out) (skip (+ j 2) (- depth 1))))
-                 (else (skip (+ j 1) depth)))))))
-      ;; ; line comment
-      ((char=? (string-ref text i) #\;)
-       (let skip ((j (+ i 1)))
-         (cond
-           ((>= j n) (scan n out))
-           ((char=? (string-ref text j) #\newline) (scan (+ j 1) out))
-           (else (skip (+ j 1))))))
-      ((and (char=? (string-ref text i) #\() (base-set-at i))
-       => (lambda (j) (scan j out)))
-      (else (scan (+ i 1) out)))))
+      ((>= (+ i 2) n) n)
+      ((memv (string-ref text (+ i 2)) '(#\x #\u))
+       ;; hex codepoint: #\x41, #\u0041, #\x(41), #\u(41)
+       (if (and (< (+ i 3) n) (char=? (string-ref text (+ i 3)) #\())
+           (let ((k (past (+ i 4) hex-digit?)))
+             (if (and (< k n) (char=? (string-ref text k) #\))) (+ k 1) (+ i 3)))
+           (past (+ i 3) hex-digit?)))
+      ;; named char: #\space, #\newline, ...
+      ((alpha? (string-ref text (+ i 2))) (past (+ i 3) alpha?))
+      (else (+ i 3))))
+  ;; OPEN holds (entry . depth) for each marker whose expression has not ended, DEPTH
+  ;; being how many parentheses are open around it. ENTRY is the one in force.
+  (define (close open depth)
+    (if (and (pair? open) (fx>=? (cdar open) depth)) (close (cdr open) depth) open))
+  (let scan ((i 0) (out '()) (depth 0) (open '()) (entry #f))
+    (define (next j) (scan j out depth open entry))
+    (if (>= i n)
+        (list->vector (reverse out))
+        (case (string-ref text i)
+          ((#\()
+           (cond
+             ((base-set-at i) => next)
+             ((or (null? open) (equal? (caar open) entry))
+              (scan (+ i 1) out (fx+ depth 1) open entry))
+             (else
+              (scan (+ i 1) (if resume (cons (resume i (caar open)) out) out)
+                    (fx+ depth 1) open (caar open)))))
+          ((#\)) (scan (+ i 1) out (fx- depth 1) (close open (fx- depth 1)) entry))
+          ;; string literal: \" stays inside, \\ does not escape a later quote
+          ((#\")
+           (let skip ((j (+ i 1)))
+             (cond
+               ((>= j n) (next n))
+               ((char=? (string-ref text j) #\\)
+                (if (< (+ j 1) n) (skip (+ j 2)) (next n)))
+               ((char=? (string-ref text j) #\") (next (+ j 1)))
+               (else (skip (+ j 1))))))
+          ((#\#)
+           (case (if (< (+ i 1) n) (string-ref text (+ i 1)) #\space)
+             ((#\\) (next (char-literal-end i)))
+             ;; #| block comment (nests); our markers are exactly such comments
+             ((#\|)
+              (let ((m (marker-at? i)))
+                (if m
+                    (scan (cdr m) (cons (keep i (cdr m) (car m)) out) depth
+                          (if (marks-call? (cdr m)) (cons (cons (car m) depth) open) open)
+                          (car m))
+                    (let skip ((j (+ i 2)) (nest 1))
+                      (cond
+                        ((>= j n) (next n))
+                        ((and (char=? (string-ref text j) #\#)
+                              (< (+ j 1) n)
+                              (char=? (string-ref text (+ j 1)) #\|))
+                         (skip (+ j 2) (+ nest 1)))
+                        ((and (char=? (string-ref text j) #\|)
+                              (< (+ j 1) n)
+                              (char=? (string-ref text (+ j 1)) #\#))
+                         (if (= nest 1) (next (+ j 2)) (skip (+ j 2) (- nest 1))))
+                        (else (skip (+ j 1) nest)))))))
+             (else (next (+ i 1)))))
+          ;; ; line comment
+          ((#\;)
+           (let skip ((j (+ i 1)))
+             (cond
+               ((>= j n) (next n))
+               ((char=? (string-ref text j) #\newline) (next (+ j 1)))
+               (else (skip (+ j 1))))))
+          (else (next (+ i 1)))))))
 
 ;; Rightmost marker start <= offset, else #f. Binary search over the sorted
 ;; table; an offset past the last marker (or past the end of the file) lands on
@@ -747,9 +854,10 @@
           ;; content-keyed: exact (never stale), and a backtrace resolves many
           ;; frames against the same generated text. Cap at 16 entries so a
           ;; long-lived process can't accumulate every file it ever touched.
-          (when (fx>=? (hashtable-size jolt-marker-cache-text) 16)
-            (hashtable-clear! jolt-marker-cache-text))
-          (hashtable-set! jolt-marker-cache-text text tbl)
+          (jolt-with-mutex source-registry-mu
+            (when (fx>=? (hashtable-size jolt-marker-cache-text) 16)
+              (hashtable-clear! jolt-marker-cache-text))
+            (hashtable-set! jolt-marker-cache-text text tbl))
           (jolt-marker-line-from-table tbl offset))))))
 
 ;; --- eval-path source registry -------------------------------------------------
@@ -936,7 +1044,7 @@
           (if (and (fx<? j n) (char-whitespace? (string-ref text j)))
               (skip (fx+ j 1))
               (vector start j entry))))
-      base)))
+      #f base)))
 ;; The entry of the marker a counter spanning [bfp, efp) with count k carries
 ;; itself — its own, or the first inside it when that call's count (from
 ;; call-count, offset -> count) is k — or #f.
@@ -1273,7 +1381,8 @@
          (entry (hashtable-ref jolt-marker-cache-file path #f)))
     (unless (and entry (= (car entry) mtime))
       (set! entry (cons mtime (read-table)))
-      (hashtable-set! jolt-marker-cache-file path entry))
+      (jolt-with-mutex source-registry-mu
+        (hashtable-set! jolt-marker-cache-file path entry)))
     (jolt-marker-line-from-table (cdr entry) offset)))
 (define (jolt-marker-line-in-file path offset)
   (jolt-marker-entry-line (jolt-marker-entry-in-file path offset)))
@@ -1372,6 +1481,20 @@
 (define (srcreg-frame-nm f) (vector-ref f 0))
 (define (srcreg-frame-rec f) (vector-ref f 1))
 (define (srcreg-frame-line f) (vector-ref f 2))
+;; Where frame F is, (file . line): the line reached in it, else where its fn was
+;; defined; an anonymous fn's file is its def's, or its namespace's. Either may be
+;; missing, and it is #f for a frame nothing maps to source.
+(define (srcreg-frame-place f)
+  (let ((r (srcreg-frame-rec f)) (nm (srcreg-frame-nm f)) (line (srcreg-frame-line f)))
+    (cond
+      ((vector? r) (cons (vector-ref r 2) (or line (vector-ref r 3))))
+      (r #f)
+      ((srcreg-jfn-parts nm)
+       => (lambda (p)
+            (let ((rec (srcreg-record-for-fqn (string-append (car p) "/" (cadr p)))))
+              (cons (srcreg-literal-file nm (car p) (vector-ref rec 2)) line))))
+      ((srcreg-top-literal nm) => (lambda (t) (cons (caddr t) line)))
+      (else #f))))
 
 (define (jolt-render-recs recs)
   (let ((port (open-output-string)))
@@ -1385,17 +1508,15 @@
                   (run (cdr tail) (fx+ cnt 1))
                   (begin
                     (put-string port "    ")
-                    (if (vector? r)
-                        (let* ((ns (vector-ref r 0)) (nm (vector-ref r 1))
-                               (file (vector-ref r 2))
-                               ;; the line reached in this frame, else where it was defined
-                               (line (or (srcreg-frame-line f) (vector-ref r 3))))
-                          (put-string port ns) (put-string port "/") (put-string port nm)
-                          (when (string? file)
-                            (put-string port " (") (put-string port (jolt-display-path file))
-                            (put-string port ":") (put-string port (number->string line))
-                            (put-string port ")")))
-                        (put-string port (srcreg-display-name frame-name)))   ; 'ambiguous / unmapped: bare name
+                    (put-string port (if (vector? r)
+                                         (string-append (vector-ref r 0) "/" (vector-ref r 1))
+                                         (srcreg-display-name frame-name)))
+                    (let ((at (srcreg-frame-place f)))
+                      (when (and at (string? (car at)))
+                        (put-string port " (") (put-string port (jolt-display-path (car at)))
+                        (when (cdr at)
+                          (put-string port ":") (put-string port (number->string (cdr at))))
+                        (put-string port ")")))
                     (when (fx>? cnt 1)
                       (put-string port " (x") (put-string port (number->string cnt)) (put-string port ")"))
                     (put-char port #\newline)
@@ -1738,28 +1859,28 @@
           (else (loop (fx- i 1))))))
 
 (define (ste-of-frame f)
-  (let ((r (srcreg-frame-rec f))
-        (file-of (lambda (file) (if (string? file) (ste-base-name file) jolt-nil)))
-        (cls (lambda (ns nm) (string-append (class-munge-name ns) "$" (class-munge-name nm)))))
+  (let* ((r (srcreg-frame-rec f))
+         (nm (srcreg-frame-nm f))
+         (cls (lambda (ns nm) (string-append (class-munge-name ns) "$" (class-munge-name nm))))
+         (element
+           (lambda (class method)
+             (let ((at (srcreg-frame-place f)))
+               (ste-make class method
+                         (if (string? (car at)) (ste-base-name (car at)) jolt-nil)
+                         (or (cdr at) -1))))))
     (cond
-      ((vector? r)
-       (let ((line (or (srcreg-frame-line f) (vector-ref r 3))))
-         (ste-make (cls (vector-ref r 0) (vector-ref r 1)) "invoke"
-                   (file-of (vector-ref r 2)) (if (fixnum? line) line -1))))
+      ;; a type's method, by its class and its own name (srcreg-method-record)
+      ((and (vector? r) (fx>? (vector-length r) 4))
+       (let ((m (vector-ref r 4))) (element (car m) (class-munge-name (cdr m)))))
+      ((vector? r) (element (cls (vector-ref r 0) (vector-ref r 1)) "invoke"))
       ;; an anonymous fn: the class its literal compiles into (the analyzer's,
       ;; registered with it), else ns$def$fn__n
-      ((srcreg-jfn-parts (srcreg-frame-nm f))
+      ((srcreg-jfn-parts nm)
        => (lambda (p)
-            (let ((rec (srcreg-record-for-fqn (string-append (car p) "/" (cadr p))))
-                  (line (srcreg-frame-line f)))
-              (ste-make (or (fn-literal-class-of-name (srcreg-frame-nm f))
-                            (string-append (cls (car p) (cadr p)) "$fn__" (caddr p)))
-                        "invoke"
-                        (file-of (vector-ref rec 2)) (if (fixnum? line) line -1)))))
-      ((srcreg-top-literal (srcreg-frame-nm f))
-       => (lambda (t)
-            (let ((line (srcreg-frame-line f)))
-              (ste-make (cadr t) "invoke" (file-of (caddr t)) (if (fixnum? line) line -1)))))
+            (element (or (fn-literal-class-of-name nm)
+                         (string-append (cls (car p) (cadr p)) "$fn__" (caddr p)))
+                     "invoke")))
+      ((srcreg-top-literal nm) => (lambda (t) (element (cadr t) "invoke")))
       (else #f))))
 
 ;; A throwable's own frames as a StackTraceElement array, or an empty one for a
@@ -1792,22 +1913,25 @@
   (let ((recs (jolt-throwable-recs v)))
     (if (pair? recs) (jolt-render-recs recs) (jolt-backtrace-string v))))
 
-;; An anonymous fn's frame F whose def is registered, as (name file line
-;; def-line): a named literal by its own name, else as Clojure demunges its
-;; class (ns/def/fn--n), at the def's file. #f for any other frame. jolt.debug
+;; An anonymous fn's frame F, as (name file line def-line): a named literal by its own
+;; name, else as Clojure demunges its class (ns/def/fn--n), at the file of its def; one
+;; outside any def is ns/fn--n, with no def-line. #f for any other frame. jolt.debug
 ;; and the sampler both report one this way.
 (define (srcreg-anon-frame-info f)
   (let* ((nm (srcreg-frame-nm f))
-         (p (and (string? nm) (srcreg-jfn-parts nm))))
-    (and p
-         (let ((rec (srcreg-record-for-fqn (string-append (car p) "/" (cadr p))))
+         (p (srcreg-jfn-parts nm)))
+    (cond
+      (p (let ((rec (srcreg-record-for-fqn (string-append (car p) "/" (cadr p))))
                (c (fn-literal-class-of-name nm)))
            (list (or (srcreg-literal-display nm)
                      (and c (compiler-demunge c))
                      (string-append (car p) "/" (cadr p) "/fn--" (caddr p)))
-                 (and (string? (vector-ref rec 2)) (vector-ref rec 2))
+                 (srcreg-literal-file nm (car p) (vector-ref rec 2))
                  (srcreg-frame-line f)
-                 (vector-ref rec 3))))))
+                 (vector-ref rec 3))))
+      ((srcreg-top-literal nm)
+       => (lambda (t) (list (srcreg-display-name nm) (caddr t) (srcreg-frame-line f) #f)))
+      (else #f))))
 
 ;; --- jolt.debug/frames and with-break-handler -----------------------------------
 ;; A frame as jolt.debug reports it: (fn file line locals), for the frames

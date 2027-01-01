@@ -1,2 +1,5 @@
 (ns drtest.reader)
 (defn code-reader [_form] (list '+ 40 2))
+(defn- private-reader [x] [:private x])
+(defn cljc-reader [x] [:cljc x])
+(defn clj-reader [x] [:clj x])

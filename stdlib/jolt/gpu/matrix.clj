@@ -34,9 +34,10 @@
 
   jolt.gpu.linalg solves systems of equations with these."
   (:require [jolt.gpu :as gpu]
-            [jolt.gpu.operand :as operand :refer [cells! close! dense? each fresh on-gpu? refusal with-buffers]]
+            [jolt.gpu.operand :as operand :refer [cells! dense? each fresh on-gpu? refusal with-buffers]]
             [jolt.native :refer [defnative]]
-            [jolt.native.ast :as ast]))
+            [jolt.native.ast :as ast]
+            [jolt.scope :as scope]))
 
 ;; --- shapes ----------------------------------------------------------------------
 
@@ -155,11 +156,14 @@
        (let [cols (apply mapv vector b)]
          (mapv (fn [row] (mapv (fn [col] (reduce + (map * row col))) cols)) a)))))
   ([a b c & more]
-   ;; the products on the way are closed here
-   (first (reduce (fn [[x ours?] y]
-                    (let [r (try (mm x y) (finally (when ours? (close! x))))]
-                      [r (gpu/buffer? r)]))
-                  [a false] (list* b c more)))))
+   ;; the products on the way are closed when the next is made
+   (scope/keeping
+    (fn [hold]
+      (first (reduce (fn [[x ours?] y]
+                       (let [gpu? (on-gpu? x y) r (if gpu? (hold #(mm x y)) (mm x y))]
+                         (when ours? (scope/close! x))
+                         [r gpu?]))
+                     [a false] (list* b c more)))))))
 
 ;; --- level 2: matrix by vector ----------------------------------------------------------
 
@@ -263,7 +267,8 @@
 (defn copy
   "A new :float buffer with x's elements and shape."
   [x]
-  (fresh (dims x) #(copy! x %)))
+  (fit! (seq (dims x)) "copy" x)
+  (if (gpu/buffer? x) (fresh (dims x) #(copy! x %)) (gpu/buffer :float x)))
 
 (defn scal
   "alpha x."
@@ -331,9 +336,8 @@
   "f of xs with each view that has gaps copied to a buffer without them, for the
   time of the call."
   [xs f]
-  (let [made (volatile! [])]
-    (try (apply f (mapv #(if (dense? %) % (let [b (copy %)] (vswap! made conj b) b)) xs))
-         (finally (run! close! @made)))))
+  (scope/holding
+   (fn [hold] (apply f (mapv (fn [x] (if (dense? x) x (hold #(copy x)))) xs)))))
 
 (defn dot
   "The sum of x times y, element by element."
@@ -415,7 +419,7 @@
   [x f]
   (if (dense? x)
     (f x)
-    (with-open [y (apply gpu/buffer :float (gpu/shape x))] (f y) (copy! y x)))
+    (scope/with-held [y (apply gpu/buffer :float (gpu/shape x))] (f y) (copy! y x)))
   x)
 
 (defn rand-uniform!

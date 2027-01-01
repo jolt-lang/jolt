@@ -1,12 +1,4 @@
 {
- ["java.util.ArrayList" :method "clone" []]
- {:review :candidate
-  :reason "Coherence candidate; sibling collection classes already implement cloning."}
-
- ["java.util.ArrayList" :method "toArray" ["java.util.function.IntFunction"]]
- {:review :candidate
-  :reason "Shared-default consistency candidate; reuse the common array-conversion implementation."}
-
  ["java.util.Optional" :method "map" ["java.util.function.Function"]]
  {:review :candidate
   :reason "Reasonable Optional value/functional API addition; requires JVM-certified semantic tests."}

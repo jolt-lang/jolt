@@ -1,0 +1,16 @@
+new #one.lib.Rec{:a 1, :b 2} #one.lib.Rec{:a 1, :b 2} #one.lib.Rec{:a 1, :b nil} #one.lib.Rec{:a 1, :b 2} #two.my_lib.Rec{:z 1, :y 2, :b 3} [a b]
+names one.lib.Rec one.lib.Ifc two.my_lib.Typ one.lib.P Rec java.sql.Date
+instance? true false true false true false true false
+q (:rec :two-rec :obj :two-typ :ifc :obj :sql-date :util-date :obj)
+own [:one 1] [:two 1] [:one-typ 1] [:two-typ 2]
+reify 5 false
+extends? true false true false
+class one.lib.Rec two.my_lib.Ifc java.sql.Date
+read true #two.my_lib.Rec{:z 1, :y 2, :b 3}
+hint [2 2] [3 3] [2 2] [3 3] 2 2 3
+macro new #one.lib.Rec{:a 1, :b 0} #one.lib.Rec{:a 1, :b 0} #one.lib.Rec{:a 1, :b nil}
+macro class [one.lib.Rec one.lib.Rec/1] true false true false 2
+macro extend :one-ext :obj
+macro reify [:mac 1] true false
+macro type [:sub 2] true app.user.Sub
+eval [#one.lib.Rec{:a 1, :b 2} true one.lib.Rec] #two.my_lib.Rec{:z 7, :y 8, :b 9}

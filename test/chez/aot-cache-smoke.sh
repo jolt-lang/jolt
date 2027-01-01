@@ -362,6 +362,64 @@ else
   echo "FAIL: (m) cold='$m_cold' (want v1) after-transitive-edit='$m_warm' (want v2)"; fails=$((fails+1)); show_stderr
 fi
 
+# --- (m2) work a load hands to another thread is part of it: what it requires or reads
+# there is baked in the same way. The pools' threads all run before the namespaces
+# load, so nothing reaches them but what the hand-off carries.
+ho="$(mktemp -d)"; mkdir -p "$ho/src/ho"
+cat > "$ho/src/ho/via.clj" <<'CLJ'
+(ns ho.via
+  (:require [clojure.core.async :as a])
+  (:import (java.util.concurrent Executors ThreadFactory)))
+(def ex (Executors/newFixedThreadPool
+          1 (reify ThreadFactory (newThread [_ r] (doto (Thread. r) (.setDaemon true))))))
+(def ag (agent nil))
+(defn on-future [f] @(future (f)))
+(defn on-agent [f] (let [p (promise)] (send-off ag (fn [_] (deliver p (f)) nil)) @p))
+(defn on-executor [f] (.get (.submit ex ^Callable f)))
+(defn on-go [f] (a/<!! (a/go (f))))
+(defn on-a-thread [f] (a/<!! (a/thread (f))))
+(defn on-thread [f] (let [p (promise)] (.start (Thread. (fn [] (deliver p (f))))) @p))
+(doseq [on [on-future on-agent on-executor on-go on-a-thread on-thread]] (on (fn [] 1)))
+CLJ
+ho_kinds="future agent executor go a-thread thread"
+for ho_k in $ho_kinds; do
+  cat > "$ho/src/ho/$(echo "$ho_k" | tr - _).clj" <<CLJ
+(ns ho.$ho_k (:require [ho.via :as via]))
+(via/on-$ho_k (fn [] (require 'ho.mac)))
+(defmacro embed [] (via/on-$ho_k (fn [] (slurp "$ho/side.txt"))))
+(defn run [] (str (ho.mac/m) (embed)))
+CLJ
+done
+ho_run() {
+  JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache" JOLT_QUIET=1 "$jolt" -e "
+    (require 'jolt.deps)
+    (jolt.deps/add-deps {:deps {'ho/ho {:local/root \"$ho\"}}})
+    (require 'ho.via)
+    (doseq [k '[$ho_kinds]]
+      (require (symbol (str \"ho.\" k)))
+      (print (str k \"=\" ((resolve (symbol (str \"ho.\" k) \"run\"))) \" \")))
+    (println)
+    (shutdown-agents)" 2>>"$errlog" | tail -1
+}
+ho_want() { for ho_k in $ho_kinds; do printf '%s=%s ' "$ho_k" "$1"; done; }
+ho_mac() { printf '(ns ho.mac) (defmacro m [] "%s")\n' "$1" > "$ho/src/ho/mac.clj"; }
+ho_mac m1; printf s1 > "$ho/side.txt"
+ho_got="$(ho_run)
+$(ho_run)
+$(ho_mac m2; ho_run)
+$(printf s2 > "$ho/side.txt"; ho_run)"
+ho_exp="$(ho_want m1s1)
+$(ho_want m1s1)
+$(ho_want m2s1)
+$(ho_want m2s2)"
+if [ "$ho_got" = "$ho_exp" ]; then
+  echo "PASS: (m2) a require or a read on another thread invalidated the load that handed it over"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (m2) cold, warm, macro edited, file edited; expected:"; echo "$ho_exp"; echo "got:"; echo "$ho_got"
+  show_stderr; fails=$((fails+1))
+fi
+rm -rf "$ho"
+
 # --- (n) superseded runtime generations are pruned ---------------------------
 # The cache namespace moves whenever the runtime does, so a dev loop that
 # rebuilds jolt leaves a full generation behind per build. Plant stale
@@ -954,7 +1012,7 @@ aa_opens="$(JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_aa" JOLT_QUIET=1 "$jolt" -e 
   (let [before (jolt.host/scheme-eval-string \"zipdir-reader-opens\")]
     (require 'exp.top)
     (println (- (jolt.host/scheme-eval-string \"zipdir-reader-opens\") before)
-             (jolt.host/scheme-eval-string \"(zipdir-scope-readers)\")))" 2>&1 | tail -1)"
+             (jolt.host/scheme-eval-string \"(zipdir-read-scope)\")))" 2>&1 | tail -1)"
 if [ "$aa_opens" = "1 false" ]; then
   echo "PASS: (aa2) a warm require from a jar opens it once and closes it"; pass=$((pass+1)); : > "$errlog"
 else
@@ -964,7 +1022,7 @@ fi
 # creator's thread-parameter values, so a thread forked by a namespace's top level
 # used to hold the require's reader table: it read through it unlocked from a
 # second thread, and after the require closed it, reopened readers nothing closed.
-printf '(ns exp.fork)\n(def seen (promise))\n(doto (Thread. (fn [] (deliver seen (boolean (jolt.host/scheme-eval-string "(zipdir-scope-readers)")))))\n  (.start) (.join))\n' > "$aa/fork.clj"
+printf '(ns exp.fork)\n(def seen (promise))\n(doto (Thread. (fn [] (deliver seen (boolean (jolt.host/scheme-eval-string "(zipdir-read-scope)")))))\n  (.start) (.join))\n' > "$aa/fork.clj"
 JOLT_PWD="$aa" JOLT_QUIET=1 "$jolt" run "$root/tools/mkjar.clj" "$aa/fork.jar" "exp/fork.clj=$aa/fork.clj" >/dev/null 2>&1 || true
 aa_fork="$(JOLT_QUIET=1 "$jolt" -e "
   (require 'jolt.deps) (jolt.deps/add-deps {:deps {'exp/fork {:local/root \"$aa/fork.jar\"}}})
@@ -1820,6 +1878,18 @@ ls_want='[[:two 5] [:two 5] [a [:two x]] [true [:two 5]] 42 [3 7] [(+ 1 2) 7] 5 
 ls_1="$(ls_run "$ls_p")"; ls_2="$(ls_run "$ls_p")"
 ls_check "(ls-m) a tagged literal is its reader's value under a quote, in a macro and as code" \
   "$(ls_out "$ls_1") / $(ls_out "$ls_2") $(ls_hits "$ls_2")" "$ls_want $ls_want2 / $ls_want $ls_want2 rc rd"
+# (ls-n) a tag that a data_readers file gives to another var of the same namespace
+ls_new n
+echo '{my/t rd/ra}' | ls_src data_readers.clj
+echo '(ns rd) (defn ra [x] [:a x]) (defn rb [x] [:b x])' | ls_src rd.clj
+echo '(ns rc) (defn v [] #my/t 1)' | ls_src rc.clj
+ls_p="(require 'rc) (prn (rc/v))"
+ls_run "$ls_p" >/dev/null
+ls_1="$(ls_run "$ls_p")"
+echo '{my/t rd/rb}' | ls_src data_readers.clj
+ls_2="$(ls_run "$ls_p")"
+ls_check "(ls-n) a tag given to another reader is read again" \
+  "$(ls_out "$ls_1") $(ls_hits "$ls_1") / $(ls_out "$ls_2")" "[:a 1] rc rd / [:b 1]"
 rm -rf "$ls_root"
 
 echo ""

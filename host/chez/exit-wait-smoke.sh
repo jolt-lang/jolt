@@ -114,6 +114,45 @@ ends "a future after shutdown-agents is rejected" 0 "RejectedExecutionException"
 ends "a send after shutdown-agents returns the agent" 0 ":sent" \
   '(shutdown-agents) (println (try (send (agent 0) inc) :sent (catch Exception e (.getName (class e)))))'
 
+# System.exit leaves every frame where it is: no finally runs and no with-open closes,
+# on the main thread as on any other, whatever it would have done.
+ends "System/exit runs no finally: one that exits" 6 "" '(try (System/exit 6) (finally (System/exit 0)))'
+ends "System/exit runs no finally: one that throws" 6 "" '(try (System/exit 6) (finally (throw (ex-info "x" {}))))'
+ends "System/exit runs no finally: one that never ends" 6 "" '(try (System/exit 6) (finally @(promise)))'
+ends "System/exit closes no with-open" 6 "" \
+  '(with-open [c (reify java.io.Closeable (close [_] (System/exit 0)))] (System/exit 6))'
+
+# -- shutdown hooks -------------------------------------------------------------
+# Each is the Thread it was registered as, and they run side by side: the first waits for
+# what the second does.
+hook='(def rt (Runtime/getRuntime)) (defn hook [f] (let [t (Thread. ^Runnable f)] (.addShutdownHook rt t) t))
+(defn try-it [f] (try (f) (catch Throwable t (str (.getSimpleName (class t)) ": " (ex-message t)))))'
+ends "a shutdown hook can wait for another" 3 ":ready" \
+  "$hook (def p (promise)) (hook #(println (deref p 20000 :timeout))) (hook #(deliver p :ready)) (System/exit 3)"
+ends "and off the main thread" 3 ":ready" \
+  "$hook (def p (promise)) (hook #(println (deref p 20000 :timeout))) (hook #(deliver p :ready)) @(future (System/exit 3))"
+ends "and for a program that exits on a virtual thread, whose others go on" 3 ":ready" \
+  "$hook (def p (promise)) (def q (promise)) (hook #(do (deliver q 1) (println (deref p 20000 :timeout))))
+   (def exits (promise)) (dotimes [_ 200] (Thread/startVirtualThread (fn [] @q (deliver p :ready))))
+   (Thread/startVirtualThread #(System/exit 3)) @(promise)"
+ends "a shutdown hook runs on its own Thread" 3 "same true" \
+  "$hook (def me (promise)) (deliver me (hook #(println \"same\" (identical? @me (Thread/currentThread))))) (System/exit 3)"
+ends "a shutdown hook that throws is reported" 3 "thrown by a hook" \
+  "$hook (hook #(throw (ex-info \"thrown by a hook\" {}))) (System/exit 3)"
+# (the JVM never ends there)
+ends "a shutdown hook that exits ends the process" 9 "" "$hook (hook #(System/exit 9)) (System/exit 3)"
+ends "two that exit at once run the hooks once" 3 "^1$" \
+  "$hook (def n (atom 0)) (def in (promise)) (hook #(do (swap! n inc) (deliver in 1) (Thread/sleep 300) (println @n)))
+   (.start (Thread. (fn [] @in (System/exit 4)))) (System/exit 3)"
+ends "a hook refused: registered twice" 3 "IllegalArgumentException: Hook previously registered" \
+  "$hook (println (try-it #(.addShutdownHook rt (hook (fn []))))) (System/exit 3)"
+ends "a hook refused: a running thread" 3 "IllegalArgumentException: Hook already running" \
+  "$hook (def t (doto (Thread. (fn [] @(promise))) (.setDaemon true) (.start))) (println (try-it #(.addShutdownHook rt t))) (System/exit 3)"
+ends "a hook refused: too late" 3 "\[\"IllegalStateException: Shutdown in progress\" \"IllegalStateException: Shutdown in progress\"\]" \
+  "$hook (hook #(prn [(try-it (fn [] (hook (fn [])))) (try-it (fn [] (.removeShutdownHook rt (Thread.))))])) (System/exit 3)"
+ends "a hook refused: no Thread at all" 3 "NullPointerException.*ClassCastException.*NullPointerException" \
+  "$hook (println (try-it #(.addShutdownHook rt nil)) (try-it #(.addShutdownHook rt 5)) (try-it #(.removeShutdownHook rt nil))) (System/exit 3)"
+
 # -- the other entry points wait the same way -----------------------------------
 run "$CAP" "$JOLT" -e '(future (Thread/sleep 1000) (println :done)) (shutdown-agents)'
 if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q ":done"; then ok; else bad "-e waits for a pending future"; fi

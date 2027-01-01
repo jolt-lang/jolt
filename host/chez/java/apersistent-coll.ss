@@ -119,14 +119,7 @@
 (define (apv-compare self o)
   (unless (apm-instance? "clojure.lang.IPersistentVector" o)
     (jolt-cast-throw o "clojure.lang.IPersistentVector"))
-  (let ((n (apc-count self)) (m (jnum->exact (jolt-count o))))
-    (cond ((< n m) -1)
-          ((> n m) 1)
-          (else (let loop ((i 0))
-                  (if (fx=? i n)
-                      0
-                      (let ((c (jolt-compare (apv-nth self i) (jolt-nth o i))))
-                        (if (eqv? c 0) (loop (fx+ i 1)) c))))))))
+  (vector-compare-to (apc-count self) (lambda (i) (apv-nth self i)) o))
 (register-inherited-methods! "clojure.lang.APersistentVector"
   (lambda (self . args)
     (jolt-check-arity-1 (compiler-demunge (jolt-class-label self)) (length args))
@@ -169,12 +162,8 @@
   (and (jreify? x) (not (jreify-delegate x))
        (let ((t (apc-table (jreify-protos x))))
          (and t (eq? t (hashtable-ref apc-tables "clojure.lang.APersistentVector" #f))))))
-(register-compare-arm! (lambda (a b) (and (or (apv-proxy? a) (apv-proxy? b))
-                                          (apm-instance? "clojure.lang.IPersistentVector" a)))
-  (lambda (a b)
-    (if (jreify? a)
-        (jnum->exact (apc-call a "compareTo" b))
-        (- (apv-compare b a)))))
+(register-compare-arm! (lambda (a b) (apv-proxy? a))
+  (lambda (a b) (jnum->exact (apc-call a "compareTo" b))))
 
 ;; ---- APersistentSet ----------------------------------------------------------
 ;; The constructor's one argument, the map the class keeps its elements in, is
@@ -185,17 +174,16 @@
     (if (jolt-nil? m) (throw-jvm 'NullPointerException jolt-nil) m)))
 (define (aps-keys self) (jolt-keys (reify-method-ref self aps-impl-key)))
 (set! proxy-ctor-methods-hook
-  (lambda (names args)
-    (let ((class (and (pair? names) (proxy-fqn (car names)))))
-      (cond ((equal? class "clojure.lang.APersistentVector")
-             (list (cons apc-hashes-key (vector 0 0))))
-            ((equal? class "clojure.lang.APersistentSet")
-             (unless (and (pair? args) (null? (cdr args))
-                          (or (jolt-nil? (car args)) (apm-instance? "clojure.lang.IPersistentMap" (car args))))
-               (throw-jvm 'IllegalArgumentException
-                          "No matching ctor found for class clojure.lang.APersistentSet"))
-             (list (cons aps-impl-key (car args)) (cons apc-hashes-key (vector 0 0))))
-            (else '())))))
+  (lambda (class args)
+    (cond ((equal? class "clojure.lang.APersistentVector")
+           (list (cons apc-hashes-key (vector 0 0))))
+          ((equal? class "clojure.lang.APersistentSet")
+           (unless (and (pair? args) (null? (cdr args))
+                        (or (jolt-nil? (car args)) (apm-instance? "clojure.lang.IPersistentMap" (car args))))
+             (throw-jvm 'IllegalArgumentException
+                        "No matching ctor found for class clojure.lang.APersistentSet"))
+           (list (cons aps-impl-key (car args)) (cons apc-hashes-key (vector 0 0))))
+          (else '()))))
 ;; setEquals asks for each of the other's elements, equiv too
 (define (aps-equal? self o)
   (or (eq? self o)

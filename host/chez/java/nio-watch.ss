@@ -217,7 +217,7 @@
   (let ((st (ws-st ws)))
     (unless (watch-service-state-thread? st)
       (watch-service-state-thread?-set! st #t)
-      (fork-thread/daemon #t (lambda () (watch-thread-loop ws))))))
+      (fork-runtime-thread #t (lambda () (watch-thread-loop ws))))))
 
 ;; The key a directory registers under: its file key, as PollingWatchService
 ;; keys it, with its birth time. Linux hands a deleted directory's inode to the

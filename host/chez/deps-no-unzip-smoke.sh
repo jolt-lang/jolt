@@ -20,8 +20,11 @@
 #      .pom sits beside the jar: one it declares resolves and loads, and one no
 #      repository has fails the resolution;
 #   8. a jar root's resources answer as the JDK's class loader does: a
-#      directory without its slash, openConnection, toURI, relative URLs;
-#   9. resource URLs from directory and jar roots are percent-encoded.
+#      directory without its slash, openConnection, toURI, relative URLs, and
+#      io/input-stream buffers one's stream, so it marks and resets;
+#   9. resource URLs from directory and jar roots are percent-encoded;
+#  10. a resource name is looked up under each root: "." and ".." segments go,
+#      and one that starts with "/" or leads out of the root is not there.
 #
 # JOLT_BIN is a built jolt, which needs no program on PATH; the gate runs
 # target/release/jolt (make testbin).
@@ -243,6 +246,9 @@ cat > "$tmp/proj8/src/app8/core.clj" <<'EOF3'
              (pr-str (slurp (.getInputStream c))) (.getName (.getJarEntry c))))
   (println "dirconn" (.getEntryName (.openConnection (io/resource "mig8/"))))
   (println "uri" (str (.toURI (io/resource "top8.txt"))))
+  (println "marks" (pr-str (for [x [(io/resource "top8.txt") (str (io/resource "top8.txt"))]]
+                             (with-open [in (io/input-stream x)]
+                               (.mark in 10) (let [c (.read in)] (.reset in) [c (.read in)])))))
   (println "rel" (pr-str (slurp (java.net.URL. (io/resource "mig8/001.sql") "../top8.txt")))))
 EOF3
 out8="$(PATH="$empty" JOLT_PWD="$tmp/proj8" JOLT_QUIET=1 "$JOLT" run -m app8.core 2>&1)"
@@ -254,6 +260,8 @@ yn "8: a directory's connection names the directory entry" \
    "$(printf '%s\n' "$out8" | grep -qx 'dirconn mig8/' && echo yes || echo no)"
 yn "8: toURI is the URL's text as a URI" \
    "$(printf '%s\n' "$out8" | grep -qx "uri jar:file:$tmp/proj8/res8.jar!/top8.txt" && echo yes || echo no)"
+yn "8: io/input-stream of an entry marks and resets" \
+   "$(printf '%s\n' "$out8" | grep -qxF 'marks ([116 116] [116 116])' && echo yes || echo no)"
 yn "8: a relative URL resolves against the entry" \
    "$(printf '%s\n' "$out8" | grep -qx 'rel "top\\n"' && echo yes || echo no)"
 
@@ -287,6 +295,35 @@ yn "9: io/file decodes the URL" \
    "$(printf '%s\n' "$out9" | grep -qx 'file true a b#;=é.txt' && echo yes || echo no)"
 yn "9: a relative URL resolves against the encoded one" \
    "$(printf '%s\n' "$out9" | grep -qx 'rel "top\\n"' && echo yes || echo no)"
+
+# 10. what serves (io/resource (str "public/" path)) relies on a name staying under
+# the root it is looked up on, as the JDK's class loader keeps it.
+mkdir -p "$tmp/proj10/res/public" "$tmp/proj10/own"
+printf 'a\n' > "$tmp/proj10/res/a.txt"
+printf 'i\n' > "$tmp/proj10/res/public/i.txt"
+printf 'b\n' > "$tmp/proj10/own/b.txt"
+printf 'secret\n' > "$tmp/proj10/secret.txt"
+printf '{:paths ["res" "../proj9/l b.jar"]}\n' > "$tmp/proj10/deps.edn"
+cat > "$tmp/run10.clj" <<'EOF5'
+(require '[clojure.java.io :as io] '[clojure.string :as str] '[jolt.loader :as l])
+(let [loader (clojure.lang.RT/baseLoader)
+      own (l/as-classloader (l/classpath [(str (.getAbsolutePath (io/file "own")))] {:parent (l/root)}))
+      at (fn [u] (some-> u str (str/replace #".*/proj10" "")))
+      out ["/a.txt" "../secret.txt" "public/../../secret.txt" "../res" ".." "/j p/x é.txt"]
+      in ["./a.txt" "public/../a.txt" "public/./i.txt" "../res/a.txt" "nope/../a.txt"]]
+  (println "out" (pr-str (mapv io/resource out)))
+  (println "all" (pr-str (mapv #(count (enumeration-seq (.getResources loader %))) out)))
+  (println "stream" (pr-str (mapv #(.getResourceAsStream loader %) out)))
+  (println "class" (pr-str (mapv #(at (.getResource (class []) %)) ["/a.txt" "//a.txt" "/../secret.txt"])))
+  (println "in" (pr-str (mapv (comp at io/resource) in)))
+  (println "own" (pr-str (mapv #(at (io/resource % own)) ["./b.txt" "../own/b.txt" "/b.txt" "../secret.txt"]))))
+EOF5
+out10="$(cd "$tmp/proj10" && PATH="$empty" JOLT_PWD="$tmp/proj10" JOLT_QUIET=1 "$JOLT" "$tmp/run10.clj" 2>&1)"
+nils='[nil nil nil nil nil nil]'
+found='["/res/a.txt" "/res/a.txt" "/res/public/i.txt" "/res/a.txt" "/res/a.txt"]'
+for line in "out $nils" 'all [0 0 0 0 0 0]' "stream $nils" 'class ["/res/a.txt" nil nil]' "in $found" 'own ["/own/b.txt" "/own/b.txt" nil nil]'; do
+  yn "10: $line" "$(printf '%s\n' "$out10" | grep -qxF "$line" && echo yes || echo no)"
+done
 
 echo "deps-no-unzip-smoke: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

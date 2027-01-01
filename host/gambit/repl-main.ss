@@ -32,7 +32,7 @@
    kind text))
 
 (define (jolt-eval-str src)
-  (jolt-pr-readable (jolt-compile-eval src "user")))
+  (jolt-pr-readable (jolt-compile-eval src (chez-current-ns))))
 
 (define (throw-text e)
   ;; a jolt throw is a condition wrapping the jolt value (rt-core); an ex-info
@@ -65,9 +65,13 @@
     (if failure (js-emit "error" failure) (js-emit "result" value))))
 
 (js-ready!)
-(let loop ()
-  (let ((src (js-poll)))
-    (if src
-        (repl-step src)
-        (thread-sleep! 0.05))
-    (loop)))
+;; One frame for the whole session, as clojure.main's REPL has: what an entry set!s,
+;; *ns* included, is there for the next.
+(jolt-with-entry-vars
+  (lambda ()
+    (let loop ()
+      (let ((src (js-poll)))
+        (if src
+            (repl-step src)
+            (thread-sleep! 0.05))
+        (loop)))))

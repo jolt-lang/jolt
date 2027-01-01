@@ -261,7 +261,7 @@
 ;; A name built per call (a reflective invoke) still resolves, and the site's
 ;; name memo stops growing at its cap instead of keeping one entry per call.
 (let* ((r (evals "(reify-first 7)"))
-       (memo (cdr (car (jreify-methods r))))
+       (memo (vector-ref (car (jreify-methods r)) 1))
        (found (let loop ((k 0) (ok #t))
                 (if (fx=? k 200)
                     ok

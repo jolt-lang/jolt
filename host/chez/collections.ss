@@ -1617,7 +1617,8 @@
 ;; which never exceeds the buffer — and i steps from 0 by 2, so every
 ;; vector-ref is in range and every fixnum op stays fixnum. Checked, the same
 ;; scan of a 64-keyword map costs 3x (92 -> 33ns at the last slot).
-;; the kinds a key usually is first: jolt-num-slow? walks an arm per number class
+;; Whether X is a number of another kind than Chez's. The kinds a key usually is
+;; come first: they are a tag test each, jolt-num-slow? a call.
 (define-syntax amap-boxed-key?
   (syntax-rules ()
     ((_ x) (not (or (fixnum? x) (keyword-t? x) (string? x) (symbol-t? x) (not (jolt-num-slow? x)))))))
@@ -2631,10 +2632,10 @@
 (define jolt-host-list-get (lambda (d i) (jolt-nth d i)))
 ;; A proxy that leaves get to the List it extends is read through its delegate.
 (define (list-get coll i)
-  (cond ((iface-method coll "get" #f) => (lambda (m) (jolt-invoke m coll i)))
+  (cond ((iface-method coll "get" 2) => (lambda (m) (jolt-invoke m coll i)))
         ((reify-delegate coll)
          => (lambda (d)
-              (cond ((iface-method d "get" #f) => (lambda (m) (jolt-invoke m d i)))
+              (cond ((iface-method d "get" 2) => (lambda (m) (jolt-invoke m d i)))
                     (else (jolt-host-list-get d i)))))
         (else (abstract-method-throw coll "get"))))
 ;; RT.nthFrom casts a RandomAccess to List: a RandomAccess that does not also
@@ -2654,7 +2655,7 @@
               ;; pvec is the dominant receiver (every vector destructure lowers to nth);
               ;; keep it first so a destructure pays one call, not the walk below.
               ;; Every other receiver casts the index first, as RT.intCast does.
-              ((begin (index-int-check! i0) #f) #f)
+              ((begin (index-int-check! i) #f) #f)
               ((jolt-nil? coll) jolt-nil)          ; RT.nth(nil, i) is nil at any index
               ((string? coll) (if (and (fx>=? i 0) (fx<? i (string-length coll))) (string-ref coll i)
                                   (jolt-throw (jolt-host-throwable "java.lang.StringIndexOutOfBoundsException"
@@ -2664,8 +2665,8 @@
               ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #f jolt-nil))
               ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i)))
               ;; RT.nth reads a CharSequence by charAt once Indexed has missed —
-              ;; jrec-charseq-method (records.ss) resolves at call time.
-              ((jrec-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
+              ;; own-charseq-method (records-coll.ss) resolves at call time.
+              ((own-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
               ((self-random-access? coll) (list-get (random-access-list! coll) i))
               ;; RT.nthFrom reads a Map.Entry: 0 is the key, 1 the value
               ((jolt-host-entry? coll)
@@ -2679,7 +2680,7 @@
      (let ((i (->idx i0)))
        (cond ((pvec? coll) (pvec-nth-cast-d coll i d))
              ;; notFound answers an out-of-range index, not one RT.intCast refuses
-             ((begin (index-int-check! i0) #f) #f)
+             ((begin (index-int-check! i) #f) #f)
              ((jolt-nil? coll) d)                 ; RT.nth(nil, i, notFound) is notFound
              ;; so is a negative index on anything but an Indexed type, before
              ;; RT.nthFrom looks at the type: (nth {:a 1} -1 :nf) is :nf, and a
@@ -2688,7 +2689,7 @@
              ((string? coll) (if (and (fx>=? i 0) (fx<? i (string-length coll))) (string-ref coll i) d))
              ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #t d))
              ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i d)))
-             ((jrec-charseq-method coll "charAt")
+             ((own-charseq-method coll "charAt")
               => (lambda (m) (let ((n (jolt-count coll)))
                                (if (and (fx>=? i 0) (fx<? i n)) (jolt-invoke m coll i) d))))
              ((self-random-access? coll)
@@ -2733,6 +2734,10 @@
 (define (register-count-arm-last! pred handler)
   (count-arm-reject-fast-type! 'register-count-arm-last! pred)
   (set! jolt-count-arms (append jolt-count-arms (list (cons pred handler)))))
+;; What answers a host object's count ahead of that walk, or #f for any other value, as
+;; jolt-seq-host-first does for seq (seq.ss). A host runtime sets it.
+(define jolt-count-host-first (lambda (x) #f))
+(define (set-jolt-count-host-first! f) (set! jolt-count-host-first f))
 (define (jolt-count-base coll)
   ;; arms exhausted: a deftype/record counts through its declared method.
   (cond ((rec-coll-method coll "count") => (lambda (m) (jolt-invoke m coll)))
@@ -2783,6 +2788,7 @@
         ;; (records-coll.ss jrec-plain?, loaded later — resolved at call time;
         ;; jrec? first so nothing reaches it before a record can exist)
         ((and (jrec? coll) (jrec-plain? coll)) (jrec-plain-count coll))
+        ((jolt-count-host-first coll) => (lambda (n) n))
         (else (let loop ((as jolt-count-arms))
                 (cond ((null? as) (jolt-count-base coll))
                       (((caar as) coll) ((cdar as) coll))
@@ -2821,16 +2827,15 @@
   (syntax-rules ()
     ((_) #t)
     ((_ k rest ...) (and (stable-hamt-key? k) (amap-all-stable? rest ...)))))
-;; Can the multi-key scans below find K ... in ROOT by eq?? Not an integer in a map
-;; with a boxed number for a key, which only amap-index compares by value.
+;; Whether a key of ROOT is a boxed number, which an integer may equal though it is
+;; not eq? to it (amap-index). The multi-key scans below find their keys by eq?, so a
+;; scan for an integer asks this of each slot that holds none of its keys, and
+;; leaves such a map to FALLBACK, which takes a key at a time.
 (define (amap-boxed-keys? root)
   (let ((n (vector-length root)))
     (let lp ((i 0))
       (and (sa-ufx<? i n)
            (or (let ((x (sa-uvector-ref root i))) (amap-boxed-key? x)) (lp (sa-ufx+ i 2)))))))
-(define-syntax amap-eq-keys?
-  (syntax-rules ()
-    ((_ root k ...) (not (and (or (fixnum? k) ...) (amap-boxed-keys? root))))))
 (define-syntax amap-assoc-counts
   (syntax-rules ()
     ((_ keep? c prev () fallback body) body)
@@ -2851,34 +2856,53 @@
                          (sa-uvector-set! out (sa-ufx+ p 1) v)
                          (sa-ufx+ p 2)))))
        (amap-put-all! out p rest ...)))))
+;; One slot of the scan below, IDX, whose key is RK: LP goes on to the next with the
+;; index of the key RK is noted, or MISS answers when it is none of them.
+(define-syntax amap-scan-slot
+  (syntax-rules ()
+    ((_ lp idx rk (i ...) () miss) miss)
+    ((_ lp idx rk (i ...) ((j k) rest ...) miss)
+     (if (eq? rk k)
+         (let ((j idx)) (lp (sa-ufx+ idx 2) i ...))
+         (amap-scan-slot lp idx rk (i ...) (rest ...) miss)))))
 ;; (i k v) ...: i names the scan variable holding k's slot index (-1 if absent).
+;; The edit of ROOT, an array-mode map's slots, in one pass. INT? is a literal, #t
+;; when a key is an integer: the loop is expanded once for each, so a map of
+;; keywords pays nothing for the test integers need.
+(define-syntax amap-assoc-slots
+  (syntax-rules ()
+    ((_ int? coll root fallback (i k v) ...)
+     (let ((n (vector-length root)) (cnt (pmap-cnt coll)))
+       (let lp ((idx 0) (i -1) ...)
+         (if (sa-ufx<? idx n)
+             (let ((rk (sa-uvector-ref root idx)))
+               (amap-scan-slot lp idx rk (i ...) ((i k) ...)
+                 (if (and int? (amap-boxed-key? rk))
+                     fallback
+                     (lp (sa-ufx+ idx 2) i ...))))
+             (if (and (sa-ufx>=? i 0) ...)
+                 (if (and (eq? (sa-uvector-ref root (sa-ufx+ i 1)) v) ...)
+                     coll
+                     (let ((out (sa-vector-copy root)))
+                       (sa-uvector-set! out (sa-ufx+ i 1) v) ...
+                       (%mk-pmap out cnt 0 (pmap-meta coll))))
+                 (let ((c cnt))
+                   (amap-assoc-counts #t c () ((i k v) ...) fallback
+                     (let* ((diff (sa-ufx- c cnt))
+                            (out (if (sa-ufx=? n 0)
+                                     (make-vector (sa-ufx+ diff diff))
+                                     (sa-vector-append root (sa-uvector-ref amap-pad-table diff)))))
+                       (amap-put-all! out n (i k v) ...)
+                       (%mk-pmap out c 0 (pmap-meta coll))))))))))))
 (define-syntax amap-assoc-pairs
   (syntax-rules ()
     ((_ coll fallback nil-vec (i k v) ...)
      (cond
        ((pmap? coll)
         (let ((root (pmap-root coll)))
-          (if (and (not (hnode? root)) (stable-hamt-key? k) ... (amap-eq-keys? root k ...))
-              (let ((n (vector-length root)) (cnt (pmap-cnt coll)))
-                (let lp ((idx 0) (i -1) ...)
-                  (if (sa-ufx<? idx n)
-                      (let ((rk (sa-uvector-ref root idx)))
-                        (lp (sa-ufx+ idx 2) (if (eq? rk k) idx i) ...))
-                      (if (and (sa-ufx>=? i 0) ...)
-                          (if (and (eq? (sa-uvector-ref root (sa-ufx+ i 1)) v) ...)
-                              coll
-                              (let ((out (sa-vector-copy root)))
-                                (sa-uvector-set! out (sa-ufx+ i 1) v) ...
-                                (%mk-pmap out cnt 0 (pmap-meta coll))))
-                          (let ((c cnt))
-                            (amap-assoc-counts #t c () ((i k v) ...) fallback
-                              (let* ((diff (sa-ufx- c cnt))
-                                     (out (if (sa-ufx=? n 0)
-                                              (make-vector (sa-ufx+ diff diff))
-                                              (sa-vector-append root (sa-uvector-ref amap-pad-table diff)))))
-                                (amap-put-all! out n (i k v) ...)
-                                (%mk-pmap out c 0 (pmap-meta coll)))))))))
-              fallback)))
+          (cond ((or (hnode? root) (not (amap-all-stable? k ...))) fallback)
+                ((or (fixnum? k) ...) (amap-assoc-slots #t coll root fallback (i k v) ...))
+                (else (amap-assoc-slots #f coll root fallback (i k v) ...)))))
        ((and (jolt-nil? coll) (stable-hamt-key? k) ...)
         (let ((c 0))
           (amap-assoc-counts #f c () ((-1 k v) ...) fallback
@@ -2898,9 +2922,9 @@
        (i1 k1 v1) (i2 k2 v2) (i3 k3 v3) (i4 k4 v4)))
     ((coll k v) (jolt-assoc3 coll k v))
     ((coll)
-     (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/assoc"))
+     (jolt-arity-error-name "clojure.core/assoc" 1))
     ((coll k)
-     (throw-jvm (quote ArityException) "Wrong number of args (2) passed to: clojure.core/assoc"))
+     (jolt-arity-error-name "clojure.core/assoc" 2))
     ((coll . kvs)
      (meta-carry coll
        (let loop ((coll coll) (kvs kvs))
@@ -3121,16 +3145,26 @@
                       (hnode-edit-safe? root 0 (key-hash k))
                       (and (fx<=? (fx+ (pmap-cnt m) n)
                                   (if (keyword-t? k) array-map-limit-kw array-map-limit))
-                           (amap-eq-keys? root k))))))))
+                           (not (and (fixnum? k) (amap-boxed-keys? root))))))))))
 
 (define (jolt-dissoc-throw coll)
   (iface-refuse coll "clojure.lang.IPersistentMap" "without"))
-;; dissoc of a receiver that is no native map: a reify of IPersistentMap
-;; answers through its own without, a key at a time, and the rest is the cast.
+;; ---- dissoc arms: a map that is no native one registers here ----
+;; (register-dissoc-arm! mine? handler): (handler coll ks) answers for a receiver
+;; MINE? accepts, ks a list of at least one key. Asked only once the receiver is
+;; known to be no native map, so a type more costs those nothing.
+(define jolt-dissoc-arms '())
+(define (register-dissoc-arm! mine? handler)
+  (set! jolt-dissoc-arms (cons (cons mine? handler) jolt-dissoc-arms)))
+;; dissoc of a receiver that is no native map: its arm, or a reify of
+;; IPersistentMap through its own without, a key at a time, and the rest is the cast.
 (define (jolt-dissoc-other coll ks)
-  (cond ((reify-coll-method coll "clojure.lang.IPersistentMap" "without")
-         => (lambda (m) (fold-left jolt-dissoc2 (jolt-invoke m coll (car ks)) (cdr ks))))
-        (else (jolt-dissoc-throw coll))))
+  (let loop ((as jolt-dissoc-arms))
+    (cond ((pair? as)
+           (if ((caar as) coll) ((cdar as) coll ks) (loop (cdr as))))
+          ((reify-coll-method coll "clojure.lang.IPersistentMap" "without")
+           => (lambda (m) (fold-left jolt-dissoc2 (jolt-invoke m coll (car ks)) (cdr ks))))
+          (else (jolt-dissoc-throw coll)))))
 ;; Multi-key dissoc (2..4 keys, the common multi-key call shapes) takes
 ;; a single-allocation order-preserving block-copy fast path on array-mode pmaps
 ;; with callback-free keys (keyword, fixnum, char). Duplicate keys in a batch
@@ -3138,50 +3172,54 @@
 ;; Returns the identical? receiver when no key is present and a fresh empty
 ;; pmap carrying metadata when all entries are removed. Non-stable keys and
 ;; hash-mode pmaps fall back through chained pmap-dissoc with one meta-carry.
-;; Records, custom map deftypes, and sorted maps are intercepted ahead of this
-;; binding by matching fixed-arity clauses in records-coll.ss and host-table.ss.
 ;; 2..4-key body: one scan counts hit slots and records first/last hit; then
 ;; the longer untouched end (prefix before first, or suffix after last) is
 ;; block-copied via sa-subvector and only the remaining span is compacted.
-;; FALLBACK is the chained pmap-dissoc for hash-mode maps and non-stable keys.
+;; FALLBACK is the chained pmap-dissoc for hash-mode maps, non-stable keys and an
+;; integer beside a boxed number; INT? is amap-assoc-slots'.
+(define-syntax amap-dissoc-slots
+  (syntax-rules ()
+    ((_ int? coll root fallback k ...)
+     (let ((n (vector-length root)) (cnt (pmap-cnt coll)))
+       (let lp ((i 0) (hits 0) (first -1) (last -1))
+         (if (sa-ufx<? i n)
+             (let ((rk (sa-uvector-ref root i)))
+               (cond ((amap-key-in? rk k ...)
+                      (lp (sa-ufx+ i 2) (sa-ufx+ hits 1) (if (fx<? first 0) i first) i))
+                     ((and int? (amap-boxed-key? rk)) (meta-carry coll fallback))
+                     (else (lp (sa-ufx+ i 2) hits first last))))
+             (cond
+               ((fx=? hits 0) coll)
+               ((fx=? hits cnt) (%mk-pmap amap-no-slots 0 0 (pmap-meta coll)))
+               ((fx=? hits 1) (%mk-pmap (vec-remove2 root first) (fx- cnt 1) 0 (pmap-meta coll)))
+               (else
+                (let* ((shift (fx* 2 hits))
+                       (prefix? (fx>=? first (fx- n (fx+ last 2))))
+                       (out (if prefix?
+                                (sa-subvector root 0 (fx- n shift))
+                                (let ((out (sa-subvector root shift n)))
+                                  (when (fx>? first 0) (vec-fill-prefix! out root first))
+                                  out)))
+                       (limit (if prefix? n last)))
+                  (let cp ((s (sa-ufx+ first 2)) (d first))
+                    (when (sa-ufx<? s limit)
+                      (let ((rk (sa-uvector-ref root s)))
+                        (if (amap-key-in? rk k ...)
+                            (cp (sa-ufx+ s 2) d)
+                            (begin
+                              (sa-uvector-set! out d rk)
+                              (sa-uvector-set! out (sa-ufx+ d 1) (sa-uvector-ref root (sa-ufx+ s 1)))
+                              (cp (sa-ufx+ s 2) (sa-ufx+ d 2)))))))
+                  (%mk-pmap out (fx- cnt hits) 0 (pmap-meta coll)))))))))))
 (define-syntax amap-dissoc-keys
   (syntax-rules ()
     ((_ coll fallback k ...)
      (cond
        ((pmap? coll)
         (let ((root (pmap-root coll)))
-          (if (and (not (hnode? root)) (amap-all-stable? k ...) (amap-eq-keys? root k ...))
-              (let ((n (vector-length root)) (cnt (pmap-cnt coll)))
-                (let lp ((i 0) (hits 0) (first -1) (last -1))
-                  (if (sa-ufx<? i n)
-                      (let ((rk (sa-uvector-ref root i)))
-                        (if (amap-key-in? rk k ...)
-                            (lp (sa-ufx+ i 2) (sa-ufx+ hits 1) (if (fx<? first 0) i first) i)
-                            (lp (sa-ufx+ i 2) hits first last)))
-                      (cond
-                        ((fx=? hits 0) coll)
-                        ((fx=? hits cnt) (%mk-pmap amap-no-slots 0 0 (pmap-meta coll)))
-                        ((fx=? hits 1) (%mk-pmap (vec-remove2 root first) (fx- cnt 1) 0 (pmap-meta coll)))
-                        (else
-                         (let* ((shift (fx* 2 hits))
-                                (prefix? (fx>=? first (fx- n (fx+ last 2))))
-                                (out (if prefix?
-                                         (sa-subvector root 0 (fx- n shift))
-                                         (let ((out (sa-subvector root shift n)))
-                                           (when (fx>? first 0) (vec-fill-prefix! out root first))
-                                           out)))
-                                (limit (if prefix? n last)))
-                           (let cp ((s (sa-ufx+ first 2)) (d first))
-                             (when (sa-ufx<? s limit)
-                               (let ((rk (sa-uvector-ref root s)))
-                                 (if (amap-key-in? rk k ...)
-                                     (cp (sa-ufx+ s 2) d)
-                                     (begin
-                                       (sa-uvector-set! out d rk)
-                                       (sa-uvector-set! out (sa-ufx+ d 1) (sa-uvector-ref root (sa-ufx+ s 1)))
-                                       (cp (sa-ufx+ s 2) (sa-ufx+ d 2)))))))
-                           (%mk-pmap out (fx- cnt hits) 0 (pmap-meta coll))))))))
-              (meta-carry coll fallback))))
+          (cond ((or (hnode? root) (not (amap-all-stable? k ...))) (meta-carry coll fallback))
+                ((or (fixnum? k) ...) (amap-dissoc-slots #t coll root fallback k ...))
+                (else (amap-dissoc-slots #f coll root fallback k ...)))))
        ((jolt-nil? coll) jolt-nil)
        (else (jolt-dissoc-other coll (list k ...)))))))
 (define jolt-dissoc
@@ -3202,26 +3240,6 @@
      (cond ((jolt-nil? coll) jolt-nil)
            ((pmap? coll) (meta-carry coll (fold-left pmap-dissoc coll ks)))
            (else (jolt-dissoc-other coll ks))))))
-;; (dissoc-override mine? handle next): the jolt-dissoc an override layer
-;; (host-table.ss, records-coll.ss) installs. A receiver MINE? accepts is
-;; answered by (HANDLE coll keys), keys a list; any other goes to NEXT, the
-;; layer below, at the same fixed arity, so a plain map still reaches the
-;; array-map fast path above with no rest list or apply. This is the one place
-;; outside jolt-dissoc that names its fixed arities: a clause added there is
-;; added here, and every layer follows (arraymap-test checks both).
-(define-syntax dissoc-override
-  (syntax-rules ()
-    ((_ mine? handle next)
-     (case-lambda
-       ((coll k1 k2)
-        (if (mine? coll) (handle coll (list k1 k2)) (next coll k1 k2)))
-       ((coll k1 k2 k3)
-        (if (mine? coll) (handle coll (list k1 k2 k3)) (next coll k1 k2 k3)))
-       ((coll k1 k2 k3 k4)
-        (if (mine? coll) (handle coll (list k1 k2 k3 k4)) (next coll k1 k2 k3 k4)))
-       ((coll k) (if (mine? coll) (handle coll (list k)) (next coll k)))
-       ((coll) (if (mine? coll) coll (next coll)))
-       ((coll . ks) (if (mine? coll) (handle coll ks) (apply next coll ks)))))))
 (define jolt-dissoc2 (lambda (coll k)
   (cond ((jolt-nil? coll) jolt-nil)
         ((pmap? coll) (meta-carry coll (pmap-dissoc coll k)))
@@ -3405,10 +3423,16 @@
 ;; so nothing ever computes a hash just to compare. Equal hashes prove nothing and
 ;; fall through.
 (define (hasheq-rejects? ha hb)
-  (and (fixnum? ha) (fixnum? hb)
-       (not (fx=? ha 0)) (not (fx=? hb 0))
-       (not (fx=? ha hb))
-       hasheq-agrees?))
+  (if (and (fixnum? ha) (fixnum? hb))
+      (and (not (fx=? ha 0)) (not (fx=? hb 0))
+           (not (fx=? ha hb))
+           ;; The flag as it was once the two hashes were cached: without the acquire
+           ;; (hasheq-may-disagree! has its release) a thread could load both hashes and a
+           ;; flag from before them.
+           (begin (when jolt-mt? (memory-order-acquire)) hasheq-agrees?))
+      ;; a slot that holds the hashCode too (values.ss hash-slot-hasheq)
+      (and (or (pair? ha) (pair? hb))
+           (hasheq-rejects? (hash-slot-hasheq ha) (hash-slot-hasheq hb)))))
 
 ;; Compare tail-only vectors without two leaf lookups. Relaxed trees can
 ;; have partial leaves, so test the storage, not a count threshold.
@@ -3470,10 +3494,10 @@
             (loop (fx- i 2) (add32 acc (entry-hasheq (sa-uvector-ref root i)
                                                       (sa-uvector-ref root (sa-ufx+ i 1)))))))))
 (define (pmap-hasheq-cached x)
-  (let ((c (pmap-hasheq x)))
+  (let ((c (hash-slot-hasheq (pmap-hasheq x))))
     (if (not (= 0 c)) c
         (let ((h (mix-coll-hash (pmap-entry-hash-sum (pmap-root x)) (pmap-cnt x))))
-          (pmap-hasheq-set! x h)
+          (pmap-hasheq-set! x (hash-slot-with-hasheq (pmap-hasheq x) h))
           h))))
 
 (define (jolt-coll-hash x)
@@ -3485,10 +3509,11 @@
     ((pmap? x) (pmap-hasheq-cached x))
     ;; sets hash as hashUnordered of elements
     ((pset? x)
-     (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
-         (let ((h (mix-coll-hash
-                   (pset-fold x (lambda (e acc) (add32 acc (jolt-hasheq e))) 0)
-                   (pset-count x))))
-           (pset-hasheq-set! x h)
-           h)))
+     (let ((c (hash-slot-hasheq (pset-hasheq x))))
+       (if (not (= 0 c)) c
+           (let ((h (mix-coll-hash
+                     (pset-fold x (lambda (e acc) (add32 acc (jolt-hasheq e))) 0)
+                     (pset-count x))))
+             (pset-hasheq-set! x (hash-slot-with-hasheq (pset-hasheq x) h))
+             h))))
     (else (equal-hash x))))

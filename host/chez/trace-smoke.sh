@@ -432,6 +432,13 @@ rm -rf "$cache2"
 run_app app.tail "JOLT_CACHE_DIR=$cache2" > /dev/null
 out_flip2="$(run_app app.tail "JOLT_CACHE_DIR=$cache2 JOLT_TRACE=0")"
 expect_no_match "JOLT_TRACE=0 after a traced run has no history frames" "$out_flip2" 'app\.tail/boom'
+# A build loads the program too, and what it compiles for that is in the cache a run reads.
+cache3="$work/tracecache3"
+rm -rf "$cache3"
+( cd "$work" && env JOLT_CACHE_DIR="$cache3" "$joltabs" build -m app.tail -o tailbincache >/dev/null 2>&1 )
+out_flip3="$(run_app app.tail "JOLT_CACHE_DIR=$cache3")"
+expect_match "a run after a build still names the throwing fn" "$out_flip3" 'app\.tail/boom (.*src/app/tail\.clj:4)'
+expect_match "...and its caller" "$out_flip3" 'app\.tail/-main (.*src/app/tail\.clj:8)'
 
 # .printStackTrace over each shape a catch can bind: a host-raised arithmetic
 # error, an ex-info, and a constructed exception. Each must print "class: message"

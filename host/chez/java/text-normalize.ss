@@ -120,7 +120,7 @@
 (define (jtn-table idx)
   (or (vector-ref jtn-tables idx)
       (let ((v (make-vector (fx+ 1 (fxsrl #x10FFFF 8)) #f)))
-        (vector-set! jtn-tables idx v)
+        (vector-set! jtn-tables idx (jolt-published v))
         v)))
 
 (define (jtn-classify-cp cp idx)

@@ -441,6 +441,117 @@
      1
      "test-vars runs :each fixtures only around test vars")
 
+;; --- what each kind of assertion reports -----------------------------------------
+;; `is` expands through assert-expr whatever the form's head, so the built-in kinds
+;; are methods a library can call, replace or wrap, and each reports one event.
+(defn- plain [x]
+  (cond (instance? Throwable x) [(class x) (ex-message x)]
+        (instance? java.util.regex.Pattern x) (str x)
+        (seq? x) (map plain x)
+        :else x))
+(defmacro ^:private reported
+  "FORM's value and the events it reports, less where they are from."
+  [form]
+  `(let [evs# (atom [])
+         v# (binding [t/report (fn [m#] (swap! evs# conj (update-vals (dissoc m# :file :line) plain)) :ret)]
+              ~form)]
+     (into [(plain v#)] @evs#)))
+(defn- lt? [a b] (< a b))
+(defmacro ^:private lt-macro [a b] `(< ~a ~b))
+
+(ok= (reported (is (lt? (+ 1 2) 2) "why"))
+     [false {:type :fail :message "why" :expected '(lt? (+ 1 2) 2) :actual '(not (lt? 3 2))}]
+     "a failed call of any function shows its arguments' values")
+(ok= (reported (is (lt? 1 (+ 1 1))))
+     [true {:type :pass :message nil :expected '(lt? 1 (+ 1 1)) :actual '(lt? 1 2)}]
+     "...and so does one that passes")
+(ok= (reported (is (lt-macro 3 2)))
+     [false {:type :fail :message nil :expected '(lt-macro 3 2) :actual false}]
+     "a macro call shows its value")
+(ok= (let [m {:k nil}] (reported (is (:k m))))
+     [nil {:type :fail :message nil :expected '(:k m) :actual nil}]
+     "a keyword call shows its value")
+(ok= (reported (is nil "why")) [:ret {:type :fail :message "why"}]
+     "nil always fails")
+(ok= (reported (is (instance? clojure.lang.IFn$LL "s")))
+     [false {:type :fail :message nil :expected '(instance? clojure.lang.IFn$LL "s") :actual String}]
+     "instance? shows the value's class, and takes the interface of a primitive fn")
+(ok= (reported (is (instance? String (inc 1))))
+     [false {:type :fail :message nil :expected '(instance? String (inc 1)) :actual Long}]
+     "instance? shows the class")
+(ok= (reported (is (thrown? ArithmeticException (inc 1)) "why"))
+     [:ret {:type :fail :message "why" :expected '(thrown? ArithmeticException (inc 1)) :actual nil}]
+     "thrown? of a body that throws nothing keeps the message it was given")
+(ok= (reported (is (thrown? ArithmeticException (throw (RuntimeException. "other")))))
+     [:ret {:type :error :message nil :expected '(thrown? ArithmeticException (throw (RuntimeException. "other")))
+            :actual [RuntimeException "other"]}]
+     "thrown? of a body that throws something else is an error")
+(ok= (reported (is (thrown-with-msg? ArithmeticException #"zero" (/ 1 0))))
+     [[ArithmeticException "Divide by zero"]
+      {:type :pass :message nil :expected (list 'thrown-with-msg? 'ArithmeticException "zero" '(/ 1 0))
+       :actual [ArithmeticException "Divide by zero"]}]
+     "thrown-with-msg? that matches")
+(ok= (reported (is (thrown-with-msg? ArithmeticException #"nope" (/ 1 0)) "why"))
+     [[ArithmeticException "Divide by zero"]
+      {:type :fail :message "why" :expected (list 'thrown-with-msg? 'ArithmeticException "nope" '(/ 1 0))
+       :actual [ArithmeticException "Divide by zero"]}]
+     "thrown-with-msg? of another message keeps the message it was given")
+(ok= (reported (is (thrown-with-msg? ArithmeticException #"x" (throw (RuntimeException. "x")))))
+     [:ret {:type :error :message nil
+            :expected (list 'thrown-with-msg? 'ArithmeticException "x" '(throw (RuntimeException. "x")))
+            :actual [RuntimeException "x"]}]
+     "thrown-with-msg? of another class is an error")
+(ok= (reported (is (lt? 1 (throw (RuntimeException. "arg")))))
+     [:ret {:type :error :message nil :expected '(lt? 1 (throw (RuntimeException. "arg")))
+            :actual [RuntimeException "arg"]}]
+     "an argument that throws is an error")
+(ok= (reported (t/try-expr "why" (thrown? ArithmeticException (/ 1 0))))
+     [[ArithmeticException "Divide by zero"]
+      {:type :pass :message "why" :expected '(thrown? ArithmeticException (/ 1 0))
+       :actual [ArithmeticException "Divide by zero"]}]
+     "try-expr takes the built-in kinds")
+(ok= (every? (methods t/assert-expr) [:always-fail :default 'instance? 'thrown? 'thrown-with-msg?]) true
+     "the built-in kinds are assert-expr methods")
+
+;; --- fixtures ----------------------------------------------------------------------
+;; use-fixtures keeps a namespace's fixtures in its metadata, where a runner that
+;; calls the tests itself (kaocha, eftest, cider-nrepl) reads them.
+(ns api-fixtures (:require [clojure.test :as t :refer [deftest is]]))
+(def ran (atom []))
+(defn around [k] (fn [f] (swap! ran conj [k :in]) (f) (swap! ran conj [k :out])))
+(t/use-fixtures :once (around :once))
+(t/use-fixtures :each (around :a) (around :b))
+(deftest one (swap! ran conj :one) (is true))
+
+(ns clojure-test-api)
+(defn- fixtures-ran [f] (reset! api-fixtures/ran []) (quiet? f) @api-fixtures/ran)
+(def ^:private around-one
+  [[:once :in] [:a :in] [:b :in] :one [:b :out] [:a :out] [:once :out]])
+
+(ok= (fixtures-ran (fn [] (t/run-tests 'api-fixtures))) around-one
+     "run-tests runs a namespace's fixtures")
+(ok= (fixtures-ran (fn [] (let [m (meta (the-ns 'api-fixtures))]
+                            ((t/join-fixtures (::t/once-fixtures m))
+                             (fn [] ((t/join-fixtures (::t/each-fixtures m))
+                                     (fn [] ((:test (meta #'api-fixtures/one))))))))))
+     around-one
+     "a runner finds them in the namespace's metadata")
+(alter-meta! (the-ns 'api-fixtures) assoc ::t/once-fixtures nil ::t/each-fixtures [(api-fixtures/around :mine)])
+(ok= (fixtures-ran (fn [] (t/test-vars [#'api-fixtures/one]))) [[:mine :in] :one [:mine :out]]
+     "...and can put its own there")
+(ok= (try (t/use-fixtures :sometimes identity) (catch IllegalArgumentException e (ex-message e)))
+     "No method in multimethod 'use-fixtures' for dispatch value: :sometimes"
+     "a kind of fixture nothing defines is an error")
+(defmethod t/use-fixtures ::counted [kind & fixtures] [kind (count fixtures)])
+(ok= (t/use-fixtures ::counted identity identity) [::counted 2]
+     "a library can add a kind of fixture")
+(ok= (let [seen (atom [])]
+       (binding [t/test-var (fn [v] (swap! seen conj v))]
+         (t/test-vars [#'api-fixtures/one]))
+       (= @seen [#'api-fixtures/one]))
+     true
+     "test-var can be rebound for a run")
+
 (let [n @passes f @fails]
   (doseq [m f] (println "clojure-test-api FAIL " m))
   (println "CLOJURE-TEST-API-RESULT pass" n "fail" (count f))

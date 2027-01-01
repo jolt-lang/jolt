@@ -32,9 +32,9 @@
 
 (defn floor-div [a b]
   (let [q (quot a b) r (rem a b)]
-    (if (and (not (zero? r)) (neg? (* a b))) (dec q) q)))
+    (if (or (zero? r) (= (neg? r) (neg? b))) q (dec q))))
 
-(defn floor-mod [a b] (- a (* (floor-div a b) b)))
+(defn floor-mod [a b] (mod a b))
 
 ;; java.time coerces its numeric args toward zero (truncating); a value already
 ;; an exact integer is left as-is so large counts keep arbitrary precision.
@@ -57,6 +57,15 @@
   [n]
   (if (or (and (<= -1000000000000000000 n) (<= n 1000000000000000000)) (<= Long/MIN_VALUE n Long/MAX_VALUE)) n
     (- (floor-mod (+ n 9223372036854775808) 18446744073709551616) 9223372036854775808)))
+
+;; hashCode is the JDK's. It works in ints, which drop the bits above their 32, so
+;; adding, shifting and xor may run wide and be cut down at the end.
+(defn wrap-int "The int that is left of N." [n] (unchecked-int (wrap-long n)))
+(defn long-bits "Long.hashCode of N, before the cut." [n] (bit-xor n (bit-shift-right n 32)))
+(defn date-bits "LocalDate.hashCode, before the cut." [y m d]
+  (bit-xor (bit-and y -2048) (+ (* y 2048) (* m 64) d)))
+(defn secs-nanos-hash "Instant's and Duration's hashCode." [secs nanos]
+  (wrap-int (+ (long-bits secs) (* 51 nanos))))
 
 (defn len-of-month [y m]
   (cond (= m 2) (if (leap? y) 29 28)
@@ -232,6 +241,11 @@
 ;; failure names the index in the text the caller was given.
 (defn parse-exception [msg]
   (jolt.host/throwable "java.time.format.DateTimeParseException" msg))
+(defn text-arg "S, the text a parse is given, as a String: any CharSequence is one." [s]
+  (cond (string? s) s
+        (nil? s) (throw (NullPointerException. "text"))
+        (instance? CharSequence s) (str s)
+        :else (jolt.host/cast-throw s "java.lang.CharSequence")))
 (defn parse-fail-at [text i]
   (throw (parse-exception (str "Text '" text "' could not be parsed at index " i))))
 (defn parse-fail-unparsed [text i]

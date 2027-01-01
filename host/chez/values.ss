@@ -52,6 +52,11 @@
 (define (surrogates->char hi lo)
   (integer->char (fx+ #x10000 (fx+ (fxarithmetic-shift-left (fx- hi #xD800) 10)
                                    (fx- lo #xDC00)))))
+;; The text of a char[] that starts with the low half of a pair or ends with the high
+;; half of one: LEAD and TRAIL are those units (a fixnum, or #f), TEXT all between them.
+;; What a builder or a stream takes joins LEAD to the unit that came before, and TRAIL
+;; to the one that comes next.
+(define-record-type torn-text (fields lead text trail) (nongenerative chez-torn-text-v1))
 ;; The two units of an astral character (code point > #xFFFF), as fixnums.
 (define (astral-high-unit cp) (fx+ #xD800 (fxarithmetic-shift-right (fx- cp #x10000) 10)))
 (define (astral-low-unit cp) (fx+ #xDC00 (fxand (fx- cp #x10000) #x3FF)))
@@ -74,6 +79,29 @@
   (when jolt-mt? (memory-order-release))
   x)
 (define (jolt-mark-mt!) (set! jolt-mt? #t))
+
+;; (jolt-catch-when (e (test result ...) ...) body ...) is guard for clauses that
+;; may all decline. Each test runs where the exception was raised, before
+;; anything has unwound; the first that holds unwinds to here and runs its
+;; results in this expression's own context, and an exception no test takes goes
+;; on from where it was raised to the next handler out. guard unwinds before it
+;; tests, and goes back into the raise to hand on what it declines: every
+;; dynamic-wind on the way is entered and left once more, so a program's finally
+;; runs twice, a namespace load finds itself entered again, and a lock taken
+;; outside its wind is released by a thread that no longer holds it. A test only
+;; looks: what the body had set up still stands around it. A clause that takes
+;; everything is guard's (make guardcheck).
+(define-syntax jolt-catch-when
+  (syntax-rules ()
+    ((_ (e (test result ...) ...) body ...)
+     ((sa-call-with-escape-continuation
+        (lambda (jcw-k)
+          (with-exception-handler
+            (lambda (e)
+              (cond (test (jcw-k (lambda () result ...))) ...
+                    (else (raise-continuable e))))
+            (lambda ()
+              (let ((jcw-v (let () body ...))) (lambda () jcw-v))))))))))
 
 ;; A fixnum's decimal text. Chez's number->string is (format "~d" x): the
 ;; general formatter, ~230 ns for a fixnum, and its control-string cache sits
@@ -156,6 +184,22 @@
 ;; chez-pvec-v3 (no meta slot) restores through state-image.ss's legacy arm.
 (define-record-type (pvec %mk-pvec pvec?)
   (fields cnt shift root tail ent (mutable hasheq) (mutable meta)) (nongenerative chez-pvec-v4))
+
+;; The hasheq slot of a vector, map, set or record holds both of its hashes, as the
+;; reference caches _hasheq and _hash: 0, its hasheq, or once its hashCode has been asked
+;; for (natives-misc.ss jolt-java-hashcode) the pair (hasheq . hashCode), whose car is 0
+;; until the hasheq is known too. Few are asked for both, so a lookup that reads the slot
+;; itself tests for a fixnum and leaves the pair to the function behind it.
+(define (hash-slot-hasheq c) (if (pair? c) (car c) c))
+(define (hash-slot-hashcode c) (and (pair? c) (cdr c)))
+(define (hash-slot-pair hasheq hashcode)
+  (let ((p (cons hasheq hashcode)))
+    ;; its fields before the store that lets another thread see it
+    (when jolt-mt? (memory-order-release))
+    p))
+;; what to store in place of C, to add one of the two
+(define (hash-slot-with-hasheq c h) (if (pair? c) (hash-slot-pair h (cdr c)) h))
+(define (hash-slot-with-hashcode c h) (hash-slot-pair (hash-slot-hasheq c) h))
 
 ;; persistent map (collections.ss): `root` is a slot vector in array mode or an
 ;; hnode in hash mode, `cnt` the entry count, `hasheq` the cached hash, `meta`
@@ -587,13 +631,10 @@
 ;; nothing for the collector to scan. The hot population (keyword-name
 ;; objects, ~100 per workload) never reaches the cap.
 ;;
-;; The per-thread slot is a VIRTUAL REGISTER, not a thread parameter: a forked
-;; thread INHERITS a thread parameter's value, so workers would share the
-;; creating thread's table object and corrupt it (vector-ref crash in the
-;; thread-safety gate, section 9); a fresh thread starts every vreg at fixnum
-;; 0, so each thread builds its own table — the same reason the hasheq caches
-;; live in a vreg (hasheq.ss slot 5). Slot 8 is registered in rt.ss's slot
-;; table.
+;; The per-thread slot is a VIRTUAL REGISTER, as the hasheq caches' is (hasheq.ss
+;; slot 5): a fresh thread starts every one at fixnum 0, so each thread builds a
+;; table of its own. Two threads on one would corrupt it. Slot 8 is registered in
+;; rt.ss's slot table.
 (define symcell-front-cap 2048)
 (define jolt-vreg-symcell-cache 8)
 (define (intern-symbol-cell-slow s)
@@ -664,6 +705,11 @@
       (make-symbol-t (intern-symbol-string ns) name meta #f #f)))
 (define (jolt-symbol ns name) (make-symbol-t/pooled ns name jolt-nil))
 (define (jolt-symbol/meta ns name meta) (make-symbol-t/pooled ns name meta))
+;; jolt-symbol of strings cut from a text just now, as the reader makes them: the front
+;; cache knows a string by identity, and has never seen these. NS is #f or a string.
+(define (jolt-symbol/cut ns name)
+  (let ((nc (intern-symbol-cell-slow name)))
+    (make-symbol-t (and ns (symstr-str (intern-symbol-cell-slow ns))) (symstr-str nc) jolt-nil #f nc)))
 ;; A symbol clojure.core/symbol builds at run time from strings (#1713). Its
 ;; strings are NOT pooled. The JVM's Symbol.intern does not .intern() them
 ;; either: only a class file's literals are interned, so (identical? (name
@@ -825,6 +871,11 @@
 (define (register-eq-arm-last! pred handler)
   (eq-arm-reject-fast-type! 'register-eq-arm-last! pred)
   (set! jolt-eq-arms (append jolt-eq-arms (list (cons pred handler)))))
+;; To the FRONT, the registered arm of HANDLER, for a family whose arm would else be asked
+;; after those of rarer kinds that load later.
+(define (eq-arm-first! handler)
+  (let ((arm (find (lambda (arm) (eq? (cdr arm) handler)) jolt-eq-arms)))
+    (set! jolt-eq-arms (cons arm (remq arm jolt-eq-arms)))))
 ;; Is x a java.lang.Class value? #f until class-model.ss, which loads after
 ;; this file, installs its jclass? here (jolt-class-value-install!). jolt=2 and
 ;; jolt-hash answer a class ahead of their arm walks through it.
@@ -942,9 +993,8 @@
         ((and (procedure? a) (procedure? b)) #f)
         ;; ...and a fn is never equal to a base scalar or to jolt's own vector,
         ;; map or set: no collection's equiv accepts one. data.json asks
-        ;; (= value-fn v) of every map entry it writes. A class is another
-        ;; matter (a deftype's token is a procedure) and stays below. The pairs
-        ;; are in eq-fast-probes.
+        ;; (= value-fn v) of every map entry it writes. The pairs are in
+        ;; eq-fast-probes.
         ((and (procedure? a) (or (base-scalar? b) (pvec? b) (pmap? b) (pset? b))) #f)
         ((and (procedure? b) (or (base-scalar? a) (pvec? a) (pmap? a) (pset? a))) #f)
         ;; two vars: the same ns and name (vars.ss). Every binding frame is a
@@ -957,6 +1007,20 @@
         ;; ahead of the walk it sat at the end of (records-coll.ss jrec-equiv=?,
         ;; loads later — runtime forward ref). The pair is in eq-fast-probes.
         ((and (jrec? a) (jrec? b)) (jrec-equiv=? a b))
+        ;; Two classes, by class-model.ss's rule (by name; a retired one only to
+        ;; itself), and a class against a base scalar, never equal (Class.equals
+        ;; is identity). A handler table keyed by class (Fressian's writer, a
+        ;; multimethod's) asks this per entry, and the walk has ~28 arms ahead of
+        ;; a class's, more per library loaded.
+        ;; jolt-class-value? answers #f until class-model.ss installs jclass?, so
+        ;; jolt=2 can run during boot, before classes exist. jolt-class-compare
+        ;; (class-model.ss jclass-compare) gives the class arms' answer for a
+        ;; class against another class, a procedure or a base scalar, and 'walk
+        ;; for anything else. Those pairs are in eq-fast-probes.
+        ((jolt-class-value? a) (let ((r (jolt-class-compare a b)))
+                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
+        ((jolt-class-value? b) (let ((r (jolt-class-compare b a)))
+                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
         ;; one of jolt's own vector, map or set types against a base scalar, in
         ;; either order: Util.equiv asks the collection's equiv, which is false
         ;; against a non-collection, so nothing else is asked. (= v "s") used
@@ -1005,26 +1069,18 @@
                ((and (char? a) (char? b)) (char=? a b))
                ((and (boolean? a) (boolean? b)) (eq? a b))
                (else #f)))
-        ;; Two classes, by class-model.ss's rule (by name; a retired one only to
-        ;; itself), and a class against a base scalar, never equal (Class.equals
-        ;; is identity). A class sat behind ~28 arms, more per library loaded, so
-        ;; (= Long Double) cost 373 ns where the JVM takes 9, and a handler table
-        ;; keyed by class (Fressian's writer, a multimethod's) paid it per entry.
-        ;; jolt-class-value? answers #f until class-model.ss installs jclass?, so
-        ;; jolt=2 can run during boot, before classes exist. jolt-class-compare
-        ;; (class-model.ss jclass-compare) gives the class arms' answer for a
-        ;; class against another class, a procedure or a base scalar, and 'walk
-        ;; for anything else. Those pairs are in eq-fast-probes.
-        ((jolt-class-value? a) (let ((r (jolt-class-compare a b)))
-                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
-        ((jolt-class-value? b) (let ((r (jolt-class-compare b a)))
-                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
         (else (jolt=2-walk a b))))
+;; A type's own equals or equiv answers ahead of the arms, where Util.equiv asks it: an
+;; arm claims every pair with a value of its type on either side, and says false for a
+;; deftype whose equals says true. Both tests are record tests for any other pair
+;; (records-coll.ss and records-dispatch.ss, which load later: runtime forward refs).
 (define (jolt=2-walk a b)
-  (let loop ((as jolt-eq-arms))
-    (cond ((null? as) (jolt=2-base a b))
-          (((caar as) a b) ((cdar as) a b))
-          (else (loop (cdr as))))))
+  (cond ((reify-decides-eq? a b) (reify-equiv=? a b))
+        ((jrec-decides-eq? a b) (jrec-equiv=? a b))
+        (else (let loop ((as jolt-eq-arms))
+                (cond ((null? as) (jolt=2-base a b))
+                      (((caar as) a b) ((cdar as) a b))
+                      (else (loop (cdr as))))))))
 ;; the scalar kinds whose equality the JVM decides by kind: nil, Number, Keyword,
 ;; Symbol, String, Character, Boolean. Records, host types and collections are
 ;; NOT here — those are what the arm registry exists for.
@@ -1050,23 +1106,35 @@
 ;; rt.ss loads after this file. Every arm registers later still.
 ;;
 ;; Do two = values always hash alike? Among Chez's numbers, strings, keywords,
-;; symbols, chars, jolt's collections and plain defrecords they do. Elsewhere the
-;; JVM does not promise it: a Float and the Double it equals, an ArrayList and the
-;; vector it equals, an AtomicLong and its value, a deftype whose equals says more
-;; than its hashCode all hash apart. hasheq-agrees? is #t until a value of such a
-;; type is hashed; from then on = may not infer inequality from two hashes
-;; (hasheq-rejects?, collections.ss). A collection's cached hash was made by hashing
-;; its elements, so the flag is down before any cache it matters to is filled.
+;; symbols, chars, BigDecimals, plain defrecords and jolt's vectors, seqs, hash maps and
+;; hash sets they do. Elsewhere the JVM does not promise it: a Float and the Double it equals,
+;; an ArrayList and the vector it equals, an AtomicLong and its value, a deftype whose
+;; equals says more than its hashCode all hash apart, and so may a sorted map or set,
+;; whose = asks its comparator, and the hash set it equals ((sorted-set 1) and #{1.0},
+;; host-table.ss sorted-hash). hasheq-agrees? is #t until a value of such a type is
+;; hashed; from then on = may not infer inequality from two hashes (hasheq-rejects?,
+;; collections.ss). A collection's cached hash was made by hashing its elements, so the
+;; flag is down before any cache it matters to is filled.
 (define hasheq-agrees? #t)
 (define (hasheq-may-disagree!)
   (when hasheq-agrees?
     (set! hasheq-agrees? #f)
-    ;; neither this store nor that of a cached hash, a fixnum, has a fence of its own
+    ;; neither this store nor that of a cached hash, a fixnum, has a fence of its own;
+    ;; hasheq-rejects? has the acquire this one goes with
     (memory-order-release)))
-;; what the arm walks of jolt-hash and jolt-hasheq are about to hash
+;; a type of a later file whose = values all hash alike says so here (java/bigdec.ss)
+(define hash-follows-equality? (lambda (x) #f))
+(define (register-hash-follows-equality! pred)
+  (let ((others hash-follows-equality?))
+    (set! hash-follows-equality? (lambda (x) (or (pred x) (others x))))))
+;; what the arm walks of jolt-hash and jolt-hasheq are about to hash (sorted-hash,
+;; host-table.ss, speaks for a sorted collection). The flag comes first: once it is down
+;; there is nothing to ask of X.
 (define (note-hashed! x)
-  (unless (or (number? x) (jolt-symbol? x) (jolt-sequential? x) (jolt-coll? x) (jrec? x))
-    (hasheq-may-disagree!)))
+  (when hasheq-agrees?
+    (unless (or (number? x) (hash-follows-equality? x) (jolt-symbol? x) (jolt-sequential? x)
+                (jolt-coll? x) (jrec? x))
+      (hasheq-may-disagree!))))
 (define (hash-fast-probes)
   (append
    (list jolt-nil (keyword #f "k") (jolt-symbol #f "s") 0 "s" #\c #t #f
@@ -1164,12 +1232,12 @@
 ;; reads jolt-unit-line-base back as it runs, which the load binds around the
 ;; unit (compile-eval.ss) or, in a namespace cache file that replays the units,
 ;; sets with a statement written ahead of each one.
-(define jolt-emit-line-base (make-thread-parameter #f))
-(define jolt-unit-line-base (make-thread-parameter #f))
+(define jolt-emit-line-base (sa-make-fresh-parameter #f))
+(define jolt-unit-line-base (sa-make-fresh-parameter #f))
 ;; (top-level form . its number, or until that is asked for the load's count) beside jolt-emit-line-base: what
 ;; tells apart the generated classes of two forms that lines counted from their
-;; own first line do not (jolt.host/emit-form-hash; jolt.analyzer objx-pos-id).
-(define jolt-emit-form (make-thread-parameter #f))
+;; own first line do not (jolt.host/emit-form-hash; jolt.analyzer.objx objx-pos-id).
+(define jolt-emit-form (sa-make-fresh-parameter #f))
 ;; The form's hash and which of the load's equal forms it is, in one number: two
 ;; (reify P …) entries alike to the letter are two classes. compile-eval.ss, which
 ;; counts them, installs it.
@@ -1187,7 +1255,7 @@
 ;; in, or the base outlives the file and the caller's own relative lines resolve
 ;; against it. with-unit-line-base-frame is that frame, and a set outside one
 ;; raises instead of leaking.
-(define jolt-unit-line-frame (make-thread-parameter #f))
+(define jolt-unit-line-frame (sa-make-fresh-parameter #f))
 (define-syntax with-unit-line-base-frame
   (syntax-rules ()
     ((_ body ...) (parameterize ((jolt-unit-line-base (jolt-unit-line-base))

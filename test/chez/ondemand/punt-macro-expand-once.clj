@@ -47,3 +47,14 @@
 (def r8 (let [a (m-set #{1 2})] (+ a 3)))
 
 (println r1 r2 r3 r4 r5 r6 r7 r8 @n)
+
+;; 9. A macro that throws runs once too, and it is the compiler that reports it.
+(defmacro m-throw [& _]
+  (swap! n inc)
+  (throw (ex-info "no" {})))
+(defn raised [form]
+  (let [before @n
+        e (try (eval form) (catch Throwable e e))]
+    [(- @n before) (.getSimpleName (class e)) (some-> (ex-cause e) ex-message)]))
+(println (raised '(m-throw)) (raised '(do 1 (m-throw))) (raised '(m-outer (m-throw)))
+         (raised '(let [x 1] (m-throw x))) (raised '[1 (m-throw)]) (raised '(def r9 (m-throw))))
