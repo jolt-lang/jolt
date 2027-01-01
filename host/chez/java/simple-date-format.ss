@@ -575,3 +575,52 @@
                           ((self s) (sdf-parse (jhost-state self) (sdf-text-arg s)))
                           ((self s pos) (sdf-parse-at (jhost-state self) (sdf-text-arg s) pos))))
           (cons "format" (lambda (self d) (sdf-format (jhost-state self) (sdf-date-arg d)))))))
+
+;; --- java.text.DateFormat ----------------------------------------------------
+(define (df-style-check style)
+  (let ((s (jnum->exact style)))
+    (unless (<= 0 s 3)
+      (throw-jvm 'IllegalArgumentException (string-append "Illegal style " (number->string s))))
+    s))
+(define (df-date-pattern style)
+  (case (df-style-check style)
+    ((0) "EEEE, MMMM d, y")
+    ((1) "MMMM d, y")
+    ((2) "MMM d, y")
+    ((3) "M/d/yy")))
+(define (df-time-pattern style)
+  (case (df-style-check style)
+    ((0) "h:mm:ss a zzzz")
+    ((1) "h:mm:ss a z")
+    ((2) "h:mm:ss a")
+    ((3) "h:mm a")))
+(define (df-make pat loc)
+  (if loc (sdf-ctor pat loc) (sdf-ctor pat)))
+(let ((statics
+       (list
+         (cons "FULL" 0) (cons "LONG" 1) (cons "MEDIUM" 2) (cons "SHORT" 3) (cons "DEFAULT" 2)
+         (cons "ERA_FIELD" 0) (cons "YEAR_FIELD" 1) (cons "MONTH_FIELD" 2) (cons "DATE_FIELD" 3)
+         (cons "HOUR_OF_DAY1_FIELD" 4) (cons "HOUR_OF_DAY0_FIELD" 5) (cons "MINUTE_FIELD" 6)
+         (cons "SECOND_FIELD" 7) (cons "MILLISECOND_FIELD" 8) (cons "DAY_OF_WEEK_FIELD" 9)
+         (cons "DAY_OF_YEAR_FIELD" 10) (cons "DAY_OF_WEEK_IN_MONTH_FIELD" 11)
+         (cons "WEEK_OF_YEAR_FIELD" 12) (cons "WEEK_OF_MONTH_FIELD" 13)
+         (cons "AM_PM_FIELD" 14) (cons "HOUR1_FIELD" 15) (cons "HOUR0_FIELD" 16)
+         (cons "TIMEZONE_FIELD" 17)
+         (cons "getInstance" (lambda () (df-make (string-append (df-date-pattern 3) ", " (df-time-pattern 3)) #f)))
+         (cons "getDateInstance"
+               (case-lambda
+                 (() (df-make (df-date-pattern 2) #f))
+                 ((style) (df-make (df-date-pattern style) #f))
+                 ((style loc) (df-make (df-date-pattern style) loc))))
+         (cons "getTimeInstance"
+               (case-lambda
+                 (() (df-make (df-time-pattern 2) #f))
+                 ((style) (df-make (df-time-pattern style) #f))
+                 ((style loc) (df-make (df-time-pattern style) loc))))
+         (cons "getDateTimeInstance"
+               (case-lambda
+                 (() (df-make (string-append (df-date-pattern 2) ", " (df-time-pattern 2)) #f))
+                 ((ds ts) (df-make (string-append (df-date-pattern ds) ", " (df-time-pattern ts)) #f))
+                 ((ds ts loc) (df-make (string-append (df-date-pattern ds) ", " (df-time-pattern ts)) loc)))))))
+  (register-class-statics! "DateFormat" statics)
+  (register-class-statics! "java.text.DateFormat" statics))

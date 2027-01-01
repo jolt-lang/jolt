@@ -52,6 +52,7 @@
     ("arraydeque" . "(java.util.ArrayDeque. [1 2 3])")
     ("abq" . "(doto (java.util.concurrent.ArrayBlockingQueue. 4) (.add 1) (.add 2))")
     ("lbq" . "(doto (java.util.concurrent.LinkedBlockingQueue.) (.add :x))")
+    ("lbd" . "(doto (java.util.concurrent.LinkedBlockingDeque.) (.add :x))")
     ("hashmap" . "(doto (java.util.HashMap.) (.put :b 1) (.put \"a\" [2]) (.put nil 3))")
     ("properties" . "(doto (java.util.Properties. (doto (java.util.Properties.) (.setProperty \"d\" \"0\"))) (.setProperty \"a\" \"1\"))")
     ("chm" . "(doto (java.util.concurrent.ConcurrentHashMap.) (.put :b 1) (.put \"a\" [2]))")
@@ -228,7 +229,8 @@
     ("jx-ihm-keyset" . "(.keySet (doto (java.util.IdentityHashMap.) (.put :a 1)))")
     ("jx-ihm-values" . "(.values (doto (java.util.IdentityHashMap.) (.put :a 1)))")
     ("jx-ihm-entryset" . "(.entrySet (doto (java.util.IdentityHashMap.) (.put :a 1)))")
-    ("jx-ihm-node" . "(first (.entrySet (doto (java.util.IdentityHashMap.) (.put :a 1))))")))
+    ("jx-ihm-node" . "(first (.entrySet (doto (java.util.IdentityHashMap.) (.put :a 1))))")
+    ("security-provider" . "(.getProvider (java.security.SecureRandom.))")))
 ;; tag -> a Clojure expression whose value WRAPS a value with that tag, which a
 ;; program only ever reaches through the wrapper (a Hashtable's keySet is a
 ;; Collections$SynchronizedSet over Hashtable$KeySet): the wrapper's dump is

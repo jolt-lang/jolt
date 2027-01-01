@@ -383,7 +383,34 @@
              (cons "joining" joining)
              (cons "groupingBy" collectors-grouping-by)
              (cons "partitioningBy" collectors-partitioning-by)
-             (cons "toMap" collectors-to-map))))
+             (cons "toMap" collectors-to-map)
+             (cons "summingInt"
+                   (lambda (f)
+                     (jutil-need-arg f)
+                     (make-collector
+                       (lambda (xs)
+                         (let loop ((xs xs) (sum 0))
+                           (if (null? xs)
+                               (->num (jolt-box-int sum))
+                               (loop (cdr xs) (+ sum (jolt-box-int (jolt-fi-call f "applyAsInt" (car xs)))))))))))
+             (cons "summingLong"
+                   (lambda (f)
+                     (jutil-need-arg f)
+                     (make-collector
+                       (lambda (xs)
+                         (let loop ((xs xs) (sum 0))
+                           (if (null? xs)
+                               (->num (jolt-box-long sum))
+                               (loop (cdr xs) (+ sum (jolt-box-long (jolt-fi-call f "applyAsLong" (car xs)))))))))))
+             (cons "summingDouble"
+                   (lambda (f)
+                     (jutil-need-arg f)
+                     (make-collector
+                       (lambda (xs)
+                         (let loop ((xs xs) (sum 0.0))
+                           (if (null? xs)
+                               sum
+                               (loop (cdr xs) (+ sum (jolt-unbox-double (jolt-fi-call f "applyAsDouble" (car xs))))))))))))))
   (register-class-statics! "Collectors" statics)
   (register-class-statics! "java.util.stream.Collectors" statics))
 
@@ -639,10 +666,38 @@
       (let ((from (jnum->exact from)) (to (jnum->exact to)))
         (let ((to (if closed? (+ to 1) to)))
           (make-stream-from kind (jolt-invoke2 (clj "range") from to) (cons 'range (max 0 (- to from)))))))))
+;; Stream/IntStream/LongStream/DoubleStream builders.
+;; State: #(kind rev-items built?)
+(define (stream-builder-tag kind)
+  (case kind
+    ((int) "int-stream-builder")
+    ((long) "long-stream-builder")
+    ((double) "double-stream-builder")
+    (else "stream-builder")))
+(define (make-stream-builder kind)
+  (make-jhost (stream-builder-tag kind) (vector kind '() #f)))
+(define (stream-builder-add! self x)
+  (let ((st (jhost-state self)))
+    (when (vector-ref st 2) (throw-jvm 'IllegalStateException jolt-nil))
+    (vector-set! st 1 (cons (kind-coerce (vector-ref st 0) x) (vector-ref st 1)))))
+(for-each
+  (lambda (tag)
+    (register-host-methods! tag
+      (list (cons "accept" (lambda (self x) (stream-builder-add! self x) jolt-nil))
+            (cons "add" (lambda (self x) (stream-builder-add! self x) self))
+            (cons "build" (lambda (self)
+                            (let ((st (jhost-state self)))
+                              (when (vector-ref st 2) (throw-jvm 'IllegalStateException jolt-nil))
+                              (vector-set! st 2 #t)
+                              (let ((xs (reverse (vector-ref st 1))))
+                                (make-stream-from (vector-ref st 0) (list->cseq xs) (cons 'array (length xs))))))))))
+  '("stream-builder" "int-stream-builder" "long-stream-builder" "double-stream-builder"))
+
 (define (stream-statics kind)
   (append
    (list (cons "of" (stream-of kind))
          (cons "empty" (lambda () (make-stream-from kind jolt-nil '(empty))))
+         (cons "builder" (lambda () (make-stream-builder kind)))
          (cons "iterate" (stream-iterate kind))
          (cons "generate" (lambda (f)
                             (jutil-need-arg f)

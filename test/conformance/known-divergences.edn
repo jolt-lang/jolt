@@ -1947,14 +1947,6 @@
    :check :prose
    :why "needs process stdin, which the gate does not control"
    :note "A superset: on the JVM with-in-str is the only way to feed read-line. Reading the static per line costs one vector-ref."}
-  {:category :permissive
-   :behavior "with-in-str's reader after its body has ended"
-   :jvm "closed: a read of it, and the rest of a line-seq over it, is an IOException"
-   :jolt "reads on"
-   :check {:expr "(let [^java.io.Reader r (with-in-str \"ab\" *in*)] (try (.read r) (catch java.io.IOException e (ex-message e))))"
-           :jvm "\"Stream closed\""
-           :jolt "97"}
-   :note "A superset, as in every release so far: a lazy seq over *in* that leaves the body still has its lines."}
   ;; jolt IS Clojure, so org.clojure/clojure is TERMINAL during deps.edn expansion:
   ;; the coordinate contributes no artifact (its source on the roots would shadow
   ;; core) and, since #645, no children either. On the JVM that artifact's POM

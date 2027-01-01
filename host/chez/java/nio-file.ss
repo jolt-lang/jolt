@@ -4489,6 +4489,23 @@
                                     (string-append "'" a "' not recognized")))))))
    (cons "getFileStoreAttributeView" (lambda (self view) jolt-nil))))
 (hashtable-set! jhost-tag->fqn "host-file-store" "java.nio.file.FileStore")
+(set-jfile-space-hook!
+  (lambda (fp kind)
+    (guard (_ (#t 0))
+      (if (not (file-exists? fp))
+          0
+          (let* ((buf (nio-statfs fp fp))
+                 (lay nio-statfs-layout)
+                 (u64 (lambda (off) (bytevector-u64-native-ref buf off)))
+                 (bsize (if (= (vector-ref lay 1) 4)
+                            (bytevector-u32-native-ref buf (vector-ref lay 0))
+                            (u64 (vector-ref lay 0))))
+                 (blocks (case kind
+                           ((total)  (u64 (vector-ref lay 2)))
+                           ((free)   (u64 (vector-ref lay 3)))
+                           ((usable) (u64 (vector-ref lay 4)))
+                           (else 0))))
+            (* bsize blocks))))))
 
 ;; UserPrincipalNotFoundException carries the name in getName; its message is
 ;; null, as the JDK's is.

@@ -224,6 +224,7 @@
 (guard-stream-methods! "reader-adapter" '("transferTo") '() reader-soon)
 (guard-stream-methods! "string-reader" '("transferTo") '() reader-soon)
 (guard-stream-methods! "char-array-reader" '("transferTo") '() reader-soon)
+(guard-stream-methods! "char-array-writer" '() '() '())
 (guard-stream-methods! "pushback-reader" '("transferTo") '() reader-soon)
 (guard-stream-methods! "char-writer" '("write" "append" "newLine") '() '())
 (guard-stream-methods! "print-writer" '("print" "println" "append") '() '())

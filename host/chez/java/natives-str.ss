@@ -1407,7 +1407,7 @@
           ("toCharArray" 0) ("strip" 0) ("stripLeading" 0) ("stripTrailing" 0)
           ("indent" 1) ("stripIndent" 0) ("translateEscapes" 0) ("transform" 1)
           ("getBytes" 0 1) ("matches" 1) ("replaceAll" 2) ("replaceFirst" 2)
-          ("split" 1 2) ("equals" 1) ("intern" 0) ("getChars" 4) ("subSequence" 2))
+          ("split" 1 2) ("splitWithDelimiters" 2) ("equals" 1) ("intern" 0) ("getChars" 4) ("subSequence" 2))
         jolt-string-delegated-method-arities))
     h))
 
@@ -1544,6 +1544,8 @@
     ((string=? method "replaceAll") (jolt-str-replace-all s (arg 0) (arg 1)))
     ((string=? method "replaceFirst") (jolt-str-replace-first s (arg 0) (arg 1)))
     ((string=? method "split") (jolt-str-split s (arg 0) (split-limit-arg rest 1)))
+    ((string=? method "splitWithDelimiters")
+     (jolt-str-split-with-delimiters s (arg 0) (split-limit-arg rest 1)))
     ;; universal object-methods that reach a string target (seed object-methods):
     ;; a thrown string / Exception. ctor (which keeps the message string) answers
     ;; getMessage with itself; equals is value equality.
@@ -1991,6 +1993,10 @@
 ;; resolves when the method runs.)
 (define (jvm-split-array irx s limit)
   (make-jolt-array (list->vector (jvm-split irx s limit)) na-string-kind))
+(define (jvm-split-with-delimiters-array irx s limit)
+  (make-jolt-array (list->vector (re-split-with-delimiters irx s limit)) na-string-kind))
+(define (jolt-str-split-with-delimiters s regex limit)
+  (jvm-split-with-delimiters-array (regex-t-irx (jolt-regex (str-arg regex))) s limit))
 
 ;; --- direct pvec construction from reversed split lists ----------------------
 ;; Build a persistent vector directly from a reversed list XS of length N:

@@ -1189,6 +1189,7 @@
 (jch-register-supers! "java.util.NoSuchElementException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.InputMismatchException" '("java.util.NoSuchElementException"))
 (jch-register-supers! "java.util.EmptyStackException" '("java.lang.RuntimeException"))
+(jch-register-supers! "java.util.MissingResourceException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.io.UncheckedIOException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.concurrent.RejectedExecutionException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.concurrent.ExecutionException" '("java.lang.Exception"))
@@ -1210,6 +1211,7 @@
 (jch-register-supers! "java.io.FileNotFoundException" '("java.io.IOException"))
 (jch-register-supers! "java.io.UnsupportedEncodingException" '("java.io.IOException"))
 (jch-register-supers! "java.io.EOFException" '("java.io.IOException"))
+(jch-register-supers! "java.io.SyncFailedException" '("java.io.IOException"))
 (jch-register-supers! "java.io.UTFDataFormatException" '("java.io.IOException"))
 ;; java.util.zip's exception classes (JDK 21 ZipException.java,
 ;; DataFormatException.java). Here, before host-static-classes.ss, so its
@@ -1329,6 +1331,8 @@
 (jch-register-supers! "java.lang.NoSuchMethodException" '("java.lang.ReflectiveOperationException"))
 (jch-register-supers! "java.lang.NoSuchFieldException" '("java.lang.ReflectiveOperationException"))
 (jch-register-supers! "java.lang.IllegalAccessException" '("java.lang.ReflectiveOperationException"))
+(jch-register-supers! "java.lang.reflect.InvocationTargetException" '("java.lang.ReflectiveOperationException"))
+(jch-register-supers! "java.lang.reflect.UndeclaredThrowableException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.lang.CloneNotSupportedException" '("java.lang.Exception"))
 (jch-register-supers! "java.util.concurrent.CancellationException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.sql.SQLException" '("java.lang.Exception" "java.lang.Iterable"))
@@ -1434,6 +1438,9 @@
 (jch-register-supers! "java.io.File" '("java.io.Serializable" "java.lang.Comparable"))
 (jch-register-supers! "java.io.StringReader" '("java.io.Reader"))
 (jch-register-supers! "java.io.CharArrayReader" '("java.io.Reader"))
+(jch-register-supers! "java.io.CharArrayWriter" '("java.io.Writer"))
+(jch-register-supers! "java.io.FileDescriptor" '())
+(jch-mark-final! "java.io.FileDescriptor")
 (jch-register-supers! "java.io.PipedReader" '("java.io.Reader"))
 (jch-register-supers! "java.io.PipedWriter" '("java.io.Writer"))
 (jch-register-supers! "java.io.FilterReader" '("java.io.Reader"))
@@ -1547,11 +1554,18 @@
 ;; no BlockingQueue, Queue or Collection to instance?, so a (satisfies-ish) check
 ;; a port makes before .put/.take refused the real thing
 (jch-register-supers! "java.util.concurrent.BlockingQueue" '("java.util.Queue"))
+(jch-register-supers! "java.util.concurrent.BlockingDeque" '("java.util.concurrent.BlockingQueue" "java.util.Deque"))
+(jch-mark-interface! "java.util.concurrent.BlockingDeque")
 (jch-register-supers! "java.util.AbstractQueue" '("java.util.AbstractCollection" "java.util.Queue"))
 (jch-register-supers! "java.util.concurrent.ArrayBlockingQueue"
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.LinkedBlockingQueue"
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.LinkedBlockingDeque"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingDeque" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.ExecutorCompletionService"
+  '("java.util.concurrent.CompletionService"))
+(jch-register-supers! "java.util.concurrent.Exchanger" '())
 (jch-register-supers! "java.util.concurrent.SynchronousQueue"
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue"
@@ -1963,6 +1977,10 @@
                       '("java.lang.Number" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.atomic.AtomicLong"
                       '("java.lang.Number" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.atomic.DoubleAdder"
+                      '("java.lang.Number" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.atomic.DoubleAccumulator"
+                      '("java.lang.Number" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.atomic.AtomicBoolean" '("java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.atomic.AtomicReference" '("java.io.Serializable"))
 ;; java.time temporal interfaces — base abstractions the concrete time classes implement
@@ -2023,7 +2041,9 @@
 (jch-register-supers! "java.time.Clock$TickClock" '("java.time.Clock" "java.io.Serializable"))
 (jch-register-supers! "java.time.format.DateTimeFormatter" '())
 ;; text / util classes with host shims
-(jch-register-supers! "java.text.SimpleDateFormat" '())
+(jch-register-supers! "java.text.DateFormat" '("java.text.Format"))
+(jch-mark-abstract! "java.text.DateFormat")
+(jch-register-supers! "java.text.SimpleDateFormat" '("java.text.DateFormat"))
 ;; java.util.Random and its SecureRandom subclass, StringTokenizer's Enumeration,
 ;; Optional, Base64's two nested helpers, Runtime, and the NumberFormat family —
 ;; all shims that reported the :object placeholder for want of a row.
@@ -2032,6 +2052,8 @@
 (jch-register-supers! "java.util.Random"
                       '("java.util.random.RandomGenerator" "java.io.Serializable"))
 (jch-register-supers! "java.security.SecureRandom" '("java.util.Random"))
+(jch-register-supers! "java.security.Provider" '("java.util.Properties"))
+(jch-mark-abstract! "java.security.Provider")
 (jch-register-supers! "java.security.GeneralSecurityException" '("java.lang.Exception"))
 (jch-register-supers! "java.security.NoSuchAlgorithmException" '("java.security.GeneralSecurityException"))
 (jch-register-supers! "java.security.NoSuchProviderException" '("java.security.GeneralSecurityException"))
@@ -2043,6 +2065,16 @@
 (jch-register-supers! "java.util.StringJoiner" '())
 (jch-register-supers! "java.util.Collections$3" '("java.util.Enumeration"))
 (jch-register-supers! "java.util.Optional" '())
+(jch-register-supers! "java.util.OptionalDouble" '())
+(jch-mark-final! "java.util.OptionalDouble")
+(jch-register-supers! "java.util.stream.Stream$Builder" '("java.util.function.Consumer"))
+(jch-mark-interface! "java.util.stream.Stream$Builder")
+(jch-register-supers! "java.util.stream.IntStream$Builder" '("java.util.function.IntConsumer"))
+(jch-mark-interface! "java.util.stream.IntStream$Builder")
+(jch-register-supers! "java.util.stream.LongStream$Builder" '("java.util.function.LongConsumer"))
+(jch-mark-interface! "java.util.stream.LongStream$Builder")
+(jch-register-supers! "java.util.stream.DoubleStream$Builder" '("java.util.function.DoubleConsumer"))
+(jch-mark-interface! "java.util.stream.DoubleStream$Builder")
 ;; java.util.stream: each pipeline head is its stream interface, and every
 ;; stream a BaseStream, which is AutoCloseable.
 (for-each (lambda (n) (jch-register-supers! n '()) (jch-mark-interface! n))
@@ -2091,6 +2123,7 @@
 ;; them, and their dispatch tags walk up to java.util.Date from here.
 (jch-register-supers! "java.util.Date" '("java.lang.Comparable" "java.lang.Cloneable" "java.io.Serializable"))
 (jch-register-supers! "java.sql.Date" '("java.util.Date"))
+(jch-register-supers! "java.sql.Time" '("java.util.Date"))
 (jch-register-supers! "java.sql.Timestamp" '("java.util.Date"))
 (jch-register-supers! "java.nio.ByteBuffer" '("java.nio.Buffer" "java.lang.Comparable"))
 ;; java.nio.file (nio-file.ss). The JVM's concrete classes here are private
@@ -2161,6 +2194,9 @@
     ("vthread-factory" . "java.lang.ThreadBuilders$VirtualThreadFactory")
     ("abq" . "java.util.concurrent.ArrayBlockingQueue")
     ("lbq" . "java.util.concurrent.LinkedBlockingQueue")
+    ("lbd" . "java.util.concurrent.LinkedBlockingDeque")
+    ("executor-completion-service" . "java.util.concurrent.ExecutorCompletionService")
+    ("exchanger" . "java.util.concurrent.Exchanger")
     ("sync-queue" . "java.util.concurrent.SynchronousQueue")
     ("default-thread-factory" . "java.util.concurrent.Executors$DefaultThreadFactory")
     ("tpe-abort-policy" . "java.util.concurrent.ThreadPoolExecutor$AbortPolicy")
@@ -2217,6 +2253,7 @@
     ("locale" . "java.util.Locale")
     ("timezone" . "java.util.TimeZone")
     ("sql-date" . "java.sql.Date")
+    ("sql-time" . "java.sql.Time")
     ("uri" . "java.net.URI")
     ;; java.nio.file shims (nio-file.ss)
     ("nio-path" . "java.nio.file.Path")
@@ -2285,6 +2322,8 @@
     ("writer" . "java.io.StringWriter")
     ("string-reader" . "java.io.StringReader")
     ("char-array-reader" . "java.io.CharArrayReader")
+    ("char-array-writer" . "java.io.CharArrayWriter")
+    ("file-descriptor" . "java.io.FileDescriptor")
     ("piped-reader" . "java.io.PipedReader")
     ("piped-writer" . "java.io.PipedWriter")
     ("pushback-reader" . "java.io.PushbackReader")
@@ -2346,6 +2385,8 @@
     ;; tell the Number-extending pair from the other two
     ("atomic-integer" . "java.util.concurrent.atomic.AtomicInteger")
     ("atomic-long" . "java.util.concurrent.atomic.AtomicLong")
+    ("double-adder" . "java.util.concurrent.atomic.DoubleAdder")
+    ("double-accumulator" . "java.util.concurrent.atomic.DoubleAccumulator")
     ("atomic-boolean" . "java.util.concurrent.atomic.AtomicBoolean")
     ("atomic-reference" . "java.util.concurrent.atomic.AtomicReference")
     ("reentrant-lock" . "java.util.concurrent.locks.ReentrantLock")
@@ -2358,7 +2399,13 @@
     ("splittable-random" . "java.util.SplittableRandom")
     ("thread-local-random" . "java.util.concurrent.ThreadLocalRandom")
     ("securerandom" . "java.security.SecureRandom")
+    ("security-provider" . "java.security.Provider")
     ("optional" . "java.util.Optional")
+    ("optional-double" . "java.util.OptionalDouble")
+    ("stream-builder" . "java.util.stream.Stream$Builder")
+    ("int-stream-builder" . "java.util.stream.IntStream$Builder")
+    ("long-stream-builder" . "java.util.stream.LongStream$Builder")
+    ("double-stream-builder" . "java.util.stream.DoubleStream$Builder")
     ;; java.util.stream (streams.ss): the JDK's pipeline head classes
     ("stream" . "java.util.stream.ReferencePipeline$Head")
     ("int-stream" . "java.util.stream.IntPipeline$Head")
@@ -2427,6 +2474,7 @@
 ;; a value the other two do ((io/copy in System/out) -> "unsupported output type").
 (define (text-sink-tag? t)
   (or (string=? t "writer")
+      (string=? t "char-array-writer")
       (string=? t "port-writer") (string=? t "print-writer")
       (string=? t "piped-writer") (string=? t "print-stream")))
 ;; the protocol-dispatch / instance? tag list for a jhost value's tag, or #f.

@@ -182,6 +182,107 @@
     (set-port-input-index! p off)
     p))
 (define (byte-array-port? p) (eq? (port-name p) byte-array-port-name))
+;; Slot 13: out-of-bounds ByteArrayInputStream state #(bv pos count mark) when
+;; constructed with off < 0, off > n, or count < off (where Chez's bytevector
+;; port cannot represent pos/count directly). Keeps JDK 21's exact semantics
+;; without adding overhead to the normal in-range fast path.
+(define bais-oob-slot 13)
+(define (bais-oob x)
+  (let ((st (and (jhost? x) (jhost-state x))))
+    (and (vector? st) (fx>? (vector-length st) bais-oob-slot) (vector-ref st bais-oob-slot))))
+(define (bais-s32 x)
+  (let ((u (bitwise-and x #xffffffff)))
+    (if (>= u #x80000000) (- u #x100000000) u)))
+(define (bais-oob-avail b) (bais-s32 (- (vector-ref b 2) (vector-ref b 1))))
+(define (bais-oob-read1 b)
+  (let ((bv (vector-ref b 0)) (pos (vector-ref b 1)) (cnt (vector-ref b 2)))
+    (if (< pos cnt)
+        (let ((n (bytevector-length bv)))
+          (when (or (< pos 0) (>= pos n))
+            (throw-jvm 'ArrayIndexOutOfBoundsException
+                       (string-append "Index " (number->string pos) " out of bounds for length " (number->string n))))
+          (let ((v (bytevector-u8-ref bv pos)))
+            (vector-set! b 1 (+ pos 1))
+            (->num v)))
+        -1)))
+(define (bais-oob-copy-check bv pos)
+  (let ((n (bytevector-length bv)))
+    (when (or (< pos 0) (>= pos n))
+      (throw-jvm 'ArrayIndexOutOfBoundsException
+                 (string-append "arraycopy: source index " (number->string pos)
+                                " out of bounds for byte[" (number->string n) "]")))))
+(define (bais-oob-read-buf self b rest)
+  (let-values (((buf off len) (in-stream-read-buf self rest)))
+    (let ((bv (vector-ref b 0)) (pos (vector-ref b 1)) (cnt (vector-ref b 2)))
+      (cond ((>= pos cnt) -1)
+            ((eqv? len 0) 0)
+            (else
+             (bais-oob-copy-check bv pos)
+             (let* ((avail (- cnt pos))
+                    (k (min len avail))
+                    (v (and (jolt-array? buf) (jolt-array-vec buf))))
+               (if (bytevector? v)
+                   (bytevector-copy! bv pos v off k)
+                   (ja-bv->bytes! bv pos buf off k))
+               (vector-set! b 1 (+ pos k))
+               (->num k)))))))
+(define (bais-oob-read-all b)
+  (let ((bv (vector-ref b 0)) (pos (vector-ref b 1)) (cnt (vector-ref b 2)))
+    (when (> pos cnt)
+      (throw-jvm 'IllegalArgumentException
+                 (string-append (number->string pos) " > " (number->string cnt))))
+    (let ((n (bytevector-length bv)))
+      (when (or (< pos 0) (> pos n))
+        (bais-oob-copy-check bv pos))
+      (let* ((len (- cnt pos)) (out (make-bytevector len)))
+        (when (> len 0) (bytevector-copy! bv pos out 0 len))
+        (vector-set! b 1 cnt)
+        (make-jolt-array out 'byte)))))
+(define (bais-oob-read-n b args)
+  (let ((bv (vector-ref b 0)) (pos (vector-ref b 1)) (cnt (vector-ref b 2)))
+    (if (= 1 (length args))
+        (let ((len (jolt-box-int (car args))))
+          (when (< len 0) (throw-jvm 'IllegalArgumentException "len < 0"))
+          (if (or (= len 0) (>= pos cnt))
+              (make-jolt-array (make-bytevector 0) 'byte)
+              (begin
+                (bais-oob-copy-check bv pos)
+                (let* ((k (min len (- cnt pos))) (out (make-bytevector k)))
+                  (bytevector-copy! bv pos out 0 k)
+                  (vector-set! b 1 (+ pos k))
+                  (make-jolt-array out 'byte)))))
+        (let-values (((buf off len) (read-n-args args)))
+          (if (or (= len 0) (>= pos cnt))
+              (->num 0)
+              (begin
+                (bais-oob-copy-check bv pos)
+                (let* ((k (min len (- cnt pos)))
+                       (v (and (jolt-array? buf) (jolt-array-vec buf))))
+                  (if (bytevector? v)
+                      (bytevector-copy! bv pos v off k)
+                      (ja-bv->bytes! bv pos buf off k))
+                  (vector-set! b 1 (+ pos k))
+                  (->num k))))))))
+(define (bais-oob-skip b n)
+  (let* ((n (jolt-box-long n))
+         (avail (- (vector-ref b 2) (vector-ref b 1)))
+         (k (if (< n avail) (if (< n 0) 0 n) avail)))
+    (vector-set! b 1 (+ (vector-ref b 1) k))
+    (->num k)))
+(define (bais-oob-transfer b out)
+  (let ((bv (vector-ref b 0)) (pos (vector-ref b 1)) (cnt (vector-ref b 2)))
+    (let ((len (- cnt pos)))
+      (when (> len 0)
+        (when (jolt-nil? out)
+          (throw-jvm 'NullPointerException
+                     (jolt-null-invoke "java.io.OutputStream.write(byte[], int, int)" "out")))
+        (bais-oob-copy-check bv pos)
+        (let ((slice (make-bytevector len)))
+          (bytevector-copy! bv pos slice 0 len)
+          (vector-set! b 1 cnt)
+          (record-method-dispatch out "write"
+            (list->cseq (list (make-jolt-array slice 'byte) (->num 0) (->num len))))))
+      (->num len))))
 ;; Slot 12: the stream a BufferedInputStream or a DataInputStream was made over, where
 ;; it reads that stream's port. Closing goes on to that stream's own close, which does
 ;; what closing the port would not: it tells a pipe's writer, closes a file's channel,
@@ -585,10 +686,12 @@
            ;; whole block, and a reify's read(byte[],int,int) may well
            ;; block until it has all of it — the JVM's own default does.
            ((self)
-            (let ((port (in-stream-live-port self)) (pb (in-stream-pushback self)))
-              (if (and pb (fx=? (port-buffered port) 0))
-                  (record-method-dispatch (pushback-inner pb) "read" jolt-nil)
-                  (let ((b (get-u8 port))) (if (eof-object? b) -1 (->num b))))))
+            (cond ((bais-oob self) => bais-oob-read1)
+                  (else
+                   (let ((port (in-stream-live-port self)) (pb (in-stream-pushback self)))
+                     (if (and pb (fx=? (port-buffered port) 0))
+                         (record-method-dispatch (pushback-inner pb) "read" jolt-nil)
+                         (let ((b (get-u8 port))) (if (eof-object? b) -1 (->num b))))))))
            ;; read(buf …) fills a byte-array, whose elements ARE signed.
            ;; Returns as soon as ANY byte is there, which is the JVM's
            ;; contract ("blocks until at least one byte is available") and
@@ -596,17 +699,25 @@
            ;; over a pipe or a terminal, where the rest of the buffer only
            ;; arrives after whatever the program does with these bytes.
            ((self . rest)
-            (->num (if (in-stream-ops self)
-                       (in-stream-ops-read self (in-stream-ops self) rest)
-                       (in-stream-read-into self rest))))))
-   (cons "readAllBytes" (lambda (self) (make-jolt-array (in-stream-bytes self #f) 'byte)))
+            (cond ((bais-oob self) => (lambda (b) (bais-oob-read-buf self b rest)))
+                  (else
+                   (->num (if (in-stream-ops self)
+                              (in-stream-ops-read self (in-stream-ops self) rest)
+                              (in-stream-read-into self rest))))))))
+   (cons "readAllBytes" (lambda (self)
+                          (cond ((bais-oob self) => bais-oob-read-all)
+                                (else (make-jolt-array (in-stream-bytes self #f) 'byte)))))
    (cons "skip" (lambda (self n)
-                  (let ((port (in-stream-live-port (in-stream-reading-on self))) (n (jolt-box-long n)))
-                    (or (in-stream-skip-on-channel! self port n)
-                        (in-stream-skip-by-seek! self port n)
-                        (->num (in-stream-skip-by-reading! port n))))))
+                  (cond ((bais-oob self) => (lambda (b) (bais-oob-skip b n)))
+                        (else
+                         (let ((port (in-stream-live-port (in-stream-reading-on self))) (n (jolt-box-long n)))
+                           (or (in-stream-skip-on-channel! self port n)
+                               (in-stream-skip-by-seek! self port n)
+                               (->num (in-stream-skip-by-reading! port n))))))))
    (cons "skipNBytes" in-stream-skip-exactly!)
-   (cons "available" (lambda (self) (->num (in-stream-available self))))
+   (cons "available" (lambda (self)
+                       (cond ((bais-oob self) => (lambda (b) (->num (bais-oob-avail b))))
+                             (else (->num (in-stream-available self))))))
    ;; PushbackInputStream.unread — see the pushback section below. Any other
    ;; stream has no such method, and says so the way every missing method does.
    (cons "unread" (lambda (self b . rest)
@@ -644,47 +755,54 @@
    ;; answers an empty array at EOF rather than -1.
    (cons "readNBytes"
          (lambda (self . args)
-           (if (= 1 (length args))
-               (let ((len (jolt-box-int (car args))))
-                 (when (< len 0) (throw-jvm (quote IllegalArgumentException) "len < 0"))
-                 (make-jolt-array (if (and (eqv? len 0) (in-stream-args-first? self))
-                                      (make-bytevector 0)
-                                      (in-stream-bytes self len))
-                                  'byte))
-               ;; (b off len) -> the count actually read, 0 at EOF (never -1)
-               (let-values (((buf off len) (read-n-args args)))
-                 (if (eqv? len 0) (->num 0)
-                     (let* ((bv (in-stream-bytes self len)) (n (bytevector-length bv)))
-                       (ja-bv->bytes! bv 0 buf off n)
-                       (->num n)))))))
+           (cond
+             ((bais-oob self) => (lambda (b) (bais-oob-read-n b args)))
+             ((= 1 (length args))
+              (let ((len (jolt-box-int (car args))))
+                (when (< len 0) (throw-jvm (quote IllegalArgumentException) "len < 0"))
+                (make-jolt-array (if (and (eqv? len 0) (in-stream-args-first? self))
+                                     (make-bytevector 0)
+                                     (in-stream-bytes self len))
+                                 'byte)))
+             ;; (b off len) -> the count actually read, 0 at EOF (never -1)
+             (else
+              (let-values (((buf off len) (read-n-args args)))
+                (if (eqv? len 0) (->num 0)
+                    (let* ((bv (in-stream-bytes self len)) (n (bytevector-length bv)))
+                      (ja-bv->bytes! bv 0 buf off n)
+                      (->num n))))))))
    ;; transferTo writes to an OutputStream a chunk at a time, so a pipe's bytes move
    ;; as they arrive, and answers the byte count. A nil one is refused before any
    ;; read, by a ByteArrayInputStream only when it has something to write.
    (cons "transferTo"
          (lambda (self out)
-           (when (jolt-nil? out)
-             (cond ((not (equal? (stream-class self) "java.io.ByteArrayInputStream"))
-                    (throw-jvm 'NullPointerException "out"))
-                   ((fx>? (port-buffered (in-stream-port self)) 0)
-                    (throw-jvm 'NullPointerException
-                               (jolt-null-invoke "java.io.OutputStream.write(byte[], int, int)" "out")))))
-           (let* ((src (in-stream-reading-on self))
-                  (port (in-stream-live-port src))
-                  (arr (na-byte-array 8192))
-                  (buf (jolt-array-vec arr)))
-             (let loop ((total 0))
-               (let ((n (stream-call self #f (in-stream-read-some! src port buf 0 8192))))
-                 (cond
-                   ((not (eof-object? n))
-                    (record-method-dispatch out "write" (list->cseq (list arr (->num 0) (->num n))))
-                    (loop (+ total n)))
-                   ((in-stream-again? src) (loop total))
-                   (else (->num total))))))))
+           (cond
+             ((bais-oob self) => (lambda (b) (bais-oob-transfer b out)))
+             (else
+              (when (jolt-nil? out)
+                (cond ((not (equal? (stream-class self) "java.io.ByteArrayInputStream"))
+                       (throw-jvm 'NullPointerException "out"))
+                      ((fx>? (port-buffered (in-stream-port self)) 0)
+                       (throw-jvm 'NullPointerException
+                                  (jolt-null-invoke "java.io.OutputStream.write(byte[], int, int)" "out")))))
+              (let* ((src (in-stream-reading-on self))
+                     (port (in-stream-live-port src))
+                     (arr (na-byte-array 8192))
+                     (buf (jolt-array-vec arr)))
+                (let loop ((total 0))
+                  (let ((n (stream-call self #f (in-stream-read-some! src port buf 0 8192))))
+                    (cond
+                      ((not (eof-object? n))
+                       (record-method-dispatch out "write" (list->cseq (list arr (->num 0) (->num n))))
+                       (loop (+ total n)))
+                      ((in-stream-again? src) (loop total))
+                      (else (->num total))))))))))
    ;; mark/reset only where the source declares support (make-in-stream). The
    ;; JVM throws from reset() on a stream that does not support it; answering a
    ;; silent no-op there let a caller believe it had rewound.
    (cons "mark" (lambda (self . args)
-                  (cond ((not (in-stream-markable? self)) (void))
+                  (cond ((bais-oob self) => (lambda (b) (vector-set! b 3 (vector-ref b 1))))
+                        ((not (in-stream-markable? self)) (void))
                         ((port-closed? (in-stream-port self)) (void))
                         ((in-stream-replay self)
                          => (lambda (replay)
@@ -693,14 +811,16 @@
                          (vector-set! (jhost-state self) 2 (port-position (in-stream-port self)))))
                   jolt-nil))
    (cons "reset" (lambda (self)
-                   (unless (in-stream-markable? self)
-                     (io-throw "mark/reset not supported"))
-                   (let ((port (in-stream-live-port self)))
-                     (cond ((in-stream-replay self)
-                            => (lambda (replay) (replay 'reset #f)))
-                           ((vector-ref (jhost-state self) 2)
-                            => (lambda (at) (set-port-position! port at)))
-                           (else (io-throw "Resetting to invalid mark"))))
+                   (cond ((bais-oob self) => (lambda (b) (vector-set! b 1 (vector-ref b 3))))
+                         (else
+                          (unless (in-stream-markable? self)
+                            (io-throw "mark/reset not supported"))
+                          (let ((port (in-stream-live-port self)))
+                            (cond ((in-stream-replay self)
+                                   => (lambda (replay) (replay 'reset #f)))
+                                  ((vector-ref (jhost-state self) 2)
+                                   => (lambda (at) (set-port-position! port at)))
+                                  (else (io-throw "Resetting to invalid mark"))))))
                    jolt-nil))
    (cons "markSupported" (lambda (self) (if (in-stream-markable? self) #t #f)))
    (cons "toString" host-object-tostring)))
@@ -1847,6 +1967,110 @@
    (cons "close" (lambda (self) (vector-set! (jhost-state self) 0 #f) jolt-nil))
    (cons "toString" host-object-tostring)))
 
+;; --- java.io.CharArrayWriter --------------------------------------------------
+;; state: #(buf count), a growable Chez string holding written chars [0, count).
+(define (caw-ensure! st need)
+  (let* ((buf (vector-ref st 0)) (cap (string-length buf)))
+    (when (fx>? need cap)
+      (let* ((ncap (max need (max 32 (fx* cap 2))))
+             (nbuf (make-string ncap #\nul)))
+        (sa-string-copy-range! nbuf 0 buf 0 (vector-ref st 1))
+        (vector-set! st 0 nbuf)))))
+(define (caw-write-str! st s off len)
+  (when (fx>? len 0)
+    (let ((cnt (vector-ref st 1)))
+      (caw-ensure! st (fx+ cnt len))
+      (sa-string-copy-range! (vector-ref st 0) cnt s off (fx+ off len))
+      (vector-set! st 1 (fx+ cnt len)))))
+(define (caw-write-chars! st arr off len)
+  (when (fx>? len 0)
+    (let ((cnt (vector-ref st 1)) (v (jolt-array-vec arr)))
+      (caw-ensure! st (fx+ cnt len))
+      (let ((buf (vector-ref st 0)))
+        (if (string? v)
+            (sa-string-copy-range! buf cnt v off (fx+ off len))
+            (do ((i 0 (fx+ i 1))) ((fx=? i len))
+              (string-set! buf (fx+ cnt i) (integer->char (char-or-unit->integer (ja-ref arr (fx+ off i)))))))
+        (vector-set! st 1 (fx+ cnt len))))))
+(define (caw-string self)
+  (let ((st (jhost-state self)))
+    (substring (vector-ref st 0) 0 (vector-ref st 1))))
+(reg-ctor! '("CharArrayWriter" "java.io.CharArrayWriter")
+  (case-lambda
+    (() (make-jstream "char-array-writer" (vector (make-string 32 #\nul) 0) (new-stream-lock)))
+    ((n)
+     (let ((cap (jolt-box-int n)))
+       (when (< cap 0)
+         (throw-jvm 'IllegalArgumentException (string-append "Negative initial size: " (number->string cap))))
+       (make-jstream "char-array-writer" (vector (make-string (max cap 1) #\nul) 0) (new-stream-lock))))))
+(register-host-methods! "char-array-writer"
+  (list
+   (cons "write"
+         (case-lambda
+           ((self x)
+            (let ((st (jhost-state self)))
+              (cond ((number? x)
+                     (let ((cnt (vector-ref st 1)))
+                       (caw-ensure! st (fx+ cnt 1))
+                       (string-set! (vector-ref st 0) cnt (integer->char (bitwise-and (jolt-box-int x) #xffff)))
+                       (vector-set! st 1 (fx+ cnt 1))))
+                    ((string? x) (caw-write-str! st x 0 (string-length x)))
+                    ((char-array-arg? x) (caw-write-chars! st x 0 (ja-len x)))
+                    ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
+                    (else (no-method-throw "write" self 1))))
+            jolt-nil)
+           ((self x off len)
+            (let ((st (jhost-state self)) (off (jolt-box-int off)) (len (jolt-box-int len)))
+              (cond ((string? x)
+                     (check-from-index-size off len (string-length x) #f)
+                     (caw-write-str! st x off len))
+                    ((char-array-arg? x)
+                     (check-from-index-size off len (ja-len x) #f)
+                     (caw-write-chars! st x off len))
+                    ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
+                    (else (no-method-throw "write" self 3))))
+            jolt-nil)))
+   (cons "writeTo"
+         (lambda (self out)
+           (when (jolt-nil? out) (throw-jvm 'NullPointerException jolt-nil))
+           (let* ((st (jhost-state self)) (cnt (vector-ref st 1))
+                  (arr (make-jolt-array (substring (vector-ref st 0) 0 cnt) 'char)))
+             (record-method-dispatch out "write" (list->cseq (list arr (->num 0) (->num cnt)))))
+           jolt-nil))
+   (cons "append"
+         (case-lambda
+           ((self x)
+            (let ((st (jhost-state self)))
+              (cond ((char? x)
+                     (let ((cnt (vector-ref st 1)))
+                       (caw-ensure! st (fx+ cnt 1))
+                       (string-set! (vector-ref st 0) cnt x)
+                       (vector-set! st 1 (fx+ cnt 1))))
+                    (else
+                     (let ((s (if (jolt-nil? x) "null" (jolt-str-render-one x))))
+                       (caw-write-str! st s 0 (string-length s))))))
+            self)
+           ((self csq start end)
+            (let* ((s (if (jolt-nil? csq) "null" (jolt-str-render-one csq)))
+                   (st (jhost-state self))
+                   (a (jolt-box-int start)) (b (jolt-box-int end)) (n (string-length s)))
+              (when (or (< a 0) (< b a) (> b n))
+                (throw-jvm 'IndexOutOfBoundsException
+                           (string-append "start " (number->string a) ", end " (number->string b)
+                                          ", length " (number->string n))))
+              (caw-write-str! st s a (fx- b a)))
+            self)))
+   (cons "reset" (lambda (self) (vector-set! (jhost-state self) 1 0) jolt-nil))
+   (cons "toCharArray"
+         (lambda (self)
+           (let* ((st (jhost-state self)) (cnt (vector-ref st 1)))
+             (make-jolt-array (substring (vector-ref st 0) 0 cnt) 'char))))
+   (cons "size" (lambda (self) (->num (vector-ref (jhost-state self) 1))))
+   (cons "toString" caw-string)
+   (cons "flush" (lambda (self) jolt-nil))
+   (cons "close" (lambda (self) jolt-nil))))
+(register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "char-array-writer"))) caw-string)
+
 ;; --- the java.io classes a reify/proxy extends ------------------------------
 ;; (proxy [java.io.InputStream] [] (read …)) inherits, on the JVM, every method
 ;; of InputStream it does not name; the proxy macro's fn stands in for ALL
@@ -2345,7 +2569,7 @@
 (define file-stream-info-mu (make-mutex))
 (define (file-stream-note! stream path append?)
   (jolt-with-mutex file-stream-info-mu
-    (hashtable-set! file-stream-info-tbl stream (vector path append? #f)))
+    (hashtable-set! file-stream-info-tbl stream (vector path append? #f #f)))
   stream)
 (define (file-stream-cached-channel stream)
   (jolt-with-mutex file-stream-info-mu
@@ -2397,26 +2621,95 @@
 (reg-filter-ctor! "FilterOutputStream" #t)
 (reg-filter-ctor! "FilterReader" #f)
 (reg-filter-ctor! "FilterWriter" #f)
+;; --- java.io.FileDescriptor --------------------------------------------------
+;; state: #(fd-or-port): -1 for an invalid descriptor, 0/1/2 for in/out/err, or
+;; the Chez port of a FileInputStream / FileOutputStream / RandomAccessFile.
+(define (make-file-descriptor target) (make-jhost "file-descriptor" (vector target)))
+(define (file-descriptor? x) (and (jhost? x) (string=? (jhost-tag x) "file-descriptor")))
+(define (fd-native-int fd)
+  (let ((t (vector-ref (jhost-state fd) 0)))
+    (cond ((fixnum? t) t)
+          ((and (port? t) (not (port-closed? t)))
+           (or (guard (_ (#t -1)) (port-file-descriptor t)) -1))
+          (else -1))))
+(define (fd-valid? fd)
+  (let ((t (vector-ref (jhost-state fd) 0)))
+    (cond ((fixnum? t) (fx>=? t 0))
+          ((port? t) (not (port-closed? t)))
+          (else #f))))
+(reg-ctor! '("FileDescriptor" "java.io.FileDescriptor")
+  (lambda () (make-file-descriptor -1)))
+(let ((fd-in (make-file-descriptor 0))
+      (fd-out (make-file-descriptor 1))
+      (fd-err (make-file-descriptor 2)))
+  (let ((statics (list (cons "in" fd-in) (cons "out" fd-out) (cons "err" fd-err))))
+    (register-class-statics! "FileDescriptor" statics)
+    (register-class-statics! "java.io.FileDescriptor" statics)))
+(register-host-methods! "file-descriptor"
+  (list
+   (cons "valid" fd-valid?)
+   (cons "sync"
+         (lambda (self)
+           (let ((t (vector-ref (jhost-state self) 0)))
+             (when (and (output-port? t) (not (port-closed? t))) (flush-output-port t))
+             (let ((n (fd-native-int self)))
+               (when (or (< n 0) (not c-fsync) (< (c-fsync n) 0))
+                 (throw-jvm 'java.io.SyncFailedException "sync failed"))))
+           jolt-nil))
+   (cons "toString" host-object-tostring)))
+(define (file-stream-fd stream port)
+  (let ((info (jolt-with-mutex file-stream-info-mu
+                (hashtable-ref file-stream-info-tbl stream #f))))
+    (if (and info (fx>? (vector-length info) 3) (vector-ref info 3))
+        (vector-ref info 3)
+        (let ((fd (make-file-descriptor port)))
+          (jolt-with-mutex file-stream-info-mu
+            (let ((cur (hashtable-ref file-stream-info-tbl stream #f)))
+              (when (and cur (fx>? (vector-length cur) 3))
+                (unless (vector-ref cur 3) (vector-set! cur 3 fd))
+                (set! fd (vector-ref cur 3)))))
+          fd))))
+
 (reg-ctor! '("FileInputStream" "java.io.FileInputStream")
   (lambda (src . _)
-    (open-file-guarded src
-      (lambda (p)
-        (let ((s (stream-classed! (make-in-stream (open-file-input-port p (file-options) (buffer-mode block)))
-                                  "java.io.FileInputStream")))
-          (file-stream-note! s p #f))))))
+    (cond
+      ((file-descriptor? src)
+       (let ((t (vector-ref (jhost-state src) 0)))
+         (cond ((and (input-port? t) (not (port-closed? t)))
+                (stream-classed! (make-in-stream t) "java.io.FileInputStream"))
+               ((eqv? t 0)
+                (stream-classed! (make-in-stream (jolt-stdin-binary-port)) "java.io.FileInputStream"))
+               (else (io-throw "Bad file descriptor")))))
+      (else
+       (open-file-guarded src
+         (lambda (p)
+           (let ((s (stream-classed! (make-in-stream (open-file-input-port p (file-options) (buffer-mode block)))
+                                     "java.io.FileInputStream")))
+             (file-stream-note! s p #f))))))))
 (reg-ctor! '("FileOutputStream" "java.io.FileOutputStream")
   (lambda (src . rest)
-    (let ((append? (and (pair? rest) (jolt-truthy? (car rest)))))
-      (open-file-guarded src
-        (lambda (p)
-          (let ((s (stream-classed!
-                     ;; unbuffered, as the JVM's is: each write is a write(2)
-                     (make-out-stream (open-file-output-port p
-                                        (if append? (file-options no-fail no-truncate append) (file-options no-fail))
-                                        (buffer-mode none)))
-                     "java.io.FileOutputStream")))
-            (file-stream-note! s p append?)))))))
-;; getChannel on the three java.io types that have one on the JVM. The stream
+    (cond
+      ((file-descriptor? src)
+       (let ((t (vector-ref (jhost-state src) 0)))
+         (cond ((and (output-port? t) (not (port-closed? t)))
+                (stream-classed! (make-out-stream t) "java.io.FileOutputStream"))
+               ((eqv? t 1)
+                (stream-classed! (make-out-stream (standard-output-port (buffer-mode none))) "java.io.FileOutputStream"))
+               ((eqv? t 2)
+                (stream-classed! (make-out-stream (standard-error-port (buffer-mode none))) "java.io.FileOutputStream"))
+               (else (io-throw "Bad file descriptor")))))
+      (else
+       (let ((append? (and (pair? rest) (jolt-truthy? (car rest)))))
+         (open-file-guarded src
+           (lambda (p)
+             (let ((s (stream-classed!
+                        ;; unbuffered, as the JVM's is: each write is a write(2)
+                        (make-out-stream (open-file-output-port p
+                                           (if append? (file-options no-fail no-truncate append) (file-options no-fail))
+                                           (buffer-mode none)))
+                        "java.io.FileOutputStream")))
+               (file-stream-note! s p append?)))))))))
+;; getChannel / getFD on the three java.io types that have them on the JVM. The stream
 ;; classes share tags with many other streams, so a different class gets the
 ;; ordinary missing-member error.
 (register-host-methods! "in-stream"
@@ -2424,27 +2717,43 @@
               (lambda (self)
                 (if (equal? (stream-class self) "java.io.FileInputStream")
                     (file-stream-channel self (in-stream-port self) #t #f)
-                    (dispatch-miss self "getChannel" '()))))))
+                    (dispatch-miss self "getChannel" '()))))
+        (cons "getFD"
+              (lambda (self)
+                (if (equal? (stream-class self) "java.io.FileInputStream")
+                    (file-stream-fd self (in-stream-port self))
+                    (dispatch-miss self "getFD" '()))))))
 (register-host-methods! "out-stream"
   (list (cons "getChannel"
               (lambda (self)
                 (if (equal? (stream-class self) "java.io.FileOutputStream")
                     (file-stream-channel self (out-stream-port self) #f #t)
-                    (dispatch-miss self "getChannel" '()))))))
-;; (buf) | (buf off len): LEN bytes, or as many as there are. The JDK takes a range that
-;; lies outside the array too: one that starts past its end reads as empty, and one that
-;; starts before it fails at the first read, which jolt refuses here.
+                    (dispatch-miss self "getChannel" '()))))
+        (cons "getFD"
+              (lambda (self)
+                (if (equal? (stream-class self) "java.io.FileOutputStream")
+                    (file-stream-fd self (out-stream-port self))
+                    (dispatch-miss self "getFD" '()))))))
+;; (buf) | (buf off len): JDK 21 sets pos = off, count = min((int)(off + len), n),
+;; mark = off without throwing in the constructor. In-range streams use a direct
+;; Chez bytevector port; out-of-range ones (off < 0, off > n, or count < off) keep
+;; exact JDK pos/count/mark in bais-oob-slot.
 (define make-byte-array-in-stream
   (case-lambda
     ((bytes) (let ((bv (src-bytevector bytes))) (byte-array-in-stream bv 0 (bytevector-length bv))))
     ((bytes off len)
      (let* ((bv (src-bytevector bytes)) (n (bytevector-length bv))
-            (off (jolt-box-int off)) (len (jolt-box-int len)))
-       (when (< off 0)
-         (throw-jvm 'ArrayIndexOutOfBoundsException
-                    (string-append "Index " (number->string off) " out of bounds for length " (number->string n))))
-       (let ((from (min off n)))
-         (byte-array-in-stream bv from (max from (min (+ off len) n))))))))
+            (off (jolt-box-int off)) (len (jolt-box-int len))
+            (end (min (bais-s32 (+ off len)) n)))
+       (if (and (>= off 0) (<= off end) (<= end n))
+           (byte-array-in-stream bv off end)
+           (let ((s (byte-array-in-stream bv 0 0))
+                 (v (make-vector (fx+ bais-oob-slot 1) #f)))
+             (let ((st (jhost-state s)))
+               (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length st))) (vector-set! v i (vector-ref st i))))
+             (vector-set! v bais-oob-slot (vector bv off end off))
+             (jhost-state-set! s v)
+             s))))))
 (define (byte-array-in-stream bv from end)
   (let ((s (make-in-stream-markable (open-byte-array-port bv from end))))
     (vector-set! (jhost-state s) 2 from)      ; reset goes back to the first byte
@@ -3151,7 +3460,10 @@
    (cons "getChannel"
          (lambda (self)
            (file-stream-channel self (vector-ref (jhost-state self) 0)
-                                #t (raf-writable? self)))))))
+                                #t (raf-writable? self))))
+   (cons "getFD"
+         (lambda (self)
+           (file-stream-fd self (vector-ref (jhost-state self) 0)))))))
 (jch-register-supers! "java.io.RandomAccessFile" '("java.io.Closeable" "java.io.DataInput" "java.io.DataOutput"))
 (reg-ctor! '("RandomAccessFile" "java.io.RandomAccessFile")
   (lambda args
@@ -3192,7 +3504,7 @@
           (vector-set! new i v)
           (jhost-state-set! self new)))))
 (define (make-print-stream-state target autoflush? charset)
-  (vector target autoflush? charset #f #f (ps-target-kind target)))
+  (vector target autoflush? charset #f #f (ps-target-kind target) (or charset "UTF-8")))
 (define (ps-target self) (vector-ref (jhost-state self) 0))
 (define (ps-autoflush? self) (vector-ref (jhost-state self) 1))
 ;; the charset to encode with, or #f for UTF-8 (System.out and System.err have none)
@@ -3338,6 +3650,9 @@
    (cons "flush" ps-flush!)
    (cons "close" ps-close)
    (cons "checkError" ps-check-error)
+   (cons "charset" (lambda (self)
+                     (host-static-call "java.nio.charset.Charset" "forName"
+                       (or (ps-slot self 6) (ps-charset self) "UTF-8"))))
    (cons "toString" host-object-tostring)))
 (define (make-print-stream target autoflush? charset)
   (make-jstream "print-stream" (make-print-stream-state target autoflush? charset) (stream-lock-over target)))
@@ -3828,23 +4143,23 @@
 (register-host-methods! "char-writer" (list (cons "getEncoding" stream-get-encoding)))
 (reg-ctor! '("FileReader" "java.io.FileReader")
   (lambda (src . rest)   ; (FileReader. f) | (FileReader. f charset)
-    (let ((cs (if (and (pair? rest) (ctor-charset? (car rest))) (charset-arg-name (car rest)) "UTF-8")))
+    (let ((has-cs? (and (pair? rest) (ctor-charset? (car rest)))))
       (open-file-guarded src
         (lambda (p)
           (let ((bp (open-file-input-port p (file-options) (buffer-mode block))))
-            (stream-with-encoding!
-              (stream-classed!
-                (make-char-reader (guard (e (#t (close-port bp) (raise e)))
-                                    (charset-input-port bp cs p)))
-                "java.io.FileReader")
-              cs)))))))
+            (guard (e (#t (close-port bp) (raise e)))
+              (let ((cs (if has-cs? (charset-arg-name (car rest)) "UTF-8")))
+                (stream-with-encoding!
+                  (stream-classed!
+                    (make-char-reader (charset-input-port bp cs p))
+                    "java.io.FileReader")
+                  cs)))))))))
 ;; (FileWriter. f), (FileWriter. f append), (FileWriter. f charset) and
 ;; (FileWriter. f charset append). The append flag was read as "the first extra
 ;; argument", so a Charset there opened the file for APPEND.
 (reg-ctor! '("FileWriter" "java.io.FileWriter")
   (lambda (src . rest)
     (let* ((cs? (and (pair? rest) (ctor-charset? (car rest))))
-           (cs (if cs? (charset-arg-name (car rest)) "UTF-8"))
            (flag (if cs? (cdr rest) rest))
            (append? (and (pair? flag) (jolt-truthy? (car flag)))))
       (open-file-guarded src
@@ -3852,7 +4167,9 @@
           (let ((bp (open-file-output-port p
                       (if append? (file-options no-fail no-truncate append) (file-options no-fail))
                       (buffer-mode block))))
-            (stream-with-encoding! (make-charset-writer bp cs #f #t "java.io.FileWriter") cs)))))))
+            (guard (e (#t (close-port bp) (raise e)))
+              (let ((cs (if cs? (charset-arg-name (car rest)) "UTF-8")))
+                (stream-with-encoding! (make-charset-writer bp cs #f #t "java.io.FileWriter") cs)))))))))
 ;; InputStreamReader / OutputStreamWriter decode / encode the wrapped byte stream
 ;; (UTF-8 default; an explicit charset is honored only as UTF-8 here).
 ;;

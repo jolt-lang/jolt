@@ -1637,7 +1637,33 @@
 ;; mechanism in this section. Making those four fiber-aware is not making all of them
 ;; so, which is the line that keeps the rest of the runtime on jolt-with-mutex.
 (define monitor-table (make-weak-eq-hashtable))
+;; Immediates (fixnums, chars, booleans) are never collected by a weak-eq-hashtable,
+;; so locking on boxed numbers would retain a monitor entry forever (TA-32). Keep
+;; immediate keys in a refcounted table and evict entries as soon as the last
+;; contender/holder leaves.
+(define imm-monitor-table (make-eq-hashtable))
 (define monitor-table-lock (make-mutex))
+(define (imm-monitor-key? obj) (or (fixnum? obj) (char? obj) (boolean? obj)))
+(define (imm-monitor-acquire-ref! obj)
+  (jolt-with-mutex monitor-table-lock
+    (let ((e (hashtable-ref imm-monitor-table obj #f)))
+      (if e
+          (begin (set-cdr! e (fx+ (cdr e) 1)) (car e))
+          (let ((m (make-monitor)))
+            (hashtable-set! imm-monitor-table obj (cons m 1))
+            m)))))
+(define (imm-monitor-release-ref! obj)
+  (jolt-with-mutex monitor-table-lock
+    (let ((e (hashtable-ref imm-monitor-table obj #f)))
+      (when e
+        (let ((n (fx- (cdr e) 1)))
+          (if (fx<=? n 0)
+              (hashtable-delete! imm-monitor-table obj)
+              (set-cdr! e n)))))))
+(define (imm-monitor-peek obj)
+  (jolt-with-mutex monitor-table-lock
+    (let ((e (hashtable-ref imm-monitor-table obj #f)))
+      (and e (car e)))))
 ;; #(bk owner count cv fibers box wcv waiters)
 ;;   bk     the bookkeeping mutex — held across a decision, never across a body
 ;;   owner  the OWNER WORD: the FIBER when a fiber holds it, else the thread's
@@ -1958,8 +1984,10 @@
 ;; never been locked has no monitor entry and answers false without creating one.
 (define (jolt-holds-lock obj)
   (when (jolt-nil? obj) (throw-jvm 'NullPointerException jolt-nil))
-  (let ((m (jolt-with-mutex monitor-table-lock
-             (hashtable-ref monitor-table obj #f))))
+  (let ((m (if (imm-monitor-key? obj)
+               (imm-monitor-peek obj)
+               (jolt-with-mutex monitor-table-lock
+                 (hashtable-ref monitor-table obj #f)))))
     (and m (monitor-held-by-self? m) #t)))
 ;; getHoldCount is "holds by the CURRENT thread" on the JVM — 0 for anyone else,
 ;; not the raw depth.
@@ -2129,7 +2157,32 @@
 ;; A caller that holds an object's monitor already (a StringBuffer resolves its
 ;; own once, at construction) enters it through jolt-call-with-monitor directly;
 ;; the table lookup is the same monitor either way.
-(define (jolt-with-monitor obj thunk) (jolt-call-with-monitor (object-monitor obj) thunk))
+(define (jolt-with-imm-monitor obj thunk)
+  (jolt-locks-enter!)
+  (let ((m (imm-monitor-acquire-ref! obj)))
+    (sa-winders-set! (cons (sa-make-winder jolt-finally-in (lambda () (imm-monitor-release-ref! obj)))
+                           (sa-winders)))
+    (jolt-locks-exit!)
+    (monitor-enter-masked! m)
+    (sa-winders-set! (cons (sa-make-winder jolt-finally-in
+                             (lambda ()
+                               (monitor-exit! m)
+                               (imm-monitor-release-ref! obj)))
+                           (cdr (sa-winders))))
+    (jolt-locks-exit!)
+    (let ((r (thunk)))
+      (jolt-locks-enter!)
+      (sa-winders-set! (cdr (sa-winders)))
+      (guard (e (#t (jolt-locks-exit!) (raise e)))
+        (monitor-exit! m))
+      (imm-monitor-release-ref! obj)
+      (jolt-locks-exit!)
+      r)))
+(define (jolt-with-monitor obj thunk)
+  (cond ((jolt-nil? obj)
+         (throw-jvm 'NullPointerException "Cannot enter synchronized block because the value is null"))
+        ((imm-monitor-key? obj) (jolt-with-imm-monitor obj thunk))
+        (else (jolt-call-with-monitor (object-monitor obj) thunk))))
 (def-var! "jolt.host" "with-monitor" jolt-with-monitor)
 
 ;; The bare halves of the same monitor, for the (monitor-enter x) /
@@ -2141,12 +2194,32 @@
 ;; monitor is still held when the fiber comes back and a sibling waits for it.
 ;; Both yield nil: the JVM emits a NIL after the monitor op rather than the object.
 (define (jolt-monitor-enter obj)
-  (monitor-enter! (object-monitor obj))
+  (cond ((jolt-nil? obj)
+         (throw-jvm 'NullPointerException "Cannot enter synchronized block because the value is null"))
+        ((imm-monitor-key? obj)
+         (jolt-locks-enter!)
+         (let ((m (imm-monitor-acquire-ref! obj)))
+           (sa-winders-set! (cons (sa-make-winder jolt-finally-in (lambda () (imm-monitor-release-ref! obj)))
+                                  (sa-winders)))
+           (jolt-locks-exit!)
+           (monitor-enter-masked! m)
+           (sa-winders-set! (cdr (sa-winders)))
+           (jolt-locks-exit!)))
+        (else (monitor-enter! (object-monitor obj))))
   jolt-nil)
 (define (jolt-monitor-exit obj)
   (when (jolt-nil? obj)
     (throw-jvm 'NullPointerException "Cannot exit synchronized block because the value is null"))
-  (monitor-exit! (object-monitor obj))
+  (if (imm-monitor-key? obj)
+      (let ((m (imm-monitor-peek obj)))
+        (unless m
+          (jolt-throw (jolt-host-throwable "java.lang.IllegalMonitorStateException" "not lock owner")))
+        (jolt-locks-enter!)
+        (guard (e (#t (jolt-locks-exit!) (raise e)))
+          (monitor-exit! m))
+        (imm-monitor-release-ref! obj)
+        (jolt-locks-exit!))
+      (monitor-exit! (object-monitor obj)))
   jolt-nil)
 (def-var! "jolt.host" "monitor-enter" jolt-monitor-enter)
 (def-var! "jolt.host" "monitor-exit" jolt-monitor-exit)
@@ -2353,11 +2426,19 @@
     ;; overloading in this API, and what the no-arg form means.
     (and (positive? ms) ms)))
 
+(define (object-monitor-existing obj)
+  (cond ((jolt-nil? obj)
+         (throw-jvm 'NullPointerException "Cannot enter synchronized block because the value is null"))
+        ((imm-monitor-key? obj)
+         (or (imm-monitor-peek obj)
+             (jolt-throw (jolt-host-throwable "java.lang.IllegalMonitorStateException"
+                                              "current thread is not owner"))))
+        (else (object-monitor obj))))
 (define (jolt-object-wait obj . args)
   (when (> (length args) 2) (no-method-throw "wait" obj (length args)))
-  (monitor-object-wait! (object-monitor obj) (object-wait-timeout args)))
-(define (jolt-object-notify obj) (monitor-notify! (object-monitor obj) #f))
-(define (jolt-object-notify-all obj) (monitor-notify! (object-monitor obj) #t))
+  (monitor-object-wait! (object-monitor-existing obj) (object-wait-timeout args)))
+(define (jolt-object-notify obj) (monitor-notify! (object-monitor-existing obj) #f))
+(define (jolt-object-notify-all obj) (monitor-notify! (object-monitor-existing obj) #t))
 
 ;; wait / notify / notifyAll are FINAL on java.lang.Object: no class can define one,
 ;; and every object has a monitor. So they are a universal arm in the tier .getClass
@@ -4337,10 +4418,6 @@
 ;; before it leaves (executor-take-job! reads the depth before it reads the flag).
 ;; Checked outside, the window between reading the flag and enqueueing is exactly
 ;; the one where the task can be both accepted and abandoned.
-(define (executor-reject-task! st)
-  (jolt-throw (jolt-host-throwable
-               "java.util.concurrent.RejectedExecutionException"
-               "task rejected from executor: it is shut down")))
 ;; A pool whose work queue has a capacity (slot 5: what an ArrayBlockingQueue or a
 ;; LinkedBlockingQueue holds, 0 for a SynchronousQueue) admits a task the way the
 ;; JVM's execute does: into the queue while it has room, else onto a new thread
@@ -4372,20 +4449,18 @@
 ;; A task the pool cannot take goes to its RejectedExecutionHandler (slot 23),
 ;; or, with none set, to the JVM's default AbortPolicy. Called with the mutex
 ;; released. JOB is the caller's task (executor-entry-rejected).
-(define (executor-rejected-throw ex)
+(define (executor-rejected-throw job ex)
   (jolt-throw (jolt-host-throwable
                "java.util.concurrent.RejectedExecutionException"
-               (string-append "Task rejected from " (executor-to-string ex)))))
+               (string-append "Task " (jolt-str-render-one job) " rejected from " (executor-to-string ex)))))
 (define (executor-reject-to-handler! self job)
   (let ((h (vector-ref (jhost-state self) 23)))
     (if h
         (record-method-dispatch h "rejectedExecution" (list->cseq (list job self)))
-        (executor-rejected-throw self))))
-;; A task given to a pool that has shut down: its handler's, or refused.
+        (executor-rejected-throw job self))))
+;; A task given to a pool that has shut down: its handler's, or AbortPolicy.
 (define (executor-reject-shut! self job)
-  (if (vector-ref (jhost-state self) 23)
-      (executor-reject-to-handler! self job)
-      (executor-reject-task! (jhost-state self))))
+  (executor-reject-to-handler! self job))
 ;; Queue ENTRY (executor-entry), under the queue mutex, and answer spawn when a
 ;; worker has to be forked for it (outside the mutex) or #f. ADMIT is
 ;; executor-admit's answer.
@@ -4794,7 +4869,7 @@
   (when (< cap 1) (throw-jvm (quote IllegalArgumentException) jolt-nil))
   (make-jhost tag (vector cap (make-mutex) (jolt-make-cv) (cons '() '()) 0)))
 (define (make-abq cap) (make-abq* "abq" cap))
-(define-jhost-tag-pred (abq? t) (or (string=? t "abq") (string=? t "lbq")))
+(define-jhost-tag-pred (abq? t) (or (string=? t "abq") (string=? t "lbq") (string=? t "lbd")))
 ;; the mutators run under the mutex (jolt-cv-wait's decide, or jolt-with-mutex)
 (define (abq-enq! st v)
   (let ((q (vector-ref st 3)))
@@ -5003,7 +5078,7 @@
                     (else (abq-fill! (make-abq* "lbq" lbq-unbounded-capacity)
                                      (ctor-collection-elems nm (car args) "iterator")))))))
           '("LinkedBlockingQueue" "java.util.concurrent.LinkedBlockingQueue"))
-(register-host-methods! "abq"
+(define abq-methods
   (list (cons "offer" (lambda (self v . args)
           (bq-null-check v)
           (if (null? args)
@@ -5081,7 +5156,201 @@
         ;; an ArrayBlockingQueue.
         ;; AbstractCollection.toString: the elements, head first
         (cons "toString" (lambda (self) (host-elems-tostring self (abq-snapshot self))))))
+(register-host-methods! "abq" abq-methods)
 (alias-host-methods! "lbq" "abq")
+
+;; --- LinkedBlockingDeque -----------------------------------------------------
+;; Reuses abq's #(capacity mutex cond (out . in) count) state with deque ops at
+;; both ends: out is head-first, in is tail-first.
+(define (lbd-norm-back! st)
+  (let ((q (vector-ref st 3)))
+    (when (and (null? (cdr q)) (pair? (car q)))
+      (set-cdr! q (reverse (car q)))
+      (set-car! q '()))))
+(define (lbd-enq-first! st v)
+  (let ((q (vector-ref st 3)))
+    (set-car! q (cons v (car q)))
+    (vector-set! st 4 (fx+ (vector-ref st 4) 1))
+    (jolt-cv-wake! (vector-ref st 2))))
+(define (lbd-deq-last! st)
+  (lbd-norm-back! st)
+  (let* ((q (vector-ref st 3)) (in (cdr q)) (v (car in)))
+    (set-cdr! q (cdr in))
+    (vector-set! st 4 (fx- (vector-ref st 4) 1))
+    (jolt-cv-wake! (vector-ref st 2))
+    v))
+(define (lbd-put-first-wait self v timeout)
+  (bq-null-check v)
+  (let ((st (jhost-state self))
+        (ms (and timeout (tu-args->ms timeout))))
+    (define (wait)
+      (jolt-cv-wait-interruptibly "BlockingDeque.putFirst"
+                                  (vector-ref st 1) (vector-ref st 2)
+                                  (and ms (ms->timeout ms))
+        (lambda (timed-out?)
+          (cond ((fx<? (vector-ref st 4) (vector-ref st 0)) (lbd-enq-first! st v) #t)
+                (timed-out? #f)
+                (else jolt-cv-again)))))
+    (or (and (not (unbox (current-interrupt-box)))
+             (jolt-with-mutex (vector-ref st 1)
+               (and (fx<? (vector-ref st 4) (vector-ref st 0)) (begin (lbd-enq-first! st v) #t))))
+        (if timeout (wait) (jolt-managed-wait wait)))))
+(define (lbd-take-last-wait self timeout)
+  (let ((st (jhost-state self)))
+    (define (wait)
+      (jolt-cv-wait-interruptibly "BlockingDeque.takeLast"
+                                  (vector-ref st 1) (vector-ref st 2)
+                                  (and timeout (ms->timeout (tu-args->ms timeout)))
+        (lambda (timed-out?)
+          (cond ((fx>? (vector-ref st 4) 0) (cons (lbd-deq-last! st) #t))
+                (timed-out? #f)
+                (else jolt-cv-again)))))
+    (or (and (not (unbox (current-interrupt-box)))
+             (jolt-with-mutex (vector-ref st 1)
+               (and (fx>? (vector-ref st 4) 0) (cons (lbd-deq-last! st) #t))))
+        (if timeout (wait) (jolt-managed-wait wait)))))
+(define (lbd-remove-last-equal! self v)
+  (let loop ()
+    (let ((hit (memp (lambda (a) (objects-equals? v a)) (reverse (abq-snapshot self)))))
+      (and hit
+           (let* ((target (car hit))
+                  (st (jhost-state self))
+                  (q (vector-ref st 3)))
+             (or (jolt-with-mutex (vector-ref st 1)
+                   (let ((rev (reverse (append (car q) (reverse (cdr q))))))
+                     (let find ((prev #f) (xs rev))
+                       (cond ((null? xs) #f)
+                             ((not (eq? (car xs) target)) (find xs (cdr xs)))
+                             (else
+                              (if prev (set-cdr! prev (cdr xs)) (set! rev (cdr xs)))
+                              (set-car! q (reverse rev))
+                              (set-cdr! q '())
+                              (vector-set! st 4 (fx- (vector-ref st 4) 1))
+                              (jolt-cv-wake! (vector-ref st 2))
+                              #t)))))
+                 (loop)))))))
+(register-bq-itr! "jx-lbd-itr" "java.util.concurrent.LinkedBlockingDeque$Itr")
+(register-bq-itr! "jx-lbd-desc-itr" "java.util.concurrent.LinkedBlockingDeque$DescendingItr")
+(for-each (lambda (nm) (register-class-ctor! nm
+            (lambda args
+              (cond ((null? args) (make-abq* "lbd" lbq-unbounded-capacity))
+                    ((ctor-int-arg? (car args)) (make-abq* "lbd" (sr-int-arg (car args))))
+                    (else (abq-fill! (make-abq* "lbd" lbq-unbounded-capacity)
+                                     (ctor-collection-elems nm (car args) "iterator")))))))
+          '("LinkedBlockingDeque" "java.util.concurrent.LinkedBlockingDeque"))
+(register-host-methods! "lbd"
+  (append
+    (filter (lambda (p) (not (string=? (car p) "iterator"))) abq-methods)
+    (list
+    (cons "addFirst" (lambda (self v)
+      (bq-null-check v)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx<? (vector-ref st 4) (vector-ref st 0))
+              (begin (lbd-enq-first! st v) jolt-nil)
+              (throw-jvm (quote IllegalStateException) "Deque full"))))))
+    (cons "addLast" (lambda (self v)
+      (bq-null-check v)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx<? (vector-ref st 4) (vector-ref st 0))
+              (begin (abq-enq! st v) jolt-nil)
+              (throw-jvm (quote IllegalStateException) "Deque full"))))))
+    (cons "offerFirst" (lambda (self v . args)
+      (bq-null-check v)
+      (if (null? args)
+          (let ((st (jhost-state self)))
+            (jolt-with-mutex (vector-ref st 1)
+              (if (fx<? (vector-ref st 4) (vector-ref st 0))
+                  (begin (lbd-enq-first! st v) #t)
+                  #f)))
+          (lbd-put-first-wait self v args))))
+    (cons "offerLast" (lambda (self v . args)
+      (bq-null-check v)
+      (if (null? args)
+          (let ((st (jhost-state self)))
+            (jolt-with-mutex (vector-ref st 1)
+              (if (fx<? (vector-ref st 4) (vector-ref st 0))
+                  (begin (abq-enq! st v) #t)
+                  #f)))
+          (abq-put-wait self v args))))
+    (cons "putFirst" (lambda (self v) (lbd-put-first-wait self v #f) jolt-nil))
+    (cons "putLast" (lambda (self v) (abq-put-wait self v #f) jolt-nil))
+    (cons "push" (lambda (self v)
+      (bq-null-check v)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx<? (vector-ref st 4) (vector-ref st 0))
+              (begin (lbd-enq-first! st v) jolt-nil)
+              (throw-jvm (quote IllegalStateException) "Deque full"))))))
+    (cons "removeFirst" (lambda (self)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx>? (vector-ref st 4) 0)
+              (abq-deq! st)
+              (throw-jvm (quote NoSuchElementException) jolt-nil))))))
+    (cons "removeLast" (lambda (self)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx>? (vector-ref st 4) 0)
+              (lbd-deq-last! st)
+              (throw-jvm (quote NoSuchElementException) jolt-nil))))))
+    (cons "pop" (lambda (self)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx>? (vector-ref st 4) 0)
+              (abq-deq! st)
+              (throw-jvm (quote NoSuchElementException) jolt-nil))))))
+    (cons "pollFirst" (lambda (self . args)
+      (if (null? args)
+          (let ((st (jhost-state self)))
+            (jolt-with-mutex (vector-ref st 1)
+              (if (fx>? (vector-ref st 4) 0) (abq-deq! st) jolt-nil)))
+          (let ((r (abq-take-wait self args))) (if r (car r) jolt-nil)))))
+    (cons "pollLast" (lambda (self . args)
+      (if (null? args)
+          (let ((st (jhost-state self)))
+            (jolt-with-mutex (vector-ref st 1)
+              (if (fx>? (vector-ref st 4) 0) (lbd-deq-last! st) jolt-nil)))
+          (let ((r (lbd-take-last-wait self args))) (if r (car r) jolt-nil)))))
+    (cons "takeFirst" (lambda (self) (car (abq-take-wait self #f))))
+    (cons "takeLast" (lambda (self) (car (lbd-take-last-wait self #f))))
+    (cons "getFirst" (lambda (self)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx>? (vector-ref st 4) 0)
+              (begin (abq-norm! st) (car (car (vector-ref st 3))))
+              (throw-jvm (quote NoSuchElementException) jolt-nil))))))
+    (cons "element" (lambda (self)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx>? (vector-ref st 4) 0)
+              (begin (abq-norm! st) (car (car (vector-ref st 3))))
+              (throw-jvm (quote NoSuchElementException) jolt-nil))))))
+    (cons "getLast" (lambda (self)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx>? (vector-ref st 4) 0)
+              (begin (lbd-norm-back! st) (car (cdr (vector-ref st 3))))
+              (throw-jvm (quote NoSuchElementException) jolt-nil))))))
+    (cons "peekFirst" (lambda (self)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx>? (vector-ref st 4) 0)
+              (begin (abq-norm! st) (car (car (vector-ref st 3))))
+              jolt-nil)))))
+    (cons "peekLast" (lambda (self)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx>? (vector-ref st 4) 0)
+              (begin (lbd-norm-back! st) (car (cdr (vector-ref st 3))))
+              jolt-nil)))))
+    (cons "removeFirstOccurrence" (lambda (self v) (abq-remove-equal! self v)))
+    (cons "removeLastOccurrence" (lambda (self v) (lbd-remove-last-equal! self v)))
+    (cons "iterator" (lambda (self) (make-bq-itr "jx-lbd-itr" self (abq-walk self) (abq-remover))))
+    (cons "descendingIterator"
+          (lambda (self)
+            (make-bq-itr "jx-lbd-desc-itr" self (reverse (abq-snapshot self)) (abq-remover)))))))
 ;; --- SynchronousQueue ---------------------------------------------------------
 ;; A queue with no capacity: each insert waits for a remove and each remove for
 ;; an insert, so an element is handed from one thread straight to another.
@@ -5202,8 +5471,10 @@
 ;; elements (jutil-colls.ss)
 (register-jutil-coll! "abq" 'coll abq-snapshot)
 (register-jutil-coll! "lbq" 'coll abq-snapshot)
+(register-jutil-coll! "lbd" 'coll abq-snapshot)
 (register-jutil-walk! "abq" abq-walk)
 (register-jutil-walk! "lbq" abq-walk)
+(register-jutil-walk! "lbd" abq-walk)
 (register-jutil-coll! "sync-queue" 'coll (lambda (q) '()))
 ;; (seq q), (vec q) over a queue: its elements as the seq was made, head first;
 ;; (count q) is the size, without them. A SynchronousQueue holds nothing: nil and 0.
@@ -5217,16 +5488,21 @@
 ;; #(status override-flag override value error mutex cond thunk); status is one
 ;; of new/running/done/cancelled. cancel wins until the task settles, and
 ;; cancel(true) interrupts the thread running it, as on the JVM.
-(define (make-future-task thunk override-flag override)
+(define (make-future-task* thunk override-flag override on-done)
   (make-jhost "future-task"
               ;; a reified Callable or Runnable is called through its method, as
               ;; submit calls one (it was invoked as a fn and failed the task)
               (vector 'new override-flag override jolt-nil #f (make-mutex) (jolt-make-cv)
-                      (runnable->thunk thunk) thunk)))
+                      (runnable->thunk thunk) thunk on-done)))
+(define (make-future-task thunk override-flag override)
+  (make-future-task* thunk override-flag override #f))
+(define (future-task-on-done self)
+  (let ((st (jhost-state self)))
+    (and (fx>? (vector-length st) 9) (vector-ref st 9))))
 (define (future-task? x) (and (jhost? x) (string=? (jhost-tag x) "future-task")))
 ;; in a hold from the claim to the wake, as j-future-complete! is
 (define (future-task-run! self)
-  (let ((st (jhost-state self)))
+  (let ((st (jhost-state self)) (finished? #f))
     (jolt-held
       (when (jolt-with-mutex (vector-ref st 5)
               (and (eq? (vector-ref st 0) 'new)
@@ -5240,8 +5516,12 @@
               (if (car r)
                   (vector-set! st 3 (if (vector-ref st 1) (vector-ref st 2) (cdr r)))
                   (vector-set! st 4 (cdr r)))
-              (vector-set! st 0 'done))
+              (vector-set! st 0 'done)
+              (set! finished? #t))
             (jolt-cv-wake! (vector-ref st 6))))))
+    (when finished?
+      (let ((cb (future-task-on-done self)))
+        (when cb (cb self))))
     jolt-nil))
 (for-each (lambda (nm) (register-class-ctor! nm
             (lambda (thunk . rest)
@@ -5293,6 +5573,9 @@
                             (or b #t))
                           #f))))
             (when (box? r) (task-interrupt-runner! r))
+            (when r
+              (let ((cb (future-task-on-done self)))
+                (when cb (cb self))))
             (and r #t))))
         ;; FutureTask.toString: Object's, then the state
         (cons "toString" (lambda (self)
@@ -5307,6 +5590,174 @@
                              (else (string-append "Not completed, task = "
                                                   (jolt-str-piece (vector-ref st 8)))))
                            "]"))))))
+
+;; --- java.util.concurrent.ExecutorCompletionService --------------------------
+;; state: #(executor completion-queue)
+(for-each
+  (lambda (nm)
+    (register-class-ctor! nm
+      (case-lambda
+        ((executor)
+         (when (jolt-nil? executor) (throw-jvm 'NullPointerException jolt-nil))
+         (make-jhost "executor-completion-service"
+                     (vector executor (make-abq* "lbq" lbq-unbounded-capacity))))
+        ((executor queue)
+         (when (or (jolt-nil? executor) (jolt-nil? queue)) (throw-jvm 'NullPointerException jolt-nil))
+         (make-jhost "executor-completion-service" (vector executor queue))))))
+  '("ExecutorCompletionService" "java.util.concurrent.ExecutorCompletionService"))
+(register-host-methods! "executor-completion-service"
+  (list
+    (cons "submit"
+          (case-lambda
+            ((self task)
+             (when (jolt-nil? task) (throw-jvm 'NullPointerException jolt-nil))
+             (let* ((st (jhost-state self)) (ex (vector-ref st 0)) (q (vector-ref st 1))
+                    (ft (make-future-task* task #f jolt-nil
+                          (lambda (f) (record-method-dispatch q "add" (list->cseq (list f)))))))
+               (record-method-dispatch ex "execute" (list->cseq (list ft)))
+               ft))
+            ((self task result)
+             (when (jolt-nil? task) (throw-jvm 'NullPointerException jolt-nil))
+             (let* ((st (jhost-state self)) (ex (vector-ref st 0)) (q (vector-ref st 1))
+                    (ft (make-future-task* task #t result
+                          (lambda (f) (record-method-dispatch q "add" (list->cseq (list f)))))))
+               (record-method-dispatch ex "execute" (list->cseq (list ft)))
+               ft))))
+    (cons "take" (lambda (self) (record-method-dispatch (vector-ref (jhost-state self) 1) "take" jolt-nil)))
+    (cons "poll"
+          (case-lambda
+            ((self) (record-method-dispatch (vector-ref (jhost-state self) 1) "poll" jolt-nil))
+            ((self timeout unit)
+             (record-method-dispatch (vector-ref (jhost-state self) 1) "poll"
+               (list->cseq (list timeout unit))))))))
+
+;; --- java.util.concurrent.Exchanger ------------------------------------------
+;; Two-party rendezvous point; fiber-aware via jolt-cv-wait-interruptibly.
+;; state: #(mutex cv waiting-slot), where waiting-slot is #f or #(in out matched?)
+(for-each
+  (lambda (nm)
+    (register-class-ctor! nm
+      (lambda () (make-jhost "exchanger" (vector (make-mutex) (jolt-make-cv) #f)))))
+  '("Exchanger" "java.util.concurrent.Exchanger"))
+(define (exchanger-exchange self x timeout)
+  (let* ((st (jhost-state self)) (mu (vector-ref st 0)) (cv (vector-ref st 1))
+         (ms (and timeout (tu-args->ms timeout)))
+         (deadline (and ms (ms->timeout ms))))
+    (let ((fast (jolt-with-mutex mu
+                  (let ((w (vector-ref st 2)))
+                    (if w
+                        (begin
+                          (vector-set! st 2 #f)
+                          (vector-set! w 1 x)
+                          (vector-set! w 2 #t)
+                          (jolt-cv-wake! cv)
+                          (cons 'matched (vector-ref w 0)))
+                        (let ((slot (vector x jolt-nil #f)))
+                          (vector-set! st 2 slot)
+                          (cons 'waiting slot)))))))
+      (if (eq? (car fast) 'matched)
+          (cdr fast)
+          (let ((slot (cdr fast)))
+            (define (cleanup!)
+              (jolt-with-mutex mu
+                (when (eq? (vector-ref st 2) slot) (vector-set! st 2 #f))))
+            (define (wait)
+              (jolt-cv-wait-interruptibly "Exchanger.exchange" mu cv deadline
+                (lambda (timed-out?)
+                  (cond ((vector-ref slot 2) (cons (vector-ref slot 1) #t))
+                        (timed-out?
+                         (when (eq? (vector-ref st 2) slot) (vector-set! st 2 #f))
+                         #f)
+                        (else jolt-cv-again)))))
+            (let ((r (guard (e (#t (cleanup!) (raise e)))
+                       (if timeout (wait) (jolt-managed-wait wait)))))
+              (if r
+                  (car r)
+                  (jolt-throw (jolt-host-throwable "java.util.concurrent.TimeoutException" jolt-nil)))))))))
+(register-host-methods! "exchanger"
+  (list (cons "exchange"
+              (case-lambda
+                ((self x) (exchanger-exchange self x #f))
+                ((self x timeout unit) (exchanger-exchange self x (list timeout unit)))))))
+
+;; --- java.util.concurrent.atomic.DoubleAdder & DoubleAccumulator -------------
+(define (double-saturate-long d)
+  (let ((n (double-value->integer d)))
+    (cond ((> n 9223372036854775807) 9223372036854775807)
+          ((< n -9223372036854775808) -9223372036854775808)
+          (else n))))
+(define (double-saturate-int d)
+  (let ((n (double-value->integer d)))
+    (cond ((> n 2147483647) 2147483647)
+          ((< n -2147483648) -2147483648)
+          (else n))))
+(define (double-adder-sum self) (unbox (jhost-state self)))
+(for-each
+  (lambda (nm)
+    (register-class-ctor! nm (lambda () (make-jhost "double-adder" (box 0.0)))))
+  '("DoubleAdder" "java.util.concurrent.atomic.DoubleAdder"))
+(register-host-methods! "double-adder"
+  (list
+    (cons "add" (lambda (self x)
+                  (let ((b (jhost-state self)) (d (jolt-unbox-double x)))
+                    (let loop ()
+                      (let ((cur (unbox b)))
+                        (unless (box-cas! b cur (+ cur d)) (loop)))))
+                  jolt-nil))
+    (cons "sum" double-adder-sum)
+    (cons "reset" (lambda (self) (set-box! (jhost-state self) 0.0) jolt-nil))
+    (cons "sumThenReset" (lambda (self)
+                           (let ((b (jhost-state self)))
+                             (let loop ()
+                               (let ((cur (unbox b)))
+                                 (if (box-cas! b cur 0.0) cur (loop)))))))
+    (cons "doubleValue" double-adder-sum)
+    (cons "longValue" (lambda (self) (double-saturate-long (double-adder-sum self))))
+    (cons "intValue" (lambda (self) (double-saturate-int (double-adder-sum self))))
+    (cons "floatValue" (lambda (self) (jolt-unchecked-float (double-adder-sum self))))
+    (cons "shortValue" (lambda (self) (unsigned->signed (bitwise-and (double-saturate-int (double-adder-sum self)) #xffff) 16)))
+    (cons "byteValue" (lambda (self) (unsigned->signed (bitwise-and (double-saturate-int (double-adder-sum self)) #xff) 8)))
+    (cons "toString" (lambda (self) (jolt-str-piece (double-adder-sum self))))))
+
+;; state: #(box fn identity)
+(define (double-accumulator-get self) (unbox (vector-ref (jhost-state self) 0)))
+(for-each
+  (lambda (nm)
+    (register-class-ctor! nm
+      (lambda (fn identity)
+        (when (jolt-nil? fn) (throw-jvm 'NullPointerException jolt-nil))
+        (let ((id (jolt-unbox-double identity)))
+          (make-jhost "double-accumulator" (vector (box id) fn id))))))
+  '("DoubleAccumulator" "java.util.concurrent.atomic.DoubleAccumulator"))
+(register-host-methods! "double-accumulator"
+  (list
+    (cons "accumulate"
+          (lambda (self x)
+            (let* ((st (jhost-state self)) (b (vector-ref st 0)) (fn (vector-ref st 1))
+                   (d (jolt-unbox-double x)))
+              (let loop ()
+                (let* ((cur (unbox b))
+                       (nxt (jolt-unbox-double (jolt-fi-call fn "applyAsDouble" cur d))))
+                  (unless (box-cas! b cur nxt) (loop)))))
+            jolt-nil))
+    (cons "get" double-accumulator-get)
+    (cons "reset" (lambda (self)
+                    (let ((st (jhost-state self)))
+                      (set-box! (vector-ref st 0) (vector-ref st 2)))
+                    jolt-nil))
+    (cons "getThenReset"
+          (lambda (self)
+            (let* ((st (jhost-state self)) (b (vector-ref st 0)) (id (vector-ref st 2)))
+              (let loop ()
+                (let ((cur (unbox b)))
+                  (if (box-cas! b cur id) cur (loop)))))))
+    (cons "doubleValue" double-accumulator-get)
+    (cons "longValue" (lambda (self) (double-saturate-long (double-accumulator-get self))))
+    (cons "intValue" (lambda (self) (double-saturate-int (double-accumulator-get self))))
+    (cons "floatValue" (lambda (self) (jolt-unchecked-float (double-accumulator-get self))))
+    (cons "shortValue" (lambda (self) (unsigned->signed (bitwise-and (double-saturate-int (double-accumulator-get self)) #xffff) 16)))
+    (cons "byteValue" (lambda (self) (unsigned->signed (bitwise-and (double-saturate-int (double-accumulator-get self)) #xff) 8)))
+    (cons "toString" (lambda (self) (jolt-str-piece (double-accumulator-get self))))))
 ;; submit/execute above route a FutureTask through its own run (a Runnable on
 ;; the JVM), and a reify or deftype implementing Callable or Runnable through its
 ;; call or run — invoking one directly was "cannot be cast to clojure.lang.IFn",
@@ -5378,7 +5829,7 @@
   (and (jhost? ex) (vector? (jhost-state ex)) (vector-ref (jhost-state ex) 0)))
 (define (tpe-policy-reject kind r ex)
   (case kind
-    ((abort) (executor-rejected-throw ex))
+    ((abort) (executor-rejected-throw r ex))
     ;; runs the task on the thread that submitted it, unless the pool is shut down
     ((caller-runs) (unless (executor-shut-down? ex) (jolt-invoke (runnable->thunk r))) jolt-nil)
     ((discard) jolt-nil)

@@ -3992,6 +3992,7 @@
 (register-bean-getters! "java.io.File"
   '("getPath" "getName" "getParent" "getParentFile" "getAbsolutePath" "getAbsoluteFile"
     "getCanonicalPath" "getCanonicalFile"
+    "getTotalSpace" "getFreeSpace" "getUsableSpace"
     "isAbsolute" "isDirectory" "isFile" "isHidden"))
 (for-each (lambda (row)
             (register-bean-getters! (car row)
@@ -4257,7 +4258,99 @@
         (cons "withoutPadding"
               (lambda (self) (make-jhost "b64-encoder"
                                (vector (b64-self-alphabet self) #f
-                                       (b64-self-width self) (b64-self-sep self)))))))
+                                       (b64-self-width self) (b64-self-sep self)))))
+        (cons "wrap"
+              (lambda (self dst)
+                (when (jolt-nil? dst) (throw-jvm 'NullPointerException jolt-nil))
+                (b64-wrap-out-stream self dst)))))
+;; Base64.Encoder.wrap(OutputStream): encodes 3-byte triplets into DST as bytes
+;; arrive, inserting MIME line separators when configured, and flushes any
+;; remaining 1- or 2-byte tail on close() before closing DST.
+(define (b64-wrap-out-stream self dst)
+  (let ((alpha (b64-self-alphabet self))
+        (pad? (b64-self-pad? self))
+        (width (b64-self-width self))
+        (sep (b64-self-sep self))
+        (b0 0) (b1 0) (leftover 0) (linepos 0) (closed? #f))
+    (define (emit-bv! bv len)
+      (when (fx>? len 0)
+        (let ((slice (if (fx=? len (bytevector-length bv))
+                         bv
+                         (let ((s (make-bytevector len))) (bytevector-copy! bv 0 s 0 len) s))))
+          (record-method-dispatch dst "write"
+            (list->cseq (list (na-bv->bytearray slice) (->num 0) (->num len)))))))
+    (define (check-newline! out oi)
+      (if (and (fx>? width 0) (fx>=? linepos width))
+          (let ((slen (bytevector-length sep)))
+            (bytevector-copy! sep 0 out oi slen)
+            (set! linepos 0)
+            (fx+ oi slen))
+          oi))
+    (define (alpha-byte idx) (char->integer (string-ref alpha idx)))
+    (define (encode-chunk bv start count)
+      (when closed? (throw-jvm 'IOException "Stream is closed"))
+      (when (fx>? count 0)
+        (let* ((sep-len (if (fx>? width 0) (bytevector-length sep) 0))
+               (max-groups (fx+ 1 (fxquotient (fx+ count leftover) 3)))
+               (out (make-bytevector (fx* max-groups (fx+ 4 sep-len))))
+               (oi 0)
+               (i start)
+               (end (fx+ start count)))
+          (let loop ()
+            (when (fx<? i end)
+              (let ((byte (bytevector-u8-ref bv i)))
+                (set! i (fx+ i 1))
+                (cond
+                  ((fx=? leftover 0) (set! b0 byte) (set! leftover 1))
+                  ((fx=? leftover 1) (set! b1 byte) (set! leftover 2))
+                  (else
+                   (set! oi (check-newline! out oi))
+                   (let ((n (fxior (fxsll b0 16) (fxsll b1 8) byte)))
+                     (bytevector-u8-set! out oi (alpha-byte (fxand (fxsrl n 18) 63)))
+                     (bytevector-u8-set! out (fx+ oi 1) (alpha-byte (fxand (fxsrl n 12) 63)))
+                     (bytevector-u8-set! out (fx+ oi 2) (alpha-byte (fxand (fxsrl n 6) 63)))
+                     (bytevector-u8-set! out (fx+ oi 3) (alpha-byte (fxand n 63)))
+                     (set! oi (fx+ oi 4))
+                     (set! linepos (fx+ linepos 4))
+                     (set! leftover 0)))))
+              (loop)))
+          (emit-bv! out oi)))
+      count)
+    (define (flush-tail!)
+      (when (fx>? leftover 0)
+        (let* ((sep-len (if (fx>? width 0) (bytevector-length sep) 0))
+               (out (make-bytevector (fx+ 4 sep-len)))
+               (oi (check-newline! out 0)))
+          (if (fx=? leftover 1)
+              (begin
+                (bytevector-u8-set! out oi (alpha-byte (fxsrl b0 2)))
+                (bytevector-u8-set! out (fx+ oi 1) (alpha-byte (fxsll (fxand b0 3) 4)))
+                (set! oi (fx+ oi 2))
+                (when pad?
+                  (bytevector-u8-set! out oi 61)
+                  (bytevector-u8-set! out (fx+ oi 1) 61)
+                  (set! oi (fx+ oi 2))))
+              (begin
+                (bytevector-u8-set! out oi (alpha-byte (fxsrl b0 2)))
+                (bytevector-u8-set! out (fx+ oi 1) (alpha-byte (fxior (fxsll (fxand b0 3) 4) (fxsrl b1 4))))
+                (bytevector-u8-set! out (fx+ oi 2) (alpha-byte (fxsll (fxand b1 15) 2)))
+                (set! oi (fx+ oi 3))
+                (when pad?
+                  (bytevector-u8-set! out oi 61)
+                  (set! oi (fx+ oi 1)))))
+          (set! leftover 0)
+          (emit-bv! out oi))))
+    (let ((port (parameterize ((custom-port-buffer-size 1))
+                  (make-custom-binary-output-port
+                    "b64-enc-out"
+                    encode-chunk
+                    #f #f
+                    (lambda ()
+                      (unless closed?
+                        (set! closed? #t)
+                        (flush-tail!)
+                        (record-method-dispatch dst "close" jolt-nil)))))))
+      (stream-classed! (make-out-stream port) "java.io.OutputStream"))))
 ;; .wrap(InputStream) is the JDK 21 DecInputStream, step for step: it reads the
 ;; source a byte at a time and decodes as it goes, so a source that stays open (a
 ;; pipe, a socket) gives the bytes decoded so far without waiting for its end. A
@@ -4489,6 +4582,9 @@
                 ;; JVM's limit; it used to be dropped, so
                 ;; (.split COLON "user:pass:word" 2) split three ways.
                 (jvm-split-array (regex-t-irx obj) (rx-charseq->string (car rest)) (split-limit-arg rest 1)))
+               ((string=? method-name "splitWithDelimiters")
+                (unless (fx=? (length rest) 2) (dispatch-miss obj method-name rest))
+                (jvm-split-with-delimiters-array (regex-t-irx obj) (rx-charseq->string (car rest)) (split-limit-arg rest 1)))
                ((string=? method-name "pattern") (regex-t-source obj))
                ((or (string=? method-name "toString")) (regex-t-source obj))
                ;; (.matcher pattern s) -> a Matcher (matcher-t) for stepping matches.
@@ -5735,8 +5831,92 @@
   (let ((o (sr-int-arg origin)) (b (sr-int-arg bound)))
     (sr-check-range o b)
     (bounded-int next st o b)))
+(define (random-next-long st)
+  (let* ((hi (random-u32->s32 (random-next 32 st)))
+         (lo (random-u32->s32 (random-next 32 st))))
+    (->num (+ (* hi (expt 2 32)) lo))))
 (define (random-next-double st)
   (* (+ (* (random-next 26 st) (expt 2 27)) (random-next 27 st)) (/ 1.0 (expt 2 53))))
+(define (random-next-float-raw st)
+  (/ (random-next 24 st) (exact->inexact (expt 2 24))))
+(define (random-next-gaussian-std self)
+  (let ((st (random-gaussian-state self)))
+    (if (vector-ref st 1)
+        (begin (vector-set! st 1 #f) (vector-ref st 2))
+        (let loop ()
+          (let* ((v1 (- (* 2.0 (random-next-double st)) 1.0))
+                 (v2 (- (* 2.0 (random-next-double st)) 1.0))
+                 (s (+ (* v1 v1) (* v2 v2))))
+            (if (or (>= s 1.0) (= s 0.0))
+                (loop)
+                (let ((m (sqrt (/ (* -2.0 (log s)) s))))
+                  (vector-set! st 1 #t)
+                  (vector-set! st 2 (* v2 m))
+                  (* v1 m))))))))
+(define (random-bounded-double draw a)
+  (cond
+    ((null? a) (draw))
+    ((null? (cdr a))
+     (let ((b (jolt-unbox-double (car a))))
+       (unless (and (> b 0.0) (< b +inf.0))
+         (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
+       (let ((r (* (draw) b))) (if (>= r b) (sr-next-down b) r))))
+    (else
+     (let ((o (jolt-unbox-double (car a))) (b (jolt-unbox-double (cadr a))))
+       (unless (and (finite? o) (finite? b) (< o b))
+         (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
+       (let* ((d (draw))
+              (r (if (< (- b o) +inf.0)
+                     (+ (* d (- b o)) o)
+                     (let ((ho (* 0.5 o))) (* (+ (* d (- (* 0.5 b) ho)) ho) 2.0)))))
+         (if (>= r b) (sr-next-down b) r))))))
+(define (random-bounded-float draw a)
+  (make-jfloat
+    (cond
+      ((null? a) (draw))
+      ((null? (cdr a))
+       (let ((b (flsingle (jolt-unbox-double (car a)))))
+         (unless (and (> b 0.0) (< b +inf.0))
+           (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
+         (let ((r (flsingle (* (draw) b)))) (if (>= r b) (tlr-float-next-down b) r))))
+      (else
+       (let ((o (flsingle (jolt-unbox-double (car a))))
+             (b (flsingle (jolt-unbox-double (cadr a)))))
+         (unless (and (finite? o) (finite? b) (< o b))
+           (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
+         (let ((r (flsingle (+ (flsingle (* (draw) (flsingle (- b o)))) o))))
+           (if (>= r b) (tlr-float-next-down b) r)))))))
+(define (random-next-int-args self a)
+  (let ((st (jhost-state self)))
+    (cond
+      ((null? a) (random-next-int st))
+      ((pair? (cdr a)) (random-next-int-range random-next-int st (car a) (cadr a)))
+      (else
+        (let ((bound (sr-int-arg (car a))))
+          (if (<= bound 0)
+              (throw-jvm (quote IllegalArgumentException) "bound must be positive")
+              (let ((m (- bound 1)))
+                (if (fx=? (bitwise-and bound m) 0)
+                    (->num (random-u32->s32
+                             (bitwise-arithmetic-shift-right
+                               (* bound (random-next 31 st)) 31)))
+                    (let loop ((u (random-u32->s32 (random-next 31 st))))
+                      (let ((r (modulo u bound)))
+                        (if (random-overflow-lt0 u r bound)
+                            (loop (random-u32->s32 (random-next 31 st)))
+                            (->num r))))))))))))
+(define (random-next-long-args self a)
+  (let ((st (jhost-state self)))
+    (cond
+      ((null? a) (random-next-long st))
+      ((null? (cdr a))
+       (let ((b (sr-long-arg (car a))))
+         (sr-check-bound b)
+         (bounded-long random-next-long st 0 b)))
+      (else
+       (let ((o (sr-long-arg (car a))) (b (sr-long-arg (cadr a))))
+         (sr-check-range o b)
+         (bounded-long random-next-long st o b))))))
 (register-host-methods! "random"
   (list
     (cons "setSeed" (lambda (self seed)
@@ -5745,20 +5925,14 @@
                         (vector-set! st 1 #f)
                         jolt-nil)))
     (cons "nextGaussian"
-          (lambda (self)
-            (let ((st (random-gaussian-state self)))
-              (if (vector-ref st 1)
-                  (begin (vector-set! st 1 #f) (vector-ref st 2))
-                  (let loop ()
-                    (let* ((v1 (- (* 2.0 (random-next-double st)) 1.0))
-                           (v2 (- (* 2.0 (random-next-double st)) 1.0))
-                           (s (+ (* v1 v1) (* v2 v2))))
-                      (if (or (>= s 1.0) (= s 0.0))
-                          (loop)
-                          (let ((m (sqrt (/ (* -2.0 (log s)) s))))
-                            (vector-set! st 1 #t)
-                            (vector-set! st 2 (* v2 m))
-                            (* v1 m)))))))))
+          (lambda (self . a)
+            (let ((g (random-next-gaussian-std self)))
+              (if (null? a)
+                  g
+                  (let ((mean (jolt-unbox-double (car a))) (sd (jolt-unbox-double (cadr a))))
+                    (when (< sd 0.0)
+                      (throw-jvm 'IllegalArgumentException "standard deviation must be non-negative"))
+                    (+ mean (* sd g)))))))
     ;; nextBytes draws one nextInt() per FOUR bytes, taking them low-to-high — it
     ;; does not draw 8 bits per byte, which consumed the LCG four times as fast and
     ;; produced a different stream from the JVM's for the same seed. Elements are
@@ -5774,43 +5948,21 @@
                                            (inner (bitwise-arithmetic-shift-right rnd 8)
                                                   (fx- k 1) (fx+ i 1)))))))
                           jolt-nil)))
-    (cons "nextInt" (lambda (self . a)
-                      (let ((st (jhost-state self)))
-                        (cond
-                          ((null? a) (random-next-int st))
-                          ((pair? (cdr a)) (random-next-int-range random-next-int st (car a) (cadr a)))
-                          (else
-                            (let ((bound (sr-int-arg (car a))))
-                              (if (<= bound 0)
-                                  (throw-jvm (quote IllegalArgumentException) "bound must be positive")
-                                  (let ((m (- bound 1)))
-                                    (if (fx=? (bitwise-and bound m) 0)
-                                        ;; power of two
-                                        (->num (random-u32->s32
-                                                 (bitwise-arithmetic-shift-right
-                                                   (* bound (random-next 31 st)) 31)))
-                                        ;; rejection sample with 32-bit overflow semantics
-                                        (let loop ((u (random-u32->s32 (random-next 31 st))))
-                                          (let ((r (modulo u bound)))
-                                            (if (random-overflow-lt0 u r bound)
-                                                (loop (random-u32->s32 (random-next 31 st)))
-                                                (->num r)))))))))))))
-    (cons "nextLong" (lambda (self)
-                       (let ((st (jhost-state self)))
-                         (let* ((hi (random-u32->s32 (random-next 32 st)))
-                                (lo (random-u32->s32 (random-next 32 st))))
-                           (->num (+ (* hi (expt 2 32)) lo))))))
-    (cons "nextDouble" (lambda (self)
-                         (let* ((st (jhost-state self))
-                                (hi (random-next 26 st))
-                                (lo (random-next 27 st)))
-                           (* (+ (* hi (expt 2 27)) lo)
-                              (/ 1.0 (expt 2 53))))))
+    (cons "nextInt" (lambda (self . a) (random-next-int-args self a)))
+    (cons "nextLong" (lambda (self . a) (random-next-long-args self a)))
+    (cons "nextDouble" (lambda (self . a)
+                         (let ((st (jhost-state self)))
+                           (random-bounded-double (lambda () (random-next-double st)) a))))
     ;; 24 bits over 2^24, which a float holds exactly
-    (cons "nextFloat" (lambda (self)
+    (cons "nextFloat" (lambda (self . a)
                         (let ((st (jhost-state self)))
-                          (make-jfloat (/ (random-next 24 st) (exact->inexact (expt 2 24)))))))
-    (cons "nextBoolean" (lambda (self) (fx=? 1 (random-next 1 (jhost-state self)))))))
+                          (random-bounded-float (lambda () (random-next-float-raw st)) a))))
+    (cons "nextBoolean" (lambda (self) (fx=? 1 (random-next 1 (jhost-state self)))))
+    (cons "ints" (lambda (self . a) (tlr-stream 'int (lambda (r) (random-next-int-args self r)) a)))
+    (cons "longs" (lambda (self . a) (tlr-stream 'long (lambda (r) (random-next-long-args self r)) a)))
+    (cons "doubles" (lambda (self . a)
+                      (let ((st (jhost-state self)))
+                        (tlr-stream 'double (lambda (r) (random-bounded-double (lambda () (random-next-double st)) r)) a))))))
 
 ;; --- java.util.SplittableRandom ------------------------------------------------
 ;; SplitMix64, the JDK's algorithm step for step: a 64-bit seed advanced by an
@@ -5876,8 +6028,8 @@
           (bytevector-ieee-double-ref bv 0 (endianness little))))))
 ;; RandomSupport.boundedNextLong / boundedNextInt: rejection sampling written with
 ;; the JVM's wrapping arithmetic, so the draws consumed match the JDK's.
-(define (sr-bounded-long st origin bound)
-  (let ((r (sr-next-long st)))
+(define (bounded-long next st origin bound)
+  (let ((r (next st)))
     (let* ((n (sr-s64 (- bound origin))) (m (sr-s64 (- n 1))))
       (cond
         ((= 0 (bitwise-and n m)) (sr-s64 (+ (bitwise-and r m) origin)))
@@ -5885,11 +6037,12 @@
          (let loop ((u (bitwise-arithmetic-shift-right (sr-u64 r) 1)))
            (let ((r (remainder u n)))
              (if (< (sr-s64 (- (+ u m) r)) 0)
-                 (loop (bitwise-arithmetic-shift-right (sr-u64 (sr-next-long st)) 1))
+                 (loop (bitwise-arithmetic-shift-right (sr-u64 (next st)) 1))
                  (sr-s64 (+ r origin))))))
         (else
          (let loop ((r r))
-           (if (or (< r origin) (>= r bound)) (loop (sr-next-long st)) r)))))))
+           (if (or (< r origin) (>= r bound)) (loop (next st)) r)))))))
+(define (sr-bounded-long st origin bound) (bounded-long sr-next-long st origin bound))
 ;; NEXT is the generator's nextInt() over ST.
 (define (bounded-int next st origin bound)
   (let ((r (next st)))
@@ -6185,9 +6338,34 @@
             (cons "getInstanceStrong" sr-strong))))
   '("SecureRandom" "java.security.SecureRandom"))
 
+(define (make-security-provider name version info)
+  (make-jhost "security-provider" (vector name version info)))
+(register-host-methods! "security-provider"
+  (list
+    (cons "getName" (lambda (self) (vector-ref (jhost-state self) 0)))
+    (cons "getVersionStr" (lambda (self) (vector-ref (jhost-state self) 1)))
+    (cons "getVersion" (lambda (self) (string->number (vector-ref (jhost-state self) 1))))
+    (cons "getInfo" (lambda (self) (vector-ref (jhost-state self) 2)))
+    (cons "get" (lambda (self k) jolt-nil))
+    (cons "getProperty" (case-lambda ((self k) jolt-nil) ((self k d) d)))
+    (cons "size" (lambda (self) 0))
+    (cons "isEmpty" (lambda (self) #t))
+    (cons "toString" (lambda (self)
+                       (string-append (vector-ref (jhost-state self) 0) " version "
+                                      (vector-ref (jhost-state self) 1))))))
+(define sr-sun-provider (make-security-provider "SUN" "21" "SUN (DSA key/parameter generation; DSA signing; SHA-1, MD5 digests; SecureRandom)"))
+(define sr-mscapi-provider (make-security-provider "SunMSCAPI" "21" "Sun's Microsoft Crypto API provider"))
+(register-jutil-coll! "security-provider" 'map (lambda (self) '()))
+(register-get-arm! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "security-provider")))
+                   (lambda (x k d) d))
 (register-host-methods! "securerandom"
   (list
     (cons "getAlgorithm" (lambda (self) (jhost-state self)))
+    (cons "getProvider" (lambda (self)
+                          (let ((row (sr-algorithm (jhost-state self))))
+                            (if (and row (string=? (cadr row) "SunMSCAPI"))
+                                sr-mscapi-provider
+                                sr-sun-provider))))
     (cons "toString" (lambda (self) (caddr (sr-algorithm (jhost-state self)))))
     (cons "nextBytes" (lambda (self ba)
                         (let ((n (ja-len ba)))
@@ -6245,6 +6423,58 @@
 ;; empty — the pair agrees, as = and hash have to.
 (define (opt-hashcode o) (if (opt-present? o) (i32 (jolt-java-hashcode (opt-value o))) 0))
 (register-hash-arm! opt? opt-hashcode)
+
+;; --- java.util.OptionalDouble -----------------------------------------------
+(define (jt-optional-double present? val) (make-jhost "optional-double" (vector present? val)))
+(define jt-optional-double-empty (jt-optional-double #f 0.0))
+(define-jhost-tag-pred (opt-double? t) (string=? t "optional-double"))
+(define (opt-double-present? o) (vector-ref (jhost-state o) 0))
+(define (opt-double-value o) (vector-ref (jhost-state o) 1))
+(let ((statics (list (cons "of" (lambda (v) (jt-optional-double #t (jolt-unbox-double v))))
+                     (cons "empty" (lambda () jt-optional-double-empty)))))
+  (register-class-statics! "OptionalDouble" statics)
+  (register-class-statics! "java.util.OptionalDouble" statics))
+(register-host-methods! "optional-double"
+  (list (cons "isPresent" opt-double-present?)
+        (cons "isEmpty" (lambda (o) (not (opt-double-present? o))))
+        (cons "getAsDouble" (lambda (o) (if (opt-double-present? o) (opt-double-value o)
+                                            (throw-jvm 'NoSuchElementException "No value present"))))
+        (cons "orElse" (lambda (o d) (if (opt-double-present? o) (opt-double-value o) (jolt-unbox-double d))))
+        (cons "orElseGet" (lambda (o f) (if (opt-double-present? o) (opt-double-value o)
+                                            (jolt-unbox-double (jolt-fi-call f "getAsDouble")))))
+        (cons "orElseThrow"
+              (case-lambda
+                ((o) (if (opt-double-present? o) (opt-double-value o)
+                         (throw-jvm 'NoSuchElementException "No value present")))
+                ((o f) (if (opt-double-present? o) (opt-double-value o)
+                           (let ((e (jolt-fi-call f "get")))
+                             (when (jolt-nil? e) (throw-jvm 'NullPointerException jolt-nil))
+                             (jolt-throw e))))))
+        (cons "ifPresent" (lambda (o f)
+                            (when (opt-double-present? o) (jolt-fi-call f "accept" (opt-double-value o)))
+                            jolt-nil))
+        (cons "ifPresentOrElse" (lambda (o f empty-act)
+                                  (if (opt-double-present? o)
+                                      (jolt-fi-call f "accept" (opt-double-value o))
+                                      (jolt-fi-call empty-act "run"))
+                                  jolt-nil))
+        (cons "stream" (lambda (o)
+                         (if (opt-double-present? o)
+                             (host-static-call "java.util.stream.DoubleStream" "of" (opt-double-value o))
+                             (host-static-call "java.util.stream.DoubleStream" "empty"))))
+        (cons "equals" (lambda (o x) (jolt=2 o x)))
+        (cons "hashCode" (lambda (o) (opt-double-hashcode o)))
+        (cons "toString" (lambda (o) (if (opt-double-present? o)
+                                         (string-append "OptionalDouble[" (jolt-str-piece (opt-double-value o)) "]")
+                                         "OptionalDouble.empty")))))
+(register-eq-arm! (lambda (a b) (or (opt-double? a) (opt-double? b)))
+                  (lambda (a b) (and (opt-double? a) (opt-double? b)
+                                     (eq? (opt-double-present? a) (opt-double-present? b))
+                                     (or (not (opt-double-present? a))
+                                         (= (jolt-double-compare (opt-double-value a) (opt-double-value b)) 0)))))
+(define (opt-double-hashcode o)
+  (if (opt-double-present? o) (i32 (jolt-java-hashcode (opt-double-value o))) 0))
+(register-hash-arm! opt-double? opt-double-hashcode)
 
 ;; class hierarchy lives in class-hierarchy.ss (jvm-class-parents).
 ;; fn classes (ns$name) inherit AFunction (handled by jch-direct-supers).

@@ -2204,6 +2204,27 @@ else
   fails=$((fails + 1))
 fi
 
+# Unparseable TZ values (nosuch, :UTC+3, :) fall back to GMT, as on the JDK (#2597).
+tznosuch_out="$(TZ=nosuch $jolt -e '(.getID (java.util.TimeZone/getDefault))' 2>&1 | tail -1)"
+tzcolon_out="$(TZ=:UTC+3 $jolt -e '(.getID (java.util.TimeZone/getDefault))' 2>&1 | tail -1)"
+tzbarecolon_out="$(TZ=: $jolt -e '(.getID (java.util.TimeZone/getDefault))' 2>&1 | tail -1)"
+if [ "$tznosuch_out" = '"GMT"' ] && [ "$tzcolon_out" = '"GMT"' ] && [ "$tzbarecolon_out" = '"GMT"' ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: unparseable TZ should answer GMT: $tznosuch_out / $tzcolon_out / $tzbarecolon_out"
+  fails=$((fails + 1))
+fi
+
+# Cold startup checks for #2597 (Date/from autoload, on-demand quot/rem) and #2598 (clojure.instant/uuid loaded at startup).
+cold_2597_out="$($jolt -e '[(try (java.util.Date/from 1) (catch ClassCastException _ :cce)) (boolean (find-ns (quote clojure.instant))) (boolean (find-ns (quote clojure.uuid))) (= 1577836800000 (.getTime (clojure.instant/read-instant-date "2020-01-01"))) (instance? java.util.UUID (clojure.uuid/default-uuid-reader "550e8400-e29b-41d4-a716-446655440000")) (var? (get default-data-readers (quote inst))) (var? (get default-data-readers (quote uuid)))]' 2>&1 | tail -1)"
+od_quot_out="$(JOLT_ON_DEMAND=1 $jolt -e '[(try (quot 1 0) (catch ArithmeticException e (.getMessage e))) (try (rem 1 0) (catch ArithmeticException e (.getMessage e)))]' 2>&1 | tail -1)"
+if [ "$cold_2597_out" = '[:cce true true true true true true]' ] && [ "$od_quot_out" = '["/ by zero" "/ by zero"]' ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: cold Date/from + startup clojure.instant/uuid + on-demand quot/rem: $cold_2597_out / $od_quot_out"
+  fails=$((fails + 1))
+fi
+
 # The same file's OTHER libc probe: LC_TIME is process global just like TZ, and
 # both the boot capability check and locale-name itself write it. An unrestored
 # write left every jolt process in en_US.UTF-8 and moved to "C" on the first
