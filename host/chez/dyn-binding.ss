@@ -59,10 +59,10 @@
 (define-syntax dyn-note-bound!
   (syntax-rules ()
     ((_ cell-expr v)
-     (let ((cell cell-expr))
-       (if (jolt-nil? v)
-           (unless (var-cell-dyn-bound? cell) (sa-record-cas! cell var-cell-dyn-bound-slot #f 'nil))
-           (unless (eq? (var-cell-dyn-bound? cell) #t) (var-cell-dyn-bound?-set! cell #t)))))))
+     (let* ((cell cell-expr) (flag (var-cell-dyn-bound? cell)))
+       (unless (eq? flag #t)
+         (cond ((not (jolt-nil? v)) (var-cell-dyn-bound?-set! cell #t))
+               ((not flag) (sa-record-cas! cell var-cell-dyn-bound-slot #f 'nil))))))))
 ;; P is the (cell . value) pair of a frame
 (define (dyn-binding-set! p v)
   (dyn-note-bound! (car p) v)
