@@ -2766,9 +2766,9 @@
                                     (hashtable-ref step1-loaded ns #f))))
                   (cond
                     ((not in-boot?)
-                     (hashtable-set! lazy ns #t))
+                     (hashtable-set! lazy ns (if (bld-ns-lazy-eligible? ns file) 'pure 'impure)))
                     ((and (eq? mode 'all) (bld-ns-lazy-eligible? ns file))
-                     (hashtable-set! lazy ns #t)))))))
+                     (hashtable-set! lazy ns 'pure)))))))
           ordered)))
     lazy))
 
@@ -2856,11 +2856,13 @@
           nses cs)))))
 
 ;; Pack EMBEDS ((name . bytes) ...) and LAZY-UNITS ((ns src so deps) ...) into
-;; BLOB-PATH, each entry compressed with bytevector-compress. Answers
-;; (values res-index fasl-index), each a list of (key offset compressed-len).
+;; BLOB-PATH, each entry compressed with bytevector-compress. The blob is
+;; self-describing: a 16-byte header [index-off:u64 LE][index-len:u64 LE] points
+;; to the trailing compressed (res-index . fasl-index), so app-post.ss never
+;; embeds binary byte offsets and stays byte-reproducible across builds.
 (define (bld-write-lazy-blob! blob-path embeds lazy-units)
   (let ((out (open-file-output-port blob-path (file-options no-fail) (buffer-mode block)))
-        (off 0)
+        (off 16)
         (res-idx '())
         (fasl-idx '()))
     (define (put-entry! raw)
@@ -2870,6 +2872,8 @@
         (put-bytevector out comp)
         (set! off (+ off len))
         (cons at len)))
+    ;; Reserve 16-byte header: [index-off : u64 LE][index-len : u64 LE]
+    (put-bytevector out (make-bytevector 16 0))
     (for-each
       (lambda (nb)
         (let ((ol (put-entry! (cdr nb))))
@@ -2882,9 +2886,17 @@
                (ol (put-entry! (read-file-bytes so))))
           (set! fasl-idx (cons (list (string-append "lazy:ns:" ns) (car ol) (cdr ol)) fasl-idx))))
       lazy-units)
-    (when (= off 0) (put-bytevector out (bytevector 0)))
+    (let* ((idx-raw (string->utf8 (with-output-to-string
+                                    (lambda () (write (cons (reverse res-idx) (reverse fasl-idx)))))))
+           (idx-ol (put-entry! idx-raw))
+           (hdr (make-bytevector 16 0)))
+      (bytevector-u64-set! hdr 0 (car idx-ol) (endianness little))
+      (bytevector-u64-set! hdr 8 (cdr idx-ol) (endianness little))
+      (flush-output-port out)
+      (set-port-position! out 0)
+      (put-bytevector out hdr))
     (close-port out)
-    (values (reverse res-idx) (reverse fasl-idx))))
+    blob-path))
 
 ;; Write a C header defining `const unsigned char jolt_app_blob[]` for cc-linked
 ;; builds (--signable, build-with-cc, --library).
@@ -3971,14 +3983,19 @@
                              (profile-form
                                (bld-startup-profile-form
                                  (string-append "namespace " (car nf)))))
-                        ;; Lazy units stay var-routed (not added to
-                        ;; direct-link-defined) so cross-namespace calls/reads
-                        ;; into them go through 1-ns var-cell-deref on a 'lazy
-                        ;; cell and transparently load the unit on first use.
+                        ;; Lazy units keep their own top-level defs unlinked
+                        ;; (not added to direct-link-defined) so cross-namespace
+                        ;; calls/reads into them go through 1-ns var-cell-deref
+                        ;; on a 'lazy cell and transparently load the unit on
+                        ;; first use, while pure lazy units keep direct-linking
+                        ;; and inlining active for calls into core/eager units.
+                        ;; Impure lazy units (Tier 1 :include / providers) also
+                        ;; suppress inline-stashing so their side effects are
+                        ;; never bypassed by splicing.
                         (when (and direct-link? ns-lazy?)
-                          ((var-deref "jolt.backend-scheme" "set-direct-link!") #f)
-                          (set-direct-link-flag! #f)
-                          ((var-deref "jolt.backend-scheme" "set-source-reg!") #t))
+                          ((var-deref "jolt.backend-scheme" "set-emit-unlinked-defs!") #t)
+                          (when (eq? ns-lazy? 'impure)
+                            (set-direct-link-flag! #f)))
                         (jolt-enter-file! (cdr nf))   ; name the file on a failure
                         (bld-seed-name-counters! (car nf) 'emit)
                         (parameterize ((rdr-source-file (cdr nf)))
@@ -3999,9 +4016,9 @@
                                       (dce-rec #t #f '() profile-form)))
                                   per-ns)))
                         (when (and direct-link? ns-lazy?)
-                          ((var-deref "jolt.backend-scheme" "set-direct-link!") #t)
-                          (set-direct-link-flag! #t)
-                          ((var-deref "jolt.backend-scheme" "set-source-reg!") #f))
+                          ((var-deref "jolt.backend-scheme" "set-emit-unlinked-defs!") #f)
+                          (when (eq? ns-lazy? 'impure)
+                            (set-direct-link-flag! #t)))
                       (loopfe (cdr rest)))))))
                   (set! app-ns-sizes
                     (map (lambda (nf recs) (cons (car nf) (length recs)))
@@ -4012,6 +4029,7 @@
                 (set-guarded-inline-flag! bld-guarded-inline-was)
                 (set-direct-link-flag! #f)
                 ((var-deref "jolt.backend-scheme" "set-direct-link!") #f)
+                ((var-deref "jolt.backend-scheme" "set-emit-unlinked-defs!") #f)
                 ((var-deref "jolt.backend-scheme" "set-source-reg!") #f)
                 ;; restore the DEV-mode emission state, not #f — an in-process
                 ;; build (nREPL, cmd-build without exec) must not turn off tracing
@@ -4166,52 +4184,42 @@
                               (loop (cdr gs) (cdr fs) (append acc ns-names))))))))))
           (set! eager-group-files (reverse eager-group-files))
           (set! lazy-unit-entries (reverse lazy-unit-entries))
-          (let ((write-post!
-                  (lambda (res-idx fasl-idx)
-                    (let ((pout (if split? (open-output-file post-ss 'replace) out)))
-                      (when split? (put-string pout ";; app init entry + launcher\n"))
-                      (when use-lazy-blob?
-                        (put-string pout "\n;; === lazy app blob index & lazy units ===\n")
-                        (put-string pout "(jolt-app-blob-attach! '")
-                        (put-string pout (with-output-to-string (lambda () (write res-idx))))
-                        (put-string pout " '")
-                        (put-string pout (with-output-to-string (lambda () (write fasl-idx))))
-                        (put-string pout ")\n")
-                        (for-each
-                          (lambda (lu)
-                            (let ((ns (car lu)) (deps (cadddr lu)))
-                              (put-string pout (string-append
-                                                 "(register-lazy-ns-unit! "
-                                                 (ei-str-lit (string-append "ns:" ns))
-                                                 " '(" (ei-str-lit ns) ") '("))
-                              (for-each (lambda (d) (put-string pout (ei-str-lit d)) (put-string pout " ")) deps)
-                              (put-string pout "))\n")))
-                          lazy-unit-entries)
-                        (bld-emit-lazy-providers! pout lazy-set))
-                      (bld-emit-app-init-main pout init-names
-                                              (list (bld-startup-profile-form "app namespaces begin")))
-                      (bld-emit-launcher! pout entry-ns mode natives ext-roots library?)
-                      (close-port pout)))))
-            (when split? (close-port out))
-            ;; Write an initial app-post.ss now (for host-shake and non-blob builds);
-            ;; when use-lazy-blob? is true, bld-link! rewrites app-post.ss with the
-            ;; exact blob offsets once the lazy units finish compiling.
-            (write-post! '() '())
-            (ei-mark! "write flat.ss")
-            (let* ((app-units (append (list (list flat-ss flat-so 'app))
-                                      (map (lambda (f) (list f (string-append f ".so") 'app)) eager-group-files)
-                                      (list (list post-ss (string-append post-ss ".so") 'app))))
-                   (units (cond ((not split?) (list (list flat-ss flat-so 'whole)))
-                                (core-strs (cons (list rt-ss rt-so 'runtime-shaken) app-units))
-                                (else (cons (list rt-ss rt-so 'runtime) app-units))))
-                   (blob-path (and use-lazy-blob? (string-append builddir "/app_lazy.blob")))
-                   (finalize-blob!
-                     (and use-lazy-blob?
-                          (lambda ()
-                            (let-values (((res-idx fasl-idx)
-                                          (bld-write-lazy-blob! blob-path embeds-list lazy-unit-entries)))
-                              (write-post! res-idx fasl-idx)
-                              blob-path)))))
+          (let ((pout (if split? (open-output-file post-ss 'replace) out)))
+            (when split? (put-string pout ";; app init entry + launcher\n"))
+            (when use-lazy-blob?
+              (put-string pout "\n;; === lazy app blob & lazy units ===\n")
+              (put-string pout "(jolt-app-blob-enable! '")
+              (put-string pout (with-output-to-string
+                                 (lambda () (write (sort string<? (map car embeds-list))))))
+              (put-string pout ")\n")
+              (for-each
+                (lambda (lu)
+                  (let ((ns (car lu)) (deps (cadddr lu)))
+                    (put-string pout (string-append
+                                       "(register-lazy-ns-unit! "
+                                       (ei-str-lit (string-append "ns:" ns))
+                                       " '(" (ei-str-lit ns) ") '("))
+                    (for-each (lambda (d) (put-string pout (ei-str-lit d)) (put-string pout " ")) deps)
+                    (put-string pout "))\n")))
+                lazy-unit-entries)
+              (bld-emit-lazy-providers! pout lazy-set))
+            (bld-emit-app-init-main pout init-names
+                                    (list (bld-startup-profile-form "app namespaces begin")))
+            (bld-emit-launcher! pout entry-ns mode natives ext-roots library?)
+            (close-port pout))
+          (when split? (close-port out))
+          (ei-mark! "write flat.ss")
+          (let* ((app-units (append (list (list flat-ss flat-so 'app))
+                                    (map (lambda (f) (list f (string-append f ".so") 'app)) eager-group-files)
+                                    (list (list post-ss (string-append post-ss ".so") 'app))))
+                 (units (cond ((not split?) (list (list flat-ss flat-so 'whole)))
+                              (core-strs (cons (list rt-ss rt-so 'runtime-shaken) app-units))
+                              (else (cons (list rt-ss rt-so 'runtime) app-units))))
+                 (blob-path (and use-lazy-blob? (string-append builddir "/app_lazy.blob")))
+                 (finalize-blob!
+                   (and use-lazy-blob?
+                        (lambda ()
+                          (bld-write-lazy-blob! blob-path embeds-list lazy-unit-entries)))))
               ;; A closed world whose core shook cleanly and which never compiles at
               ;; run time keeps only the host Scheme its program reaches (host-dce.ss).
               (when (and split? core-strs drop-compiler? (not library?)
@@ -4225,7 +4233,7 @@
                              (bld-lazy-unit-entries lazy-unit-entries)
                              (bld-finalize-blob! finalize-blob!))
                 (bld-link! entry-ns out-path mode natives library? drop-compiler?
-                           builddir units boot boot-h main-c)))))
+                           builddir units boot boot-h main-c))))
         ;; 5. what the linker kept is only known from the output: a {:lib}
         ;; native has to supply the symbols the app binds
         (bld-check-lib-native-symbols! natives app-strs out-path))))))))))
@@ -5415,20 +5423,12 @@
            (lazy-units (map (lambda (lu) (list (cadr lu) (caddr lu) 'lazy-app)) lazy-ents))
            (finalize! (bld-finalize-blob!))
            (app-units (filter (lambda (u) (eq? (caddr u) 'app)) units)))
-      (if finalize!
-          ;; Compile eager units (except app-post.ss) + lazy units together in
-          ;; parallel; then write app_lazy.blob, emit final app-post.ss with the
-          ;; blob index, and compile app-post.ss.
-          (let* ((post-u (find (lambda (u) (bld-suffix? (car u) "/app-post.ss")) app-units))
-                 (other-app (filter (lambda (u) (not (eq? u post-u))) app-units)))
-            (when (pair? other-app)
-              (bld-compile-app-units! builddir mode other-app vfasl?))
-            (when (pair? lazy-units)
-              (bld-compile-app-units! builddir mode lazy-units #f))
-            (finalize!)
-            (when post-u
-              (bld-compile-app-units! builddir mode (list post-u) vfasl?)))
-          (bld-compile-app-units! builddir mode app-units vfasl?)))
+      (when (pair? app-units)
+        (bld-compile-app-units! builddir mode app-units vfasl?))
+      (when (pair? lazy-units)
+        (bld-compile-app-units! builddir mode lazy-units #f))
+      (when finalize!
+        (finalize!)))
     (when petite-only? (set! units (bld-strip-runtime-units units)))
     ;; A compiler-dropped binary (no runtime eval) boots from petite alone —
     ;; scheme.boot is the Chez compiler, ~5 MB of heap and ~1 MB of binary it

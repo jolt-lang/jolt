@@ -2535,10 +2535,35 @@
        (not (jolt-with-mutex ldr-load-mu (hashtable-ref ldr-loading target #f)))
        (aot-cacheable-file target)
        (aot-ct-lazy-safe? target)))
+(define (aot-lazy-ns-in-loaded-libs? name)
+  (let* ((libs-cell (var-cell-lookup "clojure.core" "*loaded-libs*"))
+         (libs-ref (and libs-cell (var-cell-root libs-cell))))
+    (or (not libs-ref)
+        (not (jolt-ref? libs-ref))
+        (jolt-contains? (txn-read libs-ref) (jolt-symbol #f name)))))
 (define (aot-defer-target! target)
   (aot-lazy-ns-ensure-hooks!)
   (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-lazy-ns-tbl target #t))
+  ;; Mark in *loaded-libs* so tools like jolt.reload / tools.namespace see the
+  ;; required namespace as loaded; loaded-ns stays unmarked until forced so
+  ;; direct non-replay requires still load it.
+  (ldr-libs-update! (lambda (s) (pset-conj s (jolt-symbol #f target))))
   (aot-info (string-append "defer-lazy " target))
+  ;; Walk cached transitive dependencies so pure transitive deps also join
+  ;; *loaded-libs* and lazy deferral, while any non-lazy-safe (side-effecting)
+  ;; transitive dep still loads eagerly.
+  (let ((own (aot-own-key target)))
+    (when own
+      (for-each
+        (lambda (d)
+          (unless (or (ns-dedup-loaded? d)
+                      (aot-lazy-ns-pending? d)
+                      (jolt-with-mutex ldr-load-mu (hashtable-ref ldr-loading d #f)))
+            (if (aot-can-defer-target? d)
+                (aot-defer-target! d)
+                (parameterize ((aot-loading-file #f))
+                  (load-namespace* d #f)))))
+        (aot-dep-list target own))))
   #t)
 
 (define (aot-compile-and-cache name file src own)
@@ -2978,6 +3003,7 @@
 
 ;; Undo ldr-mark-loaded! — a failed load rolls its mark back so a retry loads.
 (define (ldr-unmark-loaded! name)
+  (aot-lazy-ns-drop! name)
   (jolt-with-mutex ldr-tbl-mu (hashtable-delete! loaded-ns name))
   (ldr-libs-update! (lambda (s) (pset-disj s (jolt-symbol #f name)))))
 
@@ -4046,9 +4072,15 @@
 (set-ns-load-target!
   (lambda (target force-named?)
     (aot-record-dep! target)
-    (if (and (not force-named?) (aot-can-defer-target? target))
-        (aot-defer-target! target)
-        (load-namespace* target force-named?))))
+    (cond
+      ((and (not force-named?) (aot-loading-file)
+            (aot-lazy-ns-pending? target) (aot-lazy-ns-in-loaded-libs? target))
+       #t)
+      ((and (not force-named?) (aot-can-defer-target? target))
+       (aot-defer-target! target))
+      (else
+       (when (aot-lazy-ns-pending? target) (aot-lazy-ns-drop! target))
+       (load-namespace* target force-named?)))))
 
 ;; :verbose writes what load-lib would have done as the forms that do it, to
 ;; *out* and flushed, in clojure.core's own words: a load is

@@ -26,7 +26,7 @@
                      *trace-frame* *trace-site* *variadic-reg-suppressed?* clone-site-key
                      cur dbg-hidden? dbg-record dbg-record1
                      direct-link-callable? direct-link-fn?
-                     direct-link? direct-linkable? fresh-label marker-safe-fqn?
+                     direct-link? direct-linkable? emit-unlinked-defs? fresh-label marker-safe-fqn?
                      node-line note-tail-call! prelude-mode? record-shape-for-class
                      register-callsite! seed-mint? source-reg? static-callee
                      target trace-callsite-reg unsafe-prefix var-cache? with-site marker-head]]
@@ -108,6 +108,7 @@
 (defn current-unit [] (cur))
 (defn set-prelude-mode! [on] (reset! (:prelude-mode? (cur)) (boolean on)))
 (defn set-direct-link! [on] (reset! (:direct-link? (cur)) (boolean on)))
+(defn set-emit-unlinked-defs! [on] (reset! (:emit-unlinked-defs? (cur)) (boolean on)))
 (defn set-seed-mint! [on] (reset! (:seed-mint? (cur)) (boolean on)))
 (defn set-var-cache! [on] (reset! (:var-cache? (cur)) (boolean on)))
 (defn set-target! [t] (reset! (:target (cur)) t))
@@ -1711,16 +1712,17 @@
 ;; An unlinked def: def-var-with-meta! or def-var-plain!. A def evaluates to its
 ;; var, so with registrations to make it registers first, binds, and hands the
 ;; var back. The binding's label is taken before the metadata emits.
-(defn- emit-unlinked-def [node init creg freg]
+(defn- emit-unlinked-def [node init reg creg freg]
   (let [ns (:ns node) nm (:name node)
+        reg-s (or reg "")
         def-form (fn []
                    (if (jmeta-nonempty? (:meta node))
                      (str "(def-var-with-meta! " (chez-str-lit ns) " " (chez-str-lit nm) " " init " " (emit-def-meta node) ")")
                      (str "(def-var-plain! " (chez-str-lit ns) " " (chez-str-lit nm) " " init ")")))]
-    (if (= (str creg freg) "")
+    (if (= (str reg-s creg freg) "")
       (def-form)
       (let [v (fresh-label "_dv$")]
-        (str "(begin" freg " (let ((" v " " (def-form) "))" creg " " v "))")))))
+        (str "(begin" freg " (let ((" v " " (def-form) "))" reg-s creg " " v "))")))))
 
 ;; Per-form entry used by the image/build emitter. In direct-link mode a TOP-LEVEL
 ;; def (form root, or spliced from a top-level do) without an opt-out also binds
@@ -1734,10 +1736,11 @@
 ;; and registers it for app->app direct linking + a source-map frame.
 (defn- emit-def-cached [node]
   (let [ns (:ns node) nm (:name node)
-        dl? (and (direct-link?) (not (dl-opt-out? (:meta node))))
+        dl? (and (direct-link?) (not (emit-unlinked-defs?)) (not (dl-opt-out? (:meta node))))
         b (dl-name ns nm)
         fn? (= :fn (:op (:init node)))
-        reg (when (and dl? fn?) (linked-def-source-reg node b))
+        reg (when (and fn? (or dl? (and (emit-unlinked-defs?) (:name (:init node)))))
+              (linked-def-source-reg node b))
         ;; register before emitting the init so a self-referential body direct-links.
         _ (when dl? (swap! (:direct-link-defined (cur)) conj (dl-fqn ns nm))
                     (when fn? (swap! (:direct-link-fns (cur)) conj (dl-fqn ns nm))))
@@ -1791,7 +1794,7 @@
             linked (dl/stamp-def node linked)]
         (str "(begin" freg " (define " b " " init ") " linked
              (or reg "") (or vreg "") creg ")"))
-      (emit-unlinked-def node init creg freg))))
+      (emit-unlinked-def node init reg creg freg))))
 
 ;; FNSRC-DEF names the enclosing top-level def for a node that does not carry the
 ;; name itself. A macro's expander reaches the image emitter as a BARE fn form —

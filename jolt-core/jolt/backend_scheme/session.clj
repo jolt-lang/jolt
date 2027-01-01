@@ -43,6 +43,13 @@
 ;; inline-enabled? answers it: inlining follows linkage, so the two are the same
 ;; question there, and the unit flag stays what a build or the seed mint set.
 (defn direct-link? [] (or @(:direct-link? (cur)) (inline-enabled? nil)))
+;; When true under direct-link mode (lazy app units in `jolt build`), calls
+;; inside this namespace still direct-link to already-defined eager/core vars
+;; and inline passes still run, while this namespace's own top-level defs emit
+;; unlinked (`def-var-plain!`/`def-var-with-meta!`) and do not register in
+;; `:direct-link-defined`/`:direct-link-fns`, so external callers route through
+;; the var cell and transparently trigger lazy unit loading.
+(defn emit-unlinked-defs? [] @(:emit-unlinked-defs? (cur)))
 
 ;; SEED-MINT MODE. bootstrap.ss mints clojure.core and the compiler with
 ;; direct-link ON — a core->core call applies the callee's jv$ binding, one
