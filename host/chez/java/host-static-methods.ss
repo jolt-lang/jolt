@@ -209,6 +209,36 @@
                    (else (loop (cddr xs) (pam-checked-assoc m (car xs) (cadr xs))))))))))
 (register-class-statics! "PersistentArrayMap" (list (cons "createWithCheck" pam-create-with-check)))
 (register-class-statics! "clojure.lang.PersistentArrayMap" (list (cons "createWithCheck" pam-create-with-check)))
+;; new PersistentArrayMap(Object[]) / new PersistentArrayMap(IPersistentMap, Object[]):
+;; build an array-mode persistent map directly from alternating key/value slots
+;; without duplicate validation or hash-mode promotion. Snapshot the mutable
+;; array so later writes to it cannot mutate the map, and refuse an odd slot
+;; count rather than installing a vector that breaks array-mode slot-pair scans.
+(define (pam-from-array meta arr)
+  (let ((v (ref-array-backing arr)))
+    (cond
+      ((not v)
+       (if (jolt-nil? arr)
+           (throw-jvm 'NullPointerException
+                      "Cannot read the array length because \"this.array\" is null")
+           (jolt-checkcast-fail arr "[Ljava.lang.Object;")))
+      ((fxodd? (vector-length v))
+       (throw-jvm 'IllegalArgumentException "PersistentArrayMap: odd key/value count"))
+      ((fxzero? (vector-length v))
+       (%mk-pmap amap-no-slots 0 0 meta))
+      (else
+       (let ((slots (sa-vector-copy v)))
+         (%mk-pmap slots (fxsra (vector-length slots) 1) 0 meta))))))
+(define pam-ctor
+  (case-lambda
+    ((arr) (pam-from-array jolt-nil arr))
+    ((meta arr)
+     (unless (or (pmap? meta) (jolt-nil? meta) (jolt-truthy? (jolt-map? meta)))
+       (jolt-checkcast-fail meta "clojure.lang.IPersistentMap"))
+     (pam-from-array meta arr))
+    (_ (throw-no-ctor "clojure.lang.PersistentArrayMap"))))
+(register-class-ctor! "PersistentArrayMap" pam-ctor)
+(register-class-ctor! "clojure.lang.PersistentArrayMap" pam-ctor)
 ;; clojure.lang.PersistentHashMap/createWithCheck: the same duplicate-checking
 ;; k/v constructor the JVM reaches for once a map is too big for an array map.
 ;; sci builds EVERY map literal through one of the two, choosing by size, so

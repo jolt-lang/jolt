@@ -30,6 +30,12 @@
 (ok "64 keywords stay a slot vector" (pmap-array? (evv "(reduce (fn [m i] (assoc m (keyword (str \"k\" i)) i)) {} (range 64))")))
 (ok "the 65th keyword promotes" (hnode? (pmap-root (evv "(reduce (fn [m i] (assoc m (keyword (str \"k\" i)) i)) {} (range 65))"))))
 (ok "array-map never promotes" (pmap-array? (evv "(apply array-map (range 40))")))
+(ok "new PersistentArrayMap stays a slot vector at any size and keeps meta"
+    (let ((m1 (evv "(clojure.lang.PersistentArrayMap. (object-array [:a 1 :b 2]))"))
+          (m2 (evv "(clojure.lang.PersistentArrayMap. {:tag :m} (object-array (range 40)))")))
+      (and (pmap? m1) (pmap-array? m1) (fx=? 4 (vector-length (pmap-root m1))) (fx=? 2 (pmap-cnt m1))
+           (pmap? m2) (pmap-array? m2) (fx=? 40 (vector-length (pmap-root m2))) (fx=? 20 (pmap-cnt m2))
+           (not (jolt-nil? (pmap-meta m2))))))
 (ok "a literal past 8 with keyword tail is array mode" (pmap-array? (evv "{\"a\" 0 \"b\" 1 \"c\" 2 \"d\" 3 \"e\" 4 \"f\" 5 \"g\" 6 \"h\" 7 :i 8 :j 9}")))
 (ok "a literal past 8 with a non-keyword tail is hash mode" (hnode? (pmap-root (evv "{:a 0 :b 1 :c 2 :d 3 :e 4 :f 5 :g 6 :h 7 \"i\" 8 :j 9}"))))
 (ok "zipmap of 8 is array mode, of 9 hash mode"
