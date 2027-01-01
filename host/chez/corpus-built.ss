@@ -84,7 +84,7 @@
                 (bld-wp-infer! (list (cons "user" file)) typed-from #f (lambda (converged?) #t)))
       (bld-seed-name-counters! "user" 'emit)
       (ei-with-source-file file
-        (map dce-rec-str (ei-emit-ns-records "user" (ldr-read-source file)))))))
+        (lambda () (map dce-rec-str (ei-emit-ns-records "user" (ldr-read-source file))))))))
 
 (define (cb-run text)
   (let ((p (open-input-string text)))

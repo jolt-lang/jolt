@@ -462,12 +462,9 @@
 ;; The forms of FILE are walked as the loader compiles them: under the reader's file,
 ;; for positions, and the program's *file* and *source-path*, which a macro may read as
 ;; it expands and which the class of a reify is named after.
-(define-syntax ei-with-source-file
-  (syntax-rules ()
-    ((_ file-expr body ...)
-     (let ((file file-expr))
-       (parameterize ((rdr-source-file file))
-         (dyn-with-frame (ldr-file-name-pairs file) (lambda () body ...)))))))
+(define (ei-with-source-file file thunk)
+  (parameterize ((rdr-source-file file))
+    (dyn-with-frame (ldr-file-name-pairs file) thunk)))
 
 ;; SETTLED and LATER: the files of the same load that ran before this one, this one
 ;; included, and those still to run. They all stamp the enclosing file at one ordinal.
@@ -482,13 +479,14 @@
                        (jolt-form-outer-frames
                          (cons (vector outer ord settled later) (jolt-form-outer-frames))))
           (ei-with-source-file file
-            (jolt-enter-file! file)
-            (let loop ((forms (cdr lf)) (i 0))
-              (unless (null? forms)
-                ;; the file's (in-ns 'this-ns) has nothing to do in this namespace's unit
-                (unless (ei-in-ns-target (car forms))
-                  (ei-walk-form ns-name (car forms) i proc))
-                (loop (cdr forms) (fx+ i 1)))))))
+            (lambda ()
+              (jolt-enter-file! file)
+              (let loop ((forms (cdr lf)) (i 0))
+                (unless (null? forms)
+                  ;; the file's (in-ns 'this-ns) has nothing to do in this namespace's unit
+                  (unless (ei-in-ns-target (car forms))
+                    (ei-walk-form ns-name (car forms) i proc))
+                  (loop (cdr forms) (fx+ i 1))))))))
       jolt-ns-load-vars-pop!)
     (when outer (jolt-enter-file! outer))))
 

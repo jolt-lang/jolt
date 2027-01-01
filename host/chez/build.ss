@@ -1393,8 +1393,9 @@
             jolt-ns-load-vars-push!
             (lambda ()
            (ei-with-source-file (cdr nf)
-             (jolt-enter-file! (cdr nf))   ; so a failure here names the file
-             (ei-walk-forms (car nf) (ei-timed "wp: parse" (lambda () (ei-read-all-for (car nf) src)))
+             (lambda ()
+               (jolt-enter-file! (cdr nf))   ; so a failure here names the file
+               (ei-walk-forms (car nf) (ei-timed "wp: parse" (lambda () (ei-read-all-for (car nf) src)))
                (lambda (form ord)
                  ;; The form the emit walk compiles: its #tag literals rewritten.
                  (define f (hook form))
@@ -1441,7 +1442,7 @@
                     (let-values (((nm fn-form _) (ce-defmacro->fn f)))
                       (analyze! (jolt-list (jolt-symbol #f "def") (jolt-symbol #f nm) fn-form))
                       (cache! #f)))
-                   (else (cache! (analyze! f)))))))))
+                   (else (cache! (analyze! f))))))))))
              jolt-ns-load-vars-pop!)
           (set! ns-nodes (cons (cons (car nf) (reverse per-ns)) ns-nodes))))
       ordered)
@@ -1831,21 +1832,22 @@
               (let ((name (car nf)) (src (ldr-read-source (cdr nf))))
                 (put-string out (string-append "\n;; --- AOT " name " ---\n"))
                 (ei-with-source-file (cdr nf)
-                  (put-string out "(jolt-ns-load-vars-push!)\n")
-                  (for-each (lambda (s) (put-string out s) (put-string out "\n"))
-                            (bld-ns-prelude name src))
-                  (for-each (lambda (s) (put-string out s) (put-string out "\n"))
-                            (bld-emit-ns name src))
-                  (put-string out "(jolt-ns-load-vars-pop!)\n")
-                  ;; Record the ns as loaded so the runtime dispatch's
-                  ;; (load-namespace "jolt.main") in cli-core.ss is a no-op — the
-                  ;; defines above already installed every var. Without this the
-                  ;; loader sees an unmarked ns and recompiles it from source on the
-                  ;; first command that enters jolt.main/-main (run/build/version).
-                  (put-string out (string-append "(ldr-mark-loaded! " (ei-str-lit name) ")\n"))
-                  ;; ...and record that this ns is preloaded only because the CLI
-                  ;; image defines it, so an app build does not inherit the claim.
-                  (put-string out (string-append "(ldr-mark-cli-aot! " (ei-str-lit name) ")\n")))))
+                  (lambda ()
+                    (put-string out "(jolt-ns-load-vars-push!)\n")
+                    (for-each (lambda (s) (put-string out s) (put-string out "\n"))
+                              (bld-ns-prelude name src))
+                    (for-each (lambda (s) (put-string out s) (put-string out "\n"))
+                              (bld-emit-ns name src))
+                    (put-string out "(jolt-ns-load-vars-pop!)\n")
+                    ;; Record the ns as loaded so the runtime dispatch's
+                    ;; (load-namespace "jolt.main") in cli-core.ss is a no-op — the
+                    ;; defines above already installed every var. Without this the
+                    ;; loader sees an unmarked ns and recompiles it from source on the
+                    ;; first command that enters jolt.main/-main (run/build/version).
+                    (put-string out (string-append "(ldr-mark-loaded! " (ei-str-lit name) ")\n"))
+                    ;; ...and record that this ns is preloaded only because the CLI
+                    ;; image defines it, so an app build does not inherit the claim.
+                    (put-string out (string-append "(ldr-mark-cli-aot! " (ei-str-lit name) ")\n"))))))
             ordered))
         (lambda ()
           (set-optimize! #f)
@@ -3726,22 +3728,23 @@
                       (jolt-enter-file! (cdr nf))   ; name the file on a failure
                       (bld-seed-name-counters! (car nf) 'emit)
                       (ei-with-source-file (cdr nf)
-                        ;; RT.load-parity bracket (dyn-binding.ss): the
-                        ;; ns's replayed forms run under fresh
-                        ;; *warn-on-reflection*/*assert* bindings.
-                        (set! per-ns
-                          (cons (append
-                                  (list (dce-rec #t #f '() "(jolt-ns-load-vars-push!)"))
-                                  (let ((reqs (ns-require-refs (car nf))))
-                                    (map (lambda (s) (dce-rec #t #f reqs s))
-                                         (ei-timed "emit: ns-prelude"
-                                           (lambda () (bld-ns-prelude (car nf) src)))))
-                                  (ei-timed "emit: per-ns total"
-                                    (lambda () (ei-emit-ns-records (car nf) src)))
-                                  (list
-                                    (dce-rec #t #f '() "(jolt-ns-load-vars-pop!)")
-                                    (dce-rec #t #f '() profile-form)))
-                                per-ns)))
+                        (lambda ()
+                          ;; RT.load-parity bracket (dyn-binding.ss): the
+                          ;; ns's replayed forms run under fresh
+                          ;; *warn-on-reflection*/*assert* bindings.
+                          (set! per-ns
+                            (cons (append
+                                    (list (dce-rec #t #f '() "(jolt-ns-load-vars-push!)"))
+                                    (let ((reqs (ns-require-refs (car nf))))
+                                      (map (lambda (s) (dce-rec #t #f reqs s))
+                                           (ei-timed "emit: ns-prelude"
+                                             (lambda () (bld-ns-prelude (car nf) src)))))
+                                    (ei-timed "emit: per-ns total"
+                                      (lambda () (ei-emit-ns-records (car nf) src)))
+                                    (list
+                                      (dce-rec #t #f '() "(jolt-ns-load-vars-pop!)")
+                                      (dce-rec #t #f '() profile-form)))
+                                  per-ns))))
                     (loopfe (cdr rest)))))))
                 (set! app-ns-sizes
                   (map (lambda (nf recs) (cons (car nf) (length recs)))
