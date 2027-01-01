@@ -719,12 +719,15 @@
       ((char=? (string-ref k i) #\/) (substring k 0 i))
       (else (loop (+ i 1))))))
 
+(define chez-record-shapes-exclude-ns (make-parameter #f))
+
 (define (chez-record-shapes-map-build)
   (let ((by-name (make-hashtable string-hash string=?))
         (kw-fields (keyword #f "fields"))
         (kw-tags (keyword #f "tags"))
         (kw-type (keyword #f "type"))
         (kw-record (keyword #f "record"))
+        (excl (chez-record-shapes-exclude-ns))
         (out (jolt-hash-map)))
     (let-values (((ks vs)
                   (jolt-with-mutex
@@ -745,22 +748,27 @@
         vs)
       (vector-for-each
         (lambda (k v)
-          (let* ((fields (vector-ref v 0))
-                 (tags (vector-ref v 1))
-                 (type-tag (vector-ref v 2))
-                 (owner-ns (chez-ctor-key-ns k))
-                 (rtags (map (lambda (t)
-                               (chez-resolve-field-tag t by-name owner-ns))
-                             tags)))
-            (set! out
-              (jolt-assoc
-                out
-                k
-                (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields) kw-tags
-                           (apply jolt-vector rtags) kw-type type-tag)))
-                  (if (hashtable-ref chez-record-type-tbl type-tag #f)
-                      (jolt-assoc m kw-record #t)
-                      m))))))
+          (let ((owner-ns (chez-ctor-key-ns k)))
+            (unless (and excl (hashtable-ref excl owner-ns #f))
+              (let* ((fields (vector-ref v 0))
+                     (tags (vector-ref v 1))
+                     (type-tag (vector-ref v 2))
+                     (rtags (map (lambda (t)
+                                   (chez-resolve-field-tag
+                                     t
+                                     by-name
+                                     owner-ns))
+                                 tags)))
+                (set! out
+                  (jolt-assoc
+                    out
+                    k
+                    (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields) kw-tags
+                               (apply jolt-vector rtags) kw-type
+                               type-tag)))
+                      (if (hashtable-ref chez-record-type-tbl type-tag #f)
+                          (jolt-assoc m kw-record #t)
+                          m))))))))
         ks
         vs))
     out))
@@ -798,16 +806,18 @@
     out))
 
 (define (chez-record-shapes-map)
-  (let ((gen chez-infer-registry-gen))
-    (let ((memo chez-record-shapes-memo))
-      (if (and memo (fx=? (car memo) gen))
-          (cdr memo)
-          (let ((m (chez-record-shapes-map-build)))
-            (jolt-with-mutex
-              chez-infer-map-mu
-              (when (fx=? chez-infer-registry-gen gen)
-                (set! chez-record-shapes-memo (cons gen m))))
-            m)))))
+  (if (chez-record-shapes-exclude-ns)
+      (chez-record-shapes-map-build)
+      (let ((gen chez-infer-registry-gen))
+        (let ((memo chez-record-shapes-memo))
+          (if (and memo (fx=? (car memo) gen))
+              (cdr memo)
+              (let ((m (chez-record-shapes-map-build)))
+                (jolt-with-mutex
+                  chez-infer-map-mu
+                  (when (fx=? chez-infer-registry-gen gen)
+                    (set! chez-record-shapes-memo (cons gen m))))
+                m))))))
 
 (define (chez-protocol-methods-map)
   (let ((gen chez-infer-registry-gen))
@@ -4672,6 +4682,11 @@
        (var-cell-ns obj)
        "/"
        (var-cell-name obj)))
+    ((begin
+       (when (eq? (var-cell-dyn-bound? obj) 'lazy)
+         (jolt-force-lazy-cell! obj))
+       #f)
+     #f)
     ((string=? method-name "getRawRoot") (var-cell-root obj))
     ((string=? method-name "invoke")
      (apply jolt-invoke obj rest))

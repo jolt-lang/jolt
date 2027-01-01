@@ -2941,7 +2941,7 @@
             (parameterize ((aot-forced-snapshot #f)
                            (aot-dep-sink #f)
                            (io-file-read-sink #f))
-              (aot-info (string-append "hit-lazy " name))
+              (aot-info (string-append "hit " name))
               (ldr-with-compiled-ns-vars sfile
                 (lambda () (aot-load-compiled sfile so)))))))
     ;; install-owned + an embedded fasl baked in: load the compiled code.
