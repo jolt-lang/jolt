@@ -89,6 +89,18 @@
 (defn fn-list [] (let [l (doto (java.util.ArrayList.) (.add 5) (.add 0)) f (fn [] (.remove l 0) (vec l))] (f)))
 (defn catch-list [] (let [l (tagged-list)] (try (throw (Exception. "x")) (catch Exception _ (.remove l 0) (vec l)))))
 (println "in code compiled apart" (branch-list 1) (fn-list) (catch-list))
+;; ...where a local may hold an array, or has no class, by what its init's branches have
+(defn chars-apart [cs c]
+  [(let [x (if c cs (char-array "ok"))] ((fn [] (shown (.append (StringBuilder.) x)))))
+   (let [x (if c cs (char-array "ok"))] (try (throw (Exception. "x")) (catch Exception _ (shown (.append (StringBuilder.) x)))))
+   (let [x (if c cs (char-array "ok"))] (if c (shown (.append (StringBuilder.) x)) :no))
+   (let [x (or cs (char-array "ok"))] ((fn [] (shown (String/valueOf x)))))
+   (let [x (do (char-array "ok") cs)] ((fn [] (fn [] x) (shown (.append (StringBuffer.) x)))))
+   (let [x (if c (char-array "ok") nil)] ((fn [] (shown (.append (StringBuilder.) x)))))
+   (let [x (if c nil (char-array "ok"))] ((fn [] (e (.append (StringBuilder.) x)))))
+   (let [x (java.util.Arrays/copyOf cs 2)] ((fn [] (shown (.append (StringBuilder.) x)))))
+   (let [x (java.util.Arrays/copyOf ^chars cs 2)] ((fn [] (shown (.append (StringBuilder.) x)))))])
+(println "arrays in code compiled apart" (chars-apart (char-array "ok") 1))
 (defn chars-locals [cs s]
   [(shown (.append (StringBuilder.) ^chars (same cs)))
    (let [x ^chars (same cs)] (shown (.append (StringBuffer.) x)))

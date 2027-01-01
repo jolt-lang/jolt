@@ -2155,6 +2155,12 @@
 (register-static-method! "java.lang.String" "valueOf" '("[C" "int" "int") "java.lang.String")
 (register-static-method! "java.lang.String" "join" '("java.lang.CharSequence" "[Ljava.lang.CharSequence;") "java.lang.String")
 (register-static-method! "java.lang.String" "join" '("java.lang.CharSequence" "java.lang.Iterable") "java.lang.String")
+;; Arrays.copyOf and copyOfRange answer an array of the class of the one they are given; of
+;; one the compiler has no class for, an Object.
+(for-each (lambda (c)
+            (register-static-method! "java.util.Arrays" "copyOf" (list c "int") c)
+            (register-static-method! "java.util.Arrays" "copyOfRange" (list c "int" "int") c))
+          '("[C" "[B" "[S" "[I" "[J" "[F" "[D" "[Z" "[Ljava.lang.Object;"))
 ;; String/format is not here: jolt takes a varargs member's trailing arguments
 ;; loose as well as in an array (host-static.ss varargs rows, a documented
 ;; permissive divergence), and resolving it to one of the JDK's two overloads
