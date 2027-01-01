@@ -99,6 +99,7 @@
   (let ((skip? (lambda (f)
                  (or (and (fx>? (string-length f) 4)
                           (string=? (substring f 0 4) "run-"))
+                     (string=? f "corpus-built.ss")   ; corpus test driver helper
                      (string=? f "dce.ss")            ; this gate's own machinery
                      (string=? f "emit-image.ss")     ; compiler-image emitter
                      (and (fx>? (string-length f) 5)
