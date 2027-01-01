@@ -196,6 +196,46 @@ done
 if [ "$("$tcapp/bin")" != built ]; then
   echo "  FAIL: the warning-only app's binary"; exit 1
 fi
+# The check goes by the program's own definitions too, in whichever namespace they are. A
+# call one of them rules out fails the build, unless that can change as the program runs:
+# its calls go through vars, or it runs code the build does not see. Then it warns.
+cat > "$tcapp/src/tc/lib.clj" <<'TCLIB'
+(ns tc.lib)
+(defprotocol Shape (area [s]))
+(defrecord Sq [^double w] Shape (area [_] (* w w)))
+(defn half [x] (/ x 2))
+TCLIB
+cat > "$tcapp/src/tc/core.clj" <<'TCOWN'
+(ns tc.core (:require [tc.lib :as lib]))
+(defn arg [] (lib/half "4"))
+(defn arity [] (lib/half 4 2))
+(defn field [] (lib/->Sq :wide))
+(defn method [] (lib/area 4))
+(defn -main [& code] (println (lib/half 4) (lib/area (lib/->Sq 3))))
+TCOWN
+if tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" 2>&1)"; then
+  echo "  FAIL: jolt build accepted a call its own definitions rule out"; exit 1
+fi
+case "$tcout" in
+  *'analyze/type-error'*'`tc.lib/half` requires a number (tc/lib.clj:4 passes it to `/`), but argument 1 ("4") is a string'*core.clj:2:14*) ;;
+  *) echo "  FAIL: a call its own definitions rule out failed the build with the wrong report:"; echo "$tcout"; exit 1 ;;
+esac
+for tcopen in --no-direct-link ""; do
+  if [ -z "$tcopen" ]; then
+    sed 's/(println/(run! load-string code) (println/' "$tcapp/src/tc/core.clj" > "$tcapp/open.clj"
+    mv "$tcapp/open.clj" "$tcapp/src/tc/core.clj"
+  fi
+  if ! tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" $tcopen 2>&1)"; then
+    echo "  FAIL: a program whose definitions can change did not build ($tcopen)"; echo "$tcout"; exit 1
+  fi
+  tcn="$(printf '%s\n' "$tcout" | grep -c 'core.clj:[2-5]:[0-9]*: warning: .*so this call always throws')"
+  if [ "$tcn" != 4 ]; then
+    echo "  FAIL: it was given $tcn warnings, not 4 ($tcopen)"; echo "$tcout"; exit 1
+  fi
+  if [ "$("$tcapp/bin")" != "2 9.0" ]; then
+    echo "  FAIL: its binary ($tcopen)"; exit 1
+  fi
+done
 rm -rf "$tcapp"
 
 # The cross-ns app.core -> app.util/shout reference is direct-linked in the plain

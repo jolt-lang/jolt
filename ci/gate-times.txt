@@ -262,3 +262,6 @@ dirtycard 0
 hostdce 0
 inspectorsexpr 0
 chezpatches 0
+# Gates that had no line, from run 53076958831 (2026-12-31, ubuntu-latest).
+typefuzz 47
+callcheck 2
