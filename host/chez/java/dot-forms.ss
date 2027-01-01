@@ -121,6 +121,27 @@
 (define (dotform-receiver? obj)
   (or (jrec? obj) (jolt-multifn? obj) (procedure? obj) (jolt-transient? obj)
       (dot-coll? obj) (htable-sorted? obj) (jolt-map? obj) (jolt-ex-info-record? obj)))
+;; The methods every fn has, or 'pass: IFn's invoke and applyTo; AFn's run and call, which
+;; make it a Runnable and a Callable, so an Executor handed one as its task calls it this
+;; way; and a Comparator's compare and reversed. A boolean answer to compare is a
+;; less-than predicate's: -1, else 1 or 0 by the swap. Any other is a Number's intValue,
+;; or cmp-number-order's refusal.
+(define (fn-method f mname rest)
+  (cond
+    ((string=? mname "invoke") (apply jolt-invoke f rest))
+    ((and (string=? mname "applyTo") (pair? rest) (null? (cdr rest)))
+     (apply jolt-invoke f (seq->list (jolt-seq (car rest)))))
+    ((and (string=? mname "compare") (fx=? (length rest) 2))
+     (let* ((a (car rest)) (b (cadr rest)) (r (jolt-invoke f a b)))
+       (cond ((boolean? r) (cond (r -1) ((jolt-truthy? (jolt-invoke f b a)) 1) (else 0)))
+             ((num-key-index r))
+             (else (cmp-number-order r)))))
+    ((pair? rest) 'pass)
+    ((string=? mname "run") (jolt-invoke f) jolt-nil)
+    ((string=? mname "call") (jolt-invoke f))
+    ;; the reverse comparator Collections.reverseOrder(fn) builds (tree-map.ss)
+    ((string=? mname "reversed") (tm-reverse-of f))
+    (else 'pass)))
 ;; Named so a method call site can tell when the walk reached it (host-static.ss
 ;; jrec-site-miss): for a deftype or record receiver this arm answers with the
 ;; type's own declared method, which the site then keeps.
@@ -177,6 +198,8 @@
                ((jrec-dot-method obj mname (fx+ 1 (length rest)))
                 => (lambda (f) (invoke-declared-method f obj mname rest)))
                (else 'pass)))
+        ;; a fn is no collection: its own methods, with none of the tests below
+        ((procedure? obj) (fn-method obj mname rest))
         ;; a reify's methods are its own too; a proxy that is a map has a map's
         ((and (jreify? obj) (not (jreify-proxy? obj))) 'pass)
         ;; a collection's methods (count / seq / nth / get / containsKey ...)
@@ -207,27 +230,6 @@
                   (hashtable-ref methods (jolt-multifn-default obj) #f)
                   jolt-nil)))
            (else 'pass)))
-        ;; (.compare f a b): a fn is a java.util.Comparator — AFunction.compare
-        ;; invokes it — so code holding a fn as a Comparator calls it this way. A
-        ;; boolean answer is a less-than predicate's: -1, else 1 or 0 by the swap. Any
-        ;; other is a Number's intValue, or cmp-number-order's refusal.
-        ((and (procedure? obj) (string=? mname "compare") (jolt-fn? obj) (pair? rest) (pair? (cdr rest)))
-         (let ((a (car rest)) (b (cadr rest)))
-           (let ((r (jolt-invoke obj a b)))
-             (cond ((boolean? r) (cond (r -1) ((jolt-truthy? (jolt-invoke obj b a)) 1) (else 0)))
-                   ((num-key-index r))
-                   (else (cmp-number-order r))))))
-        ;; Comparator.reversed, a default method every fn inherits: the
-        ;; reverse comparator Collections.reverseOrder(fn) builds (tree-map.ss)
-        ((and (procedure? obj) (null? rest) (string=? mname "reversed") (jolt-fn? obj))
-         (tm-reverse-of obj))
-        ;; (.run f) / (.call f): a fn is a Runnable and a Callable — AFn.run and
-        ;; AFn.call invoke it with no arguments — so an Executor handed a fn as
-        ;; its task runs it this way. run answers nil, call the fn's value.
-        ((and (procedure? obj) (null? rest) (string=? mname "run") (jolt-fn? obj))
-         (jolt-invoke obj) jolt-nil)
-        ((and (procedure? obj) (null? rest) (string=? mname "call") (jolt-fn? obj))
-         (jolt-invoke obj))
         ;; a transient (ITransientCollection/Set/Map): .contains / .valAt / .count —
         ;; test.check's distinct-collection gen uses (.contains transient-set k).
         ((jolt-transient? obj)

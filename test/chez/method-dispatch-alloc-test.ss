@@ -60,5 +60,21 @@
 (ok "an unknown Matcher method still misses"
     (string? (failure (lambda () (record-method-dispatch m "nope" jolt-nil)))))
 
+;; A fn is no collection: its methods answer with none of a collection's tests asked,
+;; which made (.run f) a third dearer.
+(define coll-tests 0)
+(define coll-test dot-coll?)
+(set! dot-coll? (lambda (x) (set! coll-tests (fx+ coll-tests 1)) (coll-test x)))
+(define fn2 (lambda args (length args)))
+(ok "a fn's own methods answer"
+    (equal? (list (record-method-dispatch fn2 "invoke" args2)
+                  (record-method-dispatch fn2 "applyTo" (jolt-vector args2))
+                  (record-method-dispatch fn2 "compare" args2)
+                  (record-method-dispatch fn2 "call" jolt-nil)
+                  (record-method-dispatch fn2 "run" jolt-nil))
+            (list 2 2 2 0 jolt-nil)))
+(ok "a fn's own methods ask no collection test" (= coll-tests 0))
+(set! dot-coll? coll-test)
+
 (printf "method-dispatch-alloc: ~a/~a passed\n" (- total fails) total)
 (exit (if (= fails 0) 0 1))
