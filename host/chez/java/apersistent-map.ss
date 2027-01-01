@@ -143,6 +143,11 @@
 (register-str-render! apm-proxy? (lambda (x) (apm-call x "toString")))
 (register-pr-str-arm! apm-proxy? (lambda (x) (apm-render x jolt-pr-str)))
 (register-pr-readable-arm! apm-proxy? (lambda (x) (apm-render x jolt-pr-readable)))
+(register-pr-stream-arm! apm-proxy?
+  (lambda (p x)
+    (if (jolt-print-hash?)
+        (put-string p "#")
+        (with-deeper-print (pr-entries-to! p (jolt-seq (apm-call x "seq")))))))
 (register-map-pred-arm! apm-proxy?)
 (def-var! "clojure.core" "map?" jolt-map?)
 
