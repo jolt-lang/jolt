@@ -29,7 +29,7 @@
                      direct-link? direct-linkable? fresh-label marker-safe-fqn?
                      node-line note-tail-call! prelude-mode? record-shape-for-class
                      register-callsite! seed-mint? source-reg? static-callee
-                     target trace-callsite-reg unsafe-prefix var-cache? with-site marker-head]]
+                     target trace-callsite-reg unsafe-prefix var-cache? with-shadowed with-site marker-head]]
             [jolt.backend-scheme.hoist
              :refer [*const-pool* hoist-coll-literal
                      emit-top-cells emit-with-cells hoist-const hoist-const-for
@@ -1135,7 +1135,7 @@
 ;; try/catch/finally emission and lexical sentinel-throw lowering live in
 ;; jolt.backend-scheme.sentinel.
 (defn- emit-try [node]
-  (sentinel/emit-try-node emit node))
+  (with-shadowed (when-let [e (:catch-sym node)] [e]) #(sentinel/emit-try-node emit node)))
 
 ;; Does this IR node emit to an expression that yields a Scheme boolean? Used to
 ;; drop the redundant jolt-truthy? on an :if test. Sees through the let*/if an
@@ -1599,9 +1599,9 @@
 
 (defn- emit-binding-form [node]
   (case (:op node)
-    :let (emit-let node)
-    :let-values (emit-let-values node)
-    :loop (emit-loop node)
+    :let (with-shadowed (map first (:bindings node)) #(emit-let node))
+    :let-values (with-shadowed (:names node) #(emit-let-values node))
+    :loop (with-shadowed (map first (:bindings node)) #(emit-loop node))
     :recur (emit-recur node)))
 
 (defn emit* [node]

@@ -278,6 +278,15 @@
 ;; Cleared on entering a fn boundary (lambda.clj) or an opaque catch block.
 (def ^:dynamic *sentinel-catches* {})
 (def ^:dynamic *known-procs* {})
+(defn with-shadowed
+  "Calls emit-form with the locals in names taken out of *known-procs*: a form that
+  binds one may hold any IFn in it. Its inits are covered too, where the name can
+  still be the fn. A call there only loses its direct form."
+  [names emit-form]
+  (let [shadowed (filter (fn [n] (contains? *known-procs* n)) (map munge-name names))]
+    (if (seq shadowed)
+      (binding [*known-procs* (apply dissoc *known-procs* shadowed)] (emit-form))
+      (emit-form))))
 ;; munged local name -> the Scheme name holding its backing flvector, for the
 ;; ^doubles PARAMS of the arities being emitted. emit-arity-clause binds one per
 ;; such param at entry ((_av$N (jolt-array-vec-of a))), and a proven aget/aset

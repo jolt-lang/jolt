@@ -12,7 +12,7 @@
              :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?* site-entry
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
-                     debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames? var-cache?]]
+                     debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames? var-cache? with-shadowed]]
             [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* hoist-const hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses captures-read]]
             [jolt.backend-scheme.fnsrc
@@ -296,7 +296,10 @@
             *letrec-binders* #{}
             *fnsrc-def-init?* false
             *in-fn?* true]
-    (mapv (fn [a] (emit-site-clause emit a)) arities)))
+    (mapv (fn [a]
+            (with-shadowed (cond-> (:params a) (:rest a) (conj (:rest a)))
+              #(emit-site-clause emit a)))
+          arities)))
 
 ;; the self-calls' placeholder head, now that the body is known (*self-wrap*)
 (defn- fill-self-wrap [clauses self-wrap]

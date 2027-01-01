@@ -144,6 +144,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A local named after the fn it is in could only be called if it held a fn.** In
+  `(defn bag [] (let [bag {:a 1}] (bag :a)))` the call threw "attempt to apply
+  non-procedure", and so did one on a parameter, a destructured local or a `loop` or
+  `for` binding.
 - **Making native regions as a program runs no longer grows by 0.9 MB a region.**
   What compiling one used is freed; its code stays, as a function's does (about
   70 KB). `native-fn` answers the same fn for a region it has already made.
