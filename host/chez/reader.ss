@@ -1714,7 +1714,7 @@
   ;; not loaded yet) is taken as written.
   (let ((cls (or (jch-registered-name tok) tok)))
     ;; code may come to have the class before it runs; data is refused here, as on the JVM
-    (when (and (rdr-data-read) (not (host-class-known? cls))) (rdr-class-named cls))
+    (when (and (rdr-data-read) (not (rdr-data-pos)) (not (host-class-known? cls))) (rdr-class-named cls))
     (let-values (((value) (rdr-record-literal-value cls form))
                  ((ns simple) (rdr-class-parts cls)))
       (cond
