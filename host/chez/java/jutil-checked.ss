@@ -226,6 +226,10 @@
       ;; after the registry's own toString / equals / hashCode, which these replace
       (for-each (lambda (ms) (register-host-methods! tag ms)) (cddddr c))))
   jxk-classes)
+;; the one bare Collection with an equals and a hashCode: its queue's
+(register-jutil-own-equality! "jx-checked-queue"
+  (lambda (q x) (or (eq? q x) (jolt-truthy? (jxk-fwd q "equals" x))))
+  (lambda (q) (jxk-fwd q "hashCode")))
 (jx-register-sequenced-entries! "jx-checked-sortedmap" #t)
 (jx-register-reversed! "jx-checked-sortedset" "jx-checked-rev-sortedset" "java.util.ReverseOrderSortedSetView" "java.util.SortedSet")
 (jx-register-reversed! "jx-checked-sortedmap" "jx-checked-rev-sortedmap" "java.util.ReverseOrderSortedMapView" "java.util.SortedMap")
@@ -243,6 +247,8 @@
           (cons "addAll" jutil-refuse-add-all)
           (cons "contains" (lambda (self x) (and (jxk-entry-arg? x) (jxk-fwd self "contains" x))))
           (cons "remove" (lambda (self x) (and (jxk-entry-arg? x) (jxk-fwd self "remove" x))))
+          ;; asks C about each entry, also when C is the smaller
+          (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cd-iter-remove! self (cd-asker c))))
           (cons "iterator" (lambda (self) (jxk-iter "jx-checked-entry-iter" (jxk-fwd self "iterator") (jxk-type self)))))))
 
 ;; ---- the statics ---------------------------------------------------------------------------
