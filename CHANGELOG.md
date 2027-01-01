@@ -179,6 +179,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `uri?` answered false for a `java.net.URI`.
 - **`with-redefs`, `alter-var-root` and `intern` reach every call in a built binary.** The
   code around a call kept what it knew of the first definition: `(nil? (f x))` stayed false
   of a fn replaced by one that answers nil, and a value read as a float was memory that held
