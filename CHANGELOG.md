@@ -102,6 +102,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The compiler knows 21 libc functions, `ioctl`, `fcntl`, `open` and `snprintf` among
   them, and warns when a binding passes one of them more than its named arguments.
   `jolt build` prints the warning, and `JOLT_CHECK=1` shows it elsewhere.
+- **`jolt.host/throwable-class-name`** answers a throwable's class name, and nil for
+  anything else. It is for Scheme code that runs on jolt and has a caught value to
+  tell apart. Such code had no name to ask and compared the record's uid, which
+  0.8.31 changed from `jolt-ex-info-record-v2` to `jolt-ex-info-record-v3`. The
+  uid can change again; this function stays.
 
 ### Changed
 

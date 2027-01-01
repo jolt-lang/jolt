@@ -1269,6 +1269,14 @@
 (define exc-throwable-sym (jolt-symbol #f "java.lang.Throwable"))
 (define (exc-throwable? x)
   (or (ex-info-map? x) (jolt-truthy? (instance-check exc-throwable-sym x))))
+;; The class name of a throwable, nil for anything else. Public, for Scheme code
+;; outside the runtime: the record's accessors are not bound there, and its uid
+;; and fields change with its layout (rt.ss).
+(def-var! "jolt.host" "throwable-class-name"
+  (lambda (x)
+    (cond ((ex-info-map? x) (ex-info-class x))
+          ((exc-throwable? x) (jolt-class-label x))
+          (else jolt-nil))))
 (define (exc-cause x)
   (if (or (jolt-nil? x) (exc-throwable? x)) x (jolt-checkcast-fail x "java.lang.Throwable")))
 (define (exc-string x)
