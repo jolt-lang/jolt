@@ -252,6 +252,8 @@
       (and (= :vector (get path :op))
            (every? (fn [k] (= :const (get k :op))) (get path :items)))))
 
+(defn- writer-arg? [a] (contains? writer-fns (core-name a)))
+
 (declare keyed-tail?)
 
 ;; (swap! a update :m assoc k v): update's own fn may be a writer in turn.
@@ -260,38 +262,38 @@
     (cond
       (contains? writer-fns nm) (keyed-tail? nm (drop 2 args) (drop 2 types))
       ;; one handed on to some other fn runs on what that fn makes of it
-      :else (not-any? (fn [a] (contains? writer-fns (core-name a))) (drop 1 args)))))
+      :else (not-any? writer-arg? (drop 1 args)))))
 
 (defn- keyed-tail?
   "Do ARGS, what follows the writer NM in (swap! a assoc :x 1), spell its keys?"
   [nm args types]
   (case nm
-    "assoc" (every? (fn [k] (= :const (get k :op))) (take-nth 2 args))
+    "assoc" (and (every? (fn [k] (= :const (get k :op))) (take-nth 2 args))
+                 (not-any? writer-arg? args))
     "update" (and (= :const (get (first args) :op)) (keyed-inner? args types))
-    "assoc-in" (const-path? (first args))
+    "assoc-in" (and (const-path? (first args)) (not-any? writer-arg? (rest args)))
     "update-in" (and (const-path? (first args)) (keyed-inner? args types))
-    "conj" (not-any? true? (map (fn [a t] (boolean (open-item? a t))) args types))
+    "conj" (and (not-any? true? (map (fn [a t] (boolean (open-item? a t))) args types))
+                (not-any? writer-arg? args))
     false))
 
 ;; A writer handed to a call runs on what the call gives it. reduce with an init and
 ;; apply with a target say what that is, and a fn-applier what keys; anything else may
 ;; hand it any record and any key.
 (defn- passed-writer [cn args shapes types]
-  (let [ws (keep (fn [i] (when-let [nm (core-name (nth args i))]
-                           (when (contains? writer-fns nm) [i nm])))
-                 (range (count args)))]
+  (let [i (some (fn [i] (when (writer-arg? (nth args i)) i)) (range (count args)))
+        nm (core-name (nth args i))]
     (concat (demote-records shapes types)
-            (mapcat (fn [[i nm]]
-                      (cond
-                        ;; the -in forms and update may also write to a value inside the target
-                        (and (contains? #{"reduce" "apply"} cn) (= 3 (count args)) (= 0 i)
-                             (contains? #{"assoc" "conj" "into" "merge"} nm))
-                        (open-target shapes (rest args) (rest types))
-                        (and (= i (get fn-appliers cn))
-                             (keyed-tail? nm (drop (inc i) args) (drop (inc i) types)))
-                        nil
-                        :else [[:demote every-record]]))
-                    ws))))
+            (cond
+              ;; the -in forms and update may also write to a value inside the target
+              (and (contains? #{"reduce" "apply"} cn) (= 3 (count args)) (= 0 i)
+                   (contains? #{"assoc" "conj" "into" "merge"} nm)
+                   (not-any? writer-arg? (rest args)))
+              (open-target shapes (rest args) (rest types))
+              (and (= i (get fn-appliers cn))
+                   (keyed-tail? nm (drop (inc i) args) (drop (inc i) types)))
+              nil
+              :else [[:demote every-record]]))))
 
 (defn call-writes
   "The field writes of a call of FNODE with ARGS of TYPES."
