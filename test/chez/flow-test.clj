@@ -12,6 +12,8 @@
             [jolt.fibers :as fib])
   (:import [java.util.concurrent Executor ExecutorService Future FutureTask
             Executors TimeUnit ExecutionException]))
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 
 (def failures (atom []))
 
@@ -191,13 +193,11 @@
                :conns []})
         fiber (fib/spawn #(flow/start half))]
     @waiting
-    ;; no answer for the one that is killed: a wait that has its answer takes it and dies
-    ;; later, when the flow may be running
-    (if (= how :kill) (fib/kill! fiber (ex-info "killed" {})) (deliver go true))
+    (when (= how :kill) (stopped/stop-in-wait! fib/kill! fiber (ex-info "killed" {}) waiting go))
+    (deliver go true)
     (check-eq (str "a flow that does not get to start is stopped, on " (name how))
-              [(try (fib/join fiber 20000 :alive) (catch Throwable e (ex-message e))) (deref told 10000 :never)]
-              [(if (= how :raise) "no" "killed") ::flow/stop])
-    (deliver go true)))
+              [(try (fib/join fiber) (catch Throwable e (ex-message e))) (deref told 10000 :never)]
+              [(if (= how :raise) "no" "killed") ::flow/stop])))
 
 ;; --- scale: more :io processes than there are carriers or pool workers ------
 ;; The point of putting :io on fibers. Each process holds its carrier only while

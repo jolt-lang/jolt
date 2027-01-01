@@ -11,6 +11,8 @@
 
 (require '[jolt.ffi :as ffi])
 (require '[jolt.fibers])
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 
 (def failures (atom []))
 (defmacro check [label expr]
@@ -838,9 +840,7 @@
   [f]
   (let [waiting (promise) go (promise)
         fib (jolt.fibers/spawn (fn [] (f (fn [] (deliver waiting true) @go))))]
-    (deref waiting 5000 nil)
-    (jolt.fibers/kill! fib (ex-info "killed" {}))
-    (deliver go true)
+    (stopped/stop-in-wait! jolt.fibers/kill! fib (ex-info "killed" {}) waiting go)
     (try (jolt.fibers/join fib) (catch Throwable e (ex-message e)))))
 
 (check "a kill in a cleanup function strands nothing of its group"

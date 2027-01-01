@@ -19,6 +19,8 @@
             [jolt.gpu.spirv :as spirv]
             [jolt.gpu.vulkan :as vulkan]
             [jolt.native :as native :refer [defnative]]))
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 
 (def failures (atom 0))
 (def checks (atom 0))
@@ -681,7 +683,7 @@
   (let [reached (promise) go (promise) ended (promise)]
     (reset! stop-at {:left (atom nth-call) :reached reached :go go})
     (let [fib (fibers/spawn (fn [] (try (f) (finally (deliver reached false) (deliver ended true)))))]
-      (when @reached (stop! fib (ex-info "stop" {})))
+      (when @reached (stopped/stop-in-wait! stop! fib (ex-info "stop" {}) reached go))
       (deliver go true)
       (when (= :hangs (deref ended 20000 :hangs)) (throw (ex-info "a stopped fiber hangs" {:call nth-call})))
       (let [threw (try (close-all! (fibers/join fib)) (catch Throwable t t))]

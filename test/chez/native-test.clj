@@ -27,6 +27,8 @@
             [jolt.native.emit :as emit]
             [jolt.native.rt :as rt]
             [jolt.native :refer [defnative defextern]]))
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 
 (def failures (atom []))
 (defn fail! [msg] (swap! failures conj msg) (println "FAIL" msg))
@@ -1500,9 +1502,7 @@
   [stop! f]
   (let [waiting (promise) go (promise)
         fib (fibers/spawn (fn [] (f (fn [] (deliver waiting true) @go))))]
-    (deref waiting 5000 nil)
-    (stop! fib (ex-info "stopped" {}))
-    (deliver go true)
+    (stopped/stop-in-wait! stop! fib (ex-info "stopped" {}) waiting go)
     (try (fibers/join fib) (catch Throwable e (.getMessage e)))))
 (let [live (atom 0)
       alloc jolt.ffi/alloc

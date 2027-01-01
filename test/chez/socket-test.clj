@@ -694,6 +694,8 @@
 ;; close had freed: B, opened right after, is handed that number, and A's read
 ;; took B's bytes. A's fd stays reserved until its read has left.
 (require '[jolt.fibers :as fib])
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 (let [server (java.net.ServerSocket. 0 50 (java.net.InetAddress/getLoopbackAddress))
       port   (.getLocalPort server)
       a      (java.net.Socket. "127.0.0.1" port)
@@ -734,9 +736,7 @@
     (with-redefs-fn (into {v (stopping @v)} (map (fn [[v wrap]] [v (wrap @v)])) counted)
       (fn []
         (let [fiber (fib/spawn f)]
-          (deref waiting 5000 nil)
-          (stop! fiber (ex-info "stopped" {}))
-          (deliver go true)
+          (stopped/stop-in-wait! stop! fiber (ex-info "stopped" {}) waiting go)
           [(try (fib/join fiber) (catch Throwable e (ex-message e))) (count @open)])))))
 
 (let [loopback (java.net.InetAddress/getLoopbackAddress)

@@ -6,6 +6,8 @@
   (:require [jolt.mvn-http]
             [jolt.fibers :as fibers]
             [clojure.string :as str]))
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 
 ;; the functions under test are private; reach them through their vars.
 (def parse-url        (var jolt.mvn-http/parse-url))
@@ -244,7 +246,7 @@
                    (fn []
                      (let [fib (fibers/spawn (fn [] ((var jolt.mvn-http/tls-connect) "h" 443)))
                            held (deref waiting 5000 nil)]
-                       (when stop! (stop! fib (ex-info "stopped" {})))
+                       (when stop! (stopped/stop-in-wait! stop! fib (ex-info "stopped" {}) waiting go))
                        (deliver go true)
                        [held (try (map? (fibers/join fib)) (catch :default e (ex-message e))) @open])))))]
     (ok= [3 true #{1 2 3}] (left (fn []) nil) "tls: a connection holds its socket, context and SSL")

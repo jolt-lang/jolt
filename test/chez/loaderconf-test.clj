@@ -19,6 +19,8 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.core.async :as async]))
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 
 (def cases (atom []))
 (def failures (atom []))
@@ -358,12 +360,9 @@
           (let [fib (fibers/spawn load)]
             (deref waiting 5000 nil)
             (chk (str what ": the namespace was half made") (some? (find-ns 'libkill)))
-            (fibers/kill! fib (ex-info "killed" {}))
-            ;; go comes after: a wait that has its answer takes it and dies later, when the
-            ;; load may be whole
+            (stopped/stop-in-wait! fibers/kill! fib (ex-info "killed" {}) waiting go)
             (chk (str what ": the load was killed")
-                 (= "killed" (try (fibers/join fib 20000 nil) (catch :default e (ex-message e)))))
-            (deliver go true))))
+                 (= "killed" (try (fibers/join fib) (catch :default e (ex-message e))))))))
       (chk (str what ": a killed load left no partial namespace") (nil? (find-ns 'libkill)))))
   (let [d (root-dir "failed")
         _ (write! d "libfail.clj"

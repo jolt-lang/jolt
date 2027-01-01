@@ -6,6 +6,8 @@
             [jolt.fs :as fs]
             [jolt.scheme :as scm]
             [clojure.string :as str]))
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 
 (def failures (atom []))
 
@@ -526,9 +528,7 @@
         fib     (fibers/spawn (fn [] (process {:shutdown p/destroy-tree
                                                :pre-start-fn (fn [_] (deliver waiting true) @go)}
                                               "true")))]
-    (deref waiting 5000 nil)
-    (stop! fib (ex-info "stopped" {}))
-    (deliver go true)
+    (stopped/stop-in-wait! stop! fib (ex-info "stopped" {}) waiting go)
     (check-eq (str "a fiber " how " as it starts a process leaves no shutdown hook behind")
               [(try (fibers/join fib) (catch Throwable e (ex-message e)))
                (loop [n 200]
