@@ -174,13 +174,21 @@
 ;; again, so its body runs to the end on every tick.
 (define (count-to n) (let loop ((i 0)) (if (fx<? i n) (loop (fx+ i 1)) n)))
 (define quick-stage 'out)
+(define quick-entered 0)
 (ok "a quick section ends before an interrupt is delivered"
-    (sweep (lambda (m) (set! quick-stage 'out) void)
-           (lambda (m)
-             (let ((r (monitor-quick m (begin (set! quick-stage 'in) (count-to 60) (set! quick-stage 'out) 'body))))
-               (unless (eq? r 'body) (error 'quick "no value" r))
-               (count-to 200)))
-           (lambda (m) (and (free? m) (eq? quick-stage 'out)))))
+    (and (sweep (lambda (m) (set! quick-stage 'out) void)
+                (lambda (m)
+                  ;; sa-uvector-cas! is weak on arm64, so a timer tick between ldaxr and
+                  ;; stlxr can make monitor-quick refuse (#f) before entering.
+                  (let ((r (monitor-quick m (begin (set! quick-stage 'in)
+                                                   (set! quick-entered (fx+ quick-entered 1))
+                                                   (count-to 60)
+                                                   (set! quick-stage 'out)
+                                                   'body))))
+                    (unless (or (eq? r 'body) (eq? r #f)) (error 'quick "no value" r))
+                    (count-to 200)))
+                (lambda (m) (and (free? m) (eq? quick-stage 'out))))
+         (fx>? quick-entered 0)))
 (ok "a quick section inside a locking is refused, and the locking goes on"
     (sweep no-setup
            (lambda (m)
