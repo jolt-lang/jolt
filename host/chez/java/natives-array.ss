@@ -2093,7 +2093,7 @@
         (vector-for-each
          (lambda (proto pi)
            (unless (extend-impl-table? pi)
-             (let-values (((declared) (program-iface-methods (proto-iface-name proto)))
+             (let-values (((declared) (program-iface-methods proto))
                           ((names fns) (hashtable-entries pi)))
                (vector-for-each
                 (lambda (n f)

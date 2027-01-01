@@ -656,7 +656,8 @@
         ;; (the accumulators are plain seqs, the wrong representation).
         ;; A hinted-but-undestructured arity also rebuilds, to shed the
         ;; with-meta wrapper without changing the clause representation.
-        (let [pv `[~@(nth r 0)]
+        (let [m (meta ps)
+              pv (if m (with-meta `[~@(nth r 0)] m) `[~@(nth r 0)])
               lv `[~@(nth r 1)]]
           (if (empty? (nth r 1))
             `(~pv ~@body)

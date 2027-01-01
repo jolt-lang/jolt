@@ -1458,15 +1458,16 @@
 ;; Does the interface IFACE leave NAME abstract at ARGC arguments (java/iface-methods.ss)?
 (define (iface-abstract-method? iface name argc)
   (row-has? (hashtable-ref iface-abstract-methods iface #f) name argc))
-;; The methods of the jolt protocol KEY, the entries of its var's :sigs: a method's name
-;; there and the argument counts it has.
-(define (protocol-sigs key)
+;; The jolt protocol of KEY, its var's value, or #f when the var is another's by now.
+(define (protocol-of-key key)
   (let* ((i (proto-str-index key #\/))
          (cell (var-cell-lookup (substring key 0 i) (substring key (fx+ i 1) (string-length key))))
          (v (and cell (var-cell-root cell))))
-    (if (and v (jolt-protocol-value? v))
-        (seq->list (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))
-        '())))
+    (and v (jolt-protocol-value? v) v)))
+;; The methods of PROTOCOL, if there is one: the entries of its :sigs, each a method's name
+;; there and the argument counts it has.
+(define (protocol-sigs protocol)
+  (if protocol (seq->list (jolt-seq (jolt-get protocol (keyword #f "sigs") jolt-nil))) '()))
 (define (sig-name sig) (keyword-t-name (jolt-nth sig 0)))
 (define (sig-counts sig)
   (map (lambda (args) (fx- (jolt-count args) 1))
@@ -1475,26 +1476,37 @@
 ;; Two spellings of one munged name are one method.
 (define (protocol-method key name)
   (let* ((m (class-munge-name name))
-         (sig (find (lambda (sig) (string=? m (class-munge-name (sig-name sig)))) (protocol-sigs key))))
+         (sig (find (lambda (sig) (string=? m (class-munge-name (sig-name sig)))) (protocol-sigs (protocol-of-key key)))))
     (and sig (cons (sig-name sig) (sig-counts sig)))))
 (define object-class-name "java.lang.Object")
 (define (object-classes n) (make-list n object-class-name))
-;; Every method of an interface the program made as its class has them, (name result
-;; param ...) with the classes by name; none for any other class.
-(define (program-iface-methods iface)
-  (cond ((protocol-key-of-iface iface)
-         => (lambda (key)
-              (apply append (map (lambda (sig)
-                                   (let ((nm (class-munge-name (sig-name sig))))
-                                     (map (lambda (n) (cons nm (object-classes (fx+ n 1)))) (sig-counts sig))))
-                                 (protocol-sigs key)))))
-        ((hashtable-ref program-iface-rows iface #f)
-         => (lambda (declared)
-              (let ((methods (row-methods (car declared))) (classes (cdr declared)))
-                (if (jolt-nil? classes)
-                    (map (lambda (m) (cons (car m) (object-classes (fx+ (cdr m) 1)))) methods)
-                    (map (lambda (m cs) (cons (car m) (row-split cs ","))) methods (row-split classes " "))))))
-        (else '())))
+;; Every method of the protocol or definterface that KEY files, as its class has them,
+;; (name result param ...) with the classes by name; none for any other key. Listing a
+;; class's methods asks this of each of its interfaces, so the answer is kept, with what
+;; it was read from: a definition of the same name again is another.
+(define declared-methods-memo (make-hashtable string-hash string=?))
+(define (declared-methods key)
+  (let* ((protocol? (proto-key-qualified? key))
+         (source (if protocol? (protocol-of-key key) (hashtable-ref program-iface-rows key #f)))
+         (kept (and source (jolt-with-mutex rec-tbl-mu (hashtable-ref declared-methods-memo key #f)))))
+    (cond ((not source) '())
+          ((and kept (eq? (car kept) source)) (cdr kept))
+          (else
+           (let ((methods (if protocol? (protocol-declared-methods source) (definterface-methods source))))
+             (jolt-with-mutex rec-tbl-mu (hashtable-set! declared-methods-memo key (cons source methods)))
+             methods)))))
+(define (protocol-declared-methods protocol)
+  (apply append (map (lambda (sig)
+                       (let ((nm (class-munge-name (sig-name sig))))
+                         (map (lambda (n) (cons nm (object-classes (fx+ n 1)))) (sig-counts sig))))
+                     (protocol-sigs protocol))))
+(define (definterface-methods declared)
+  (let ((methods (row-methods (car declared))) (classes (cdr declared)))
+    (if (jolt-nil? classes)
+        (map (lambda (m) (cons (car m) (object-classes (fx+ (cdr m) 1)))) methods)
+        (map (lambda (m cs) (cons (car m) (row-split cs ","))) methods (row-split classes " ")))))
+;; The same of the class of an interface, by the class's name.
+(define (program-iface-methods iface) (declared-methods (or (protocol-key-of-iface iface) iface)))
 ;; Every method of a protocol is abstract.
 (define (protocol-abstract-method? key name argc)
   (let ((m (protocol-method key name))) (and m (memv argc (cdr m)) #t)))
@@ -1623,6 +1635,18 @@
                      acc)))
              '() heads))
 (def-var! "jolt.host" "type-body-plan" type-body-plan)
+;; The methods of those interfaces among KEYS whose definterface hints a class, as
+;; [name result param ...] vectors of class names, or nil: most types are of none.
+(def-var! "jolt.host" "hinted-interface-methods"
+  (lambda (keys)
+    (let ((ks (seq->list (jolt-seq keys))))
+      (if (exists (lambda (k)
+                    (let ((declared (hashtable-ref program-iface-rows k #f)))
+                      (and declared (not (jolt-nil? (cdr declared))))))
+                  ks)
+          (list->cseq (map (lambda (m) (apply jolt-vector m))
+                           (apply append (map program-iface-methods ks))))
+          jolt-nil))))
 ;; The name of the class a head's KEY files, when it is a final one, as the program's own
 ;; types are, or nil. No type has it for a super. An open class a type may name, to be an
 ;; instance of it (pprint's writers are java.io.Writer), which the reference leaves to proxy.

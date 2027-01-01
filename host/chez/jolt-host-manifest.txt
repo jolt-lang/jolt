@@ -190,6 +190,7 @@ gc-trip-bytes
 getenv
 group-by
 guarded-inline?
+hinted-interface-methods
 host-class-name?
 host-intern!
 host-ns-digest

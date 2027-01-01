@@ -3721,16 +3721,19 @@
     name
     argc))
 
-(define (protocol-sigs key)
+(define (protocol-of-key key)
   (let* ((i (proto-str-index key #\/))
          (cell (var-cell-lookup
                  (substring key 0 i)
                  (substring key (fx+ i 1) (string-length key))))
          (v (and cell (var-cell-root cell))))
-    (if (and v (jolt-protocol-value? v))
-        (seq->list
-          (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))
-        '())))
+    (and v (jolt-protocol-value? v) v)))
+
+(define (protocol-sigs protocol)
+  (if protocol
+      (seq->list
+        (jolt-seq (jolt-get protocol (keyword #f "sigs") jolt-nil)))
+      '()))
 
 (define (sig-name sig) (keyword-t-name (jolt-nth sig 0)))
 
@@ -3748,36 +3751,62 @@
          (sig (find
                 (lambda (sig)
                   (string=? m (class-munge-name (sig-name sig))))
-                (protocol-sigs key))))
+                (protocol-sigs (protocol-of-key key)))))
     (and sig (cons (sig-name sig) (sig-counts sig)))))
 
 (define object-class-name "java.lang.Object")
 
 (define (object-classes n) (make-list n object-class-name))
 
+(define declared-methods-memo
+  (make-hashtable string-hash string=?))
+
+(define (declared-methods key)
+  (let* ((protocol? (proto-key-qualified? key))
+         (source (if protocol?
+                     (protocol-of-key key)
+                     (hashtable-ref program-iface-rows key #f)))
+         (kept (and source
+                    (jolt-with-mutex
+                      rec-tbl-mu
+                      (hashtable-ref declared-methods-memo key #f)))))
+    (cond
+      ((not source) '())
+      ((and kept (eq? (car kept) source)) (cdr kept))
+      (else
+       (let ((methods (if protocol?
+                          (protocol-declared-methods source)
+                          (definterface-methods source))))
+         (jolt-with-mutex
+           rec-tbl-mu
+           (hashtable-set!
+             declared-methods-memo
+             key
+             (cons source methods)))
+         methods)))))
+
+(define (protocol-declared-methods protocol)
+  (apply
+    append
+    (map (lambda (sig)
+           (let ((nm (class-munge-name (sig-name sig))))
+             (map (lambda (n) (cons nm (object-classes (fx+ n 1))))
+                  (sig-counts sig))))
+         (protocol-sigs protocol))))
+
+(define (definterface-methods declared)
+  (let ((methods (row-methods (car declared)))
+        (classes (cdr declared)))
+    (if (jolt-nil? classes)
+        (map (lambda (m)
+               (cons (car m) (object-classes (fx+ (cdr m) 1))))
+             methods)
+        (map (lambda (m cs) (cons (car m) (row-split cs ",")))
+             methods
+             (row-split classes " ")))))
+
 (define (program-iface-methods iface)
-  (cond
-    ((protocol-key-of-iface iface) =>
-     (lambda (key)
-       (apply
-         append
-         (map (lambda (sig)
-                (let ((nm (class-munge-name (sig-name sig))))
-                  (map (lambda (n) (cons nm (object-classes (fx+ n 1))))
-                       (sig-counts sig))))
-              (protocol-sigs key)))))
-    ((hashtable-ref program-iface-rows iface #f) =>
-     (lambda (declared)
-       (let ((methods (row-methods (car declared)))
-             (classes (cdr declared)))
-         (if (jolt-nil? classes)
-             (map (lambda (m)
-                    (cons (car m) (object-classes (fx+ (cdr m) 1))))
-                  methods)
-             (map (lambda (m cs) (cons (car m) (row-split cs ",")))
-                  methods
-                  (row-split classes " "))))))
-    (else '())))
+  (declared-methods (or (protocol-key-of-iface iface) iface)))
 
 (define (protocol-abstract-method? key name argc)
   (let ((m (protocol-method key name)))
@@ -3951,6 +3980,21 @@
     heads))
 
 (def-var! "jolt.host" "type-body-plan" type-body-plan)
+
+(def-var!
+  "jolt.host"
+  "hinted-interface-methods"
+  (lambda (keys)
+    (let ((ks (seq->list (jolt-seq keys))))
+      (if (exists
+            (lambda (k)
+              (let ((declared (hashtable-ref program-iface-rows k #f)))
+                (and declared (not (jolt-nil? (cdr declared))))))
+            ks)
+          (list->cseq
+            (map (lambda (m) (apply jolt-vector m))
+                 (apply append (map program-iface-methods ks))))
+          jolt-nil))))
 
 (def-var!
   "jolt.host"

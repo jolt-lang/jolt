@@ -733,6 +733,35 @@
               [(spec (first above) ['& (gensym "more")])]
               (map (fn [n] (spec n [])) above)))))
 
+;; ARGV with the ^long or ^double of the method name NM, which casts the method's result
+;; there as it does a fn's. Any other hint casts none.
+(defn- result-hinted [argv nm]
+  (let [tag (:tag (meta nm))]
+    (if (contains? #{"long" "double"} (str tag)) (vary-meta argv assoc :tag tag) argv)))
+
+;; The method SPEC with the hints of the interface method it is, of METHODS, the
+;; [name result param ...] classes of jolt.host/hinted-interface-methods: the reference
+;; has a method without hints adopt the one it matches. Only a hint that casts is added:
+;; a ^long or ^double result, a ^long, ^double or ^int param. Of several that match, which
+;; a count does not tell apart, none is adopted, and one with a rest param matches none.
+(defn- interface-hinted [methods spec]
+  (let [nm (first spec) argv (nth spec 1)
+        found (filter (fn [m] (and (= (first m) (name nm)) (= (count m) (inc (count argv))))) methods)
+        row (first found)
+        hinted (fn [casts x class]
+                 (if (and (contains? casts class) (symbol? x) (nil? (:tag (meta x))))
+                   (vary-meta x assoc :tag (symbol class))
+                   x))]
+    (if (and row (every? (fn [m] (= m row)) found) (not (some (fn [p] (= p (quote &))) argv)))
+      (with-meta (list* (hinted #{"long" "double"} nm (nth row 1))
+                        (with-meta (into [(first argv)]
+                                         (map (fn [p class] (hinted #{"long" "double" "int"} p class))
+                                              (rest argv) (drop 2 row)))
+                          (meta argv))
+                        (drop 2 spec))
+        (meta spec))
+      spec)))
+
 ;; A type's body as deftype, defrecord and reify define it, from its GROUPS
 ;; (impl-groups), once the reference would take it (jolt.host/type-body-plan):
 ;; [heads by-name], HEADS a [key [[name written] ...]] per group, the methods filed under
@@ -747,7 +776,11 @@
           counts (fn [nm] (map (fn [s] (dec (count (nth s 1)))) (get by-name nm)))
           heads (mapv (fn [g] (into [(checked-protocol-key (first g))] (names (rest g)))) groups)
           final (some (fn [h] (jolt.host/final-class-name (first h))) heads)
-          plan (jolt.host/type-body-plan heads (mapv (fn [nm] (into [nm] (counts nm))) (names specs)) record?)]
+          plan (jolt.host/type-body-plan heads (mapv (fn [nm] (into [nm] (counts nm))) (names specs)) record?)
+          methods (jolt.host/hinted-interface-methods (mapv first heads))
+          by-name (if methods
+                    (reduce-kv (fn [m nm specs] (assoc m nm (mapv (fn [s] (interface-hinted methods s)) specs))) {} by-name)
+                    by-name)]
       (when final (type-body-error (str "only interfaces are supported, had: " final)))
       (when (nth plan 0) (type-body-error (nth plan 0)))
       [(mapv (fn [h]
@@ -951,7 +984,7 @@
 (defn- field-method-clause [fields typed bind spec]
   (let [;; each _ param gets a name of its own, so two of them don't collide on the
         ;; field binds, and so does the instance when a later param takes its name
-        raw (mapv (fn [p] (if (= p (quote _)) (gensym "_p") p)) (nth spec 1))
+        raw (mapv (fn [p] (if (= p (quote _)) (with-meta (gensym "_p") (meta p)) p)) (nth spec 1))
         raw (if (some (fn [p] (= p (first raw))) (rest raw)) (assoc raw 0 (gensym "_p")) raw)
         dp (destructured-params raw)
         argv (nth dp 0)
@@ -983,12 +1016,14 @@
 (defn- deftype-method-clause [tname fields spec]
   (field-method-clause fields (fn [inst] (this-typed inst tname)) deftype-field-bind spec))
 
-;; A method's arglist, marked so the analyzer knows the fn is a method of class CLS
-;; rather than a fn: the reference's NewInstanceMethod has no 20-param limit
+;; The arglist ARGV of the method SPEC, marked so the analyzer knows the fn is a method of
+;; class CLS rather than a fn: the reference's NewInstanceMethod has no 20-param limit
 ;; (jolt.analyzer.hints/arglist-type-method?), a reify inside it is named by CLS
-;; (jolt.analyzer.objx), and a stack trace names its frame CLS and NM.
-(defn- method-arglist [argv cls nm]
-  (vary-meta argv assoc :jolt/type-method true :jolt/objx cls :jolt/method nm))
+;; (jolt.analyzer.objx), and a stack trace names its frame CLS and the method. A hint on
+;; the arglist itself is none to the reference.
+(defn- method-arglist [argv cls spec]
+  (vary-meta (result-hinted (vary-meta argv dissoc :tag) (first spec)) assoc
+             :jolt/type-method true :jolt/objx cls :jolt/method (name (first spec))))
 
 ;; inline impls register for dispatch but are NOT extenders of the
 ;; protocol (the JVM compiles them into the class) — register-inline-method,
@@ -996,8 +1031,8 @@
 ;; each the merged fn BY-NAME has for that name, its clauses made by CLAUSE from the specs.
 (defn- inline-impl-registrations [tname clause heads by-name]
   (let [cls (type-class-name tname)
-        method-clause (fn [nm spec] (let [c (clause spec)] (cons (method-arglist (first c) cls nm) (rest c))))
-        clauses (reduce-kv (fn [m nm specs] (assoc m nm (mapv (fn [spec] (method-clause nm spec)) specs))) {} by-name)]
+        method-clause (fn [spec] (let [c (clause spec)] (cons (method-arglist (first c) cls spec) (rest c))))
+        clauses (reduce-kv (fn [m nm specs] (assoc m nm (mapv method-clause specs))) {} by-name)]
     (mapcat (fn [[key names]]
               (cons `(register-inline-protocol! ~(name tname) ~key)
                     (map (fn [[nm written]]
@@ -1347,11 +1382,17 @@
 ;; body expression ("Unsupported binding form: (.read src buf off ...)").
 ;; reify wants one (name [params*] body*) per arity and groups same-named specs
 ;; into a multi-arity fn, so both shapes flatten to the same list here. `this` is
-;; implicit in a proxy body and explicit in a reify one, hence the cons.
-(defn- proxy-arity-specs [m]
-  (let [nm (first m)
+;; implicit in a proxy body and explicit in a reify one, hence the cons. HINTED are the
+;; methods of its interfaces with hints (interface-hinted): the reference has those
+;; classes alone, and a hint on a name here is none to it.
+(defn- proxy-arity-specs [hinted m]
+  (let [nm (vary-meta (first m) dissoc :tag)
         arities (if (vector? (second m)) [(rest m)] (rest m))]
-    (map (fn [a] (list* nm (vec (cons 'this (first a))) (rest a))) arities)))
+    (map (fn [a]
+           (let [ps (mapv (fn [p] (if (symbol? p) (vary-meta p dissoc :tag) p)) (first a))
+                 spec (interface-hinted hinted (list* nm (vec (cons 'this ps)) (rest a)))]
+             (list* nm (result-hinted (nth spec 1) (first spec)) (drop 2 spec))))
+         arities)))
 
 ;; The key a proxy has the class or interface S under. A proxy is a subclass.
 (defn- proxy-super-key [s]
@@ -1393,7 +1434,8 @@
                                                (str "Method '" nm "' redefined")))
                                    (conj seen nm))))
                              #{} methods)
-                     (seq (apply concat (map proxy-arity-specs methods))))
+                     (let [hinted (jolt.host/hinted-interface-methods (mapv proxy-super-key supers))]
+                       (seq (mapcat (fn [m] (proxy-arity-specs hinted m)) methods))))
            clauses {} order []]
       (if (empty? specs)
         ;; the defining ns names the generated class (proxy-name), as on the JVM
@@ -1459,7 +1501,7 @@
         body (drop 2 spec)
         used (body-sym-names (concat dlets body))
         body (if (seq dlets) (list (list* 'clojure.core/let dlets body)) body)]
-    (cons (method-arglist (with-meta argv (meta params)) cls (name (first spec)))
+    (cons (method-arglist (with-meta argv (meta params)) cls spec)
           (method-recur-body argv used body))))
 
 ;; make-reified-at is a fn (clojure.core). The site's SHAPE — its method names and
