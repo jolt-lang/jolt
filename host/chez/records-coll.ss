@@ -1022,7 +1022,8 @@
 (define (set-jrec-enum-constant-test! f) (set! jrec-enum-constant? f))
 (let ((pred (lambda (x) (and (jrec? x) (not (jrec-enum-constant? x))))))
   (register-pr-str-arm! pred (lambda (x) (jrec-pr x #f)))
-  (register-pr-readable-arm! pred (lambda (x) (jrec-pr x #t))))
+  (register-pr-readable-arm! pred (lambda (x) (jrec-pr x #t)))
+  (register-pr-stream-arm! pred (lambda (p x) (jrec-pr-to! p x (jolt-pr-readable?)))))
 
 ;; only a defrecord is a map (Clojure: a record IS an associative map); a bare
 ;; deftype is not. coll? additionally covers a deftype implementing a collection

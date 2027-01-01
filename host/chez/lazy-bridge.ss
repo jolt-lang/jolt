@@ -488,8 +488,13 @@
   (lambda (x) (if (jolt-print-hash?) "#"
                   (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-pr-readable s))))))
 (register-pr-stream-arm! jolt-lazyseq?
-  (lambda (p x) (if (jolt-print-hash?) (put-string p "#")
-                    (let ((s (jolt-seq x))) (if (jolt-nil? s) (put-string p "()") (pr-to! p s))))))
+  (lambda (p x)
+    (if (jolt-print-hash?)
+        (put-string p "#")
+        (with-deeper-print
+          (put-string p "(")
+          (pr-seq-body-to! p (jolt-seq x))
+          (put-string p ")")))))
 (register-str-render! jolt-lazyseq?
   (lambda (x) (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-str-render-one s)))))
 

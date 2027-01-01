@@ -4726,10 +4726,11 @@
 ;; Writer whose text lands in a port is printed into that port directly: *out*
 ;; and the other port-writers, and a char-writer (io/writer, FileWriter,
 ;; OutputStreamWriter, BufferedWriter). Any other Writer -- a StringWriter, a
-;; proxy or reify, a PrintWriter shim -- gets a port of its own whose blocks go to
+;; proxy or reify, a PrintWriter shim -- gets a port of its own whose writes go to
 ;; the Writer's write method, so a proxy java.io.Writer sees the output through
-;; its own methods. A pending surrogate half (sink-text) keeps the plain write
-;; path, which knows how to pair it.
+;; its own methods, one write per printed token as the JVM printer does. A pending
+;; surrogate half (sink-text) keeps the plain write path, which knows how to pair
+;; it.
 ;;
 ;; While a print is under way, pr-sink holds (port . writer): a user print-method
 ;; reached mid-stream is handed that Writer, as on the JVM, with the port flushed
@@ -4741,13 +4742,43 @@
          (cond ((string=? tag "port-writer") (port-writer-port w))
                ((string=? tag "char-writer") (char-writer-live-port w))
                (else #f)))))
+;; Can W observe individual write calls? A plain StringWriter, port-writer,
+;; char-writer or StringBuilder/Buffer cannot; a PrintWriter can only when its
+;; target chain reaches something that can (a proxy/reify Writer, PipedWriter,
+;; PrintStream, ...).
+(define (writer-observable? w)
+  (cond ((not (jhost? w)) #t)
+        ((string=? (jhost-tag w) "print-writer") (writer-observable? (pw-target w)))
+        ((or (string=? (jhost-tag w) "writer")
+             (string=? (jhost-tag w) "port-writer")
+             (string=? (jhost-tag w) "char-writer")
+             (sb-jhost? w)) #f)
+        (else #t)))
+(define (writer-write-slice! w s start count)
+  (when (fx>? count 0)
+    (record-method-dispatch w "write" (jolt-list (substring s start (fx+ start count)))))
+  count)
 (define (writer-block-port w)
-  (parameterize ((custom-port-buffer-size 4096))
-   (make-custom-textual-output-port "print-method"
-    (lambda (s start count)
-      (record-method-dispatch w "write" (jolt-list (substring s start (fx+ start count))))
-      count)
-    #f #f #f)))
+  ;; Observable writers (proxy/reify Writer, PrintWriter over one, ...) get an
+  ;; unbuffered port so every put-string/put-char lands immediately as its own
+  ;; write call, matching JVM Clojure's per-token granularity (a larger buffer
+  ;; coalesces a whole printed value into one write, visible to a Writer that
+  ;; inspects writes, e.g. a bounded printer). Sealed host writers (StringWriter,
+  ;; PrintWriter over StringWriter/port) keep a 4096-char block buffer so bulk
+  ;; printing stays fast.
+  (if (writer-observable? w)
+      (or (sa-make-output-port "print-method"
+            (lambda (c) (record-method-dispatch w "write" (jolt-list (string c))))
+            (lambda (s start count) (writer-write-slice! w s start count))
+            void void void)
+          (parameterize ((custom-port-buffer-size 1))
+            (make-custom-textual-output-port "print-method"
+              (lambda (s start count) (writer-write-slice! w s start count))
+              #f #f #f)))
+      (parameterize ((custom-port-buffer-size 4096))
+        (make-custom-textual-output-port "print-method"
+          (lambda (s start count) (writer-write-slice! w s start count))
+          #f #f #f))))
 ;; *print-dup*, read by the print entries below and in the section further on
 (define pd-flag-cell (jolt-var "clojure.core" "*print-dup*"))
 (define (print-dup-on?) (jolt-truthy? (var-cell-deref pd-flag-cell)))

@@ -1248,15 +1248,6 @@
            :jvm "[97 101]"
            :jolt "[97 -1]"}
    :note "Every text shorter than the buffer is taken whole on the JVM too. Reading the StringReader behind the wrapper's back, or closing it, mid-text is the only way to tell."}
-  ;; One value's printed text reaches a Writer as one write.
-  {:category :printer-model
-   :behavior "the calls a Writer bound to *out* receives while one value prints readably, e.g. (pr \"a\") or (prn [1 2])"
-   :jvm "one per piece print-method emits: the quotes and each character of a string, each bracket, element and separator of a collection"
-   :jolt "one write of the value's whole text"
-   :check {:expr "(let [log (atom 0)] (binding [*out* (proxy [java.io.Writer] [] (write ([x] (swap! log inc)) ([x o l] (swap! log inc))) (append ([x] (swap! log inc) this)) (flush []) (close []))] (pr [1 2])) @log)"
-           :jvm "5"
-           :jolt "1"}
-   :note "Between values the calls match: each argument of print/pr/println/prn is its own write, the space and the newline are appends, and PrintWriter.printf writes each Formatter piece. The text is identical; only a Writer that logs its calls can tell. jolt renders a value in the host printer, which is also what keeps pr-str fast, rather than walking print-method once per element."}
   ;; defonce takes a docstring, as def does; the JVM's defonce is [name expr] only.
   {:category :permissive
    :behavior "(defonce name \"doc\" init) — the (def sym doc-string? init) shape, on defonce"

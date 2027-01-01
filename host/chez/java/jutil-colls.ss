@@ -249,7 +249,21 @@
       (cond ((null? xs) (reverse acc))
             ((and lim (fx>=? i lim)) (reverse (cons "..." acc)))
             (else (loop (cdr xs) (fx+ i 1) (cons (render (car xs)) acc)))))))
+(define (jutil-pr-to! p x)
+  (if (not (jolt-pr-readable?))
+      (put-string p (jolt-object-repr x #f))
+      (let* ((te (jutil-tag-entry x)) (kind (vector-ref te 0)))
+        (if (jolt-print-hash?)
+            (put-string p "#")
+            (with-deeper-print
+              (let ((xs ((vector-ref te 1) x)))
+                (case kind
+                  ((map) (pr-list-entries-to! p xs jutil-ek jutil-ev))
+                  ((set entries) (pr-list-elements-to! p xs "#{" "}"))
+                  ((ralist) (pr-list-elements-to! p xs "[" "]"))
+                  (else (pr-list-elements-to! p xs "(" ")")))))))))
 (register-pr-readable-arm! jutil-equiv-coll? jutil-pr)
+(register-pr-stream-arm! jutil-equiv-coll? jutil-pr-to!)
 
 ;; ---- rebuilding one as code ----------------------------------------------------
 ;; The shims a collection embedded in code (eval of a form holding one, or a
@@ -339,6 +353,8 @@
 (register-str-render! proxy-coll-kind (lambda (x) (proxy-call x "toString")))
 (register-pr-readable-arm! proxy-equiv-kind
   (lambda (x) (if (jolt-pr-readable?) (jutil-pr (jreify-delegate x)) (jolt-object-repr x #f))))
+(register-pr-stream-arm! proxy-equiv-kind
+  (lambda (p x) (if (jolt-pr-readable?) (jutil-pr-to! p (jreify-delegate x)) (put-string p (jolt-object-repr x #f)))))
 
 ;; A base whose own methods call one a subclass overrides — LinkedHashMap's put
 ;; asking removeEldestEntry — is told which proxy stands over it, so that call
