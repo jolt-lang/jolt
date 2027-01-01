@@ -1383,7 +1383,7 @@
 ;;
 ;; [1 2], an (ArrayList. [1 2]) and a program's own List of the two are one key, as are a
 ;; record and a map with its entries, so a collection is hashed by its hashCode, the one
-;; hash that all of those share, mixed as a string's is. A vector, map, set or record
+;; hash that all of those share, spread as HashMap.hash does. A vector, map, set or record
 ;; keeps it (natives-misc.ss). Among the other values equal ones have one hasheq.
 ;; a hasheq as the table takes it: nonnegative, in 30 bits
 (define-syntax hm-spread-hasheq
