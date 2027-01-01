@@ -185,6 +185,14 @@
   (if-let [l (and (trace-frames?) (node-line node))]
     (str "#|" (marker-head l) (or (inline-chain-suffix node) "") "|# " s)
     s))
+;; Is S, emitted code, an expression that runs, and not a name or a constant? One starts
+;; with a parenthesis, or with the marker with-site writes before it.
+(defn expression-text? [s] (or (str/starts-with? s "(") (str/starts-with? s "#|")))
+;; NODE's call, whose operands BINDS, the text of a let*'s bindings, evaluates ahead of
+;; it. The calls among them carry markers of their own, so the call takes its line again:
+;; the nearest marker behind it would be the last operand's.
+(defn with-operands [node binds call]
+  (str "(let* (" binds ") " (with-site node call) ")"))
 
 ;; Source-map registration for a fn def: one hashtable insert at definition time,
 ;; no per-call cost, so a backtrace can name a frame ns/name (file:line) instead of
@@ -324,6 +332,26 @@
 ;; {:fields [field keys in slot order] :casts [a hint casts it?] or nil}. A field read
 ;; or write the layout puts where the deftype macro put it is a bare slot access.
 (def ^:dynamic *proven-recs* {})
+(defn- dissoc-present [m ms]
+  (if (empty? m) m (apply dissoc m ms)))
+(defn with-shadowed
+  "Calls emit-form with the locals in names taken out of *known-procs*,
+  *self-recs*, and *proven-recs*: a form that binds one may hold any value in
+  it. Its inits are covered too, where the name can still be the outer binding.
+  A use there only loses its direct form."
+  [names emit-form]
+  (if (and (empty? *known-procs*) (empty? *self-recs*) (empty? *proven-recs*))
+    (emit-form)
+    (let [ms (mapv munge-name names)
+          kp (dissoc-present *known-procs* ms)
+          sr (dissoc-present *self-recs* ms)
+          pr (dissoc-present *proven-recs* ms)]
+      (if (and (= (count kp) (count *known-procs*))
+               (= (count sr) (count *self-recs*))
+               (= (count pr) (count *proven-recs*)))
+        (emit-form)
+        (binding [*known-procs* kp *self-recs* sr *proven-recs* pr]
+          (emit-form))))))
 ;; When set (in the :def emit path), the def's direct named init is emitted with
 ;; a qualified letrec binding (ns/name) so Chez reports a unique per-var frame
 ;; name — no collisions across namespaces — and that name is what the source

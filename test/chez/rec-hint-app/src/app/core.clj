@@ -23,6 +23,16 @@
 ;; the enclosing one found
 (defn nest [^Point a] (fn [^Vec2 b] (fn [^Point c] [(:x a) (:y b) (:y c)])))
 
+;; So is a field's: the constructor stores what it is given.
+(defprotocol Area (area [s]))
+(defrecord Sq [side] Area (area [_] (* side side)))
+(defrecord Tri [b h] Area (area [_] (/ (* b h) 2)))
+(defrecord Holder [^Point p ^Sq s])
+(defn held [^Holder h] (:y (:p h)))
+(defn held-rec? [^Holder h] (record? (:p h)))
+(defn held-area [^Holder h] (area (:s h)))
+(defn swapped [p s] (:y (:p (->Holder p s))))
+
 (defn -main [& _]
   (println (px (opaque {:x 1 :y 2})))
   (println (px (opaque nil)))
@@ -38,5 +48,9 @@
   (println (((nest (opaque (->Point 7 8))) (opaque {:y :w})) (opaque {:y :z})))
   (println (((nest (opaque (->Point 7 8))) (opaque (->Vec2 3.0 4.0))) (opaque nil)))
   (println (((nest (opaque (->Point 7 8))) (opaque (->Vec2 3.0 4.0))) (opaque (->Point 5 6))))
+  (println (held (opaque (->Holder {:y 5} nil))) (held (opaque (->Holder nil nil)))
+           (held (opaque (->Holder (->Sq 3) nil))) (held (opaque (->Holder (->Point 1 2) nil))))
+  (println (held-rec? (opaque (->Holder {:y 5} nil))) (held-area (opaque (->Holder nil (->Tri 3 4))))
+           (held-area (opaque (->Holder nil (->Sq 3)))) (swapped {:y :sw} nil))
   ;; and a value the hint holds for still reads its fields
   (println (px (opaque (->Point 7 8))) (len2 (opaque (->Vec2 3.0 4.0)))))

@@ -92,7 +92,7 @@
                             "java.lang.ClassCastException"))))
     (cond
       ((i/o-file-does-not-exist-error? c) "java.io.FileNotFoundException")
-      ((i/o-error? c) "java.io.IOException")
+      ((or (i/o-error? c) (closed-port-fault? c)) "java.io.IOException")
       ((has? "out of memory") "java.lang.OutOfMemoryError")
       ((or (has? "is not a valid index") (has? "are not valid start/end indices") (has? "is out of range"))
        (cond ((memq who string-index-whos) "java.lang.StringIndexOutOfBoundsException")
@@ -144,19 +144,26 @@
          (and (string? m) (fault-template-has? m "failed on ~s: ")
               (list? irr) (= (length irr) 2) (port? (car irr)) (string? (cadr irr))
               (cadr irr)))))
+;; A read or a write on a closed port. The stream over it is closed then, so no stream
+;; method has to ask first.
+(define (closed-port-fault? c)
+  (and (message-condition? c)
+       (equal? (condition-message c) "not permitted on closed port ~s")))
 ;; A wrong-arity application, which Chez refuses at the callee's entry: the
-;; irritants are the argument count and the procedure. The fixed-arity invoke
-;; helpers (seq.ss jolt-invoke-tN) leave the check to Chez, so this is the
-;; ArityException a wrong-arity call to a Clojure fn throws, and it gets the
-;; JVM's message, naming the fn the way jolt-proc-arity-error does.
-(define (arity-fault-message c)
+;; irritants, the argument count and the procedure, or #f for another fault. The
+;; fixed-arity invoke helpers (seq.ss jolt-invoke-tN) leave the check to Chez, so
+;; this is the ArityException a wrong-arity call to a Clojure fn throws, and it
+;; gets the message and the fields jolt-proc-arity-error gives it.
+(define (arity-fault c)
   (and (message-condition? c) (irritants-condition? c)
        (let ((m (condition-message c)) (irr (condition-irritants c)))
          (and (string? m) (fault-template-has? m "incorrect number of arguments")
               (list? irr) (= (length irr) 2)
               (fixnum? (car irr)) (procedure? (cadr irr))
-              (string-append "Wrong number of args (" (jvm-arity-count (car irr))
-                             ") passed to: " (jolt-proc-arity-name (cadr irr)))))))
+              irr))))
+(define (arity-fault-message c)
+  (let ((a (arity-fault c)))
+    (and a (jolt-arity-message (jolt-proc-arity-name (cadr a)) (car a)))))
 ;; A value of the wrong type reaching a host primitive. Chez raises "~s is not a
 ;; fixnum" (a string, a real number, of type ~s) with the value and, for a record
 ;; accessor, the record type; the class that stands for what was wanted makes it
@@ -225,6 +232,7 @@
         (array-index-fault-message c)
         (array-cast-miss-fault-message c)
         (port-errno-fault-message c)
+        (and (closed-port-fault? c) "Stream closed")
         (unbound-variable-fault-message c)
         (wrong-type-fault-message c)
         (condition->message-string c))))
@@ -255,9 +263,11 @@
 ;; continuation holds none of the program's frames; the patched kernel saves
 ;; the frames under the faulting one and hands them over as the error's extra
 ;; irritant, (msg (k)) (chez-patches/0016). Any other condition, and a fault on
-;; a kernel without the patch, reads its raise-time continuation as before.
+;; a kernel without the patch, reads its raise-time continuation; #f for one that
+;; carries none.
 (define (jolt-condition-frames c)
-  (or (jolt-fault-saved-frames c) (condition-continuation c)))
+  (or (jolt-fault-saved-frames c)
+      (and (continuation-condition? c) (condition-continuation c))))
 (define (jolt-fault-saved-frames c)
   (and (message-condition? c) (irritants-condition? c)
        (equal? (condition-message c) "~?.  Some debugging context lost")
@@ -286,19 +296,21 @@
             (jolt-throw-sitep (jolt-live-site)))
           (let* ((m (fault-meant c))
                  (t (jolt-host-throwable (fault-class m) (fault-message m)))
-                 (saved (jolt-fault-saved-frames c)))
-            ;; A memory fault's own frames (chez-patches/0016) are its stack
-            ;; trace, not the catch's: the construction above captured the
-            ;; stack as the catch sees it, after the fault's frames are gone.
-            (when saved
-              (jolt-ex-info-record-capture-set! t (cons saved (jolt-throw-site))))
+                 (arity (arity-fault m))
+                 (frames (jolt-condition-frames c)))
+            (when arity
+              (jolt-ex-info-record-error-offset-set! t (jolt-arity-detail (cadr arity) (car arity))))
+            ;; Its stack trace is the raise's, not the catch's: the construction
+            ;; above captured the stack as the catch sees it, after the frames
+            ;; between the two are gone. And the thread is now handling t, raised
+            ;; where c was: a catch that does not match rethrows it, and
+            ;; jolt-throw keeps this capture for a rethrow rather than starting
+            ;; the trace at the catch.
+            (when frames
+              (jolt-ex-info-record-capture-set! t (cons frames (jolt-throw-site)))
+              (jolt-throw-cont (cons t frames)))
             (hashtable-set! fault-throwables c t)
             (hashtable-set! fault-conditions t c)
-            ;; The thread is now handling t, raised where c was: a catch that
-            ;; does not match rethrows it, and jolt-throw keeps this capture
-            ;; for a rethrow rather than starting the trace at the catch.
-            (when (continuation-condition? c)
-              (jolt-throw-cont (cons t (jolt-condition-frames c))))
             t)))))
 
 (set! jolt-fault->throwable jolt-fault-throwable)

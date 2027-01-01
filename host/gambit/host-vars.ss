@@ -51,23 +51,27 @@
 (def-var! "clojure.core" "flush"
   (lambda args (force-output) jolt-nil))
 
+;; The next line of standard input, its \n or \r\n stripped; an empty one that a \r ends
+;; comes with its end (io-streams.ss stdin-line-ended).
 (def-var! "clojure.core" "__stdin-read-line"
-  (lambda args
+  (lambda ()
     (let ((l (read-line)))
-      (if (eof-object? l) jolt-nil l))))
+      (cond ((eof-object? l) jolt-nil)
+            ((string=? l "\r") "\r\n")
+            ((and (fx>? (string-length l) 0)
+                  (char=? (string-ref l (fx- (string-length l) 1)) #\return))
+             (substring l 0 (fx- (string-length l) 1)))
+            (else l)))))
 
-;; ...with its terminator.
-(def-var! "clojure.core" "__stdin-read-raw-line"
-  (lambda args
-    (let ((l (read-line (current-input-port) #\newline #t)))
-      (if (eof-object? l) jolt-nil l))))
-
-;; One character, or nil at end of input: what has arrived, as a .read of *in*
-;; wants it (the Chez seam takes every character already there).
+;; The characters that have arrived, up to a line's end, or nil at the end of input: the
+;; first is waited for, as a .read of *in* wants it.
 (def-var! "clojure.core" "__stdin-read-chunk"
-  (lambda args
-    (let ((c (read-char)))
-      (if (eof-object? c) jolt-nil (string c)))))
+  (lambda ()
+    (let loop ((c (read-char)) (acc '()))
+      (cond
+        ((eof-object? c) (if (null? acc) jolt-nil (list->string (reverse acc))))
+        ((and (not (char=? c #\newline)) (char-ready?)) (loop (read-char) (cons c acc)))
+        (else (list->string (reverse (cons c acc))))))))
 
 (def-var! "clojure.core" "__stdin-ready?"
   ;; char-ready? is #t at end of input; the JVM's ready is false there.
@@ -192,20 +196,13 @@
         (cond ((null? as) (prev obj))
               (((caar as) obj) ((cdar as) obj))
               (else (loop (cdr as))))))))
-;; The list ends in "Object", as every other value's tags do, so a protocol
-;; extended to Object reaches a value whose tags-fn doesn't name it.
-(define (jt-jolt-strs->list v)
-  (let loop ((s (jolt-seq v)) (acc '()))
-    (if (jolt-nil? s)
-        (reverse (if (member "Object" acc) acc (cons "Object" acc)))
-        (loop (jolt-seq (jolt-rest s)) (cons (jolt-first s) acc)))))
 (def-var! "clojure.core" "__register-class!"
   (lambda (pred class-fn tags-fn)
     (let ((p (lambda (x) (jolt-truthy? (seam-invoke1 pred x)))))
       (register-class-arm-checked! p (lambda (x) (seam-invoke1 class-fn x)))
       (set! jt-user-value-tags-arms
             (append jt-user-value-tags-arms
-                    (list (cons p (lambda (x) (jt-jolt-strs->list (seam-invoke1 tags-fn x))))))))
+                    (list (cons p (lambda (x) (lib-class-tags (seam-invoke1 class-fn x) (seam-invoke1 tags-fn x))))))))
     jolt-nil))
 
 ;; The library seam for instance?, the same contract as Chez's
@@ -271,9 +268,9 @@
 ;; Registering one, on the other hand, is a request this target cannot honor.
 (def-var! "clojure.core" "tap>" (lambda (x) #f))
 
-;; The reader consults this map; empty is the truth here, not a missing name.
-;; empty-pmap is a VALUE, not a constructor — calling it applies the map
-(def-var! "clojure.core" "default-data-readers" empty-pmap)
+;; clojure.edn consults this map. A Date cannot exist here, so #inst is not in it.
+(def-var! "clojure.core" "default-data-readers"
+  (jolt-hash-map (jolt-symbol #f "uuid") (lambda (s) (jolt-uuid-from-string s))))
 
 ;; ---- host errors carry a class and a message --------------------------------
 ;; Gambit has no arity introspection (see procedure-arity-mask in
@@ -465,7 +462,8 @@
          (gambit-delay-value-set! d v)
          (gambit-delay-state-set! d 'ready)
          v)))))
-(def-var! "clojure.core" "make-delay" (lambda (thunk) (make-gambit-delay thunk 'pending jolt-nil)))
+(define (jolt-make-delay thunk) (make-gambit-delay thunk 'pending jolt-nil))
+(def-var! "clojure.core" "make-delay" jolt-make-delay)
 (def-var! "clojure.core" "delay?" gambit-delay?)
 (let ((pre jolt-deref))
   (set! jolt-deref

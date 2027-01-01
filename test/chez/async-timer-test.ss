@@ -329,14 +329,14 @@
     (let loop ((i 0))
       (or (= i 20)
           (let ((t0 (mono-ns)))
-            (jolt-thread-sleep-ms+ns 0 100000)
+            (jolt-thread-sleep-ms 1/10)
             (and (>= (- (mono-ns) t0) 100000) (loop (+ i 1)))))))
 ;; and not rounded up to a whole millisecond, which would make it cost what
 ;; sleep(1) costs
 (ok "10d. and not stretched to a millisecond either"
     (in-some-round?
       (lambda ()
-        (let ((m (paired-medians (lambda () (jolt-thread-sleep-ms+ns 0 100000))
+        (let ((m (paired-medians (lambda () (jolt-thread-sleep-ms 1/10))
                                  (lambda () (jolt-thread-sleep-ms 1))
                                  31)))
           (or (< (car m) (* 3/4 (cdr m)))

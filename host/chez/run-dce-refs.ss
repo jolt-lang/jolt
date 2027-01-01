@@ -99,6 +99,7 @@
   (let ((skip? (lambda (f)
                  (or (and (fx>? (string-length f) 4)
                           (string=? (substring f 0 4) "run-"))
+                     (string=? f "corpus-built.ss")   ; corpus test driver helper
                      (string=? f "dce.ss")            ; this gate's own machinery
                      (string=? f "emit-image.ss")     ; compiler-image emitter
                      (and (fx>? (string-length f) 5)
@@ -661,8 +662,8 @@
   (let ((ns (dce-fqn-ns ref)))
     (or (not ns)
         (and (member ns '("clojure.core" "jolt.host" "clojure.java.io" "jolt.profile" "jolt.main"
-                          "jolt.analyzer" "jolt.ir" "jolt.op-registry")) #t)
-        (exists (lambda (pre) (bld-prefix-of? pre ns)) '("jolt.backend-scheme" "jolt.passes"))
+                          "jolt.ir" "jolt.op-registry")) #t)
+        (exists (lambda (pre) (bld-prefix-of? pre ns)) '("jolt.analyzer" "jolt.backend-scheme" "jolt.passes"))
         (char=? (string-ref ref (+ (string-length ns) 1)) #\*))))
 (define (bld-prefix-of? pre s)
   (and (>= (string-length s) (string-length pre))

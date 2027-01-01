@@ -8,7 +8,7 @@
 
 (define analyze          (var-deref "jolt.analyzer" "analyze"))
 (define run-passes       (var-deref "jolt.passes" "run-passes"))
-(define wp-infer!        (var-deref "jolt.passes.types" "wp-infer!"))
+(define wp-infer!        (var-deref "jolt.passes.types.whole" "wp-infer!"))
 (define param-num-seeds  (var-deref "jolt.passes.types" "param-num-seeds-for"))
 (define emit             (var-deref "jolt.backend-scheme" "emit"))
 (define U ((var-deref "jolt.passes.types" "new-unit")))

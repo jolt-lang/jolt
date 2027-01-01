@@ -1,0 +1,8 @@
+error[analyze/internal-failure]: java.lang.IllegalArgumentException: cond requires an even number of forms
+  --> ./test/errors/analyze/odd-cond-clauses/input.clj:4:3
+   |
+ 2 | 
+ 3 | (defn sign [n]
+ 4 |   (cond (neg? n) :negative
+   |   ^
+exit: 1

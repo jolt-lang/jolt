@@ -32,7 +32,7 @@
 ;; new-unit keys no emission reads from an earlier form: counters a build seeds
 ;; per namespace, scratch, and what only inference or the checker reads.
 (define ec-unit-scratch
-  '("gensym-counter" "fresh-counter" "dirty" "body-facts" "escapes" "last-diags" "user-sigs"))
+  '("gensym-counter" "fresh-counter" "dirty" "body-facts" "escapes"))
 ;; flags that can vary per namespace inside one build (e.g. lazy vs eager units)
 (define ec-unit-per-ns '("direct-link?" "source-reg?" "emit-unlinked-defs?"))
 ;; keyed by var, so read into that var's row
@@ -317,8 +317,9 @@
     (ec-flag! d c)
     (when c (ec-cell! d c))
     (ec-flag! d (hc-seed-ns? ns))
-    (ec-flag! d (var-redefined? ns nm))
+    (ec-flag! d (jolt-truthy? (hc-var-redefined? #f ns nm)))
     (ec-datum! d (hc-protocol-method-var? #f ns nm))
+    (ec-datum! d (hc-type-factory? #f ns nm))
     (ec-datum! d (hc-protocol-call-key #f ns nm 1))
     (for-each (lambda (t) (ec-datum! d (jolt-get (ec-unit-ref s t) fqn jolt-nil))) ec-unit-rows)
     (let ((config (ec-unit-ref s "config")))
@@ -385,9 +386,9 @@
 ;; What the emission of NS's analyzed FORMS depends on, as a digest whose ec-hex is
 ;; the key; #f if there is none.
 (define (ec-key s ns forms)
-  (guard (e ((eq? e ec-unkeyed-token)
-             (ec-session-unkeyed-set! s (cons ns (ec-session-unkeyed s)))
-             #f))
+  (jolt-catch-when (e ((eq? e ec-unkeyed-token)
+                       (ec-session-unkeyed-set! s (cons ns (ec-session-unkeyed s)))
+                       #f))
     (let ((d (ec-new-digest)) (base (ec-base s)))
       (ec-mix-lanes! d (car base) (cdr base))
       (ec-flag! d hc-direct-link?)

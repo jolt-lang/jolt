@@ -30,17 +30,25 @@
 (define (jx-tag? t)
   (and (fx>? (string-length t) 3)
        (char=? (string-ref t 0) #\j) (char=? (string-ref t 1) #\x) (char=? (string-ref t 2) #\-)))
+;; An arm's test and its handler ask for the same row, so the last one found is kept, in
+;; one (tag-object . row) pair as jutil-tag-entry keeps its own (jutil-colls.ss).
+(define jx-ops-cache (cons #f #f))
 (define (jx-ops x)
   (and (jhost? x)
-       (let ((t (jhost-tag x)))
-         (and (jx-tag? t) (hashtable-ref jx-ops-tbl t #f)))))
-(define (jx-kind x) (let ((o (jx-ops x))) (and o (vector-ref o 0))))
+       (let ((t (jhost-tag x)) (c jx-ops-cache))
+         (cond ((eq? (car c) t) (cdr c))
+               ((jx-tag? t)
+                (let ((ops (hashtable-ref jx-ops-tbl t #f)))
+                  (set! jx-ops-cache (cons t ops))
+                  ops))
+               (else #f)))))
 ;; jx-ops only looks a tag up when it starts "jx-", so a tag without the prefix
 ;; would register and then never answer (ArrayDeque's iterators did, and
 ;; iterator-seq over one threw). Refuse it here, at load.
 (define (jx-register! tag kind elems count contains get)
   (unless (jx-tag? tag) (error 'jx-register! "a jx tag must start \"jx-\"" tag))
   (hashtable-set! jx-ops-tbl tag (vector kind count elems contains get))
+  (set! jx-ops-cache (cons #f #f))
   (unless (eq? kind 'iter) (register-jutil-coll! tag kind elems)))
 (define (jx-class! tag fqn . supers)
   (hashtable-set! jhost-tag->fqn tag fqn)
@@ -49,10 +57,17 @@
 ;; last in each walk: these are rare, and HashMap / ArrayList lookups should not
 ;; pay their predicate
 (register-seq-arm-last! (lambda (x) (and (jx-op x 2) #t))
-  (lambda (x) (let ((xs ((jx-op x 2) x))) (if (null? xs) jolt-nil (list->cseq xs)))))
+  (lambda (x) (jutil-ff-seq x ((or (jutil-walk-of x) (jx-op x 2)) x))))
 (register-count-arm-last! (lambda (x) (and (jx-op x 1) #t)) (lambda (x) ((jx-op x 1) x)))
 ;; reduce folds the element list itself (seq.ss jolt-reduce-elems-hook)
 (set! jolt-reduce-elems-hook (lambda (x) (let ((el (jx-op x 2))) (and el (el x)))))
+;; and some looks through what the seq arm above walks (natives-seq.ss jolt-some-hook)
+(set! jolt-some-hook
+  (lambda (pred x)
+    (let ((of (or (jutil-walk-of x) (jx-op x 2))))
+      (and of (or (jutil-ff-some (lambda (e) (let ((r (jolt-invoke1 pred e))) (and (jolt-truthy? r) r)))
+                                 x (of x))
+                  jolt-nil)))))
 (register-contains-arm-last! (lambda (x) (and (jx-op x 3) #t)) (lambda (x k) (and ((jx-op x 3) x k) #t)))
 (register-get-arm-last! (lambda (x) (and (jx-op x 4) #t)) (lambda (x k d) ((jx-op x 4) x k d)))
 
@@ -73,7 +88,7 @@
     ("java.util.SortedSet" ("comparator" 0) ("first" 0) ("last" 0) ("headSet" 1) ("tailSet" 1) ("subSet" 2))
     ("java.util.NavigableSet" ("ceiling" 1) ("floor" 1) ("higher" 1) ("lower" 1) ("pollFirst" 0) ("pollLast" 0)
      ("descendingIterator" 0) ("descendingSet" 0) ("headSet" 2) ("tailSet" 2) ("subSet" 4))
-    ("java.util.List" ("add" 2) ("addAll" 2) ("get" 1) ("set" 2) ("remove" 1) ("indexOf" 1) ("lastIndexOf" 1)
+    ("java.util.List" ("add" 2) ("addAll" 2) ("get" 1) ("set" 2) ("remove(int)" 1) ("indexOf" 1) ("lastIndexOf" 1)
      ("listIterator" 0 1) ("subList" 2) ("replaceAll" 1) ("sort" 1))
     ("java.util.Map" ("clear" 0) ("compute" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("containsKey" 1)
      ("containsValue" 1) ("entrySet" 0) ("forEach" 1) ("get" 1) ("getOrDefault" 2) ("isEmpty" 0) ("keySet" 0)
@@ -111,8 +126,8 @@
 
 ;; The members that change a collection, refused by an unmodifiable view.
 (define jx-mutators
-  '("add" "addAll" "clear" "remove" "removeAll" "removeIf" "retainAll" "addFirst" "addLast" "removeFirst"
-    "removeLast" "set" "sort" "replaceAll" "put" "putAll" "putIfAbsent" "compute" "computeIfAbsent"
+  '("add" "addAll" "clear" "remove" "remove(int)" "removeAll" "removeIf" "retainAll" "addFirst" "addLast"
+    "removeFirst" "removeLast" "set" "sort" "replaceAll" "put" "putAll" "putIfAbsent" "compute" "computeIfAbsent"
     "computeIfPresent" "merge" "replace" "pollFirst" "pollLast" "pollFirstEntry" "pollLastEntry"
     "putFirst" "putLast"))
 
@@ -161,19 +176,21 @@
   (let ((w (make-jhost (jx-sync-tag family) (vector x lock))))
     (unless lock (vector-set! (jhost-state w) 1 (object-monitor w)))
     w))
+;; what jutil-colls.ss asks for a wrapper's equals, hashCode and toString
+(define (jxw-unmod-ask w f) (f (jxw-inner w)))
+(define (jxw-sync-ask w f) (jolt-call-with-monitor (jxw-lock w) (lambda () (f (jxw-inner w)))))
+(set! jutil-wrapper-ask
+  (jhost-tag-memo
+    (lambda (t)
+      (exists (lambda (fam)
+                (cond ((equal? t (list-ref fam 1)) jxw-unmod-ask)
+                      ((equal? t (list-ref fam 2)) jxw-sync-ask)
+                      (else #f)))
+              jx-families))))
 (define (jx-random-access? x)
   (let ((c (guard (e (#t #f)) (jolt-class-name x))))
     (and (string? c) (jch-isa? c "java.util.RandomAccess"))))
 (define (jx-list-family x) (if (or (pvec? x) (jx-random-access? x)) 'ralist 'list))
-
-;; Collection.remove(Object) on X through a view that is a Collection and no List:
-;; the element goes, even where X is itself a List, whose own one-argument remove
-;; takes an integer for an index.
-(define (jx-remove-object x o)
-  (if (memq (jutil-coll-kind x) '(list ralist))
-      (let ((i (jnum->exact (jx-call x "indexOf" (list o)))))
-        (and (fx>=? i 0) (begin (jx-call x "remove" (list (->num i))) #t)))
-      (jx-call x "remove" (list o))))
 
 ;; What a view hands back from METHOD, for the family it is: views of views are
 ;; wrapped the same way, iterators unmodifiably (an unmodifiable view) or not
@@ -232,25 +249,28 @@
     (lambda (self . args)
       (let ((r (jolt-call-with-monitor (jxw-lock self) (lambda () (jx-call (jxw-inner self) name args)))))
         (jx-sync-result family name r (jxw-lock self))))))
-(define (jx-sync-remove-object self o)
-  (jolt-call-with-monitor (jxw-lock self) (lambda () (jx-remove-object (jxw-inner self) o))))
+(define (jx-sync-remove-at self i)
+  (jolt-call-with-monitor (jxw-lock self) (lambda () (cd-remove-at (jxw-inner self) i))))
 
 ;; SortedSet.reversed and SortedMap.reversed answer a ReverseOrderSortedSetView or
 ;; SortedMapView: here TAG, a wrapper of FROM's own behaviour under that class, over
 ;; the wrapped collection reversed (through its own reversed, for it may be another
-;; wrapper), and FROM again when that is reversed.
-(define (jx-reversed-under tag)
+;; wrapper), and FROM again when that is reversed. A synchronized wrapper reverses what
+;; it wraps under its lock, as it does everything else, and the view keeps that lock.
+(define (jx-reversed-under tag locked?)
   (list (cons "reversed" (lambda (self)
-                           (let ((st (vector-copy (jhost-state self))))
-                             (vector-set! st 0 (jx-call (jxw-inner self) "reversed" '()))
+                           (let ((st (vector-copy (jhost-state self)))
+                                 (inner (lambda () (jx-call (jxw-inner self) "reversed" '()))))
+                             (vector-set! st 0 (if locked? (jolt-call-with-monitor (jxw-lock self) inner) (inner)))
                              (make-jhost tag st))))))
 (define (jx-register-reversed! from tag fqn iface)
-  (let ((o (hashtable-ref jx-ops-tbl from #f)))
+  (let ((o (hashtable-ref jx-ops-tbl from #f))
+        (sync? (exists (lambda (fam) (equal? from (list-ref fam 2))) jx-families)))
     (jx-class! tag fqn (list iface))
     (jx-register! tag (vector-ref o 0) (vector-ref o 2) (vector-ref o 1) (vector-ref o 3) (vector-ref o 4))
     (register-host-methods! tag (host-method-entries from))
-    (register-host-methods! tag (jx-reversed-under from))
-    (register-host-methods! from (jx-reversed-under tag))))
+    (register-host-methods! tag (jx-reversed-under from sync?))
+    (register-host-methods! from (jx-reversed-under tag sync?))))
 
 ;; SortedMap has SequencedMap's defaults for its first and last entries, and so do the
 ;; wrappers that are no NavigableMap: a jdk.internal.util.NullableKeyValueHolder, a
@@ -277,12 +297,22 @@
 
 ;; reads through the wrapped collection, for the jx arms and the registry
 (define (jxw-elems w) (jx-seq-list (jxw-inner w)))
+;; the wrapped collection's walk (jutil-colls.ss walk-on), if it is one that has its own
+(define (jxw-walk w)
+  (let ((c (jxw-inner w))) (if (jutil-coll-kind c) (jutil-coll-walk c) (jx-seq-list c))))
 (define (jxw-count w) (jolt-count (jxw-inner w)))
 ;; an entry set's elements are the entries its iterator hands out: unmodifiable
 (define (jxw-entry-elems w) (map jx-unmod-entry (jxw-elems w)))
 (define (jxw-contains w k) (jolt-contains? (jxw-inner w) k))
 (define (jxw-get w k d) (jolt-get (jxw-inner w) k d))
 (define (jxw-sync-elems w) (jolt-call-with-monitor (jxw-lock w) (lambda () (jxw-elems w))))
+;; a synchronized one's, each run read under the wrapper's lock
+(define (jxw-sync-walk w)
+  (let run ((walk (lambda () (jxw-walk w))))
+    (let locked ((xs (jolt-call-with-monitor (jxw-lock w) (lambda () (walk-on (walk))))))
+      (cond ((null? xs) xs)
+            ((procedure? (cdr xs)) (cons (car xs) (lambda () (run (cdr xs)))))
+            (else (cons (car xs) (locked (cdr xs))))))))
 (define (jxw-sync-count w) (jolt-call-with-monitor (jxw-lock w) (lambda () (jxw-count w))))
 (define (jxw-sync-contains w k) (jolt-call-with-monitor (jxw-lock w) (lambda () (jxw-contains w k))))
 (define (jxw-sync-get w k d) (jolt-call-with-monitor (jxw-lock w) (lambda () (jxw-get w k d))))
@@ -299,20 +329,23 @@
       ;; wherever they are handed out — seq, reduce, into — not only through
       ;; the iterator
       (jx-register! ut kind (if (or map? (eq? family 'entryset)) jxw-entry-elems jxw-elems) jxw-count (and (or map? set?) jxw-contains) (and map? jxw-get))
+      (register-jutil-walk! ut (if (or map? (eq? family 'entryset)) (lambda (w) (walk-project jx-unmod-entry (jxw-walk w))) jxw-walk))
       (when st
         (jx-class! st (string-append "java.util." (list-ref fam 6)))
         (register-host-methods! st (map (lambda (m) (cons (car m) (jx-sync-method family (car m) (cdr m)))) methods))
         (jx-register! st kind jxw-sync-elems jxw-sync-count (and (or map? set?) jxw-sync-contains)
-                      (and map? jxw-sync-get)))))
+                      (and map? jxw-sync-get))
+        (register-jutil-walk! st jxw-sync-walk))))
   jx-families)
-(register-host-methods! "jx-sync-coll" (list (cons "remove" jx-sync-remove-object)))
+(for-each (lambda (t) (register-host-methods! t (list (cons "remove(int)" jx-sync-remove-at))))
+          '("jx-sync-list" "jx-sync-ralist"))
 (jx-register-sequenced-entries! "jx-unmod-sortedmap" #f)
 (jx-register-sequenced-entries! "jx-sync-sortedmap" #t)
 ;; the unmodifiable entry set's toArray and forEach hand out wrapped entries too
 (register-host-methods! "jx-unmod-entryset"
   (list (cons "toArray" (case-lambda ((self) (cd-to-array (jxw-entry-elems self) '()))
                                      ((self a) (cd-to-array (jxw-entry-elems self) (list a)))))
-        (cons "forEach" (lambda (self f) (for-each (lambda (e) (jolt-fi-call f "accept" e)) (jxw-entry-elems self)) jolt-nil))))
+        (cons "forEach" (lambda (self f) (cd-for-each self f)))))
 (for-each (lambda (r) (jch-register-supers! (string-append "java.util." (car r))
                                             (map (lambda (s) (if (string=? s "java.io.Serializable") s
                                                                  (if (char=? (string-ref s 0) #\C) (string-append "java.util." s) s)))
@@ -440,6 +473,7 @@
 ;; except the ones the JDK's classes leave as no-ops when there is nothing to
 ;; change (an empty list's clear, removeIf, replaceAll and sort, and a
 ;; one-element list's sort). State #(n x).
+(define (jx-copies? x) (and (jhost? x) (string=? (jhost-tag x) "jx-copies-list")))
 (define (jx-copies-n l) (vector-ref (jhost-state l) 0))
 (define (jx-copies-x l) (vector-ref (jhost-state l) 1))
 (define (jx-copies-elems l) (make-list (jx-copies-n l) (jx-copies-x l)))
@@ -480,7 +514,10 @@
             (jx-class! (car p) (cdr p) '("java.util.AbstractList" "java.util.RandomAccess" "java.io.Serializable"))
             (register-host-methods! (car p) jx-copies-methods)
             (jx-register! (car p) 'ralist jx-copies-elems jx-copies-n
-                          #f #f))
+                          #f #f)
+            ;; nCopies(Integer.MAX_VALUE, x) is a list like any other: read as asked for
+            (register-jutil-walk! (car p)
+              (lambda (l) (let ((x (jx-copies-x l))) (walk-index (i 0 (jx-copies-n l)) x)))))
           '(("jx-empty-list" . "java.util.Collections$EmptyList")
             ("jx-singleton-list" . "java.util.Collections$SingletonList")
             ("jx-copies-list" . "java.util.Collections$CopiesList")))
@@ -525,7 +562,9 @@
         (cons "entrySet" (lambda (self) jx-the-empty-set))
         (cons "put" (lambda (self k v) (jx-uoe)))
         (cons "putAll" (lambda (self m) (if (null? (jutil-map-arg-elems m)) jolt-nil (jx-uoe))))
-        (cons "remove" (lambda (self k) jolt-nil))
+        ;; what a Map's default would do for one key is refused, there or not
+        (cons "remove" (case-lambda ((self k) jolt-nil) ((self k v) (jx-uoe))))
+        (cons "replace" (case-lambda ((self k v) (jx-uoe)) ((self k old v) (jx-uoe))))
         (cons "clear" (lambda (self) jolt-nil))
         (cons "forEach" (lambda (self f) (jx-empty-npe-check f) jolt-nil))
         (cons "replaceAll" (lambda (self f) (jx-empty-npe-check f) jolt-nil))
@@ -537,6 +576,20 @@
 (jx-register! "jx-empty-map" 'map (lambda (m) '()) (lambda (m) 0) (lambda (m k) #f) (lambda (m k d) d))
 (define jx-the-empty-map (make-jhost "jx-empty-map" (vector)))
 
+;; A static whose first parameters are collections: CLASSES names their classes, and an
+;; argument of another is a ClassCastException before anything reads it. A null goes on
+;; to F, whose NullPointerException it is.
+(define (jx-static-of classes f)
+  (make-arity-wrapper-procedure
+    (lambda args
+      (let loop ((cs classes) (as args))
+        (unless (or (null? cs) (null? as))
+          (jutil-checkcast (car cs) (car as))
+          (loop (cdr cs) (cdr as))))
+      (apply f args))
+    (procedure-arity-mask f)
+    #f))
+(define jx-list-param '("java.util.List"))
 ;; Collections.sort and reverse change the list in place (sort through the
 ;; list's own sort, as the JDK's does); max and min walk the collection, by its
 ;; natural order or a Comparator (a Clojure fn is one, as on the JVM).
@@ -544,7 +597,7 @@
   (when (jolt-nil? coll)
     (throw-jvm 'NullPointerException
                "Cannot invoke \"java.util.Collection.iterator()\" because \"coll\" is null"))
-  (jolt-checkcast "java.util.Collection" coll)
+  (jutil-checkcast "java.util.Collection" coll)
   (let ((xs (jx-seq-list coll))
         (f (if (jolt-nil? cmp) tm-natural-compare (tm-comparator->cmpf cmp))))
     (when (null? xs) (throw-jvm 'NoSuchElementException jolt-nil))
@@ -562,8 +615,9 @@
 ;; Boolean/TRUE as the value. The map must be empty; its class is
 ;; Collections$SetFromMap, an AbstractSet. State #(map).
 (define (jx-set-from-map-m self) (vector-ref (jhost-state self) 0))
-(define (jx-set-from-map-keys self)
-  (seq->list (jolt-seq (jx-call (jx-set-from-map-m self) "keySet" '()))))
+(define (jx-set-from-map-view self) (jx-call (jx-set-from-map-m self) "keySet" '()))
+(define (jx-set-from-map-walk self) (jutil-coll-walk (jx-set-from-map-view self)))
+(define (jx-set-from-map-keys self) (walk->list (jx-set-from-map-walk self)))
 (define (jx-set-from-map-count self)
   (jnum->exact (jx-call (jx-set-from-map-m self) "size" '())))
 (jx-class! "jx-set-from-map" "java.util.Collections$SetFromMap"
@@ -581,17 +635,19 @@
         (cons "clear" (lambda (self)
                         (jx-call (jx-set-from-map-m self) "clear" '())
                         jolt-nil))
-        (cons "iterator" (lambda (self)
-                           (jx-call (jx-call (jx-set-from-map-m self) "keySet" '())
-                                    "iterator" '())))))
+        (cons "iterator" (lambda (self) (jx-call (jx-set-from-map-view self) "iterator" '())))))
 (jx-register! "jx-set-from-map" 'set jx-set-from-map-keys jx-set-from-map-count
               (lambda (self x)
                 (jolt-truthy? (jx-call (jx-set-from-map-m self) "containsKey" (list x))))
               #f)
+(define (jx-set-from-map-modcount self) (jutil-modcount (jx-set-from-map-m self)))
+(register-modcount! "jx-set-from-map" jx-set-from-map-modcount)
+(register-jutil-walk! "jx-set-from-map" jx-set-from-map-walk)
 (define (jx-new-set-from-map m)
   (when (jolt-nil? m)
     (throw-jvm 'NullPointerException
                "Cannot invoke \"java.util.Map.isEmpty()\" because \"map\" is null"))
+  (jutil-checkcast "java.util.Map" m)
   (unless (jolt-truthy? (jx-call m "isEmpty" '()))
     (throw-jvm 'IllegalArgumentException "Map is non-empty"))
   (make-jhost "jx-set-from-map" (vector m)))
@@ -609,9 +665,10 @@
                           (let ((n (jnum->exact n)))
                             (when (fx<? n 0) (throw-jvm 'IllegalArgumentException (string-append "List length = " (number->string n))))
                             (make-jhost "jx-copies-list" (vector n x)))))
-        (cons "sort" (case-lambda ((l) (jx-call l "sort" (list jolt-nil)) jolt-nil)
-                                  ((l c) (jx-call l "sort" (list c)) jolt-nil)))
-        (cons "reverse" jx-collections-reverse!)
+        (cons "sort" (jx-static-of jx-list-param
+                       (case-lambda ((l) (jx-call l "sort" (list jolt-nil)) jolt-nil)
+                                    ((l c) (jx-call l "sort" (list c)) jolt-nil))))
+        (cons "reverse" (jx-static-of jx-list-param jx-collections-reverse!))
         ;; how many elements equal o (nil counts the nils), as o.equals(e) asks
         (cons "frequency" (lambda (c o)
                             (when (jolt-nil? c)
@@ -664,9 +721,9 @@
 (define jx-imm-list-methods
   (append
     (map (lambda (m) (cons m (host-arity-of '(0 1 2) #t (jutil-refusal m))))
-         '("add" "addAll" "clear" "remove" "removeAll" "removeIf" "retainAll" "replaceAll" "set" "sort"
-           "addFirst" "addLast" "removeFirst" "removeLast"))
-    (list
+         '("add" "addAll" "clear" "remove" "remove(int)" "removeAll" "removeIf" "retainAll" "replaceAll" "set"
+           "sort" "addFirst" "addLast" "removeFirst" "removeLast"))
+    (jutil-fn-rows (list
       (cons "size" (lambda (self) (->num (vector-length (jxl-vec self)))))
       (cons "isEmpty" (lambda (self) (fx=? 0 (vector-length (jxl-vec self)))))
       (cons "get" jxl-ref)
@@ -692,7 +749,7 @@
       (cons "getLast" (lambda (self) (let ((n (vector-length (jxl-vec self))))
                                        (if (fx=? 0 n) (throw-jvm 'NoSuchElementException jolt-nil) (vector-ref (jxl-vec self) (fx- n 1))))))
       ;; List.reversed: ReverseOrderListView over it, whose writes the list refuses
-      (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self)))))))
+      (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self #f))))))))
 (for-each (lambda (p)
             (jx-class! (car p) (cdr p))
             (register-host-methods! (car p) jx-imm-list-methods)
@@ -734,15 +791,20 @@
                                          (loop))))
                                    jolt-nil))))
 (define (jx-iter-from-list tag xs) (make-jhost tag (vector (list->vector xs) 0)))
+(define jx-imm-iter-tags '("jx-imm-listitr"))
 (register-seq-arm-last! (lambda (x) (and (jhost? x) (member (jhost-tag x) jx-imm-iter-tags) #t))
   (lambda (it) (let ((rest (list-tail (vector->list (jxi-v it)) (jxi-i it))))
                  (if (null? rest) jolt-nil (list->cseq rest)))))
-;; sets and maps iterate the same way, read-only, each its JDK iterator class
-(define jx-imm-iter-tags '("jx-imm-listitr" "jx-imm-setn-iter" "jx-imm-set12-iter" "jx-imm-mapn-iter"
-                           "jx-absmap-keys-iter" "jx-absmap-values-iter"))
-(for-each (lambda (p)
-            (jx-class! (car p) (cdr p) '("java.util.Iterator"))
-            (alias-host-methods! (car p) "jx-imm-listitr"))
+;; Sets and maps iterate the same way, read-only, each through its own JDK class,
+;; which has Iterator's methods only. TAG is all jx-iter-from-list needs then.
+(define jx-imm-itr-methods
+  (map (lambda (m) (cons m (host-method-ref "jx-imm-listitr" m))) '("hasNext" "next" "remove" "forEachRemaining")))
+(define (jx-register-imm-iter! tag fqn)
+  (jx-class! tag fqn '("java.util.Iterator"))
+  (register-host-methods! tag jx-imm-itr-methods)
+  (register-image-refusal! (list tag) "an iterator is a position in a walk this process is making; write the collection instead")
+  (set! jx-imm-iter-tags (cons tag jx-imm-iter-tags)))
+(for-each (lambda (p) (jx-register-imm-iter! (car p) (cdr p)))
           '(("jx-imm-setn-iter" . "java.util.ImmutableCollections$SetN$SetNIterator")
             ("jx-imm-set12-iter" . "java.util.ImmutableCollections$Set12$1")
             ("jx-imm-mapn-iter" . "java.util.ImmutableCollections$MapN$MapNIterator")
@@ -768,7 +830,7 @@
   (append
     (map (lambda (m) (cons m (host-arity-of '(0 1) #t (jutil-refusal m))))
          '("add" "addAll" "clear" "remove" "removeAll" "removeIf" "retainAll"))
-    (list
+    (jutil-fn-rows (list
       (cons "size" (lambda (self) (->num (vector-length (jxs-vec self)))))
       (cons "isEmpty" (lambda (self) (fx=? 0 (vector-length (jxs-vec self)))))
       (cons "contains" jxs-has?)
@@ -776,7 +838,7 @@
       (cons "iterator" (lambda (self) (jx-iter-from-list (if (string=? (jhost-tag self) "jx-set12") "jx-imm-set12-iter" "jx-imm-setn-iter")
                                                          (jxs-list self))))
       (cons "toArray" (case-lambda ((self) (cd-to-array (jxs-list self) '())) ((self a) (cd-to-array (jxs-list self) (list a)))))
-      (cons "forEach" (lambda (self f) (for-each (lambda (x) (jolt-fi-call f "accept" x)) (jxs-list self)) jolt-nil)))))
+      (cons "forEach" (lambda (self f) (for-each (lambda (x) (jolt-fi-call f "accept" x)) (jxs-list self)) jolt-nil))))))
 (for-each (lambda (p)
             (jx-class! (car p) (cdr p) '("java.util.ImmutableCollections$AbstractImmutableSet" "java.io.Serializable"))
             (register-host-methods! (car p) jx-imm-set-methods)
@@ -816,7 +878,7 @@
     (map (lambda (m) (cons m (host-arity-of '(0 1 2 3) #t (jutil-refusal m))))
          '("clear" "compute" "computeIfAbsent" "computeIfPresent" "merge" "put" "putAll" "putIfAbsent"
            "remove" "replace" "replaceAll"))
-    (list
+    (jutil-fn-rows (list
       (cons "size" (lambda (self) (->num (vector-length (vector-ref (jhost-state self) 0)))))
       (cons "isEmpty" (lambda (self) (fx=? 0 (vector-length (vector-ref (jhost-state self) 0)))))
       (cons "get" (lambda (self k) (let ((v (jxm-ref self k))) (if (eq? v cd-absent) jolt-nil v))))
@@ -832,7 +894,7 @@
                              (make-jhost "jx-imm-mapn-entryset" (vector self)))))
       (cons "forEach" (lambda (self f)
                         (for-each (lambda (k) (jolt-fi-call f "accept" k (hashtable-ref (jxm-tbl self) k jolt-nil))) (jxm-keys self))
-                        jolt-nil)))))
+                        jolt-nil))))))
 (for-each (lambda (p)
             (jx-class! (car p) (cdr p) '("java.util.ImmutableCollections$AbstractImmutableMap" "java.io.Serializable"))
             (register-host-methods! (car p) jx-imm-map-methods)
@@ -844,15 +906,16 @@
 ;; the three views over an immutable map: AbstractMap's key set and values, and
 ;; MapN's entry set. Read-only, like the map; state #(map).
 (define (jxv-map v) (vector-ref (jhost-state v) 0))
+;; An AbstractCollection over an iterator that removes nothing: AbstractCollection's own
+;; methods (coll-defaults.ss) refuse once they reach an element to add or remove.
 (define (jx-view-methods elems iter-tag has?)
-  (append
-    (map (lambda (m) (cons m (host-arity-of '(0 1) #t (jutil-refusal m))))
-         '("add" "addAll" "clear" "remove" "removeAll" "removeIf" "retainAll"))
-    (list (cons "size" (lambda (self) (->num (length (elems self)))))
-          (cons "isEmpty" (lambda (self) (null? (elems self))))
-          (cons "contains" (lambda (self x) (has? self x)))
-          (cons "iterator" (lambda (self) (jx-iter-from-list iter-tag (elems self))))
-          (cons "toArray" (case-lambda ((self) (cd-to-array (elems self) '())) ((self a) (cd-to-array (elems self) (list a))))))))
+  (list (cons "size" (lambda (self) (->num (length (elems self)))))
+        (cons "isEmpty" (lambda (self) (null? (elems self))))
+        (cons "contains" (lambda (self x) (has? self x)))
+        (cons "iterator" (lambda (self) (jx-iter-from-list iter-tag (elems self))))
+        (cons "toArray" (case-lambda ((self) (cd-to-array (elems self) '())) ((self a) (cd-to-array (elems self) (list a)))))))
+;; keySet's and values' clear is the map's
+(define jx-view-clear (cons "clear" (host-arity-of '(0) #t (jutil-refusal "clear"))))
 (define (jxv-keys v) (jxm-keys (jxv-map v)))
 (define (jxv-vals v) (jxm-vals (jxv-map v)))
 (define (jxv-entries v) (jxm-entries (jxv-map v)))
@@ -863,10 +926,10 @@
     (and kv (not (jolt-nil? (car kv)))
          (let ((x (jxm-ref (jxv-map v) (car kv)))) (and (not (eq? x cd-absent)) (objects-equals? x (cdr kv)))))))
 (jx-class! "jx-absmap-keyset" "java.util.AbstractMap$1" '("java.util.AbstractSet"))
-(register-host-methods! "jx-absmap-keyset" (jx-view-methods jxv-keys "jx-absmap-keys-iter" jxv-has-key?))
+(register-host-methods! "jx-absmap-keyset" (cons jx-view-clear (jx-view-methods jxv-keys "jx-absmap-keys-iter" jxv-has-key?)))
 (jx-register! "jx-absmap-keyset" 'set jxv-keys (lambda (v) (length (jxv-keys v))) jxv-has-key? #f)
 (jx-class! "jx-absmap-values" "java.util.AbstractMap$2" '("java.util.AbstractCollection"))
-(register-host-methods! "jx-absmap-values" (jx-view-methods jxv-vals "jx-absmap-values-iter" jxv-has-val?))
+(register-host-methods! "jx-absmap-values" (cons jx-view-clear (jx-view-methods jxv-vals "jx-absmap-values-iter" jxv-has-val?)))
 (jx-register! "jx-absmap-values" 'coll jxv-vals (lambda (v) (length (jxv-vals v))) #f #f)
 (jx-class! "jx-imm-mapn-entryset" "java.util.ImmutableCollections$MapN$1" '("java.util.AbstractSet"))
 (register-host-methods! "jx-imm-mapn-entryset" (jx-view-methods jxv-entries "jx-imm-mapn-iter" jxv-has-entry?))
@@ -887,20 +950,17 @@
 (register-class-statics! "java.util.List"
   (list (cons "of" (lambda args (make-jx-imm-list (jx-no-nulls! (jx-varargs args)))))
         (cons "copyOf" (lambda (c)
-                         (cond ((jolt-nil? c) (jx-npe))
-                               ((jx-imm-list? c) c)
-                               (else (make-jx-imm-list (jx-no-nulls! (jx-seq-list c)))))))))
+                         (cond ((jx-imm-list? c) c)
+                               (else (make-jx-imm-list (jx-no-nulls! (jutil-arg-elems c)))))))))
 (register-class-statics! "java.util.Set"
   (list (cons "of" (lambda args (make-jx-imm-set (jx-varargs args) #t)))
         (cons "copyOf" (lambda (c)
-                         (cond ((jolt-nil? c) (jx-npe))
-                               ((jx-imm-set? c) c)
-                               (else (make-jx-imm-set (jx-seq-list c) #f)))))))
+                         (cond ((jx-imm-set? c) c)
+                               (else (make-jx-imm-set (jutil-arg-elems c) #f)))))))
 (register-class-statics! "java.util.Map"
   (list (cons "of" (lambda args (jx-map-of args)))
         (cons "entry" (lambda (k v) (make-jx-kv k v)))
         (cons "ofEntries" (lambda args (make-jx-imm-map (map jx-entry-kv (jx-varargs args)))))
         (cons "copyOf" (lambda (m)
-                         (cond ((jolt-nil? m) (jx-npe))
-                               ((jx-imm-map? m) m)
-                               (else (make-jx-imm-map (map jx-entry-kv (jx-seq-list m)))))))))
+                         (cond ((jx-imm-map? m) m)
+                               (else (make-jx-imm-map (map jx-entry-kv (jutil-map-arg-elems m)))))))))

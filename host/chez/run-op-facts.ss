@@ -42,9 +42,24 @@
                          {\"map\" {:epos 0} \"mapv\" {:epos 0} \"filter\" {:epos 0}
                           \"filterv\" {:epos 0} \"keep\" {:epos 0} \"remove\" {:epos 0}
                           \"run!\" {:epos 0} \"mapcat\" {:epos 0}})") #t)
-(gate-check "op seq-ops derived"
-            (truth? "(= jolt.op-registry/seq-ops
-                         #{\"count\" \"first\" \"rest\" \"next\" \"seq\" \"nth\"})") #t)
+;; An op that says here what it answers has no second answer in its signature, and
+;; one whose arguments are numbers has a signature that takes nothing else.
+(gate-check "no signature repeats an answer the op-registry gives"
+            (truth? "(= [] (vec (for [[op spec] jolt.op-registry/op-registry
+                                      :let [row (get jolt.passes.types.signatures/core-rows op)]
+                                      :when (and (:gives row)
+                                                 (or (:num-result? spec) (:ret spec) (:elem spec) (:bool? spec)))]
+                                  op)))") #t)
+(gate-check "every :num-args? op's signature takes numbers alone"
+            (truth? "(let [sig-of (fn [op] (get jolt.passes.types.signatures/core op))
+                           numbers jolt.passes.types.kinds/numbers
+                           wrong (for [[op spec] jolt.op-registry/op-registry :when (:num-args? spec)
+                                       n [2 3] :when ((or (:arity spec) (constantly true)) n)
+                                       i (range (if (contains? #{\"<\" \"<=\" \">\" \">=\" \"==\"} op) 2 n))
+                                       :let [d (jolt.passes.types.signatures/domain-at (sig-of op) i n)]
+                                       :when (or (nil? d) (not (jolt.passes.types.kinds/within? (:kinds d) numbers)))]
+                                   [op n i])]
+                       (= [] (vec wrong)))") #t)
 (gate-check "complete nil contracts derived"
             (truth? "(= jolt.op-registry/may-nil-ops
                          #{\"rand-nth\" \"fnext\" \"second\" \"get\" \"nth\" \"find\"
@@ -109,6 +124,21 @@
                             (str (str \"x\") (str \"y\")))
                           (let [jolt-str-cat3 (fn [_ _ _] \"bad\")]
                             (str (str \"x\") (str \"y\") (str \"z\")))])") #t)
+
+;; --- a receiver proven by what it calls runs once ------------------------------------
+;; A build compiles with tracing on, where the text of a call starts with the marker of
+;; its line.
+((var-deref "jolt.backend-scheme" "set-trace-frames!") #t)
+(define (once? expr want)
+  (gate-check (string-append "runs its operands once: " expr)
+              (truth? (string-append "(let [n (atom []) f (fn [x] (swap! n conj x) x) r " expr "] (= [r @n] " want "))"))
+              #t))
+(once? "(inc (.length (str (f \"abc\"))))" "[4 [\"abc\"]]")
+(once? "(.toUpperCase (name (f :abc)))" "[\"ABC\" [:abc]]")
+(once? "(.indexOf (subs (f \"abc\") 1) ^String (f \"c\"))" "[1 [\"abc\" \"c\"]]")
+(once? "(.getName (keyword (f \"abc\")))" "[\"abc\" [\"abc\"]]")
+(once? "(.length (.trim (str (f \" a \"))))" "[1 [\" a \"]]")
+((var-deref "jolt.backend-scheme" "set-trace-frames!") #f)
 
 ;; --- contradiction reporting: inject invalid facts without changing globals ---
 (gate-check "verifier reports str-prim procs missing from emitted names"

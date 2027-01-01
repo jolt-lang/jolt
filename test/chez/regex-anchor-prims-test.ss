@@ -91,9 +91,9 @@
 (define exercised 0)
 (for-each
  (lambda (src)
-   (let*-values (((sre opts) (java-pattern->sre src)))
-     (let ((with-prims (apply irregex sre 'backtrack opts))
-           (expanded (apply irregex (expand-prims sre) 'backtrack opts)))
+   (let ((sre (java-pattern->sre src)))
+     (let ((with-prims (irregex sre 'backtrack))
+           (expanded (irregex (expand-prims sre) 'backtrack)))
        (unless (equal? sre (expand-prims sre)) (set! exercised (+ exercised 1)))
        (for-each
         (lambda (s)
@@ -110,8 +110,7 @@
 ;; The primitives must actually be what jolt compiles, or every row above is
 ;; comparing the look-around form with itself.
 (define (compiles-to? src sym)
-  (let-values (((sre opts) (java-pattern->sre src)))
-    (and (memq sym (sre-symbols sre)) #t)))
+  (and (memq sym (sre-symbols (java-pattern->sre src))) #t))
 (ok "(?m)^ compiles to the bol primitive" (compiles-to? "(?m)^.*$" '%java-bol))
 (ok "(?m)$ compiles to the eol primitive" (compiles-to? "(?m)^.*$" '%java-eol))
 (ok "a bare $ compiles to the final-eol primitive" (compiles-to? "$" '%java-final-eol))

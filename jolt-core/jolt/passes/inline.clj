@@ -8,8 +8,9 @@
                                     thread-bindings hoistable-let?]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.facts :as facts]
-            [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
-            [jolt.passes.transducers :as transducers]))
+            [jolt.passes.fold :refer [boxed-answer scalar-const? kw-callee? get-callee?]]
+            [jolt.passes.transducers :as transducers]
+            [jolt.passes.types.records :refer [factory-shape]]))
 
 ;; ---------------------------------------------------------------------------
 ;; Shared state on the current compilation unit: the fixpoint `dirty` flag the
@@ -607,7 +608,7 @@
         ;; RETURN coercion, which for ^long truncates a bignum to its
         ;; low 64 bits and saturates a flonum where a param's raises
         ;; (emit-arity-clause, jolt->fx-ret).
-        rbody (if ret (assoc (coerce-node ret rbody0) :return? true) rbody0)]
+        rbody (if ret (assoc (coerce-node ret rbody0) :return? true) (boxed-answer rbody0))]
     (mark!)
     (charge-growth! (growth-of body args))
     ;; Tell the host this callee's body was actually copied somewhere.
@@ -699,12 +700,13 @@
   "node is an :invoke whose children are already inlined. If its :fn is a var
   with a stashed, in-budget, arity-matching inline body, return the spliced
   let; else node. In the open world (jolt.host/guarded-inline?) the splice is
-  guarded, and only a stash that carries a token can take one."
+  guarded, and only a stash that carries a token can take one. A var the program
+  holds (:held) is called: a copy would outlive the fn it was taken from."
   [node ctx]
   (let [f (get node :fn)
         ;; the stash first: most call sites have none, and it is one table
         ;; read where the protocol question takes a lock
-        stash (when (and (= :var (get f :op)) (not (get node :no-inline)))
+        stash (when (and (= :var (get f :op)) (not (get f :held)) (not (get node :no-inline)))
                 (let [st (inline-ir ctx (get f :ns) (get f :name))]
                   ;; a protocol method's var holds defprotocol's generic
                   ;; dispatcher, a plain one-arity fn; the back end calls it
@@ -739,13 +741,6 @@
 ;; before it was bound (#1808).
 ;; ---------------------------------------------------------------------------
 
-(defn- reads-local?
-  "Does this tree read a local whose name matches? Includes reads under
-  binders, so a scope change may conservatively refuse a shadowed read."
-  [node matches?]
-  (or (and (= :local (:op node)) (matches? (:name node)))
-      (reduce-ir-children (fn [hit child] (or hit (reads-local? child matches?))) false node)))
-
 (defn- first-nested-let-index [binds]
   (let [n (count binds)]
     (loop [i 0]
@@ -755,10 +750,12 @@
           (recur (inc i)))))))
 
 (defn- record-local-reads [reads node pos]
-  (if (= :local (:op node))
-    (let [nm (:name node)]
-      (if (contains? reads nm) reads (assoc reads nm pos)))
-    (reduce-ir-children (fn [m child] (record-local-reads m child pos)) reads node)))
+  (let [note (fn [m nm] (if (contains? m nm) m (assoc m nm pos)))]
+    (if (= :local (:op node))
+      (note reads (:name node))
+      (reduce-ir-children (fn [m child] (record-local-reads m child pos))
+                          (if (= :fn (:op node)) (reduce note reads (ir/site-names node)) reads)
+                          node))))
 
 (defn- last-local-reads [binds body first-nested]
   (let [n (count binds)]
@@ -825,7 +822,7 @@
   (let [op (get f :op)]
     (cond
       (kw-callee? f) true
-      (= op :var) (and (= "clojure.core" (get f :ns)) (contains? pure-fns (get f :name)))
+      (= op :var) (contains? pure-fns (ir/core-callee f))
       (= op :host) (contains? pure-fns (get f :name))
       :else false)))
 
@@ -868,7 +865,7 @@
   (let [op (get f :op)]
     (cond
       (kw-callee? f) true
-      (= op :var) (and (= "clojure.core" (get f :ns)) (contains? total-fns (get f :name)))
+      (= op :var) (contains? total-fns (ir/core-callee f))
       (= op :host) (contains? total-fns (get f :name))
       :else false)))
 
@@ -1039,7 +1036,8 @@
       ;; common loop-body tail; treating it as a blanket escape would block
       ;; scalar replacement in every loop).
       :recur (any-escapes? (get node :args) nm)
-      :fn (some-arity-escapes? (get node :arities) nm)
+      :fn (or (any-name? (ir/site-names node) nm)
+              (some-arity-escapes? (get node :arities) nm))
       :try (try-escapes? node nm)
       :def (local-escapes? (get node :init) nm)
       true)))
@@ -1066,10 +1064,7 @@
   (if (= :invoke (get node :op))
     (let [f (get node :fn)]
       (if (= :var (get f :op))
-        (let [rs (get (rec-shapes) (str (get f :ns) "/" (get f :name)))]
-          (if (and rs (= (count (get rs :fields)) (count (get node :args))))
-            rs
-            nil))
+        (factory-shape (rec-shapes) f (count (get node :args)))
         nil))
     nil))
 
@@ -1083,16 +1078,16 @@
 (defn- ctor-all-args-pure? [node] (every? pure? (get node :args)))
 
 (defn- field-casts
-  "The [kind arg] of each arg of a ctor of shape rs, kind the cast its field makes
-  of it (ir/field-cast-kinds). nil for no cast, or for a literal that is already
+  "The [cast arg] of each arg of a ctor of shape rs, cast what its field makes
+  of it (ir/field-casts). nil for no cast, or for a literal that is already
   that kind."
   [rs args]
   (let [tags (vec (get rs :tags))]
     (mapv (fn [i]
-            (let [v (nth args i) kind (ir/field-cast-kinds (nth tags i nil))]
-              [(when-not (and (= :const (get v :op))
+            (let [v (nth args i) [kind cast-fn :as cast] (ir/field-casts (nth tags i nil))]
+              [(when-not (and (= :const (get v :op)) (nil? cast-fn)
                               ((if (= :double kind) float? int?) (get v :val)))
-                 kind)
+                 cast)
                v]))
           (range (count args)))))
 
@@ -1105,7 +1100,11 @@
 (defn- field-vals
   "The args of a ctor of shape rs as its fields hold them."
   [rs args]
-  (mapv (fn [[kind v]] (if kind (coerce-node kind v) v)) (field-casts rs args)))
+  (mapv (fn [[[kind cast-fn :as cast] v]]
+          (cond (nil? cast) v
+                cast-fn (coerce-node kind v cast-fn)
+                :else (coerce-node kind v)))
+        (field-casts rs args)))
 
 (defn- field-index
   "Index of scalar key k in the declared field tuple fields, or nil."
@@ -1234,6 +1233,7 @@
   (let [acc (atom #{})]
     (letfn [(walk [n]
               (when (= :local (get n :op)) (swap! acc conj (get n :name)))
+              (when (= :fn (get n :op)) (swap! acc into (ir/site-names n)))
               (reduce-ir-children (fn [_ c] (walk c) nil) nil n))]
       (walk node))
     @acc))
@@ -1245,12 +1245,12 @@
   [node nm fv]
   (let [op (get node :op)]
     (cond
-      (= op :fn) (reads-local? node #(= nm %))
+      (= op :fn) (ir/reads-local? node #(= nm %))
       (and (or (= op :let) (= op :loop))
            (some (fn [b] (contains? fv (nth b 0))) (get node :bindings)))
-      (reads-local? node #(= nm %))
+      (ir/reads-local? node #(= nm %))
       (and (= op :try) (get node :catch-body) (contains? fv (get node :catch-sym))
-           (reads-local? (get node :catch-body) #(= nm %)))
+           (ir/reads-local? (get node :catch-body) #(= nm %)))
       true
       :else (reduce-ir-children (fn [acc c] (or acc (relocation-blocked? c nm fv))) false node))))
 

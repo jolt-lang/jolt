@@ -87,7 +87,7 @@
    "compiler optimizer"
    (seed-dead "jolt.passes/optimize-inline" "jolt.passes/optimize-inference"
               "jolt.passes/optimize-guarded" "jolt.passes.inline/number-psites"
-              "jolt.passes.types/check-form" "jolt.passes.types/raise-check-errors!"))
+              "jolt.passes.types/check-form" "jolt.passes.types.check/raise-check-errors!"))
 
   ;; Docstrings, arglists and return tags for core vars, one call per var.
   (docs

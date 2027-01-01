@@ -78,6 +78,6 @@
 
 (sd-flag-check "jolt.passes" "ir-validate?" "JOLT_IR_VALIDATE")
 (sd-flag-check "jolt.passes" "wp-trace?" "JOLT_WP_TRACE")
-(sd-flag-check "jolt.passes.types" "wp-trace?" "JOLT_WP_TRACE")
+(sd-flag-check "jolt.passes.types.whole" "wp-trace?" "JOLT_WP_TRACE")
 
 (gate-summary "seed-defs")

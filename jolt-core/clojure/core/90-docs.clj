@@ -8,22 +8,24 @@
 ;; :doc or :arglists the jolt source itself declares always wins — this file
 ;; only fills what the source did not carry: native primitives (map/reduce/+
 ;; are def-var!'d in Scheme with no meta) and ported sources whose docstrings
-;; were dropped. Lookup goes through jolt.host/find-var, NOT clojure.core
+;; were dropped. Lookup goes through jolt.host/documented-var, NOT clojure.core
 ;; find-var/resolve, so a tree-shaken build neither bails nor roots the
-;; documented vars; a var absent at runtime is silently skipped.
+;; documented vars, and a var the files after the prelude define (eval, load)
+;; has its docs waiting for it.
 
 ;; :tag is the reference's own: a Class where the reference wrote the tag in a
 ;; metadata map ((defn not {:tag Boolean} ...) evaluates it), a symbol where it
-;; wrote a ^Hint.
+;; wrote a ^Hint, a string for an array class.
 
 (defn- attach-core-doc-meta!
-  [ns-name var-name doc args tag]
-  (when-let [v (jolt.host/find-var ns-name var-name)]
-    (alter-meta! v
-      (fn [m]
-        (let [m (if (and doc (nil? (get m :doc))) (assoc m :doc doc) m)
-              m (if (and tag (nil? (get m :tag))) (assoc m :tag tag) m)]
-          (if (and args (nil? (get m :arglists))) (assoc m :arglists args) m))))))
+  ([ns-name var-name doc args tag] (attach-core-doc-meta! ns-name var-name doc args tag nil))
+  ([ns-name var-name doc args tag deprecated]
+   (alter-meta! (jolt.host/documented-var ns-name var-name)
+     (fn [m]
+       (let [m (if (and doc (nil? (get m :doc))) (assoc m :doc doc) m)
+             m (if (and tag (nil? (get m :tag))) (assoc m :tag tag) m)
+             m (if (and deprecated (nil? (get m :deprecated))) (assoc m :deprecated deprecated) m)]
+         (if (and args (nil? (get m :arglists))) (assoc m :arglists args) m))))))
 
 (attach-core-doc-meta! "clojure.core" "*"
   "Returns the product of nums. (*) returns 1. Does not auto-promote\n  longs, will throw on overflow. See also: *'"
@@ -201,6 +203,10 @@
   "Positional factory function for class clojure.core.VecSeq."
   '([am vec anode i offset _meta])
   nil)
+(attach-core-doc-meta! "clojure.core" "-cache-protocol-fn"
+  nil
+  '([pf x c interf])
+  nil)
 (attach-core-doc-meta! "clojure.core" ".."
   "form => fieldName-symbol or (instanceMethodName-symbol args*)\n\n  Expands into a member access (.) of the first member on the first\n  argument, followed by the next member on the result, etc. For\n  instance:\n\n  (.. System (getProperties) (get \"os.name\"))\n\n  expands to:\n\n  (. (. System (getProperties)) (get \"os.name\"))\n\n  but is easier to write, read, and understand."
   '([x form] [x form & more])
@@ -261,6 +267,10 @@
   "Returns a clone of the Java array. Works on arrays of known\n  types."
   '([array])
   nil)
+(attach-core-doc-meta! "clojure.core" "add-classpath"
+  "DEPRECATED \n\n  Adds the url (String or URL object) to the classpath per\n  URLClassLoader.addURL"
+  '([url])
+  nil "1.1")
 (attach-core-doc-meta! "clojure.core" "add-tap"
   "adds f, a fn of one argument, to the tap set. This function will be called with anything sent via tap>.\n  This function may (briefly) block (e.g. for streams), and will never impede calls to tap>,\n  but blocking indefinitely may cause tap values to be dropped.\n  Remember f in order to remove-tap"
   '([f])
@@ -280,7 +290,7 @@
 (attach-core-doc-meta! "clojure.core" "agent-errors"
   "DEPRECATED: Use 'agent-error' instead.\n  Returns a sequence of the exceptions thrown during asynchronous\n  actions of the agent."
   '([a])
-  nil)
+  nil "1.2")
 (attach-core-doc-meta! "clojure.core" "aget"
   "Returns the value at the index/indices. Works on Java arrays of all\n  types."
   '([array idx] [array idx & idxs])
@@ -416,6 +426,10 @@
 (attach-core-doc-meta! "clojure.core" "await-for"
   "Blocks the current thread until all actions dispatched thus\n  far (from this thread or agent) to the agents have occurred, or the\n  timeout (in milliseconds) has elapsed. Returns logical false if\n  returning due to timeout, logical true otherwise."
   '([timeout-ms & agents])
+  nil)
+(attach-core-doc-meta! "clojure.core" "await1"
+  nil
+  '([a])
   nil)
 (attach-core-doc-meta! "clojure.core" "bases"
   "Returns the immediate superclass and direct interfaces of c, if any"
@@ -583,7 +597,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "chunk-buffer"
   nil
-  '([capacity])
+  '(^clojure.lang.ChunkBuffer [capacity])
   (jolt.host/jolt-class-for "clojure.lang.ChunkBuffer"))
 (attach-core-doc-meta! "clojure.core" "chunk-cons"
   nil
@@ -591,15 +605,15 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "chunk-first"
   nil
-  '([s])
+  '(^clojure.lang.IChunk [s])
   (jolt.host/jolt-class-for "clojure.lang.IChunk"))
 (attach-core-doc-meta! "clojure.core" "chunk-next"
   nil
-  '([s])
+  '(^clojure.lang.ISeq [s])
   (jolt.host/jolt-class-for "clojure.lang.ISeq"))
 (attach-core-doc-meta! "clojure.core" "chunk-rest"
   nil
-  '([s])
+  '(^clojure.lang.ISeq [s])
   (jolt.host/jolt-class-for "clojure.lang.ISeq"))
 (attach-core-doc-meta! "clojure.core" "chunked-seq?"
   nil
@@ -607,7 +621,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "class"
   "Returns the Class of x"
-  '([x])
+  '(^java.lang.Class [x])
   nil)
 (attach-core-doc-meta! "clojure.core" "class?"
   "Returns true if x is an instance of Class"
@@ -616,7 +630,7 @@
 (attach-core-doc-meta! "clojure.core" "clear-agent-errors"
   "DEPRECATED: Use 'restart-agent' instead.\n  Clears any exceptions thrown during asynchronous actions of the\n  agent, allowing subsequent actions to occur."
   '([a])
-  nil)
+  nil "1.2")
 (attach-core-doc-meta! "clojure.core" "clojure-version"
   "Returns clojure version as a printable string."
   '([])
@@ -912,16 +926,4 @@
 (attach-core-doc-meta! "clojure.core" "empty"
   "Returns an empty collection of the same category as coll, or nil"
   '([coll])
-  nil)
-(attach-core-doc-meta! "clojure.core" "empty?"
-  "Returns true if coll has no items. To check the emptiness of a seq,\n  please use the idiom (seq x) rather than (not (empty? x))"
-  '([coll])
-  nil)
-(attach-core-doc-meta! "clojure.core" "ensure"
-  "Must be called in a transaction. Protects the ref from modification\n  by other transactions.  Returns the in-transaction-value of\n  ref. Allows for more concurrency than (ref-set ref @ref)"
-  '([ref])
-  nil)
-(attach-core-doc-meta! "clojure.core" "ensure-reduced"
-  "If x is already reduced?, returns it, else returns (reduced x)"
-  '([x])
   nil)

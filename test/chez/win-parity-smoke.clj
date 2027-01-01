@@ -479,7 +479,7 @@
           me (ProcessHandle/current)]
       (check "child: parent is this process" (some-> (.orElse (.parent h) nil) .pid) (.pid me))
       (check "child: among this process's descendants"
-             (boolean (some #(= (.pid h) (.pid %)) (seq (.descendants me)))) true)
+             (boolean (some #(= (.pid h) (.pid %)) (iterator-seq (.iterator (.descendants me))))) true)
       ;; the OS answers the resolved executable: on Android and busybox
       ;; systems cat is a link to a multicall binary (toybox, coreutils), so
       ;; off Windows compare with the canonical path of the cat on PATH

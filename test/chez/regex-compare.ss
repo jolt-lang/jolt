@@ -4,14 +4,7 @@
 ;; Compiles with jolt-regex (V2 java-pattern->sre), runs, compares to expected.
 ;; Verifies no-crash + correct result against known JVM outcomes.
 (import (chezscheme))
-(load "host/chez/rt.ss")
-(set-chez-ns! "clojure.core")
-(load "host/chez/seed/prelude.ss")
-(load "host/chez/post-prelude.ss")
-(set-chez-ns! "user")
-(load "host/chez/host-contract.ss")
-(load "host/chez/seed/image.ss")
-(load "host/chez/compile-eval.ss")
+(load "host/chez/gate-boot.ss")
 
 (define v2-nil jolt-nil)
 
@@ -229,10 +222,6 @@
     (find "(?id)abc" "ABC" "ABC")
     ))
 
-(define (expr->jolt s)
-  (jolt-compile-eval-form
-   (jolt-read-string (string-append "(do " s ")"))))
-
 (define (test-row row)
   (let* ((method  (car row))
          (pat     (cadr row))
@@ -263,7 +252,8 @@
   (if (null? rows)
       (begin
         (printf "\n~a passed, ~a failed\n" ok fail)
-        (for-each (lambda (f) (printf "  FAIL: ~a\n" f)) (reverse fails)))
+        (for-each (lambda (f) (printf "  FAIL: ~a\n" f)) (reverse fails))
+        (exit (if (= fail 0) 0 1)))
       (let* ((row (car rows))
              (result (test-row row)))
         (case result

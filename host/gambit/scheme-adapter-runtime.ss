@@ -26,6 +26,42 @@
 ;;   - subprocess: sa-run-process raises (demo target; Gambit's open-process
 ;;            ports exist but the demo scope does not ship a process tier).
 
+;; ---- parameters: what a new thread starts with -------------------------------
+;; The Chez adapter's four constructors: a value of its own for each thread that a
+;; new one starts at START, the same for one that is bound often, a value a new one
+;; takes from its creator, and one value for all threads. A new Gambit thread shares
+;; its creator's cells, so the last two are plain parameters here, and the first is
+;; one that sa-call-with-adopted-thread gives a new thread a cell for. The second is
+;; the first: parameterize takes only a parameter here, and no lock.
+(define sa-fresh-parameters (box '()))   ; ((parameter . start) ...), newest first
+(define sa-make-fresh-parameter
+  (case-lambda
+    ((v) (sa-make-fresh-parameter v v))
+    ((v start)
+     (let ((p (make-parameter v)))
+       (set-box! sa-fresh-parameters (cons (cons p start) (unbox sa-fresh-parameters)))
+       p))))
+(define (sa-make-fresh-cell v) (sa-make-fresh-parameter v))
+(define-syntax sa-make-inherited-parameter
+  (syntax-rules () ((_ v why) (make-parameter v))))
+(define-syntax sa-make-process-parameter
+  (syntax-rules () ((_ v why) (make-parameter v))))
+
+;; (sa-call-with-adopted-thread thunk) -> thunk's values
+;; Run THUNK, the whole of a thread's work, with a cell of the thread's own for
+;; every fresh parameter, at its starting value, and the current ports at the
+;; console. Bound, not assigned: a parameter the thread did not bind is still its
+;; creator's cell, which an assignment in either would change for both.
+(define (sa-call-with-adopted-thread thunk)
+  (let loop ((l (unbox sa-fresh-parameters)))
+    (if (null? l)
+        (parameterize ((current-output-port (console-output-port))
+                       (current-error-port (console-error-port)))
+          (thunk))
+        (parameterize (((caar l) (cdar l))) (loop (cdr l))))))
+;; (sa-adopt-thread!) -> void. For a thread that C started; none is, on this target.
+(define (sa-adopt-thread!) (if #f #f))
+
 ;; ---- system tier (capability: system) --------------------------------------
 
 ;; (sa-run-process cmd transcoder) -> (values stdin stdout stderr pid)
@@ -241,7 +277,8 @@
 ;; degraded-backtrace gate flips it to #f on Chez to prove that throw surfaces
 ;; still carry type+message while every introspect entry point returns
 ;; empty/#f; the gambit target IS that mode, permanently.
-(define sa-introspect-enabled? (make-parameter #f))
+(define sa-introspect-enabled?
+  (sa-make-process-parameter #f "nothing sets it on this target"))
 
 ;; (sa-host-tag) -> string
 ;; The runtime's host tag. NAMING ONLY: release/fasl directory names, image
@@ -299,6 +336,14 @@
 (define (sa-bignum-s64? x)
   (and (>= x -9223372036854775808) (<= x 9223372036854775807)))
 (define (sa-hi32->flonum h) (##ieee754-64->flonum (* h 4294967296)))
+;; (sa-record-rtd x): x's exact record type, the same object for every record of
+;; it, or #f when x is no record. A record is #(type-id field ...) here
+;; (prelude-shims.ss).
+(define (sa-record-rtd x)
+  (and (vector? x)
+       (fx> (vector-length x) 0)
+       (let ((id (vector-ref x 0)))
+         (and (fixnum? id) (table-ref jolt-record-id-table id #f)))))
 ;; (sa-define-sourced-syntax name transformer): define-syntax. Gambit's frames
 ;; carry no return-point source a sampler reads, so there is nothing to carry.
 (define-syntax sa-define-sourced-syntax

@@ -20,11 +20,10 @@
 ;; the stack before falling back to the cell root. Loaded LAST (after vars.ss and
 ;; ns.ss) so it chains the fully-extended jolt-var-get and overrides rt.ss var-deref.
 
-;; THREAD-LOCAL: a Chez thread parameter, so each OS thread (a future / go block)
-;; has its own binding stack. Chez initializes a new thread's parameter
-;; to the spawning thread's value at fork time, giving Clojure binding conveyance
-;; for free (the future shim also installs an explicit snapshot, belt-and-suspenders).
-(define dyn-binding-stack (make-thread-parameter '()))
+;; THREAD-LOCAL: a Chez thread parameter, so each OS thread has its own binding
+;; stack. A new thread starts with an empty one, as on the JVM; what conveys the
+;; creator's bindings (future, send, go, a/thread) installs a snapshot of them.
+(define dyn-binding-stack (sa-make-fresh-cell '()))
 
 ;; --- pushing a frame ---------------------------------------------------------
 ;; THE one place a frame reaches the stack. Everything else — the loader's
@@ -48,12 +47,30 @@
 ;; the pair, so var-set through it is still seen), and "not bound here" cannot
 ;; change for a stack nobody can extend from below.
 (define-record-type dyn-frame (fields owner alist (mutable cache)) (nongenerative dyn-frame-v1))
+;; the frame a program's entry runs under (jolt-with-entry-vars)
+(define-record-type dyn-entry-frame (parent dyn-frame) (fields) (nongenerative dyn-entry-frame-v1))
 (define dyn-cache-none (list 'dyn-cache-none))
 (define dyn-cache-empty (vector dyn-cache-none #f dyn-cache-none #f dyn-cache-none #f dyn-cache-none #f))
+;; What a binding of CELL to V leaves in the gate's flag (THE GATE below): #t, or 'nil
+;; as long as the var was only ever bound to nil. Every value a frame gets goes through
+;; here first: a push's, and one written into a frame that is there (dyn-binding-set!).
+;; 'nil is swapped in, so it cannot take back the #t another thread writes meanwhile.
+(define var-cell-dyn-bound-slot 6)
+(define-syntax dyn-note-bound!
+  (syntax-rules ()
+    ((_ cell-expr v)
+     (let* ((cell cell-expr) (flag (var-cell-dyn-bound? cell)))
+       (unless (eq? flag #t)
+         (cond ((not (jolt-nil? v)) (var-cell-dyn-bound?-set! cell #t))
+               ((not flag) (sa-record-cas! cell var-cell-dyn-bound-slot #f 'nil))))))))
+;; P is the (cell . value) pair of a frame
+(define (dyn-binding-set! p v)
+  (dyn-note-bound! (car p) v)
+  (set-cdr! p v))
 (define (dyn-push-frame! pairs)
   (let loop ((p pairs))
     (when (pair? p)
-      (var-cell-dyn-bound?-set! (caar p) #t)
+      (dyn-note-bound! (caar p) (cdar p))
       (loop (cdr p))))
   (dyn-binding-stack (cons (make-dyn-frame (dyn-owner) pairs dyn-cache-empty) (dyn-binding-stack))))
 
@@ -124,7 +141,7 @@
 ;; each starts with an empty memo (an old one may name a dropped pair, and speaks
 ;; for a tail that no longer exists). A frame left with nothing is dropped,
 ;; except a conveyed floor (dyn-conveyed): it is what makes a pop past the
-;; conveyance throw, and that must hold under the capture too.
+;; conveyance throw, and that must hold under the capture too. An entry's stays one.
 (define (jolt-capture-binding-frame-without v)
   (unless (var-cell? v)
     (throw-jvm 'ClassCastException "Expected a var"))
@@ -144,7 +161,8 @@
                      (rest (loop (cdr frames))))
                 (if (and (null? pairs) (not (eq? (dyn-frame-owner frame) 'conveyed)))
                     rest
-                    (cons (make-dyn-frame (dyn-frame-owner frame) pairs dyn-cache-empty)
+                    (cons ((if (dyn-entry-frame? frame) make-dyn-entry-frame make-dyn-frame)
+                           (dyn-frame-owner frame) pairs dyn-cache-empty)
                           rest))))))))
 
 (def-var! "jolt.host" "capture-binding-frame-without" jolt-capture-binding-frame-without)
@@ -177,7 +195,7 @@
 ;; nothing can un-flag a cell that is still bound somewhere.
 ;;
 ;; That is also why it needs no synchronisation. A binding is visible only to the
-;; thread that pushed it and to threads that inherited that stack at fork, and in
+;; thread that pushed it and to threads the stack was conveyed to, and in
 ;; both cases the flag write happened before the stack the reader can see. Cells
 ;; flagged by an unrelated thread only cost this one a fruitless walk, which is
 ;; the direction that is safe. A field write is a whole-value write — the same
@@ -233,13 +251,17 @@
                    (vector cell p (vector-ref c 0) (vector-ref c 1)
                            (vector-ref c 2) (vector-ref c 3) (vector-ref c 4) (vector-ref c 5)))
                  p))))))
-;; The FRAME holding the innermost binding of CELL, or #f — for the one caller
-;; that needs the owner as well as the pair (jolt-set-var!).
-(define (dyn-find-binding-frame cell)
-  (and (eq? (var-cell-dyn-bound? cell) #t)
-       (let loop ((frames (dyn-binding-stack)))
-         (and (pair? frames)
-              (if (assq cell (dyn-frame-alist (car frames))) (car frames) (loop (cdr frames)))))))
+;; The walk without the memo, for who needs the FRAME that holds the innermost binding
+;; of CELL: FOUND with F the frame and P its (cell . value) pair, or NONE.
+(define-syntax dyn-with-binding-frame
+  (syntax-rules ()
+    ((_ cell (f p) found none)
+     (let loop ((frames (if (eq? (var-cell-dyn-bound? cell) #t) (dyn-binding-stack) '())))
+       (if (pair? frames)
+           (let* ((f (car frames)) (p (assq cell (dyn-frame-alist f))))
+             (if p found (loop (cdr frames))))
+           none)))))
+(define (dyn-find-binding-frame cell) (dyn-with-binding-frame cell (f p) f #f))
 
 ;; the innermost (cell . value) pair binding CELL, or #f
 (define (dyn-find-binding cell)
@@ -259,6 +281,12 @@
             dyn-no-binding))
       dyn-no-binding))
 
+;; Does CELL read as nil on every thread? Its root is, and so was every binding it
+;; ever had: a var that a program rarely sets (*math-context*) is asked in two reads.
+(define-syntax var-cell-nil?
+  (syntax-rules ()
+    ((_ cell) (and (jolt-nil? (var-cell-root cell)) (not (eq? (var-cell-dyn-bound? cell) #t))))))
+
 ;; push-thread-bindings: frame is a jolt map of var-cell -> value. Validate each
 ;; var is ^:dynamic (matching JVM — non-dynamic vars throw), then fold into an
 ;; identity-keyed alist of mutable pairs and push. Vars without metadata yet
@@ -272,43 +300,30 @@
 ;; jolt-with-ns-load-vars has to its own push!/pop! pair.
 (define (jolt-with-thread-bindings frame thunk)
   (dyn-with-frame (thread-binding-pairs frame) thunk))
-;; A jolt map of var-cell -> value as the alist dyn-push-frame! wants, refusing a
-;; non-dynamic var on the way (the check is the JVM's, and belongs to both forms).
-(define (thread-binding-pairs frame)
-  (let ((pairs (pmap-fold frame
-                 (lambda (cell v acc)
-                   ;; JVM semantics: only an explicitly ^:dynamic var binds. The
-                   ;; FLAG is what says so — a field set by the def that declared
-                   ;; it (rt.ss def-var-with-meta!/set-var-meta!, and def-dynvar!
-                   ;; for the runtime ones) or by .setDynamic. Reading :dynamic
-                   ;; back out of the metadata instead let alter-meta! hand a var
-                   ;; the ability to bind, and take it away again, neither of
-                   ;; which moves the JVM's flag.
-                   (begin
-                     (when (eq? (var-cell-dyn-bound? cell) 'lazy)
-                       (jolt-force-lazy-cell! cell))
-                     (when (not (var-cell-dynamic? cell))
-                       ;; Var.pushThreadBindings raises IllegalStateException, not
-                       ;; an ExceptionInfo — so ex-data on it is nil, and only a
-                       ;; typed host throwable can say that.
-                       (throw-jvm (quote IllegalStateException)
-                                  (string-append "Can't dynamically bind non-dynamic var: "
-                                                 (var-cell-ns cell) "/" (var-cell-name cell)))))
-                   (cons (cons cell v) acc))
-                 '())))
-    pairs))
-
-;; (binding [v val] ...) of ONE var, pushed without the map binding builds for
-;; push-thread-bindings or the fold over it (30-macros.clj binding): tools.reader
-;; binds *read-delim* around every collection it reads. Same refusal of a
-;; non-dynamic var, same frame.
-(define (jolt-push-binding1! cell v)
+;; What Var.pushThreadBindings asks before it binds CELL to V. Only a var that says
+;; ^:dynamic can be bound, and its FLAG says so: a field set by the def that declared it
+;; (rt.ss def-var-with-meta!/set-var-meta!, and def-dynvar! for the runtime ones) or by
+;; .setDynamic. Reading :dynamic back out of the metadata instead let alter-meta! hand a
+;; var the ability to bind, and take it away again, neither of which moves the JVM's
+;; flag. The refusal is an IllegalStateException and no ExceptionInfo, so ex-data on it
+;; is nil. Then the var's validator has its say, as for a set!.
+(define (dyn-check-push cell v)
   (when (eq? (var-cell-dyn-bound? cell) 'lazy)
     (jolt-force-lazy-cell! cell))
   (when (not (var-cell-dynamic? cell))
     (throw-jvm (quote IllegalStateException)
                (string-append "Can't dynamically bind non-dynamic var: "
                               (var-cell-ns cell) "/" (var-cell-name cell))))
+  (iref-validate cell v))
+;; A jolt map of var-cell -> value as the alist dyn-push-frame! wants.
+(define (thread-binding-pairs frame)
+  (pmap-fold frame (lambda (cell v acc) (dyn-check-push cell v) (cons (cons cell v) acc)) '()))
+
+;; (binding [v val] ...) of ONE var, pushed without the map binding builds for
+;; push-thread-bindings or the fold over it (30-macros.clj binding): tools.reader
+;; binds *read-delim* around every collection it reads. Same checks, same frame.
+(define (jolt-push-binding1! cell v)
+  (dyn-check-push cell v)
   (dyn-push-frame! (list (cons cell v)))
   jolt-nil)
 (def-var! "jolt.host" "push-binding1!" jolt-push-binding1!)
@@ -368,21 +383,87 @@
   (let ((cells (map (lambda (nm) (var-cell-lookup "clojure.core" nm)) names)))
     (if (for-all values cells) cells '())))
 (define (cells-now cells) (map (lambda (c) (cons c (var-cell-deref c))) cells))
-;; clojure.main's with-bindings, which wraps every entry (a script, -e, -m, -X, a
-;; built binary's -main): the vars a program may set! without binding them itself.
-;; Not *1, *2, *3 and *e, which it binds too: jolt.nrepl keeps those in the roots,
-;; for a server started from any of these entries, and a binding would hide them.
+;; clojure.main's with-bindings, which wraps every entry (a script, -e, -m, a REPL, a
+;; built binary): the vars a program may set! without binding them itself. *ns* is bound
+;; beside them. Not *1, *2, *3 and *e, which it binds too: jolt.nrepl keeps those in the
+;; roots, for a server started from any of these entries, and a binding would hide them.
+;; clojure.spec.alpha/*explain-out* is among them once spec, a library here, is loaded.
+(define (entry-var-cells)
+  (let ((late (var-cell-lookup "clojure.spec.alpha" "*explain-out*"))
+        (cells (core-var-cells
+                 ;; the printer's first: each print reads them
+                 (append '("*print-length*" "*print-level*" "*print-meta*" "*print-namespace-maps*")
+                         jolt-nsload-names
+                         '("*math-context*" "*default-data-reader-fn*" "*compile-path*")))))
+    (if (and late (var-cell-defined? late)) (append cells (list late)) cells)))
+;; each at its current value, but for *print-namespace-maps*, which an entry turns on
+(define (entry-var-pairs)
+  (let ((nsmaps (var-cell-lookup "clojure.core" "*print-namespace-maps*")))
+    (map (lambda (p) (if (eq? (car p) nsmaps) (cons nsmaps #t) p)) (cells-now (entry-var-cells)))))
 (define (jolt-with-entry-vars thunk)
-  (dyn-with-frame
-    (cells-now
-      (core-var-cells
-        ;; the printer's first: each print reads them
-        (append '("*print-length*" "*print-level*" "*print-meta*" "*print-namespace-maps*")
-                jolt-nsload-names
-                '("*math-context*" "*default-data-reader-fn*" "*compile-path*"))))
-    thunk))
+  (dyn-with-entry-frame (append (jolt-ns-binding-pairs) (entry-var-pairs)) thunk))
+(define (dyn-with-entry-frame pairs thunk)
+  (let ((outer (dyn-binding-stack)))
+    (jolt-wind* (lambda () #f)
+      ;; the push flags the cells, and the frame it made is replaced by the entry's
+      (begin (dyn-push-frame! pairs)
+             (dyn-binding-stack (cons (make-dyn-entry-frame (dyn-owner) pairs dyn-cache-empty) outer)))
+      thunk
+      (dyn-binding-stack outer))))
+;; The entry frame this thread runs under, #f where it has none: one conveyed from
+;; another thread is that thread's.
+(define (own-entry-frame)
+  (let ((me (dyn-owner)))
+    (find (lambda (f) (and (dyn-entry-frame? f) (eqv? (dyn-frame-owner f) me)))
+          (dyn-binding-stack))))
+;; Run THUNK in this thread's entry frame, a new one if it has none. A program's options
+;; run one after another (`-e A -i F -m NS`) and share what they set!.
+(define (jolt-in-entry-vars thunk)
+  (if (own-entry-frame) (thunk) (jolt-with-entry-vars thunk)))
+;; A built binary's: INIT, its namespaces' top level, and MAIN in one frame, as
+;; clojure.main -m has them, so MAIN finds what INIT set!. A root INIT changed
+;; (alter-var-root #'*data-readers* ...) MAIN finds too, though the frame was there first:
+;; so it does in a jar that java starts, which binds none of these.
+(define (jolt-with-app-entry-vars init main)
+  (jolt-with-entry-vars
+    (lambda ()
+      (let* ((pairs (dyn-frame-alist (car (dyn-binding-stack))))
+             (before (map (lambda (p) (cons (cdr p) (var-cell-root (car p)))) pairs)))
+        (init)
+        (for-each (lambda (p b)
+                    (let ((root (var-cell-root (car p))))
+                      (when (and (eq? (cdr p) (car b)) (not (eq? root (cdr b))))
+                        (dyn-binding-set! p root))))
+                  pairs before)
+        (main)))))
+;; What a REPL evaluates an entry under. clojure.main/repl binds *read-eval* for each and
+;; nothing else, so what an entry set!s is there for the next. A caller with no entry
+;; frame, which jolt.host/eval-string can have, gets the vars for the one text; *ns* is
+;; left to it, since it reads *ns* afterwards.
+(define (jolt-with-repl-vars thunk)
+  (define (run) (dyn-with-frame (cells-now (core-var-cells '("*read-eval*"))) thunk))
+  (if (own-entry-frame) (run) (dyn-with-entry-frame (entry-var-pairs) run)))
 (def-var! "jolt.host" "with-entry-vars"
   (lambda (f) (jolt-with-entry-vars (lambda () (jolt-invoke f)))))
+(def-var! "jolt.host" "in-entry-vars"
+  (lambda (f) (jolt-in-entry-vars (lambda () (jolt-invoke f)))))
+(def-var! "jolt.host" "entry-vars" (lambda () (apply jolt-vector (entry-var-cells))))
+;; A program loads spec under its entry's frame, which cannot have *explain-out* yet: the
+;; first set! of it adds it there. The frames from the top down may remember that nothing
+;; below them binds it.
+(define (entry-late-var? v)
+  (and (string=? (var-cell-name v) "*explain-out*") (string=? (var-cell-ns v) "clojure.spec.alpha")))
+(define (entry-late-var-set! v val)
+  (let ((entry (own-entry-frame)))
+    (and entry
+         (begin
+           (dyn-note-bound! v val)
+           (let ((pairs (dyn-frame-alist entry)))
+             (set-cdr! (list-tail pairs (fx- (length pairs) 1)) (list (cons v val))))
+           (let loop ((fs (dyn-binding-stack)))
+             (dyn-frame-cache-set! (car fs) dyn-cache-empty)
+             (unless (eq? (car fs) entry) (loop (cdr fs))))
+           #t))))
 (define (jolt-ns-load-vars-push!)
   (dyn-push-frame! (jolt-ns-load-var-pairs))
   jolt-nil)
@@ -403,15 +484,45 @@
 ;; however it returns. in-ns writes the innermost binding (set-chez-ns!), so a
 ;; frame here is all it takes. The frame pairs for a caller that pushes its own
 ;; frame; the thunk form for one that does not.
+;; It is also how the runtime runs anything in another namespace and comes back.
+;; Setting *ns* and restoring it writes the innermost binding, and on a thread that has
+;; none of its own that is the one conveyed to it: the creator's, still running.
 (define (jolt-ns-binding-pairs)
   (if star-ns-cell (list (cons star-ns-cell (intern-ns! (chez-current-ns)))) '()))
 (define (jolt-with-ns-bound thunk)
-  (dyn-with-frame (jolt-ns-binding-pairs) thunk))
+  (if star-ns-cell
+      (dyn-with-frame (jolt-ns-binding-pairs) thunk)
+      ;; no *ns* yet (the boot): the parameter is the current namespace
+      (let ((saved (chez-current-ns-param)))
+        (dynamic-wind void thunk (lambda () (chez-current-ns-param saved))))))
 
 ;; get-thread-bindings: a jolt map of every currently-bound cell -> value,
-;; innermost wins. Merge oldest-frame-first (the stack head is innermost). The
-;; result can be re-pushed by with-bindings* / bound-fn*.
+;; innermost wins. The result can be re-pushed by with-bindings* / bound-fn*.
+;; An array map, found by comparing the cells: a program's entry alone binds 16 vars
+;; (jolt-with-entry-vars), and hashing each of them took ten times as long. The order
+;; is that of the frames, the outermost first.
 (define (jolt-get-thread-bindings)
+  (define (seen? cell kvs)
+    (let* ((name (var-cell-name cell)) (len (string-length name)))
+      (let scan ((kvs kvs))
+        (and (pair? kvs)
+             (let ((c (car kvs)))
+               (or (eq? c cell)
+                   ;; a var made again after remove-ns is = to the one that is bound
+                   (let ((n (var-cell-name c)))
+                     (and (fx=? (string-length n) len) (string=? n name)
+                          (string=? (var-cell-ns c) (var-cell-ns cell))))
+                   (scan (cddr kvs))))))))
+  (let loop ((ps '()) (frames (dyn-binding-stack)) (kvs '()) (n 0))
+    (cond ((pair? ps)
+           (cond ((seen? (caar ps) kvs) (loop (cdr ps) frames kvs n))
+                 ((fx=? n 64) (thread-bindings-hashed))
+                 (else (loop (cdr ps) frames (cons* (caar ps) (cdar ps) kvs) (fx+ n 1)))))
+          ((pair? frames) (loop (dyn-frame-alist (car frames)) (cdr frames) kvs n))
+          ((null? kvs) (jolt-hash-map))
+          (else (amap-slots->pmap (list->vector kvs))))))
+;; ...of a thread that binds more vars than are worth comparing with each other
+(define (thread-bindings-hashed)
   (let loop ((frames (reverse (dyn-binding-stack))) (m (jolt-hash-map)))
     (if (null? frames)
         m
@@ -487,12 +598,14 @@
   (if (var-cell? v)
       (begin
         (iref-validate v val)
-        (let ((f (dyn-find-binding-frame v)))
-          (cond ((not f)
-                 (throw-jvm (quote IllegalStateException)
-                            (string-append "Can't change/establish root binding of: "
-                                           (var-cell-name v) " with set")))
-                (else (dyn-check-owner f v) (set-cdr! (assq v (dyn-frame-alist f)) val) val))))
+        (dyn-with-binding-frame v (f p)
+          (begin (dyn-check-owner f v) (dyn-binding-set! p val) val)
+          (begin
+            (unless (and (entry-late-var? v) (entry-late-var-set! v val))
+              (throw-jvm (quote IllegalStateException)
+                         (string-append "Can't change/establish root binding of: "
+                                        (var-cell-name v) " with set")))
+            val)))
       (jolt-cast-throw v "clojure.lang.Var" (jolt-null-invoke "clojure.lang.Var.set(Object)" "x"))))
 
 ;; alter-var-root: apply f to the current root plus args, atomically.

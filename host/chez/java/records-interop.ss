@@ -78,16 +78,15 @@
       ;; interface; (instance? SomeProtocol record) is true when the record
       ;; implements it — core.match dispatches on instance? IPatternCompile).
       (type-implements-class? tag tname)))
-;; Does TNAME name the type tagged TAG itself?
+;; Does TNAME name the type tagged TAG itself? In full, or, for a bare name the
+;; namespace it was written in maps to no class, by the type's simple name.
 (define (tag-names-class? tag tname)
   (or (string=? tag tname)
-      ;; a simple name matches a qualified tag only at a `.` boundary:
-      ;; "a.b.IntervalFD" is an IntervalFD, but "a.b.MultiIntervalFD" is NOT
-      ;; (a raw string-suffix would wrongly match the latter).
       (let ((tl (string-length tag)) (nl (string-length tname)))
         (and (fx>? tl nl)
              (char=? (string-ref tag (fx- (fx- tl nl) 1)) #\.)
-             (string=? (substring tag (fx- tl nl) tl) tname)))))
+             (string=? (substring tag (fx- tl nl) tl) tname)
+             (not (dotted-name? tname))))))
 ;; instance?'s no for a value whose class was REDEFINED after it was built: the
 ;; old class is not the new one (records.ss jrdesc-rtag), whatever the class
 ;; graph -- whose row for the name is the new definition's -- or an arm keyed
@@ -146,9 +145,12 @@
                    (when (fx= epoch jch-graph-epoch)
                      (let ((t (or (hashtable-ref reify-class-isa-memo c #f)
                                   (let ((t (make-weak-eq-hashtable)))
+                                    (memory-order-release)
                                     (hashtable-set! reify-class-isa-memo c t)
-                                    t))))
-                       (hashtable-set! t tname (cons epoch answer)))))
+                                    t)))
+                           (cell (cons epoch answer)))
+                       (memory-order-release)
+                       (hashtable-set! t tname cell))))
                  answer))))))
 
 (define (instance-check-base type-sym val)
@@ -160,11 +162,11 @@
   (let ((tname (symbol-t-name type-sym)))
     (cond
       ((jrec? val)
-       (let ((tag (jrec-tag val)))
-         (or (jrec-declares-class? (jrec-rtag val) tname)
+       (let ((rtag (jrec-rtag val)))
+         (or (jrec-declares-class? rtag tname)
              ;; the class graph: a declared interface's own ancestry answers too
              ;; (IPersistentMap is an Associative is an IPersistentCollection).
-             (and (not (retired-own-class? tname val)) (jch-isa? tag tname)))))
+             (jch-isa? rtag tname))))
       ((jreify? val) (reify-isa? val tname))
       ((ex-info-map? val) (exception-isa? (ex-info-class val) tname))
       (else (case-string tname val)))))
@@ -184,7 +186,7 @@
     (if (not (eq? hit 'none))
         hit
         (let ((ans (or (and (memp (lambda (p) (proto-class-match? p tname)) protos) #t)
-                       (and (member (last-dot tname) '("IObj" "IMeta")) 'reify))))
+                       (and (member (jch-simple-name-for tname) '("IObj" "IMeta")) 'reify))))
           (jolt-with-mutex jch-cache-mutex
             (let ((t (or (hashtable-ref reify-class-memo protos #f)
                          (let ((t (make-weak-eq-hashtable)))
@@ -325,7 +327,7 @@
 ;; (#t/#f, or 'pass); AFTER the rest of the chain and the taxonomy, consulted only
 ;; when neither BEFORE nor the library arm decided.
 (define (instance-kind-verdict ts val)
-  (let* ((epoch (instance-kind-epoch))
+  (let* ((epoch (let ((e (instance-kind-epoch))) (epoch-read-fence) e))
          (user instance-check-user-arm)
          (before (instance-arms-until instance-check-registry user ts val))
          (after (if (eq? before 'pass)
@@ -381,9 +383,7 @@
 ;; registering bumps instance-arms-epoch (host-static-classes.ss), retiring an
 ;; answer cached before it existed. Anything else takes the full path.
 (define (instance-type-arg t)
-  (let ((t (cond ((jclass? t) (jclass-name t))
-                 ((and (procedure? t) (deftype-ctor-tag t)))
-                 (else t))))
+  (let ((t (if (jclass? t) (jclass-name t) t)))
     (if (and (string? t)
              (or (fx= 0 (string-length t)) (not (char=? (string-ref t 0) #\[))))
         (jolt-symbol #f t)
@@ -413,7 +413,7 @@
   (let* ((same-t (and st (instance-site-same-t? t (vector-ref st 0))))
          (ts (if same-t (vector-ref st 1) (instance-type-arg t)))
          (tname (if same-t (vector-ref st 2) (and (symbol-t? ts) (symbol-t-name ts))))
-         (epoch (instance-kind-epoch))
+         (epoch (let ((e (instance-kind-epoch))) (epoch-read-fence) e))
          ;; a retired class's answer is a function of the token and the
          ;; receiver's descriptor alone, so it caches like any other
          (ans (cond ((and k (retired-class-arg? t)) (retired-class-instance? t val))
@@ -451,13 +451,7 @@
 
 ;; The plain walk, which the memo must always agree with (the dispatch-caches
 ;; unit rows compare the two).
-;; a deftype's name is asked about as the Class it stands for, whose arms know what a
-;; Class is, and not as the procedure it is
 (define (instance-check-walk ts val)
-  (if (and (procedure? val) (deftype-ctor-tag val))
-      (instance-check-walk1 ts (jolt-class-for (deftype-ctor-tag val)))
-      (instance-check-walk1 ts val)))
-(define (instance-check-walk1 ts val)
   (let loop ((rs instance-check-registry))
     (if (or (null? rs) (and (symbol-t? ts) (retired-own-class? (symbol-t-name ts) val)))
         (instance-check-base ts val)
@@ -465,10 +459,7 @@
           (if (eq? r 'pass) (loop (cdr rs)) r)))))
 
 (define (instance-check type-sym0 val)
-  ;; a Class value as the type arg (instance? (class x) y) -> use its name string.
-  ;; A deftype/defrecord type token is a procedure (protocols.ss make-type-token); use the tag
-  ;; ("ns.Name") it carries so (instance? Bar x) works when Bar is passed by value
-  ;; (schema's record*/class-schema hold the type as a value, not a literal symbol).
+  ;; a Class value as the type arg (instance? (class x) y) -> use its name string
   (let ((ts (instance-type-arg type-sym0)))
     (cond
       ;; a redefined type's OLD class (class-model.ss jolt-retired-class-token)
@@ -479,6 +470,9 @@
       ((and (symbol-t? ts) (own-type-declares? (symbol-t-name ts) val)) #t)
       ((and (symbol-t? ts) (instance-kind-key val))
        => (lambda (key) (instance-check-kind key (symbol-t-name ts) ts val)))
+      ;; What is left is a host object, and no deftype's: that is a final class, whose
+      ;; instances are records and had a key. Every arm would be asked to say so.
+      ((and (symbol-t? ts) (deftype-tag-of-name (symbol-t-name ts))) #f)
       (else (instance-check-walk ts val)))))
 (define (case-string tname val)
   (cond
@@ -507,11 +501,6 @@
      (and (jhost? val) (string=? (jhost-tag val) "uri")))
     ((member tname '("File" "java.io.File")) (jfile? val))
     ((member tname '("UUID" "java.util.UUID")) (juuid? val))
-    ;; clojure.lang.IPending — the realized?-able types (Promise/Future/Delay/
-    ;; LazySeq all implement isRealized on the JVM). A tap> that hands a promise to
-    ;; a tap fn relies on this so the fn can deliver it.
-    ((member tname '("IPending" "clojure.lang.IPending"))
-     (or (jolt-promise? val) (jolt-future? val) (jolt-delay? val) (jolt-lazyseq? val)))
     (else #f)))
 
 ;; str of a record uses a custom (Object toString) impl if the type defines one
@@ -530,14 +519,15 @@
 ;; Class token, and a deftype/defrecord's type token.
 (define (jolt-class-arg t)
   (cond ((jclass? t) t)
-        ((and (procedure? t) (deftype-ctor-tag t)) t)
         ((jolt-nil? t)
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"java.lang.Class.isInstance(Object)\" because \"c\" is null"))
         (else (jolt-checkcast-fail t "java.lang.Class"))))
 (def-var! "jolt.host" "class-arg" jolt-class-arg)
-;; instance? taken as a value ((partial instance? C)): the same cast, then the test
-(def-var! "jolt.host" "instance-of" (lambda (t x) (instance-check (jolt-class-arg t) x)))
+;; instance? taken as a value ((partial instance? C)) or called through its var
+;; (post-prelude.ss): the same cast, then the test
+(define (jolt-instance-of t x) (instance-check (jolt-class-arg t) x))
+(def-var! "jolt.host" "instance-of" jolt-instance-of)
 
 ;; ---- argument casts: the two ClassCastException wordings ---------------------
 ;; A host method's parameter refuses an argument of another class in one of two
@@ -609,6 +599,7 @@
         ((string=? to "java.lang.Float") "Cannot read field \"value\" because \"anotherFloat\" is null")
         ((string=? to "java.lang.String") "Cannot read field \"value\" because \"anotherString\" is null")
         ((string=? to "java.lang.Character") "Cannot read field \"value\" because \"anotherCharacter\" is null")
+        ((string=? to "java.lang.Boolean") "Cannot read field \"value\" because \"b\" is null")
         ((string=? to "java.util.UUID") "Cannot read field \"mostSigBits\" because \"val\" is null")
         ((string=? to "java.io.File") "Cannot invoke \"java.io.File.getPath()\" because \"f2\" is null")
         ((string=? to "java.net.URI") "Cannot read field \"scheme\" because \"that\" is null")
@@ -616,13 +607,10 @@
 ;; compareTo's refusal of an argument of another class, or of nil
 (define (jolt-compare-to-fail x to)
   (jolt-reflect-cast-fail x to (jolt-compare-to-npe to)))
-;; A primitive array parameter's cast, emitted with the element KIND
-;; (backend_scheme/interop.clj): the array's own kind answers before the class
-;; name is built. natives-array.ss sets jolt-array-kind-of; a host with no
-;; arrays answers #f, and the general cast decides.
-(define jolt-array-kind-of (lambda (x) #f))
-(define (jolt-checkcast-kind kind to x)
-  (if (or (jolt-nil? x) (eq? (jolt-array-kind-of x) kind)) x (jolt-checkcast to x)))
+;; The cast to an array parameter of primitives or of Object, emitted with the element KIND
+;; (backend_scheme/interop.clj). natives-array.ss puts one here that asks the array its kind,
+;; which answers before the class name is built; a host with no arrays keeps this one.
+(define jolt-checkcast-kind (lambda (kind to x) (jolt-checkcast to x)))
 (define (jolt-checkcast to x)
   (if (or (jolt-nil? x)
           (if (and (fx>? (string-length to) 0) (char=? (string-ref to 0) #\[))
@@ -760,27 +748,98 @@
   (register-method-sig! cls method #f params (if (pair? ret) (car ret) #f)))
 (define (register-static-method! cls method params ret . entry)
   (register-method-sig! cls method #t params ret)
-  (when (pair? entry) (hashtable-set! method-overload-entries (sig-entry-key cls method params) (car entry))))
+  (when (pair? entry) (register-overload-entry! cls method params (car entry))))
+;; A constructor, as the static method "<init>" of its class. One with an ENTRY
+;; is called through the static member ctor-member names, which the class's shim
+;; registers; the class's constructor function serves every other call.
+(define (register-ctor-sig! cls params entry?)
+  (if entry?
+      (register-static-method! cls "<init>" params cls (ctor-member params))
+      (register-static-method! cls "<init>" params cls)))
+(define (ctor-member params)
+  (string-append "<init>(" (apply string-append (map (lambda (p) (string-append p ";")) params)) ")"))
 ;; A static overload that behaves differently from the shim its name reaches
 ;; (String.valueOf(char[]) refusing nil) registers its own member; a call the
 ;; compiler resolves to that overload calls it (analyzer hints.clj).
 (define method-overload-entries (make-hashtable string-hash string=?))
 (define (sig-entry-key cls method params)
   (apply string-append cls "/" method (map (lambda (p) (string-append " " p)) params)))
-;; ...and of an instance call whose receiver class the compiler knows: the
-;; jolt.host procedure a resolved overload is called through, receiver first,
-;; or nil (Map.forEach on a jolt map, which would otherwise take Iterable's by
-;; name).
-(define (method-instance-overload-entry cls method arg-classes)
-  (let ((m (method-sig-pick cls method #f arg-classes)))
+;; By method name, the argument counts at which one such overload takes an Object, and
+;; so whatever another of them takes.
+(define object-overload-arities (make-hashtable string-hash string=?))
+(define (register-overload-entry! cls method params entry)
+  (hashtable-set! method-overload-entries (sig-entry-key cls method params) entry)
+  (when (member "java.lang.Object" params)
+    (hashtable-set! object-overload-arities method
+                    (cons (length params) (hashtable-ref object-overload-arities method '())))))
+;; ...and of an instance call whose receiver class the compiler knows, or nil: the
+;; receiver's own row for the overload, remove(int) (host-static.ss
+;; host-overload-name), or the jolt.host procedure the call goes through, receiver
+;; first (Map.forEach on a jolt map, which would otherwise take Iterable's by name).
+(define (method-instance-overload-entry cls method arg-types)
+  (let* ((as (sig-entry-args cls method #f arg-types))
+         (m (and as (method-sig-pick cls method #f as))))
     (if (vector? m)
         (hashtable-ref method-overload-entries
                        (sig-entry-key (vector-ref m 0) method (vector-ref m 2)) jolt-nil)
         jolt-nil)))
 (def-var! "jolt.host" "method-instance-overload-entry" method-instance-overload-entry)
-(define (method-overload-entry cls method arg-classes)
-  (let ((m (method-sig-pick cls method #t arg-classes)))
-    (cond ((vector? m)
+;; The arguments' classes to pick an entry by. An argument jolt cannot type, a
+;; keyword, is an Object where the method has one overload; where it has several it
+;; may be what decides, and the call keeps the method by name, #f here.
+(define (sig-entry-args cls method static? arg-types)
+  (let ((as (seq->list (jolt-seq arg-types))))
+    (cond ((not (exists keyword? as)) arg-types)
+          ((let ((cs (method-sig-candidates cls method static? (length as))))
+             (and (pair? cs) (null? (cdr cs))))
+           (apply jolt-vector (map (lambda (a) (if (keyword? a) jolt-nil a)) as)))
+          (else #f))))
+;; A call jolt cannot type may be one the JVM compiler resolves to an overload with
+;; a row of its own, List.remove(int). When jolt cannot rule that out, the call
+;; takes the row for an integer, which the JVM may have typed a primitive, and the
+;; method by name for any other value. By method: a list of #(declaring-class
+;; parameter-classes entry).
+(define undecided-entries (make-hashtable string-hash string=?))
+(define (register-undecided-entry! cls method params entry)
+  (hashtable-set! undecided-entries method
+                  (cons (vector cls params entry) (hashtable-ref undecided-entries method '()))))
+;; Whether the compiler has to ask, before it types anything.
+(define (method-undecided? method argc)
+  (let loop ((rows (hashtable-ref undecided-entries method '())))
+    (and (pair? rows)
+         (or (fx=? argc (length (vector-ref (car rows) 1))) (loop (cdr rows))))))
+(def-var! "jolt.host" "method-undecided?" method-undecided?)
+;; Whether the values of a call do not say which overload the compiler gives it.
+(define (method-picked-by-type? method argc)
+  (or (method-undecided? method argc)
+      (and (memv argc (hashtable-ref object-overload-arities method '())) #t)))
+;; CLS is the target's class, nil for one certain to be an Object, a keyword for
+;; one jolt cannot type; ARG-TYPES are the arguments' the same way, a primitive
+;; by its name. A boxed argument is left to the method by name: getMatchingParams
+;; prefers a class parameter to a primitive one.
+(define (method-undecided-entry cls method arg-types)
+  (let ((as (seq->list (jolt-seq arg-types))))
+    (define (possible? row)
+      (and (or (keyword? cls) (and (string? cls) (jch-isa? cls (vector-ref row 0))))
+           (let loop ((ps (vector-ref row 1)) (as as))
+             (if (or (null? ps) (null? as))
+                 (and (null? ps) (null? as))
+                 (and (or (keyword? (car as))
+                          (and (string? (car as)) (not (sig-ref-class? (car as)))
+                               (sig-arg-fits? (car ps) (car as))))
+                      (loop (cdr ps) (cdr as)))))))
+    (let loop ((rows (if (or (keyword? cls) (exists keyword? as))
+                         (hashtable-ref undecided-entries method '())
+                         '())))
+      (cond ((null? rows) jolt-nil)
+            ((possible? (car rows)) (vector-ref (car rows) 2))
+            (else (loop (cdr rows)))))))
+(def-var! "jolt.host" "method-undecided-entry" method-undecided-entry)
+(define (method-overload-entry cls method arg-types)
+  (let* ((arg-classes (sig-entry-args cls method #t arg-types))
+         (m (and arg-classes (method-sig-pick cls method #t arg-classes))))
+    (cond ((not arg-classes) jolt-nil)
+          ((vector? m)
            (let ((key (sig-entry-key cls method (vector-ref m 2)))
                  (d2f (sig-d2f-suffix (vector-ref m 2) (seq->list (jolt-seq arg-classes)))))
              (or (and d2f (hashtable-ref method-overload-entries (string-append key d2f) #f))
@@ -946,7 +1005,9 @@
 ;; host sets it (lazy-shims.ss), the Gambit host has no such shims.
 (define method-sigs-load-class! (lambda (cls) #f))
 (define (method-sig-candidates cls method static? argc)
-  (method-sigs-load-class! cls)
+  ;; a constructor's rows are all in this file: asking for one, which every
+  ;; (Class. ...) does, loads nothing
+  (unless (string=? method "<init>") (method-sigs-load-class! cls))
   (sig-collapse-overrides
    (sig-keep (lambda (e)
              (and (eq? static? (vector-ref e 1))
@@ -1004,9 +1065,11 @@
           ((string=? p "boolean") (string=? a "java.lang.Boolean"))
           ((string=? a "null") #t)
           ((member a '("long" "int" "double" "float" "short" "byte" "char" "boolean")) #f)
-          (else (or (string=? p "java.lang.Object") (jch-isa? a p)
+          (else (or (string=? p "java.lang.Object") (sig-class-under? a p)
                     ;; an IFn fits a functional interface (1.12's adaptation)
                     (and (sig-fi-interface? p) (jch-isa? a "clojure.lang.IFn")))))))
+;; Is class A, one of the compiler's, P or under it?
+(define (sig-class-under? a p) (or (jch-isa? a p) (jvm-array-assignable? a p)))
 ;; The compiler's result-class question: the class (cls).method (or the static
 ;; cls/method) returns, given the compiler's classes for the arguments, or nil.
 ;; One method of that arity is the one the JVM compiles against whatever the
@@ -1032,7 +1095,7 @@
     (cond ((null? ps) better)
           ((string=? (car ps) (car qs)) (loop (cdr ps) (cdr qs) better))
           ((or (and (sig-ref-class? (car ps)) (not (sig-ref-class? (car qs))))
-               (and (sig-ref-class? (car ps)) (sig-ref-class? (car qs)) (jch-isa? (car ps) (car qs))))
+               (and (sig-ref-class? (car ps)) (sig-ref-class? (car qs)) (sig-class-under? (car ps) (car qs))))
            (loop (cdr ps) (cdr qs) #t))
           (else #f))))
 ;; The one method a call compiles against, Compiler.getMatchingParams' way: of
@@ -1064,6 +1127,30 @@
   (let ((m (method-sig-pick cls method (jolt-truthy? static?) arg-classes)))
     (if (and (vector? m) (vector-ref m 3)) (vector-ref m 3) jolt-nil)))
 (def-var! "jolt.host" "method-return-class" method-return-class)
+;; The class a call returns where the table above does not have the method, so
+;; its arguments are neither matched nor cast: only what encloses the call asks,
+;; to pick an overload of its own ((.remove l (.get m k)) removes the value, a
+;; subList is a List). By method: a list of #(declaring-class static? argument-count
+;; return-class), a count of #f for any. A method with a primitive result has no
+;; row and stays unknown.
+(define call-class-rows (make-hashtable string-hash string=?))
+(define (register-call-class! cls method static? argc ret)
+  (hashtable-set! call-class-rows method
+                  (append (hashtable-ref call-class-rows method '())
+                          (list (vector cls static? argc ret)))))
+;; nil when there is no row; the first one that covers CLS wins, so a class that
+;; narrows its interface's result is registered ahead of it
+(define (method-call-class cls method static? argc)
+  (let ((static? (jolt-truthy? static?)))
+    (let loop ((rows (hashtable-ref call-class-rows method '())))
+      (cond ((null? rows) jolt-nil)
+            ((let ((row (car rows)))
+               (and (eq? static? (vector-ref row 1))
+                    (or (not (vector-ref row 2)) (fx=? argc (vector-ref row 2)))
+                    (if static? (string=? cls (vector-ref row 0)) (jch-isa? cls (vector-ref row 0)))))
+             (vector-ref (car rows) 3))
+            (else (loop (cdr rows)))))))
+(def-var! "jolt.host" "method-call-class" method-call-class)
 ;; The universal Object surface, including the monitor overloads. The inventory
 ;; adapter reads this table rather than treating Object methods as class-specific
 ;; native registrations.
@@ -1077,13 +1164,14 @@
 (define (class-nullary-method? cls nm)
   (or (and (member nm object-nullary-methods) #t)
       (method-sig-registered? cls nm #f 0)
+      (and (hashtable-ref chez-record-type-tbl cls #f) (record-class-method nm 0) #t)
       (tag-abstract-method? cls nm 0)))
 ;; The field of a deftype or defrecord that (.f x) or (.-f x) reads, as its
 ;; chez-type-fields-tbl entry, or #f. A no-arg method the class has wins over the
 ;; field in (.f x): one it inherits (Object.toString), and one it declares and does
 ;; not define, which is an AbstractMethodError to call.
 (define (class-field-read cls member)
-  (let* ((cls (or (hc-deftype-dotted-tag cls) cls)) ; my_ns.T, as the JVM spells it
+  (let* ((cls (or (deftype-tag-of-name cls) cls)) ; my_ns.T, as the JVM spells it
          (e (chez-field-read cls member)))
     (and e
          (or (char=? (string-ref member 0) #\-)
@@ -1098,7 +1186,7 @@
 (def-var! "jolt.host" "field-read-prim" field-read-prim)
 ;; Is MEMBER a field of CLS that set! refuses?
 (define (final-field? cls member)
-  (chez-final-field? (or (hc-deftype-dotted-tag cls) cls) member))
+  (chez-final-field? (or (deftype-tag-of-name cls) cls) member))
 (def-var! "jolt.host" "final-field?" final-field?)
 (def-var! "jolt.host" "declare-type-fields!"
   (lambda (tag kws tags muts methods)
@@ -1138,65 +1226,403 @@
                   (else 0)))
           (cond ((< a b) -1) ((> a b) 1) (else 0))))))
 
-;; JVM exception ctors -> a typed host throwable carrying the canonical :jolt/class
-;; (so class / instance? / getMessage / ex-message reflect the real type) and the
-;; message. Supports (E. msg), (E. msg cause), (E. cause), and (E.), and the
-;; protected (E. msg cause enableSuppression writableStackTrace) a proxy calls:
-;; enableSuppression false makes addSuppressed record nothing.
+;; --- the constructors of a throwable class ------------------------------------
+;; (E. …) -> a typed host throwable carrying the canonical class name (so class /
+;; instance? / getMessage / ex-message reflect the real type) and its message.
+;; A maker is given the class's name and answers its constructor, a procedure that
+;; takes the argument counts the JDK's public constructors take and no other, so
+;; its arity says what the class has. Most classes have (), (String),
+;; (String, Throwable) and (Throwable), which is exc-ctor-full; one with others is
+;; registered below, and #f is one with no public constructor. A host's own throw
+;; of a class that makes its message of its arguments ("Input length = 3", the
+;; format exceptions) goes through exc-new, so the wording is here alone.
+(define exc-ctor-tbl (make-hashtable string-hash string=?))
+(define (register-exc-ctor! maker . classes)
+  (for-each (lambda (c) (hashtable-set! exc-ctor-tbl c maker)) classes))
+(define (make-exc-ctor canonical)
+  (let ((maker (hashtable-ref exc-ctor-tbl canonical exc-ctor-full)))
+    (and maker (maker canonical))))
+(define (exc-new canonical . args) (apply (make-exc-ctor canonical) args))
+(define (throw-exc canonical . args) (jolt-throw (apply exc-new canonical args)))
+
 ;; A throwable a constructor was handed CAUSE for: a nil one is still a cause
 ;; given (rt.ss jolt-cause-given-nil).
 (define (throwable-given canonical msg cause)
   (if (jolt-nil? cause)
       (jolt-host-throwable/nil-cause canonical msg)
       (jolt-host-throwable canonical msg cause)))
-;; The cause parameter's cast: a Throwable, or nil.
+;; ...and one with the values its accessors read (throwable-detail-accessors),
+;; which take the field that would say a nil cause was given.
+(define (throwable-given/detail canonical msg cause detail)
+  (let ((t (jolt-host-throwable canonical msg cause)))
+    (when (jolt-nil? cause)
+      (jolt-with-mutex throwable-suppressed-mu
+        (hashtable-set! throwable-cause-tbl t (list jolt-nil))))
+    (jolt-ex-info-record-error-offset-set! t detail)
+    t))
+;; One that is an IExceptionInfo of its own class.
+(define (throwable-with-data canonical msg cause data)
+  (jolt-capture-throwable! (make-jolt-ex-info-record canonical msg cause data 0)))
+
+;; The parameters' casts: the value, nil included, or the ClassCastException that
+;; names the parameter's class.
 (define exc-throwable-sym (jolt-symbol #f "java.lang.Throwable"))
+(define (exc-throwable? x)
+  (or (ex-info-map? x) (jolt-truthy? (instance-check exc-throwable-sym x))))
 (define (exc-cause x)
-  (if (or (jolt-nil? x) (ex-info-map? x) (jolt-truthy? (instance-check exc-throwable-sym x)))
-      x
-      (jolt-checkcast-fail x "java.lang.Throwable")))
+  (if (or (jolt-nil? x) (exc-throwable? x)) x (jolt-checkcast-fail x "java.lang.Throwable")))
+(define (exc-string x)
+  (if (or (string? x) (jolt-nil? x)) x (jolt-checkcast-fail x "java.lang.String")))
 (define exc-data-sym (jolt-symbol #f "clojure.lang.IPersistentMap"))
 (define (exc-data x)
   (if (or (jolt-nil? x) (pmap? x) (jolt-truthy? (instance-check exc-data-sym x)))
       x
       (jolt-checkcast-fail x "clojure.lang.IPersistentMap")))
-(define (make-exc-ctor canonical)
-  (if (string=? canonical "clojure.lang.ExceptionInfo")
-      ;; ExceptionInfo(String msg, IPersistentMap data[, Throwable cause]):
-      ;; the second argument is the data map, not a cause.
-      (lambda args
-        (let* ((a0 (if (pair? args) (car args) jolt-nil))
-               (rest (if (pair? args) (cdr args) '()))
-               (data (if (pair? rest) (exc-data (car rest)) (throw-no-ctor canonical)))
-               (cause (if (and (pair? rest) (pair? (cdr rest))) (exc-cause (cadr rest)) jolt-nil))
-               (msg (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-piece a0))))
-          (if (jolt-nil? cause)
-              (jolt-ex-info msg data)
-              (jolt-ex-info msg data cause))))
-      (lambda args
-        (let* ((a0 (if (pair? args) (car args) jolt-nil))
-               (rest (if (pair? args) (cdr args) '()))
-               (cause (if (pair? rest) (exc-cause (car rest)) jolt-nil)))
-          (cond
-            ;; (E. msg cause enableSuppression writableStackTrace)
-            ((and (pair? rest) (pair? (cdr rest)))
-             (let ((t (throwable-given canonical (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-piece a0)) cause)))
-               (when (and (pair? (cddr rest)) (null? (cdddr rest)) (not (jolt-truthy? (cadr rest))))
-                 (throwable-disable-suppression! t))
-               t))
-            ((string? a0) (if (pair? rest)
-                              (throwable-given canonical a0 cause)
-                              (jolt-host-throwable canonical a0)))
-            ((jolt-nil? a0) (if (pair? rest)
-                                (throwable-given canonical jolt-nil cause)
-                                (jolt-host-throwable canonical jolt-nil)))
-            ;; (E. cause): a lone throwable arg is the cause, and the message is the
-            ;; cause's toString, as Throwable(Throwable) sets it on the JVM —
-            ;; (ExecutionException. (IllegalStateException. "bad")) has the message
-            ;; "java.lang.IllegalStateException: bad", not nil.
-            ((and (null? rest) (ex-info-map? a0))
-             (jolt-host-throwable canonical (jolt-str-piece a0) a0))
-            (else (jolt-host-throwable canonical (jolt-str-piece a0) cause)))))))
+;; Objects.requireNonNull, whose NullPointerException has no message.
+(define (exc-required x)
+  (if (jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil) x))
+
+;; What each of the four usual constructors builds. (Throwable) takes its cause's
+;; toString as the message, as Throwable(Throwable) sets it. exc-1 is a lone
+;; argument where a class has both (String) and (Throwable).
+(define (exc-0 c) (jolt-host-throwable c jolt-nil))
+(define (exc-message c m) (jolt-host-throwable c (exc-string m)))
+(define (exc-of-cause c cause)
+  (let ((cause (exc-cause cause)))
+    (throwable-given c (if (jolt-nil? cause) jolt-nil (jolt-str-piece cause)) cause)))
+(define (exc-message-cause c m cause)
+  (let* ((m (exc-string m)) (cause (exc-cause cause)))
+    (throwable-given c m cause)))
+(define (exc-1 c x)
+  (cond ((or (string? x) (jolt-nil? x)) (jolt-host-throwable c x))
+        ((exc-throwable? x) (exc-of-cause c x))
+        (else (throw-no-ctor c))))
+
+(define (exc-ctor-full c)
+  (case-lambda (() (exc-0 c)) ((x) (exc-1 c x)) ((m cause) (exc-message-cause c m cause))))
+(register-exc-ctor!
+  (lambda (c) (lambda () (exc-0 c)))
+  "java.lang.ThreadDeath" "java.nio.BufferOverflowException" "java.nio.BufferUnderflowException"
+  "java.nio.InvalidMarkException" "java.nio.ReadOnlyBufferException"
+  "java.nio.channels.AlreadyBoundException" "java.nio.channels.AlreadyConnectedException"
+  "java.nio.channels.AsynchronousCloseException" "java.nio.channels.ClosedByInterruptException"
+  "java.nio.channels.ClosedChannelException" "java.nio.channels.FileLockInterruptionException"
+  "java.nio.channels.IllegalBlockingModeException" "java.nio.channels.NonReadableChannelException"
+  "java.nio.channels.NonWritableChannelException" "java.nio.channels.NotYetBoundException"
+  "java.nio.channels.NotYetConnectedException" "java.nio.channels.OverlappingFileLockException"
+  "java.nio.channels.UnresolvedAddressException"
+  "java.nio.channels.UnsupportedAddressTypeException" "java.nio.charset.CharacterCodingException"
+  "java.nio.file.ClosedFileSystemException" "java.nio.file.ClosedWatchServiceException"
+  "java.nio.file.ReadOnlyFileSystemException" "java.util.EmptyStackException")
+(register-exc-ctor!
+  (lambda (c) (case-lambda (() (exc-0 c)) ((m) (exc-message c m))))
+  "java.io.CharConversionException" "java.io.EOFException" "java.io.FileNotFoundException"
+  "java.io.InterruptedIOException" "java.io.UTFDataFormatException"
+  "java.io.UnsupportedEncodingException" "java.lang.AbstractMethodError"
+  "java.lang.ArithmeticException" "java.lang.ArrayStoreException" "java.lang.ClassCastException"
+  "java.lang.ClassCircularityError" "java.lang.ClassFormatError"
+  "java.lang.CloneNotSupportedException" "java.lang.IllegalAccessError"
+  "java.lang.IllegalAccessException" "java.lang.IllegalMonitorStateException"
+  "java.lang.IllegalThreadStateException" "java.lang.IncompatibleClassChangeError"
+  "java.lang.InstantiationError" "java.lang.InstantiationException"
+  "java.lang.InterruptedException" "java.lang.NegativeArraySizeException"
+  "java.lang.NoClassDefFoundError" "java.lang.NoSuchFieldError" "java.lang.NoSuchFieldException"
+  "java.lang.NoSuchMethodError" "java.lang.NoSuchMethodException" "java.lang.NullPointerException"
+  "java.lang.NumberFormatException" "java.lang.OutOfMemoryError" "java.lang.StackOverflowError"
+  "java.lang.UnknownError" "java.lang.UnsatisfiedLinkError"
+  "java.lang.UnsupportedClassVersionError" "java.lang.VerifyError" "java.net.BindException"
+  "java.net.ConnectException" "java.net.MalformedURLException" "java.net.NoRouteToHostException"
+  "java.net.PortUnreachableException" "java.net.ProtocolException"
+  "java.net.SocketTimeoutException" "java.net.UnknownHostException"
+  "java.nio.file.FileSystemAlreadyExistsException" "java.nio.file.FileSystemNotFoundException"
+  "java.nio.file.ProviderMismatchException" "java.nio.file.ProviderNotFoundException"
+  "java.security.NoSuchProviderException"
+  "java.util.InputMismatchException" "java.util.concurrent.BrokenBarrierException"
+  "java.util.concurrent.CancellationException" "java.util.concurrent.TimeoutException"
+  "java.util.zip.DataFormatException" "java.util.zip.ZipException")
+(register-exc-ctor!
+  (lambda (c) (lambda (m) (exc-message c m)))
+  "java.net.http.HttpTimeoutException" "java.net.http.HttpConnectTimeoutException")
+(register-exc-ctor!
+  (lambda (c) (case-lambda ((m) (exc-message c m)) ((m cause) (exc-message-cause c m cause))))
+  "java.time.DateTimeException" "java.time.temporal.UnsupportedTemporalTypeException"
+  "java.time.zone.ZoneRulesException")
+(register-exc-ctor!
+  (lambda (c) (case-lambda ((x) (exc-1 c x)) ((m cause) (exc-message-cause c m cause))))
+  "javax.net.ssl.SSLException")
+(register-exc-ctor!
+  (lambda (c) (case-lambda ((cause) (exc-of-cause c cause)) ((m cause) (exc-message-cause c m cause))))
+  "java.util.concurrent.CompletionException" "java.util.concurrent.ExecutionException")
+(register-exc-ctor! (lambda (c) (lambda (cause) (exc-of-cause c cause))) "java.io.IOError")
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda (() (exc-0 c)) ((m) (exc-message c m)) ((m cause) (exc-message-cause c m cause))))
+  "java.lang.LinkageError")
+;; Both hand their superclass a null cause, so initCause has nothing left to set.
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda (() (throwable-given c jolt-nil jolt-nil))
+                 ((m) (throwable-given c (exc-string m) jolt-nil))
+                 ((m cause) (exc-message-cause c m cause))))
+  "java.lang.ClassNotFoundException")
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda (() (throwable-given c jolt-nil jolt-nil))
+                 ((x) (cond ((or (string? x) (jolt-nil? x)) (throwable-given c x jolt-nil))
+                            ((exc-throwable? x) (throwable-given c jolt-nil x))
+                            (else (throw-no-ctor c))))))
+  "java.lang.ExceptionInInitializerError")
+(register-exc-ctor! #f
+  "java.lang.VirtualMachineError" "java.util.IllegalFormatException"
+  "java.util.IllegalFormatArgumentIndexException" "clojure.lang.LockingTransaction$RetryEx")
+;; (Object) and the primitives' own; a Throwable is the cause as well
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda (() (exc-0 c))
+                 ((x) (if (exc-throwable? x)
+                          (exc-of-cause c x)
+                          (jolt-host-throwable c (java-string-of x))))
+                 ((m cause) (exc-message-cause c m cause))))
+  "java.lang.AssertionError")
+;; (), (String), (int) and, for the first, (long)
+(define (exc-ctor-index what bits)
+  (lambda (c)
+    (case-lambda
+      (() (exc-0 c))
+      ((x) (cond ((or (string? x) (jolt-nil? x)) (jolt-host-throwable c x))
+                 ((and (integer? x) (exact? x) (= x (jvm-wrap x 64)))
+                  (jolt-host-throwable
+                    c (string-append what " out of range: " (number->string (jvm-wrap x bits)))))
+                 (else (throw-no-ctor c)))))))
+(register-exc-ctor! (exc-ctor-index "Index" 64) "java.lang.IndexOutOfBoundsException")
+(register-exc-ctor! (exc-ctor-index "Array index" 32) "java.lang.ArrayIndexOutOfBoundsException")
+(register-exc-ctor! (exc-ctor-index "String index" 32) "java.lang.StringIndexOutOfBoundsException")
+;; (IOException) and (String, IOException), neither of them null
+(define (exc-io-cause x) (exc-required (jolt-checkcast "java.io.IOException" x)))
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda ((cause) (exc-of-cause c (exc-io-cause cause)))
+                 ((m cause) (exc-message-cause c (exc-string m) (exc-io-cause cause)))))
+  "java.io.UncheckedIOException")
+(register-exc-ctor!
+  (lambda (c) (lambda (cause) (exc-of-cause c (exc-io-cause cause))))
+  "java.nio.file.DirectoryIteratorException")
+(register-exc-ctor!
+  (lambda (c)
+    (lambda (name cause)
+      (let ((name (exc-string name)))
+        (throwable-given/detail c (string-append "Type " (java-string-of name) " not present")
+                                (exc-cause cause) (vector name)))))
+  "java.lang.TypeNotPresentException")
+;; as Class.getName spells it
+(define (exc-class-name x) (jch-jvm-spelling (class-key (jolt-checkcast "java.lang.Class" x))))
+(register-exc-ctor!
+  (lambda (c)
+    (lambda (type name)
+      (let ((name (exc-string name)))
+        (jolt-host-throwable/detail
+          c
+          (string-append
+            (if (jolt-nil? type)
+                (throw-jvm 'NullPointerException
+                           "Cannot invoke \"java.lang.Class.getName()\" because \"enumType\" is null")
+                (exc-class-name type))
+            "." (java-string-of name))
+          (vector type name)))))
+  "java.lang.EnumConstantNotPresentException")
+;; (int), which the message ends with
+(define (exc-ctor-int before radix)
+  (lambda (c)
+    (lambda (n)
+      (let ((n (jolt-unbox-int n)))
+        (jolt-host-throwable/detail
+          c (string-append before
+                           (if (eqv? radix 16)
+                               (string-downcase (number->string (bitwise-and n #xffffffff) 16))
+                               (number->string n)))
+          (vector n))))))
+(register-exc-ctor! (exc-ctor-int "Input length = " 10)
+  "java.nio.charset.MalformedInputException" "java.nio.charset.UnmappableCharacterException")
+(register-exc-ctor! (exc-ctor-int "" 10)
+  "java.util.IllegalFormatPrecisionException" "java.util.IllegalFormatWidthException")
+(register-exc-ctor! (exc-ctor-int "Code point = 0x" 16) "java.util.IllegalFormatCodePointException")
+;; (String), not null, which the message quotes
+(define (exc-ctor-quoting before after)
+  (lambda (c)
+    (lambda (s)
+      (let ((s (exc-required (exc-string s))))
+        (jolt-host-throwable/detail c (string-append before s after) (vector s))))))
+(register-exc-ctor! (exc-ctor-quoting "Conversion = '" "'") "java.util.UnknownFormatConversionException")
+(register-exc-ctor! (exc-ctor-quoting "Format specifier '" "'") "java.util.MissingFormatArgumentException")
+(register-exc-ctor! (exc-ctor-quoting "" "") "java.util.MissingFormatWidthException")
+(register-exc-ctor! (exc-ctor-quoting "Flags = '" "'")
+  "java.util.IllegalFormatFlagsException" "java.util.DuplicateFormatFlagsException")
+(register-exc-ctor!
+  (lambda (c)
+    (lambda (name)
+      (let ((name (exc-string name)))
+        (jolt-host-throwable/detail c (java-string-of name) (vector name)))))
+  "java.nio.charset.IllegalCharsetNameException" "java.nio.charset.UnsupportedCharsetException")
+(register-exc-ctor!
+  (lambda (c)
+    (lambda (conversion type)
+      (let ((conversion (jolt-unbox-char conversion)))
+        (jolt-host-throwable/detail
+          c (string-append (jolt-str-piece conversion) " != " (exc-class-name (exc-required type)))
+          (vector conversion type)))))
+  "java.util.IllegalFormatConversionException")
+(register-exc-ctor!
+  (lambda (c)
+    (lambda (flags conversion)
+      (let* ((flags (exc-string flags)) (conversion (jolt-unbox-char conversion))
+             (flags (exc-required flags)))
+        (jolt-host-throwable/detail
+          c (string-append "Conversion = " (jolt-str-piece conversion) ", Flags = " flags)
+          (vector flags conversion)))))
+  "java.util.FormatFlagsConversionMismatchException")
+;; (input, reason) and (input, reason, index), where -1 is no index
+(define (exc-rejected-input c input reason index)
+  (let* ((input (exc-string input)) (reason (exc-string reason)) (index (jolt-unbox-int index)))
+    (exc-required input)
+    (exc-required reason)
+    (when (< index -1) (throw-jvm 'IllegalArgumentException jolt-nil))
+    (jolt-host-throwable/detail
+      c
+      (string-append reason (if (= index -1) "" (string-append " at index " (number->string index)))
+                     ": " input)
+      (vector input reason index))))
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda ((input reason) (exc-rejected-input c input reason -1))
+                 ((input reason index) (exc-rejected-input c input reason index))))
+  "java.net.URISyntaxException" "java.nio.file.InvalidPathException")
+(register-exc-ctor!
+  (lambda (c)
+    (lambda (desc regex index)
+      (let ((desc (exc-string desc)) (regex (exc-string regex)) (index (jolt-unbox-int index)))
+        (jolt-host-throwable/detail
+          c (pattern-syntax-message (java-string-of desc) index (java-string-of regex))
+          (vector desc index regex)))))
+  "java.util.regex.PatternSyntaxException")
+;; (message, text, index) and a cause after them
+(define (exc-parsed-text x)
+  (if (jolt-nil? x)
+      (throw-jvm 'NullPointerException
+                 "Cannot invoke \"java.lang.CharSequence.toString()\" because \"parsedData\" is null")
+      (jolt-str-piece x)))
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda
+      ((m text index)
+       (let* ((m (exc-string m)) (text (jolt-checkcast "java.lang.CharSequence" text)) (index (jolt-unbox-int index)))
+         (jolt-host-throwable/detail c m (vector (exc-parsed-text text) index))))
+      ((m text index cause)
+       (let* ((m (exc-string m)) (text (jolt-checkcast "java.lang.CharSequence" text)) (index (jolt-unbox-int index))
+              (cause (exc-cause cause)))
+         (throwable-given/detail c m cause (vector (exc-parsed-text text) index))))))
+  "java.time.format.DateTimeParseException")
+;; getErrorOffset reads the int itself (throwable-method)
+(register-exc-ctor!
+  (lambda (c)
+    (lambda (m offset)
+      (let ((m (exc-string m)) (offset (jolt-unbox-int offset)))
+        (jolt-host-throwable/detail c m offset))))
+  "java.text.ParseException")
+;; ArityException(int actual, String name[, Throwable cause]) words the message,
+;; the name read back from a class's
+(define (exc-arity-message actual name)
+  (jolt-arity-message
+    (compiler-demunge
+      (if (jolt-nil? name)
+          (throw-jvm 'NullPointerException
+                     "Cannot invoke \"java.lang.CharSequence.length()\" because \"this.text\" is null")
+          name))
+    actual))
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda
+      ((actual name)
+       (let ((actual (jolt-unbox-int actual)) (name (exc-string name)))
+         (jolt-host-throwable/detail c (exc-arity-message actual name) (vector actual name))))
+      ((actual name cause)
+       (let ((actual (jolt-unbox-int actual)) (name (exc-string name)) (cause (exc-cause cause)))
+         (throwable-given/detail c (exc-arity-message actual name) cause (vector actual name))))))
+  "clojure.lang.ArityException")
+;; The two readers' (int line, int column, Throwable cause): only LispReader's is
+;; an IExceptionInfo.
+(define exc-kw-phase (keyword "clojure.error" "phase"))
+(define exc-kw-line (keyword "clojure.error" "line"))
+(define exc-kw-column (keyword "clojure.error" "column"))
+(define exc-kw-source (keyword "clojure.error" "source"))
+(define exc-kw-symbol (keyword "clojure.error" "symbol"))
+(define (exc-ctor-reader data)
+  (lambda (c)
+    (lambda (line column cause)
+      (let ((line (jolt-unbox-int line)) (column (jolt-unbox-int column)) (cause (exc-cause cause)))
+        (throwable-with-data c (if (jolt-nil? cause) jolt-nil (jolt-str-piece cause)) cause
+                             (data line column))))))
+(register-exc-ctor!
+  (exc-ctor-reader (lambda (line column) (jolt-hash-map exc-kw-line line exc-kw-column column)))
+  "clojure.lang.LispReader$ReaderException")
+(register-exc-ctor! (exc-ctor-reader (lambda (line column) jolt-nil))
+  "clojure.lang.EdnReader$ReaderException")
+;; CompilerException(source, line, column[, sym[, phase]], cause)
+(define compiler-exception-class "clojure.lang.Compiler$CompilerException")
+(define exc-kw-compile-syntax-check (keyword #f "compile-syntax-check"))
+(define (exc-compiler source line column sym phase cause)
+  (let* ((source (exc-string source)) (line (jolt-unbox-int line)) (column (jolt-unbox-int column))
+         (sym (jolt-checkcast "clojure.lang.Symbol" sym))
+         (phase (jolt-checkcast "clojure.lang.Keyword" phase)))
+    (compiler-exception source line column sym phase (exc-cause cause))))
+(define (compiler-exception source line column sym phase cause)
+  (let* ((phase-name (if (keyword? phase) (keyword-t-name phase) ""))
+         (data (jolt-hash-map exc-kw-phase phase exc-kw-line line exc-kw-column column))
+         (data (if (jolt-nil? source) data (jolt-assoc data exc-kw-source source)))
+         (data (if (jolt-nil? sym) data (jolt-assoc data exc-kw-symbol sym))))
+    (throwable-with-data
+      compiler-exception-class
+      (string-append
+        (if (string=? phase-name "macroexpansion") "Unexpected error " "Syntax error ")
+        (cond ((string=? phase-name "read-source") "reading source")
+              ((member phase-name '("compile-syntax-check" "compilation")) "compiling")
+              (else "macroexpanding"))
+        " " (if (jolt-nil? sym) "" (string-append (jolt-str-piece sym) " ")) "at ("
+        (if (or (jolt-nil? source) (string=? source "NO_SOURCE_PATH")) "" (string-append source ":"))
+        (number->string line) ":" (number->string column) ").")
+      cause data)))
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda
+      ((source line column cause)
+       (exc-compiler source line column jolt-nil exc-kw-compile-syntax-check cause))
+      ((source line column sym cause)
+       (exc-compiler source line column sym exc-kw-compile-syntax-check cause))
+      ((source line column sym phase cause) (exc-compiler source line column sym phase cause))))
+  compiler-exception-class)
+;; ExceptionInfo(String, IPersistentMap[, Throwable])
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda ((m data) (jolt-ex-info (exc-string m) (exc-data data)))
+                 ((m data cause) (jolt-ex-info (exc-string m) (exc-data data) (exc-cause cause)))))
+  "clojure.lang.ExceptionInfo")
+
+;; What only a subclass may call, so a proxy: the constructors of an abstract
+;; class, the protected (String) and () of two, and the protected (String,
+;; Throwable, boolean enableSuppression, boolean writableStackTrace), whose
+;; enableSuppression false makes addSuppressed record nothing. #f when C has none
+;; for ARGC arguments beyond its public ones.
+(define (exc-subclass-ctor c argc)
+  (cond
+    ((member c '("java.lang.VirtualMachineError" "java.util.concurrent.CompletionException"
+                 "java.util.concurrent.ExecutionException"))
+     (exc-ctor-full c))
+    ((and (fx=? argc 4)
+          (member c '("java.lang.Throwable" "java.lang.Exception" "java.lang.RuntimeException" "java.lang.Error")))
+     (lambda (m cause suppression? writable?)
+       (let ((t (exc-message-cause c m cause)))
+         (unless (jolt-truthy? suppression?) (throwable-disable-suppression! t))
+         t)))
+    (else #f)))
 
 ;; toString (str/print) for throwable records: Throwable's "ClassName: message",
 ;; the ": message" dropped when there is none. Only ExceptionInfo's own toString
@@ -1212,7 +1638,7 @@
     (let* ((class-name (jolt-ex-info-record-class-name x))
            (msg (jolt-ex-info-record-message x))
            (data (jolt-ex-info-record-data x)))
-      (if (equal? class-name "clojure.lang.Compiler$CompilerException")
+      (if (equal? class-name compiler-exception-class)
           (let ((c (jolt-ex-info-record-cause x)))
             (string-append (if (jolt-nil? msg) "" (jolt-str-piece msg))
                            (if (and (jolt-ex-info-record? c)
@@ -1410,16 +1836,61 @@
     (record-method-dispatch target "write" (jolt-list s))
     jolt-nil))
 
-;; The accessors of the classes that keep values apart from their message, by the
-;; slot of the detail vector each one reads. A FileSystemException thrown without
-;; one was built from a message alone, which is its file, as FileSystemException's
-;; one-argument constructor has it.
+;; The accessors of the classes that keep values apart from their message: the
+;; slot of the detail vector each one reads, or a procedure of the throwable. A
+;; name with a leading dot is a public field's, which (.-name e) and (.name e)
+;; both read. A FileSystemException thrown without a vector was built from a
+;; message alone, which is its file, as its one-argument constructor has it.
+(define (exc-data-reader k)
+  (lambda (t) (jolt-get (jolt-ex-info-record-data t) k jolt-nil)))
 (define throwable-detail-accessors
-  '(("FileSystemException" ("getFile" . 0) ("getOtherFile" . 1) ("getReason" . 2))
+  `(("FileSystemException" ("getFile" . 0) ("getOtherFile" . 1) ("getReason" . 2))
     ("URISyntaxException" ("getInput" . 0) ("getReason" . 1) ("getIndex" . 2))
+    ("java.nio.file.InvalidPathException" ("getInput" . 0) ("getReason" . 1) ("getIndex" . 2))
     ("PatternSyntaxException" ("getDescription" . 0) ("getIndex" . 1) ("getPattern" . 2))
     ("java.sql.BatchUpdateException" ("getUpdateCounts" . 2) ("getLargeUpdateCounts" . 2))
-    ("java.sql.SQLException" ("getSQLState" . 0) ("getErrorCode" . 1))))
+    ("java.sql.SQLException" ("getSQLState" . 0) ("getErrorCode" . 1))
+    ("java.time.format.DateTimeParseException" ("getParsedString" . 0) ("getErrorIndex" . 1))
+    ("java.nio.charset.MalformedInputException" ("getInputLength" . 0))
+    ("java.nio.charset.UnmappableCharacterException" ("getInputLength" . 0))
+    ("java.nio.charset.IllegalCharsetNameException" ("getCharsetName" . 0))
+    ("java.nio.charset.UnsupportedCharsetException" ("getCharsetName" . 0))
+    ("java.util.IllegalFormatConversionException" ("getConversion" . 0) ("getArgumentClass" . 1))
+    ("java.util.FormatFlagsConversionMismatchException" ("getFlags" . 0) ("getConversion" . 1))
+    ("java.util.IllegalFormatFlagsException" ("getFlags" . 0))
+    ("java.util.DuplicateFormatFlagsException" ("getFlags" . 0))
+    ("java.util.IllegalFormatPrecisionException" ("getPrecision" . 0))
+    ("java.util.IllegalFormatWidthException" ("getWidth" . 0))
+    ("java.util.IllegalFormatCodePointException" ("getCodePoint" . 0))
+    ("java.util.MissingFormatArgumentException" ("getFormatSpecifier" . 0))
+    ("java.util.MissingFormatWidthException" ("getFormatSpecifier" . 0))
+    ("java.util.UnknownFormatConversionException" ("getConversion" . 0))
+    ("java.lang.TypeNotPresentException" ("typeName" . 0))
+    ("java.lang.EnumConstantNotPresentException" ("enumType" . 0) ("constantName" . 1))
+    ("java.lang.ExceptionInInitializerError" ("getException" . ,(lambda (t) (throwable-cause t))))
+    ("clojure.lang.ArityException" (".actual" . 0) (".name" . 1))
+    ("clojure.lang.LispReader$ReaderException" (".line" . ,(exc-data-reader exc-kw-line))
+     (".column" . ,(exc-data-reader exc-kw-column)) (".data" . ,(lambda (t) (jolt-ex-info-record-data t))))
+    ("clojure.lang.Compiler$CompilerException" (".source" . ,(exc-data-reader exc-kw-source))
+     (".line" . ,(exc-data-reader exc-kw-line)) (".data" . ,(lambda (t) (jolt-ex-info-record-data t))))))
+(define (throwable-detail-field? name) (char=? (string-ref name 0) #\.))
+;; the spelling a call uses -> ((class . slot or procedure) ...)
+(define throwable-detail-tbl
+  (let ((t (make-hashtable string-hash string=?)))
+    (define (add! name class slot)
+      (hashtable-set! t name (append (hashtable-ref t name '()) (list (cons class slot)))))
+    (for-each
+      (lambda (row)
+        (for-each
+          (lambda (a)
+            (if (throwable-detail-field? (car a))
+                (let ((bare (substring (car a) 1 (string-length (car a)))))
+                  (add! bare (car row) (cdr a))
+                  (add! (string-append "-" bare) (car row) (cdr a)))
+                (add! (car a) (car row) (cdr a))))
+          (cdr row)))
+      throwable-detail-accessors)
+    t))
 ;; What an accessor answers for a throwable built without a detail vector (one
 ;; raised through jolt.host/throwable with just a message).
 (define (throwable-detail-default name obj)
@@ -1432,16 +1903,15 @@
 (define throwable-detail-value (lambda (name v) v))
 (define (throwable-detail-method obj name)
   (and (jolt-ex-info-record? obj)
-       (let loop ((cs throwable-detail-accessors))
+       (let loop ((cs (hashtable-ref throwable-detail-tbl name '())))
          (cond
            ((null? cs) #f)
-           ((and (assoc name (cdar cs))
-                 (exception-isa? (jolt-ex-info-record-class-name obj) (caar cs)))
-            (let ((d (jolt-ex-info-record-error-offset obj)))
+           ((exception-isa? (jolt-ex-info-record-class-name obj) (caar cs))
+            (let ((slot (cdar cs)) (d (jolt-ex-info-record-error-offset obj)))
               (list
-               (if (vector? d)
-                   (throwable-detail-value name (or (vector-ref d (cdr (assoc name (cdar cs)))) jolt-nil))
-                   (throwable-detail-default name obj)))))
+               (cond ((procedure? slot) (slot obj))
+                     ((vector? d) (throwable-detail-value name (or (vector-ref d slot) jolt-nil)))
+                     (else (throwable-detail-default name obj))))))
            (else (loop (cdr cs)))))))
 
 ;; SQLException.getNextException: the detail vector's fourth slot, nil when
@@ -1497,6 +1967,9 @@
     ("addSuppressed" 1) ("fillInStackTrace" 0) ("printStackTrace" 0 1)))
 
 (define (throwable-method obj name args)
+  (let ((row (assoc name throwable-method-arities)))
+    (and (or (not row) (memv (length args) (cdr row))) (throwable-method/args obj name args))))
+(define (throwable-method/args obj name args)
   (cond
     ((or (string=? name "getMessage") (string=? name "getLocalizedMessage"))
      (list (jolt-throwable-message obj)))
@@ -1607,6 +2080,35 @@
                ("java.lang.CharSequence") ("java.lang.CharSequence" "int" "int") ("[C")
                ("[C" "int" "int") ("boolean") ("char") ("int") ("long") ("float") ("double"))))
  '("java.lang.StringBuilder" "java.lang.StringBuffer"))
+;; The members with an Object overload and a char[] one: an array the compiler types
+;; as an Object is its toString, one it types as a char[] is its characters, and a
+;; nil there is refused. Each of the two has a row, NAME(Object) and NAME([C); by
+;; NAME the value decides, as it does for the Reflector.
+(define (register-object-and-chars-entries! cls method before)
+  (register-overload-entry! cls method (append before '("java.lang.Object")) (string-append method "(Object)"))
+  (register-overload-entry! cls method (append before '("[C")) (string-append method "([C)")))
+(for-each
+ (lambda (cls)
+   (register-object-and-chars-entries! cls "append" '())
+   (register-overload-entry! cls "append" '("[C" "int" "int") "append([C)")
+   (register-object-and-chars-entries! cls "insert" '("int"))
+   (register-overload-entry! cls "insert" '("int" "[C" "int" "int") "insert([C)")
+   (for-each (lambda (ps) (register-method-params! cls "insert" (cons "int" ps) cls))
+             '(("java.lang.Object") ("java.lang.String") ("java.lang.CharSequence")
+               ("java.lang.CharSequence" "int" "int") ("[C") ("[C" "int" "int")
+               ("boolean") ("char") ("int") ("long") ("float") ("double"))))
+ '("java.lang.StringBuilder" "java.lang.StringBuffer"))
+(register-object-and-chars-entries! "java.lang.String" "valueOf" '())
+(for-each
+ (lambda (cls)
+   (register-method-params! cls "println" '())
+   (for-each (lambda (m)
+               (register-object-and-chars-entries! cls m '())
+               (for-each (lambda (p) (register-method-params! cls m (list p)))
+                         '("java.lang.Object" "java.lang.String" "[C" "boolean" "char" "int"
+                           "long" "float" "double")))
+             '("print" "println")))
+ '("java.io.PrintStream" "java.io.PrintWriter"))
 ;; compareTo on the Comparables whose parameter is their own class
 (for-each (lambda (c) (register-method-params! c "compareTo" (list c)))
           '("java.lang.Long" "java.lang.Double" "java.lang.Float" "java.lang.String"
@@ -1647,12 +2149,18 @@
 (register-method-params! "java.lang.Object" "hashCode" '() "int")
 (for-each (lambda (p) (register-static-method! "java.lang.String" "valueOf" (list p) "java.lang.String"))
           '("java.lang.Object" "boolean" "char" "int" "long" "float" "double"))
-(register-static-method! "java.lang.String" "valueOf" '("[C") "java.lang.String" "valueOf([C)")
+(register-static-method! "java.lang.String" "valueOf" '("[C") "java.lang.String")
 (register-static-method! "java.lang.String" "copyValueOf" '("[C") "java.lang.String")
 (register-static-method! "java.lang.String" "copyValueOf" '("[C" "int" "int") "java.lang.String")
 (register-static-method! "java.lang.String" "valueOf" '("[C" "int" "int") "java.lang.String")
 (register-static-method! "java.lang.String" "join" '("java.lang.CharSequence" "[Ljava.lang.CharSequence;") "java.lang.String")
 (register-static-method! "java.lang.String" "join" '("java.lang.CharSequence" "java.lang.Iterable") "java.lang.String")
+;; Arrays.copyOf and copyOfRange answer an array of the class of the one they are given; of
+;; one the compiler has no class for, an Object.
+(for-each (lambda (c)
+            (register-static-method! "java.util.Arrays" "copyOf" (list c "int") c)
+            (register-static-method! "java.util.Arrays" "copyOfRange" (list c "int" "int") c))
+          '("[C" "[B" "[S" "[I" "[J" "[F" "[D" "[Z" "[Ljava.lang.Object;"))
 ;; String/format is not here: jolt takes a varargs member's trailing arguments
 ;; loose as well as in an array (host-static.ss varargs rows, a documented
 ;; permissive divergence), and resolving it to one of the JDK's two overloads
@@ -1760,8 +2268,7 @@
  (lambda (cls)
    (for-each
     (lambda (m)
-      (hashtable-set! method-overload-entries
-                      (sig-entry-key cls (car m) (cadr m)) (string-append (car m) "(int)")))
+      (register-overload-entry! cls (car m) (cadr m) (string-append (car m) "(int)")))
     '(("abs" ("int")) ("absExact" ("int")) ("addExact" ("int" "int"))
       ("subtractExact" ("int" "int")) ("multiplyExact" ("int" "int"))
       ("incrementExact" ("int")) ("decrementExact" ("int")) ("negateExact" ("int"))
@@ -1854,15 +2361,115 @@
 ;; Object[] or an IntFunction, so a nil to one whose class is known fits both.
 (register-method-sig! "java.lang.Iterable" "forEach" #f '("java.util.function.Consumer") #f)
 (register-method-sig! "java.util.Map" "forEach" #f '("java.util.function.BiConsumer") #f)
-(hashtable-set! method-overload-entries
-                (sig-entry-key "java.util.Map" "forEach" '("java.util.function.BiConsumer"))
-                "map-for-each")
+(register-overload-entry! "java.util.Map" "forEach" '("java.util.function.BiConsumer") "map-for-each")
 (register-method-sig! "java.util.Collection" "toArray" #f '() "[Ljava.lang.Object;")
 (register-method-sig! "java.util.Collection" "toArray" #f '("[Ljava.lang.Object;") "[Ljava.lang.Object;")
 (register-method-sig! "java.util.Collection" "toArray" #f '("java.util.function.IntFunction") "[Ljava.lang.Object;")
-(hashtable-set! method-overload-entries
-                (sig-entry-key "java.util.Collection" "toArray" '("java.util.function.IntFunction"))
-                "collection-to-array")
+(register-overload-entry! "java.util.Collection" "toArray" '("java.util.function.IntFunction") "collection-to-array")
+;; List.remove(int) takes the element at an index out, and Collection.remove(Object),
+;; which a List has too, the first equal element. "remove" by name is the second,
+;; the one the Reflector picks for a boxed number and for a target the compiler
+;; cannot type; a call whose target is a List and whose argument is a primitive
+;; integer takes the list's "remove(int)".
+(register-method-sig! "java.util.Collection" "size" #f '() "int")
+(register-method-sig! "java.util.List" "remove" #f '("int") "java.lang.Object")
+(register-method-sig! "java.util.Collection" "remove" #f '("java.lang.Object") "boolean")
+(register-method-sig! "java.util.List" "indexOf" #f '("java.lang.Object") "int")
+(register-method-sig! "java.util.List" "lastIndexOf" #f '("java.lang.Object") "int")
+(register-overload-entry! "java.util.List" "remove" '("int") "remove(int)")
+(register-undecided-entry! "java.util.List" "remove" '("int") "remove(int)")
+;; Comparator.thenComparing takes a Comparator or a key Function. By name an fn is the
+;; first, which the Reflector picks for it; an argument typed a Function is the second.
+(for-each
+ (lambda (ps) (register-method-sig! "java.util.Comparator" "thenComparing" #f ps "java.util.Comparator"))
+ '(("java.util.Comparator") ("java.util.function.Function") ("java.util.function.Function" "java.util.Comparator")))
+(register-overload-entry! "java.util.Comparator" "thenComparing" '("java.util.function.Function") "comparator-then-by-key")
+;; What the methods a list or its element usually comes from return, a type variable
+;; as its erasure: (declaring-class return-class (method argument-count ...) ...).
+;; A call missing here stays unknown, which leaves an integer to the index overload.
+(define (register-call-classes! static? rows)
+  (for-each
+   (lambda (row)
+     (for-each
+      (lambda (m)
+        (for-each (lambda (argc) (register-call-class! (car row) (car m) static? argc (cadr row)))
+                  (cdr m)))
+      (cddr row)))
+   rows))
+(register-call-classes! #f
+ '(("java.util.LinkedList" "java.util.LinkedList" ("reversed" 0))
+   ("java.util.List" "java.util.List" ("subList" 2) ("reversed" 0))
+   ("java.util.List" "java.util.ListIterator" ("listIterator" 0 1))
+   ("java.util.List" "java.lang.Object" ("get" 1) ("set" 2) ("getFirst" 0) ("getLast" 0)
+    ("removeFirst" 0) ("removeLast" 0))
+   ("java.util.Deque" "java.util.Deque" ("reversed" 0))
+   ("java.lang.String" "[C" ("toCharArray" 0))
+   ("java.util.Deque" "java.util.Iterator" ("descendingIterator" 0))
+   ("java.util.Deque" "java.lang.Object" ("getFirst" 0) ("getLast" 0) ("removeFirst" 0)
+    ("removeLast" 0) ("pollFirst" 0) ("pollLast" 0) ("peekFirst" 0) ("peekLast" 0) ("pop" 0))
+   ("java.util.Queue" "java.lang.Object" ("poll" 0) ("peek" 0) ("element" 0) ("remove" 0))
+   ("java.util.concurrent.BlockingQueue" "java.lang.Object" ("take" 0) ("poll" 2))
+   ("java.util.Stack" "java.lang.Object" ("push" 1) ("pop" 0) ("peek" 0))
+   ("java.util.Vector" "java.lang.Object" ("elementAt" 1) ("firstElement" 0) ("lastElement" 0))
+   ("java.util.Collection" "java.util.Iterator" ("iterator" 0))
+   ("java.util.Collection" "java.util.stream.Stream" ("stream" 0))
+   ("java.util.Iterator" "java.lang.Object" ("next" 0))
+   ("java.util.ListIterator" "java.lang.Object" ("previous" 0))
+   ("java.util.Enumeration" "java.lang.Object" ("nextElement" 0))
+   ("java.util.SortedSet" "java.lang.Object" ("first" 0) ("last" 0))
+   ("java.util.NavigableSet" "java.lang.Object" ("lower" 1) ("floor" 1) ("ceiling" 1) ("higher" 1)
+    ("pollFirst" 0) ("pollLast" 0))
+   ("java.util.SortedMap" "java.lang.Object" ("firstKey" 0) ("lastKey" 0))
+   ("java.util.NavigableMap" "java.lang.Object" ("lowerKey" 1) ("floorKey" 1) ("ceilingKey" 1)
+    ("higherKey" 1))
+   ("java.util.Map" "java.util.Set" ("keySet" 0) ("entrySet" 0))
+   ("java.util.Map" "java.util.Collection" ("values" 0))
+   ("java.util.Map" "java.lang.Object" ("get" 1) ("getOrDefault" 2) ("put" 2) ("putIfAbsent" 2)
+    ("remove" 1) ("replace" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("compute" 2) ("merge" 3))
+   ("java.util.Map$Entry" "java.lang.Object" ("getKey" 0) ("getValue" 0) ("setValue" 1))
+   ("java.util.concurrent.atomic.AtomicReference" "java.lang.Object" ("get" 0) ("getAndSet" 1)
+    ("getPlain" 0) ("getOpaque" 0) ("getAcquire" 0) ("compareAndExchange" 2)
+    ("compareAndExchangeAcquire" 2) ("compareAndExchangeRelease" 2)
+    ("getAndUpdate" 1) ("updateAndGet" 1) ("getAndAccumulate" 2) ("accumulateAndGet" 2))
+   ("java.lang.ref.Reference" "java.lang.Object" ("get" 0))
+   ("java.lang.ThreadLocal" "java.lang.Object" ("get" 0))
+   ("java.util.Optional" "java.lang.Object" ("get" 0) ("orElse" 1) ("orElseGet" 1) ("orElseThrow" 0 1))
+   ("java.util.concurrent.Future" "java.lang.Object" ("get" 0 2) ("resultNow" 0))
+   ("java.util.concurrent.CompletableFuture" "java.lang.Object" ("join" 0) ("getNow" 1))
+   ("java.util.concurrent.Callable" "java.lang.Object" ("call" 0))
+   ("java.util.function.Supplier" "java.lang.Object" ("get" 0))
+   ("java.util.function.Function" "java.lang.Object" ("apply" 1))
+   ("java.util.function.BiFunction" "java.lang.Object" ("apply" 2))
+   ("java.util.stream.Stream" "java.util.stream.Stream" ("map" 1) ("filter" 1) ("sorted" 0 1)
+    ("distinct" 0) ("limit" 1) ("skip" 1))
+   ("java.util.stream.Stream" "java.util.Optional" ("findFirst" 0) ("findAny" 0) ("reduce" 1))
+   ("java.util.stream.Stream" "java.lang.Object" ("collect" 1 3) ("reduce" 2 3))
+   ("java.util.ArrayList" "java.lang.Object" ("clone" 0))
+   ("clojure.lang.IFn" "java.lang.Object" ("invoke" #f) ("applyTo" 1))
+   ("clojure.lang.ISeq" "java.lang.Object" ("first" 0))
+   ("clojure.lang.IPersistentStack" "java.lang.Object" ("peek" 0))
+   ("clojure.lang.ILookup" "java.lang.Object" ("valAt" 1 2))
+   ("clojure.lang.Indexed" "java.lang.Object" ("nth" 1 2))
+   ("clojure.lang.IDeref" "java.lang.Object" ("deref" 0))))
+(register-call-classes! #t
+ '(("java.lang.System" "java.io.PrintStream" ("out" 0) ("err" 0))
+   ("java.lang.System" "java.io.InputStream" ("in" 0))
+   ("java.lang.Character" "[C" ("toChars" 1))
+   ("java.util.Collections" "java.util.List" ("synchronizedList" 1) ("unmodifiableList" 1)
+    ("checkedList" 2) ("singletonList" 1) ("nCopies" 2) ("emptyList" 0))
+   ("java.util.Collections" "java.util.Collection" ("synchronizedCollection" 1)
+    ("unmodifiableCollection" 1) ("checkedCollection" 2))
+   ("java.util.Collections" "java.util.ArrayList" ("list" 1))
+   ("java.util.Collections" "java.lang.Object" ("max" 1 2) ("min" 1 2))
+   ("java.util.Objects" "java.lang.Object" ("requireNonNull" 1 2) ("requireNonNullElse" 2)
+    ("requireNonNullElseGet" 2))
+   ("java.util.Optional" "java.util.Optional" ("of" 1) ("ofNullable" 1))
+   ("java.util.concurrent.CompletableFuture" "java.util.concurrent.CompletableFuture"
+    ("completedFuture" 1) ("supplyAsync" 1 2))
+   ("java.lang.ThreadLocal" "java.lang.ThreadLocal" ("withInitial" 1))
+   ("java.util.Arrays" "java.util.List" ("asList" #f))
+   ("java.util.List" "java.util.List" ("of" #f) ("copyOf" 1))
+   ("java.nio.file.Files" "java.util.List" ("readAllLines" 1 2))))
 ;; Objects.checkIndex, checkFromToIndex and checkFromIndexSize: the long
 ;; overloads behave differently (no wrap), so a call resolved to one takes its
 ;; own member
@@ -1881,6 +2488,19 @@
           '("getAbsoluteFile" "getCanonicalFile" "getParentFile"))
 (register-static-method! "java.io.File" "createTempFile" '("java.lang.String" "java.lang.String") "java.io.File")
 (register-static-method! "java.io.File" "createTempFile" '("java.lang.String" "java.lang.String" "java.io.File") "java.io.File")
+;; The constructors that take a comparator, a sorted collection or any other: which
+;; of them a nil goes to, and whether a sorted argument's comparator is kept, is
+;; the argument's type to say.
+(for-each
+ (lambda (row)
+   (for-each (lambda (p) (register-ctor-sig! (car row) (list p) #t)) (cdr row)))
+ '(("java.util.TreeMap" "java.util.Comparator" "java.util.Map" "java.util.SortedMap")
+   ("java.util.TreeSet" "java.util.Comparator" "java.util.Collection" "java.util.SortedSet")
+   ("java.util.concurrent.ConcurrentSkipListMap" "java.util.Comparator" "java.util.Map" "java.util.SortedMap")
+   ("java.util.concurrent.ConcurrentSkipListSet" "java.util.Comparator" "java.util.Collection" "java.util.SortedSet")
+   ("java.util.PriorityQueue" "java.util.Comparator" "java.util.Collection" "java.util.PriorityQueue"
+                              "java.util.SortedSet")))
+(register-ctor-sig! "java.util.PriorityQueue" '("int") #f)
 ;; java.util.zip and the java.io stream bases, every public method each class
 ;; answers (its inherited ones included, Object's left out), as JDK 21's
 ;; reflection lists them. A stream class not listed gets the complete sets of
@@ -2088,5 +2708,10 @@
 (register-method-sig! "java.io.Writer" "write" #f '("java.lang.String") #f)
 (register-method-sig! "java.io.Writer" "write" #f '("[C" "int" "int") #f)
 (register-method-sig! "java.io.Writer" "write" #f '("java.lang.String" "int" "int") #f)
+;; StringWriter writes a nil String as "null" and refuses a nil char[]; the other
+;; writers refuse both, and have no such rows
+(register-overload-entry! "java.io.Writer" "write" '("[C") "write([C)")
+(register-overload-entry! "java.io.Writer" "write" '("[C" "int" "int") "write([C)")
+(register-overload-entry! "java.io.Writer" "write" '("java.lang.String" "int" "int") "write(String)")
 ;; the boot's registrations are done (register-method-sig!)
 (set! method-sigs-frozen? #t)

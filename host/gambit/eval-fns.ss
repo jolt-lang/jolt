@@ -156,6 +156,8 @@
 (%eval-fn (define (jolt-l-max a b) (max a b)))
 (%eval-fn (define (jolt-l-quot a b) (if (eqv? b 0) (jolt-l-div0-throw) (quotient a b))))
 (%eval-fn (define (jolt-l-rem a b) (if (eqv? b 0) (jolt-l-div0-throw) (remainder a b))))
+(%eval-fn (define (jolt-l-quot-boxed a b) (if (eqv? b 0) (jolt-div0-throw) (quotient a b))))
+(%eval-fn (define (jolt-l-rem-boxed a b) (if (eqv? b 0) (jolt-div0-throw) (remainder a b))))
 (%eval-fn (define (jolt-l-mod a b) (if (eqv? b 0) (jolt-div0-throw) (modulo a b))))
 (%eval-fn (define (jolt-pquot a b) (if (eq? b 0) (jolt-l-div0-throw) (jolt-quot a b))))
 (%eval-fn (define (jolt-prem a b) (if (eq? b 0) (jolt-l-div0-throw) (jolt-rem a b))))

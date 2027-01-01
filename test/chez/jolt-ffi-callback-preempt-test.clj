@@ -3,9 +3,9 @@
 ;; another fiber call into C on the same thread over those frames, and the first
 ;; fiber's return through them raised `attempt to return to stale foreign
 ;; context`. Fifty fibers sorting with a Clojure qsort comparator lost forty of
-;; themselves to it at the default quantum. The callback body now runs as a
-;; counted-lock region (host/chez/java/ffi.ss jolt-ffi-callable-body), so the
-;; preempt handler defers, and a park inside a callback raises in jolt's words.
+;; themselves to it at the default quantum. The callback body counts as a lock
+;; held (host/chez/java/ffi.ss jolt-ffi-callable-body), so the preempt handler
+;; defers, and a park inside a callback raises in jolt's words.
 ;; Run: bin/jolt run test/chez/jolt-ffi-callback-preempt-test.clj, or `make ffi`;
 ;; exits nonzero on a failure, and prints "JOLT-FFI-CALLBACK-PREEMPT-TEST OK".
 (ns jolt-ffi-callback-preempt-test
@@ -71,6 +71,33 @@
                       (Thread/sleep 2)
                       [r :parked]))
           [:caught :parked])
+
+;; An eval run inside a callback, as a REPL on a GUI's main loop does, can be interrupted
+;; there; one the callback was entered from only once C has returned.
+(defn- on-daemon-thread [thunk]
+  (let [p (promise)]
+    (doto (Thread. #(deliver p (try (thunk) (catch Throwable t (or (ex-data t) (.getMessage t))))))
+      (.setDaemon true)
+      (.start))
+    (deref p 60000 :never-interrupted)))
+(let [token (jolt.host/make-interrupt)
+      got (atom nil)
+      cmp (comparator-calling
+           (fn [] (when-not @got
+                    (reset! got (try (jolt.host/run-interruptible
+                                      token #(do (jolt.host/interrupt! token) (loop [] (recur))))
+                                     (catch Throwable t (ex-data t)))))))]
+  (check-eq "an eval inside a callback is interrupted"
+            (on-daemon-thread #(let [b (descending 4)] (c-qsort b 4 4 cmp) [(sorted? b 4) @got]))
+            [true {:jolt/interrupted true}]))
+(let [token (jolt.host/make-interrupt)
+      b (descending 50)
+      calls (atom 0)
+      cmp (comparator-calling (fn [] (jolt.host/interrupt! token) (busy 20000) (swap! calls inc)))]
+  (check-eq "an interrupt does not jump out over C"
+            [(on-daemon-thread #(jolt.host/run-interruptible token (fn [] (c-qsort b 50 4 cmp) (loop [] (recur)))))
+             (sorted? b 50)]
+            [{:jolt/interrupted true} true]))
 
 ;; Preemption still works outside callbacks: two spinning fibers on a one-carrier
 ;; pool both make progress after each made a callback.

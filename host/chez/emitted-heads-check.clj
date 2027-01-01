@@ -31,12 +31,14 @@
    "&" :ffi-syntax
    ;; an ftype field path in (ftype-&ref T (value) p), not a reference
    "value" :ftype-field
+   ;; the parameter in the name of a method's overload, append(Object)
+   "Object" :overload-name
    ;; binders whose scope holds only emitted text, never a user form:
    ;; ffi wrappers (a p result address), the catch result r (a let, so the
    ;; catch body is evaluated outside it), the record ctor's v and the PIC's
-   ;; _nv/_d/_f cache temporaries
+   ;; _nv/_d cache temporaries
    "a" :binder "p" :binder "r" :binder "v" :binder "result" :binder
-   "address" :binder "_nv" :binder "_d" :binder "_f" :binder})
+   "address" :binder "_nv" :binder "_d" :binder})
 
 (def strs
   (let [acc (atom #{})]

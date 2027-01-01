@@ -13,7 +13,9 @@
 ;;   * the unchecked-* family lowers to its helpers (jolt-uncadd2, jolt-uncinc)
 ;;     and unchecked-long/-int are casts that type their result :long, so a loop
 ;;     written in the hinted-Clojure idiom keeps fixnum counters.
-;;   * `case` compares keyword/nil/boolean constants with identical?.
+;;   * `case` compares keyword/nil/boolean constants with identical?, and a case of
+;;     ints looks its value's number up once, a long's not at all.
+;;   * `not` over a predicate is Scheme's own, and `delay` calls its procedure.
 ;;
 ;;   chez --script host/chez/run-directcall.ss
 (import (chezscheme))
@@ -151,12 +153,19 @@
               (ev "(user/uselen (doto (StringBuilder.) (.append \"ab\")))") 2))
 (let ((e (emit-dl "(def usecharat (fn [s i] (.charAt s i)))")))
   ;; the direct form is String.charAt's checked read, not a bare string-ref
-  (gate-check "unhinted .charAt takes the direct form" (gate-sub? e "(jolt-char-at _ht$") #t)
+  (gate-check "unhinted .charAt takes the direct form" (gate-sub? e "(jolt-char-at/i _ht$") #t)
   (run-emit e)
   (gate-check "unhinted .charAt on a string answers" (call "usecharat" "abc" 1) #\b)
   (gate-check "unhinted .charAt out of range is the JVM's message"
               (ev "(try (user/usecharat \"abc\" 3) (catch StringIndexOutOfBoundsException e (ex-message e)))")
               "Index 3 out of bounds for length 3"))
+;; ...and after the one test a hinted one reads inline too, and refuses what is no String
+(let ((e (emit-nodl "(def hintchar (fn [^String s i] (.charAt s i)))")))
+  (run-emit e)
+  (gate-check "a hinted .charAt answers, and an index outside the string has the JVM's message"
+              (jolt=2 (ev "[(hintchar \"abc\" 2) (try (hintchar \"abc\" -1) (catch StringIndexOutOfBoundsException e (ex-message e))) (try (hintchar [1] 0) (catch ClassCastException _ :cce))]")
+                      (ev "[\\c \"Index -1 out of bounds for length 3\" :cce]"))
+              #t))
 (let ((e (emit-dl "(def usename (fn [k] (.getName k)))")))
   (gate-check "unhinted .getName tests for a keyword" (gate-sub? e "(keyword-t? _ht$") #t)
   (gate-check "unhinted .getName takes the keyword direct form" (gate-sub? e "(keyword-t-name _ht$") #t)
@@ -279,6 +288,31 @@
               (or (gate-sub? e "(sb-append! ") (gate-sub? e "(sb-str ") (gate-sub? e "(sb-char-at ")) #f)
   (run-emit e)
   (gate-check "the locked direct forms answer" (call "usesbuf") "x"))
+;; ---- case of ints, not of a predicate, delay ---------------------------------
+(define (count-sub s sub)
+  (let ((n (string-length s)) (m (string-length sub)))
+    (let loop ((i 0) (k 0))
+      (cond ((fx>? (fx+ i m) n) k)
+            ((string=? (substring s i (fx+ i m)) sub) (loop (fx+ i m) (fx+ k 1)))
+            (else (loop (fx+ i 1) k))))))
+(let ((e (emit-nodl "(def intcase (fn [x] (case x 1 :a (2 3) :b :c)))")))
+  (gate-check "a case of ints looks its value's number up once" (count-sub e "(jolt-case-int/i ") 1)
+  (run-emit e)
+  (gate-check "...and finds the arm" (jolt=2 (ev "(mapv user/intcase [1 2 3 4 nil 1.0 \\a])") (ev "[:a :b :b :c :c :c :c]")) #t))
+(let ((e (emit-nodl "(def longcase (fn [x] (case (long x) 1 :a 2 :b :c)))")))
+  (gate-check "a case of ints over a long looks up the long" (gate-sub? e "jolt-case-int") #f)
+  (gate-check "...in fixnum compares" (count-sub e "(jolt-l= ") 2)
+  (run-emit e)
+  (gate-check "...and finds the arm" (jolt=2 (ev "(mapv user/longcase [1 2.5 7])") (ev "[:a :b :c]")) #t))
+(let ((e (emit-nodl "(def notnil (fn [x] (if-not (nil? x) (not x) (not (some? x)))))")))
+  (gate-check "not of a predicate is Scheme's" (and (gate-sub? e "(not (jolt-nil? ") (gate-sub? e "(not (jolt-some? ")) #t)
+  (gate-check "...and not of any other value tests for nil" (count-sub e "(jolt-not ") 1)
+  (run-emit e)
+  (gate-check "...and answers" (jolt=2 (ev "(mapv user/notnil [nil false true 1])") (ev "[true true false false]")) #t))
+(let ((e (emit-nodl "(def usedelay (fn [x] (delay (inc x))))")))
+  (gate-check "delay calls its procedure" (and (gate-sub? e "(jolt-make-delay ") (not (gate-sub? e "\"make-delay\"")))  #t)
+  (run-emit e)
+  (gate-check "...and forces to its body's value" (ev "@(user/usedelay 1)") 2))
 ;; ---- the on-demand analyzer's copy of the string table ----------------------
 ;; ondemand.ss resolves a string method to a procedure where the back end emits a
 ;; form; a method and arity in one table and not the other takes a different path

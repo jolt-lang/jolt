@@ -63,12 +63,9 @@
   (call-with-values (lambda () (split-static name))
     (lambda (cls member)
       (not (eq? (host-static-lookup cls member) host-static-miss)))))
-;; a registered constructor, or a deftype whose type name is a var holding
-;; its ctor — the two arms host-new takes before raising
+;; a registered constructor, which is what host-new looks up
 (define (ctor-resolves? cls)
-  (or (and (hashtable-ref class-ctors-tbl cls #f) #t)
-      (let ((cell (var-cell-lookup "clojure.core" cls)))
-        (and cell (var-cell-defined? cell) (procedure? (var-cell-root cell)) #t))))
+  (and (lookup-class class-ctors-tbl cls) #t))
 
 (define (comment-line? l)
   (or (string=? l "")

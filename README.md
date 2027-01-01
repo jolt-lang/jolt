@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/jolt-lang/jolt/actions/workflows/tests.yml/badge.svg)](https://github.com/jolt-lang/jolt/actions/workflows/tests.yml)
 
-Jolt is a Clojure implementation on top of Scheme. It works by compiling Clojure source to a host-neutral intermediate representation, which is emitted as Scheme and then compiled to native code. Clojure layer compiles to portable Scheme which, in turn, targets a specific runtime backend. Currently, Chez Scheme is the primary host, and Gamit Scheme is supported as a secondary target.
+Jolt is a Clojure implementation on top of Scheme. It works by compiling Clojure source to a host-neutral intermediate representation, which is emitted as Scheme and then compiled to native code. Clojure layer compiles to portable Scheme which, in turn, targets a specific runtime backend. Currently, Chez Scheme is the primary host, and Gambit Scheme is supported as a secondary target.
 
 A Clojure-compatible standard library is included, and [many JVM Clojure libraries](https://jolt-lang.net/docs/libraries.html#jvm_libraries) work out of the box.
 
@@ -11,8 +11,8 @@ For more about Jolt, installation and documentation,
 
 ### Quickstart
 
-Or with the install script, which puts the binary in `~/.local/bin` (or
-`/usr/local/bin` when run as root):
+The install script puts the binary in `~/.local/bin` (or `/usr/local/bin` when
+run as root):
 
 ```bash
 curl -sL https://raw.githubusercontent.com/jolt-lang/jolt/main/install | bash
@@ -59,8 +59,8 @@ including git and Maven dependencies.
 ## Install
 
 Prebuilt binaries are self-contained, with the runtime, compiler, and standard
-library packaged in a single file, for Linux x86_64 (glibc 2.17+), macOS arm64 and x86_64
-(11+), Windows x86_64, and Android arm64 under Termux.
+library packaged in a single file, for Linux x86_64 and arm64 (glibc 2.17+), macOS arm64
+and x86_64 (11+), Windows x86_64, and Android arm64 under Termux.
 
 With Homebrew:
 
@@ -108,7 +108,8 @@ Most portable Clojure runs unchanged, and all the standard features behave the s
 
 - Interop syntax (`Class.`, `Class/static`, `.method`) resolves against a
   shimmed subset of the `java.*` standard library written in Scheme.
-- There is no reflection and no `gen-class`.
+- `gen-class` is accepted and makes no class. Reflection lists what jolt knows of a
+  class, which for most `java.*` classes is some of its members.
 - For calling C libraries directly, jolt provides the `jolt.ffi` foreign-function interface.
 - Strings are indexed by codepoint rather than by UTF-16 unit:
   `(count "😀")` is 1 rather than 2, and `subs` does not split characters.
@@ -138,7 +139,7 @@ on the docs site.
 
 - `jolt build` compiles a project into a single self-contained executable. The
   runtime, `clojure.core`, the standard library, the app, and its dependencies
-  are linked in, and the result is a standalone binrary. `--dev` keeps every app var redefinable. `--closed-world` prunes everything that cannot be reached from `-main` (for apps without runtime `eval` or dynamic extension loading; dynamic apps bail by design). By default, pure-def namespaces in the static require closure, `:include` namespaces, deferred class providers, and `:embed` resources are packed into a seekable lazy blob and loaded on first use (`:jolt/build {:eager [ns ...]}` keeps named namespaces eager, and `--no-lazy-ns` / `--eager-ns` / `:jolt/build {:lazy-ns false}` forces all units eager). See
+  are linked in, and the result is a standalone binary. `--dev` keeps every app var redefinable, while `--closed-world` prunes everything that cannot be reached from `-main` (for apps without runtime `eval` or dynamic extension loading; dynamic apps bail by design). By default, pure-def namespaces in the static require closure, `:include` namespaces, deferred class providers, and `:embed` resources are packed into a seekable lazy blob and loaded on first use (`:jolt/build {:eager [ns ...]}` keeps named namespaces eager, and `--no-lazy-ns` / `--eager-ns` / `:jolt/build {:lazy-ns false}` forces all units eager). See
   [Building & Running](https://jolt-lang.github.io/docs/building-and-deps.html).
 - `jolt build --library` produces a shared object with a small C ABI that a
   C, C++, or Rust host can link or `dlopen`. See
@@ -179,8 +180,8 @@ Full documentation is at [jolt-lang.github.io](https://jolt-lang.github.io):
 [Native Interop (FFI)](https://jolt-lang.github.io/docs/native-interop.html),
 [Writing Libraries](https://jolt-lang.github.io/docs/writing-libraries.html),
 the [language specification](https://jolt-lang.github.io/docs/spec/README.html),
-and the [RFCs](https://jolt-lang.github.io/docs/rfc/README.html). Every page is
-listed in [`llms.txt`](llms.txt) as well.
+and the [RFCs](https://jolt-lang.github.io/docs/rfc/README.html). The site's
+[`llms.txt`](https://jolt-lang.github.io/llms.txt) lists its pages.
 
 ## Contributing
 

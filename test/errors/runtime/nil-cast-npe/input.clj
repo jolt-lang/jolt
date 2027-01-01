@@ -1,5 +1,5 @@
 (ns input)
 
-(defn f [] (format nil 1))
+(defn f [s] (format s 1))
 
-(f)
+(f nil)

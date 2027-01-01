@@ -66,12 +66,6 @@
 (define (host-method-ref tag name)
   (let ((h (hashtable-ref host-methods-tbl tag #f)))
     (and h (hashtable-ref h name #f))))
-;; A class token may arrive fully qualified (java.io.StringReader) or short
-;; (StringReader): exact first, then by last dotted segment.
-(define (lookup-class h-tbl name)
-  (or (hashtable-ref h-tbl name #f)
-      (hashtable-ref h-tbl (short-class-name name) #f)))
-
 ;; (.method obj …) on a jhost: the tag's table, else — for a Class token — the
 ;; statics of the class it names, which is what the form means on the JVM for
 ;; an imported simple name; a leading dash is the explicit FIELD spelling.
@@ -154,39 +148,44 @@
 ;; Two kinds of class exist on this target beyond the shims registered below:
 ;; the exception hierarchy, which every core throw site constructs ((new
 ;; ClassCastException msg) is what (zero? "a") raises), and a deftype/defrecord,
-;; whose type name is a var holding its ctor — the same two arms Chez's host-new
-;; (host-static.ss) takes. The throwable ctors are derived from the ONE
+;; whose ctor is registered under its full name. The throwable ctors are derived from the ONE
 ;; hierarchy in class-hierarchy.ss with the ctor host-static-classes.ss uses
-;; (records-interop.ss make-exc-ctor), so (E. msg), (E. msg cause), (E. cause)
-;; and (E.) build the same typed throwable, a nil cause given included. Anything else names a class this target has no shim for, and says so.
+;; (records-interop.ss make-exc-ctor), so each builds the same typed throwable.
+;; Anything else names a class this target has no shim for, and says so.
 (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
   (vector-for-each
     (lambda (canonical supers)
       (when (jch-isa? canonical "Throwable")
-        (let ((short (jch-last-segment canonical)))
-          (register-class-ctor! short (make-exc-ctor canonical))
-          (unless (string=? short canonical)
-            (register-class-ctor! canonical (make-exc-ctor canonical))))))
+        (let ((ctor (make-exc-ctor canonical)))
+          (when ctor
+            (register-class-ctor! (jch-last-segment canonical) ctor)
+            (register-class-ctor! canonical ctor)))))
     keys vals))
+;; A simple name the namespace maps to a class is that class, as on Chez
+;; (host-static.ss host-new*).
 (define (host-new class . args)
-  (let ((ctor (lookup-class class-ctors-tbl class)))
+  (define (built? c) (and c (lookup-class class-ctors-tbl c) c))
+  (let ((c (or (built? class) (built? (ns-class-name (chez-current-ns) class)))))
     (cond
-      (ctor (apply ctor args))
+      ((not c)
+       (jolt-throw
+         (jolt-host-throwable
+           "java.lang.UnsupportedOperationException"
+           (string-append "(new " class ") is unsupported on the gambit target: "
+                          "no shim registers the class (host/gambit/host-statics.ss)"))))
+      ((host-ctor-for c (length args)) => (lambda (ctor) (apply ctor args)))
       (else
-       (let ((cell (or (var-cell-lookup (chez-current-ns) class)
-                       (var-cell-lookup "clojure.core" class))))
-         (if (and cell (var-cell-defined? cell) (procedure? (var-cell-root cell)))
-             ;; a deftype's name holds its class, which is built through its factory
-             (let ((f (var-cell-root cell)))
-               (apply (if (deftype-ctor-tag f) (deftype-factory f) f) args))
-             (jolt-throw
-               (jolt-host-throwable
-                 "java.lang.UnsupportedOperationException"
-                 (string-append "(new " class ") is unsupported on the gambit target: "
-                                "no shim registers the class (host/gambit/host-statics.ss)")))))))))
+       (throw-jvm 'IllegalArgumentException
+                  (string-append "No matching ctor found for " (jclass-tostring (jolt-class-for c))))))))
+;; The ctor of CLASS that takes N arguments, or #f. There are no arity masks here, so
+;; a host class's is taken to.
+(define (host-ctor-for class n)
+  (let ((tag (deftype-tag-of-name class)))
+    (and (or (not tag) (type-ctor-takes? tag n))
+         (lookup-class class-ctors-tbl class))))
 (def-var! "clojure.core" "host-new" (lambda (c . a) (apply host-new c a)))
 ;; The reader's #Class[args] arm (reader.ss rdr-record-literal-value) asks this
-;; before it calls host-new. Chez answers from its class registries
+;; before it builds the value. Chez answers from its class registries
 ;; (java/host-static.ss); here a class is known when host-new above can build
 ;; it, which is when a ctor is registered under the name.
 (define (host-class-known? class)
@@ -231,6 +230,7 @@
   (list (cons "valueOf" (lambda (ch) (if (or (char? ch) (jsurr? ch)) ch (jolt-char ch))))))
 (register-class-statics! "String"
   (list (cons "valueOf" java-string-of)
+        (cons "valueOf(Object)" java-string-of)
         ;; the char[] overload a nil literal resolves to (records-interop.ss)
         (cons "valueOf([C)" (lambda (x)
                               (if (jolt-nil? x)
@@ -330,4 +330,6 @@
           ((string=? k "java.io.tmpdir") (or (getenv "TMPDIR" #f) "/tmp"))
           ((pair? dflt) (car dflt))
           (else jolt-nil))))
-(register-class-statics! "System" (list (cons "getProperty" gambit-get-property)))
+(register-class-statics! "System"
+  (list (cons "getProperty" gambit-get-property)
+        (cons "identityHashCode" (lambda (x) (if (jolt-nil? x) 0 (jolt-identity-hasheq x))))))

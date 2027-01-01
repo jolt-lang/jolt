@@ -9,8 +9,13 @@
 (define-record-type zentry
   (fields (mutable name) (mutable xdostime) (mutable crc) (mutable size)
           (mutable csize) (mutable method) (mutable extra) (mutable comment)
-          (mutable mtime))   ; the last-modified FileTime, at its own precision, or #f
-  (nongenerative jolt-zentry-v1))
+          (mutable mtime)    ; the last-modified FileTime, at its own precision, or #f
+          (mutable mode)     ; the Unix mode its archive has for the file, or #f
+          (mutable origin))  ; the zdirent it was read from (zip-file.ss), or #f
+  (nongenerative jolt-zentry-v2)
+  (protocol (lambda (new)
+    (lambda (name xdostime crc size csize method extra comment mtime)
+      (new name xdostime crc size csize method extra comment mtime #f #f)))))
 
 ;; A ZipEntry, a JarEntry or a JarFileEntry: one zentry under each class.
 (define-jhost-tag-pred (zip-entry? t) (and (member t '("zip-entry" "jar-entry" "jar-file-entry")) #t))
@@ -114,10 +119,14 @@
 (define zentry-access-times (make-weak-eq-hashtable))
 (define zentry-creation-times (make-weak-eq-hashtable))
 (define zentry-real-names (make-weak-eq-hashtable))
+;; Any thread reads and writes these four, so both sides take the lock.
+(define zentry-side-mu (make-mutex))
+(define (zentry-side-ref table e) (jolt-with-mutex zentry-side-mu (hashtable-ref table e #f)))
+(define (zentry-side-set! table e v) (jolt-with-mutex zentry-side-mu (hashtable-set! table e v)))
 (define (zentry-copy-side-data! source target)
   (for-each (lambda (table)
-              (let ((value (hashtable-ref table source #f)))
-                (when value (hashtable-set! table target value))))
+              (let ((value (zentry-side-ref table source)))
+                (when value (zentry-side-set! table target value))))
             (list zentry-access-times zentry-creation-times zentry-real-names zentry-jars)))
 
 ;; ZipEntry(String name): lines 105-111.
@@ -135,6 +144,8 @@
   (let ((copy (make-zentry (zentry-name e) (zentry-xdostime e) (zentry-crc e)
                            (zentry-size e) (zentry-csize e) (zentry-method e)
                            (zentry-extra e) (zentry-comment e) (zentry-mtime e))))
+    (zentry-mode-set! copy (zentry-mode e))
+    (zentry-origin-set! copy (zentry-origin e))
     (zentry-copy-side-data! e copy)
     copy))
 (define (make-zip-entry . args)
@@ -148,7 +159,7 @@
          ;; a JarFileEntry's name field is the entry it was read from -- getName
          ;; answers the name asked for -- and the copy takes the field
          (when (string=? (jhost-tag x) "jar-file-entry")
-           (let ((real (hashtable-ref zentry-real-names (zentry-of x) #f)))
+           (let ((real (zentry-side-ref zentry-real-names (zentry-of x))))
              (when real (zentry-name-set! (zentry-of copy) real))))
          copy))
       ((or (string? x) (jolt-nil? x)) (make-zip-entry-named x))
@@ -159,6 +170,16 @@
 (define (zentry-member name f) (cons name (zip-method name '(0) f)))
 ;; A setter takes one argument (zip-base.ss for how it is cast).
 (define (zentry-setter name f) (cons name (zip-method name '(1) (lambda (self x) (f (zentry-of self) x) jolt-nil))))
+;; The three setters of a FileTime answer the entry, so that they chain, and refuse
+;; nil by their parameter's name, PARAM.
+(define (zentry-time-setter name param store!)
+  (cons name
+        (zip-method name '(1)
+                    (lambda (self t)
+                      (cond ((jolt-nil? t) (zip-throw "java.lang.NullPointerException" param))
+                            ((file-time? t) (store! (zentry-of self) t))
+                            (else (zip-class-cast t "java.nio.file.attribute.FileTime")))
+                      self))))
 ;; A long argument: the reflector's Number.longValue (zip-base.ss).
 (define (zentry-long-arg x) (zip-long-arg x))
 ;; getTime(): the mtime when one was set, else the DOS time, else -1 (lines
@@ -241,19 +262,13 @@
                     (zentry-local-date-time (zentry-of self))))
    (zentry-setter "setTimeLocal" zentry-set-local-time!)
    (zentry-member "getLastAccessTime"
-                  (lambda (self) (or (hashtable-ref zentry-access-times (zentry-of self) #f) jolt-nil)))
-   (zentry-setter "setLastAccessTime"
-                  (lambda (e value)
-                    (if (file-time? value)
-                        (hashtable-set! zentry-access-times e value)
-                        (zip-class-cast value "java.nio.file.attribute.FileTime"))))
+                  (lambda (self) (or (zentry-side-ref zentry-access-times (zentry-of self)) jolt-nil)))
+   (zentry-time-setter "setLastAccessTime" "lastAccessTime"
+                       (lambda (e t) (zentry-side-set! zentry-access-times e t)))
    (zentry-member "getCreationTime"
-                  (lambda (self) (or (hashtable-ref zentry-creation-times (zentry-of self) #f) jolt-nil)))
-   (zentry-setter "setCreationTime"
-                  (lambda (e value)
-                    (if (file-time? value)
-                        (hashtable-set! zentry-creation-times e value)
-                        (zip-class-cast value "java.nio.file.attribute.FileTime"))))
+                  (lambda (self) (or (zentry-side-ref zentry-creation-times (zentry-of self)) jolt-nil)))
+   (zentry-time-setter "setCreationTime" "creationTime"
+                       (lambda (e t) (zentry-side-set! zentry-creation-times e t)))
    ;; getLastModifiedTime / setLastModifiedTime (lines 211-240): a FileTime, or
    ;; null when no time is set
    (zentry-member "getLastModifiedTime"
@@ -262,19 +277,10 @@
                       (cond ((zentry-mtime e) => (lambda (t) t))
                             ((= (zentry-xdostime e) -1) jolt-nil)
                             (else (make-file-time (zentry-time e)))))))
-   ;; setLastModifiedTime answers the entry (public ZipEntry setLastModifiedTime),
-   ;; so (-> e (.setLastModifiedTime t) ...) chains as on the JVM; the other
-   ;; setters are void
-   (cons "setLastModifiedTime"
-         (zip-method "setLastModifiedTime" '(1)
-                     (lambda (self t)
-                       (let ((e (zentry-of self)))
-                         (cond ((jolt-nil? t) (zip-throw "java.lang.NullPointerException" "lastModifiedTime"))
-                               ((file-time? t)
-                                (zentry-xdostime-set! e (zip-java->xdostime (file-time-ms t)))
-                                (zentry-mtime-set! e t))
-                               (else (zip-class-cast t "java.nio.file.attribute.FileTime"))))
-                       self)))
+   (zentry-time-setter "setLastModifiedTime" "lastModifiedTime"
+                       (lambda (e t)
+                         (zentry-xdostime-set! e (zip-java->xdostime (file-time-ms t)))
+                         (zentry-mtime-set! e t)))
    ;; the size, compressed size and CRC-32 setters check as lines 262-330 do
    (zentry-setter "setSize"
                   (lambda (e x)
@@ -414,8 +420,8 @@
       (let loop ((i 0))
         (cond ((= i (bytevector-length bv)) (decode-bytevector bv (list name)))
               ((> (bytevector-u8-ref bv i) 127)
-               (zip-throw "java.lang.IllegalArgumentException"
-                          "java.nio.charset.MalformedInputException: Input length = 1"))
+               (throw-exc "java.lang.IllegalArgumentException"
+                          (exc-new "java.nio.charset.MalformedInputException" 1)))
               (else (loop (+ i 1)))))
       (decode-bytevector bv (list name))))
 
@@ -484,7 +490,7 @@
 ;; ZipException; JDK 21 reads it, and known-divergences.edn lists that.
 (define (zipin-read-loc z st)
   (let ((tmp (zipin-tmpbuf st)))
-    (and (guard (e ((zip-thrown? e "EOFException") #f))
+    (and (jolt-catch-when (e ((zip-thrown? e "EOFException") #f))
            (zipin-read-fully z tmp 0 zip-lochdr)
            #t)
          (= (zip-get32 tmp 0) zip-locsig)
@@ -675,7 +681,7 @@
 ;; is cast as the other zip streams cast it (zin-long-arg); another argument
 ;; count has no matching method. Other in-streams keep the skip this replaces.
 (define zipin-prior-skip
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) "skip" #f))
+  (host-method-behind "in-stream" "skip"))
 (define (zipin-skip self . args)
   (let ((z (zipin-of self)))
     (cond
@@ -732,17 +738,21 @@
 ;; 400-402), so JDK 21's NullPointerException carries the message of the failed
 ;; b.length read (probe 2026-09-15).
 (define zipin-prior-read
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) "read" #f))
-(define (zipin-read self . rest)
-  (when (and (= (length rest) 3) (zipin-of self))
-    (let ((b (zin-bytes-arg (car rest))))
-      (zip-int-arg (cadr rest))
-      (zip-int-arg (caddr rest))
-      (when (jolt-nil? b)
-        (in-stream-live-port self)
-        (zip-throw "java.lang.NullPointerException"
-                   "Cannot read the array length because \"b\" is null"))))
-  (apply zipin-prior-read self rest))
+  (host-method-behind "in-stream" "read"))
+(define zipin-read
+  (case-lambda
+    ((self) (zipin-prior-read self))
+    ((self buf) (zipin-prior-read self buf))
+    ((self buf off len)
+     (when (zipin-of self)
+       (let ((b (zin-bytes-arg buf)))
+         (zip-int-arg off)
+         (zip-int-arg len)
+         (when (jolt-nil? b)
+           (in-stream-live-port self)
+           (zip-throw "java.lang.NullPointerException"
+                      "Cannot read the array length because \"b\" is null"))))
+     (zipin-prior-read self buf off len))))
 
 (register-host-methods! "in-stream"
   (list (cons "getNextEntry" (zipin-method "getNextEntry" '(0) zipin-next-entry))

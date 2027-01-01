@@ -4,7 +4,10 @@
   no network and no OpenSSL (defcfn is lazy; ensure-native! only runs inside
   fetch), so they run in the default gate. Run: make mvnhttp"
   (:require [jolt.mvn-http]
+            [jolt.fibers :as fibers]
             [clojure.string :as str]))
+(load-file "test/chez/stopped-fiber.clj")
+(alias 'stopped 'stopped-fiber)
 
 ;; the functions under test are private; reach them through their vars.
 (def parse-url        (var jolt.mvn-http/parse-url))
@@ -217,6 +220,39 @@
          "connect error names the other code the same way"))
   (ok= "could not connect to h:443" (connect-error-message "h" 443 nil)
        "connect error with no captured code stays plain")
+
+  ;; --- a TLS connection cut short ---------------------------------------------
+  ;; The socket, the context and the SSL are closed when the handshake fails, and
+  ;; when it is a kill of the fiber that ends it, which runs no catch clause.
+  (let [open (atom #{})
+        make (fn [x] (fn [& _] (swap! open conj x) x))
+        free (fn [x] (fn [& _] (swap! open disj x) nil))
+        left (fn [handshake stop!]
+               (reset! open #{})
+               (let [waiting (promise) go (promise)]
+                 (with-redefs-fn
+                   (into {(var jolt.mvn-http/connect) (make 1) (var jolt.mvn-http/close-sock) (free 1)
+                          (var jolt.mvn-http/c-SSL-CTX-new) (make 2) (var jolt.mvn-http/c-SSL-CTX-free) (free 2)
+                          (var jolt.mvn-http/c-SSL-new) (make 3) (var jolt.mvn-http/c-SSL-free) (free 3)
+                          (var jolt.mvn-http/handshake!)
+                          (fn [_] (deliver waiting (count @open)) @go (handshake))}
+                         (map (fn [v] [v (fn [& _] 1)]))
+                         [(var jolt.mvn-http/c-TLS-client-method) (var jolt.mvn-http/c-BIO-new)
+                          (var jolt.mvn-http/c-BIO-s-mem) (var jolt.mvn-http/c-SSL-set-bio)
+                          (var jolt.mvn-http/c-SSL-CTX-default-verify) (var jolt.mvn-http/c-SSL-CTX-set-verify)
+                          (var jolt.mvn-http/c-SSL-CTX-ctrl) (var jolt.mvn-http/c-SSL-set-connect)
+                          (var jolt.mvn-http/c-SSL-ctrl) (var jolt.mvn-http/c-SSL-set1-host)
+                          (var jolt.mvn-http/c-SSL-shutdown)])
+                   (fn []
+                     (let [fib (fibers/spawn (fn [] ((var jolt.mvn-http/tls-connect) "h" 443)))
+                           held (deref waiting 5000 nil)]
+                       (when stop! (stopped/stop-in-wait! stop! fib (ex-info "stopped" {}) waiting go))
+                       (deliver go true)
+                       [held (try (map? (fibers/join fib)) (catch :default e (ex-message e))) @open])))))]
+    (ok= [3 true #{1 2 3}] (left (fn []) nil) "tls: a connection holds its socket, context and SSL")
+    (ok= [3 "no" #{}] (left #(throw (ex-info "no" {})) nil) "tls: a failed handshake closes them")
+    (ok= [3 "stopped" #{}] (left (fn []) fibers/interrupt!) "tls: an interrupt closes them")
+    (ok= [3 "stopped" #{}] (left (fn []) fibers/kill!) "tls: a kill closes them"))
 
   ;; --- retry policy (jolt-ktiz.2) --------------------------------------------
   ;; Driven through an injectable attempt fn so the gate stays network-free.

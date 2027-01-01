@@ -432,6 +432,13 @@ rm -rf "$cache2"
 run_app app.tail "JOLT_CACHE_DIR=$cache2" > /dev/null
 out_flip2="$(run_app app.tail "JOLT_CACHE_DIR=$cache2 JOLT_TRACE=0")"
 expect_no_match "JOLT_TRACE=0 after a traced run has no history frames" "$out_flip2" 'app\.tail/boom'
+# A build loads the program too, and what it compiles for that is in the cache a run reads.
+cache3="$work/tracecache3"
+rm -rf "$cache3"
+( cd "$work" && env JOLT_CACHE_DIR="$cache3" "$joltabs" build -m app.tail -o tailbincache >/dev/null 2>&1 )
+out_flip3="$(run_app app.tail "JOLT_CACHE_DIR=$cache3")"
+expect_match "a run after a build still names the throwing fn" "$out_flip3" 'app\.tail/boom (.*src/app/tail\.clj:4)'
+expect_match "...and its caller" "$out_flip3" 'app\.tail/-main (.*src/app/tail\.clj:8)'
 
 # .printStackTrace over each shape a catch can bind: a host-raised arithmetic
 # error, an ex-info, and a constructed exception. Each must print "class: message"
@@ -567,8 +574,130 @@ out_bt="$("$work/tailbin" 2>&1)"
 expect_match "built: the spliced callee is named at its own line" "$out_bt" 'app\.tail/boom (app/tail\.clj:4)'
 expect_match "built: and its caller at the call site" "$out_bt" 'app\.tail/-main (app/tail\.clj:8)'
 
-# Rebinding comp takes the ordinary fallback at the fused filter/map site.
-# A throw there points to the call to comp, one line below into.
+# A frame is paused at the call it made, so it names the line that call opens on,
+# whatever the operands below it did. Operands with an observable order are bound
+# ahead of the call, each with a marker of its own, and the frame read the last one's
+# line; a call an inline macro makes (nth, .indexOf, ...) had no position at all and
+# read as its fn's def line. One fn per way the back end lowers a call.
+cat > "$work/src/app/callline.clj" <<'EOF'
+(ns app.callline)
+(def one (identity (fn [x] x)))
+(def boom (identity (fn [_ _] (throw (ex-info "boom" {})))))
+(defn ^:redef linked [_ _] (throw (ex-info "boom" {})))
+(defprotocol Q (q [a b]))
+(defrecord R [n] Q (q [_ _] (throw (ex-info "boom" {}))))
+(defn by-value [x]
+  (vector
+    (boom
+      (one x)
+      (one 2))))
+(defn by-name [x]
+  (vector
+    (linked
+      (one x)
+      (one 2))))
+(defn in-core [x]
+  (vector
+    (merge-with
+      (one x)
+      (one {:a 1})
+      (one {:a 2}))))
+(defn core-fault [x]
+  (vector
+    (swap!
+      (one x)
+      (one inc))))
+(defn index [x]
+  (vector
+    (nth
+      (one x)
+      (one 7))))
+(defn one-index [x]
+  (vector
+    (nth x 7)))
+(defn arith [x]
+  (vector
+    (+
+      (one x)
+      (one 7))))
+(defn bits [x]
+  (vector
+    (bit-and
+      (one x)
+      (one 7))))
+(defn method [x]
+  (vector
+    (.substring
+      (str (one x))
+      (int (one 7)))))
+(defn static [x]
+  (vector
+    (Long/parseLong
+      (str (one x))
+      (int (one 7)))))
+(defn digit [x]
+  (vector
+    (Character/isDigit
+      (one x))))
+(defn ctor [x]
+  (vector
+    (java.util.ArrayList.
+      (one x))))
+(defn proto [x]
+  (vector
+    (q
+      (one x)
+      (one 7))))
+(defn line [nm f]
+  (let [cls (str "app.callline$" nm)]
+    (try (f)
+         (catch Throwable e
+           (println nm (some (fn [^StackTraceElement s] (when (= cls (.getClassName s)) (.getLineNumber s)))
+                             (.getStackTrace e)))))))
+(defn -main [& _]
+  (line "by_value" #(by-value 1))
+  (line "by_name" #(by-name 1))
+  (line "in_core" #(in-core (fn [_ _] (throw (ex-info "boom" {})))))
+  (line "core_fault" #(core-fault nil))
+  (line "index" #(index [1]))
+  (line "one_index" #(one-index [1]))
+  (line "arith" #(arith "a"))
+  (line "bits" #(bits "a"))
+  (line "method" #(method "abc"))
+  (line "static" #(static "zz"))
+  (line "digit" #(digit "zz"))
+  (line "ctor" #(ctor -1))
+  (line "proto" #(proto (->R 1))))
+EOF
+echo "trace smoke: a frame names the line of the call it made, not of an operand"
+callline_want="by_value 9
+by_name 14
+in_core 19
+core_fault 25
+index 30
+one_index 35
+arith 38
+bits 43
+method 48
+static 53
+digit 58
+ctor 62
+proto 66"
+# The build comes first: it loads the app, and what it caches is what `jolt run` loads.
+( cd "$work" && JOLT_CACHE_DIR="$work/callcache" "$joltabs" build -m app.callline -o calllinebin >/dev/null 2>&1 )
+for how in run built; do
+  case "$how" in
+    run) out_cl="$(run_app app.callline "JOLT_CACHE_DIR=$work/callcache")" ;;
+    built) out_cl="$("$work/calllinebin" 2>&1)" ;;
+  esac
+  if [ "$out_cl" = "$callline_want" ]; then pass=$((pass + 1)); else
+    echo "  FAIL: callline ($how)"; echo "--- want ---"; echo "$callline_want"
+    echo "--- got ---"; echo "$out_cl"; fails=$((fails + 1))
+  fi
+done
+
+# Rebinding comp takes the ordinary call at the filter/map pipeline the back end
+# would fuse. A throw there points to the call to comp, one line below into.
 cat > "$work/src/app/filtertrace.clj" <<'EOF'
 (ns app.filtertrace)
 (defn ^:redef widths [rows]

@@ -69,4 +69,37 @@
   (gate-check "...and reads the slots directly" (gate-sub? e "jrec3-f1") #t)
   (gate-check "...with no generic get left" (gate-sub? e "(jolt-get ") #f))
 
+;; --- a factory the program defs anew ----------------------------------------------
+;; (defn ->RR ..) after the defrecord: a call of it makes what that fn does. The type
+;; is still made by (RR. ..).
+(evals "(defrecord RR [x y])")
+(evals "(defn ->RR [x y] {:x x :y :mine})")
+(define (opt-call src name . args) (run-emit (opt-emit src)) (apply jolt-invoke (var-deref "user" name) args))
+(gate-check "a factory defined anew answers what its body does"
+            (jolt-final-str (opt-call "(defn rr-both [a] (pr-str (->RR a 2)))" "rr-both" 1)) "{:x 1, :y :mine}")
+(gate-check "...so a field read off its answer is its body's"
+            (opt-call "(defn rr-y [a] (:y (->RR a 2)))" "rr-y" 1) (keyword #f "mine"))
+(gate-check "...and its answer is no record"
+            (opt-call "(defn rr-rec [a] (let [r (->RR a 2)] (record? r)))" "rr-rec" 1) #f)
+(gate-check "...while (RR. ..) makes the record"
+            (opt-call "(defn rr-new [a] (:y (RR. a 2)))" "rr-new" 1) 2)
+;; A program that holds the factory's var can give it another fn as it runs, so its calls
+;; read the var; one that does not makes the record in place.
+(define (node src) (analyze (make-analyze-ctx "user") (jolt-ce-read src)))
+(define mark-held (var-deref "jolt.passes.types.program" "mark-held"))
+(define held-vars (var-deref "jolt.passes.types.program" "held-vars"))
+(define (held-by src) (held-vars (jolt-vector (node src)) (jolt-vector) #f))
+(define redefs "(with-redefs [->RP (fn [x y z] [x y z])] (rp-mk 1))")
+(define rp-mk "(defn rp-mk [a] (->RP a 2 3))")
+(gate-check "a factory the program holds no var of makes the record in place"
+            (gate-sub? (opt-emit rp-mk) "make-jrec3") #t)
+(run-emit (let ((held (held-by redefs)))
+            (set-optimize! #t)
+            (let ((e (emit (run-passes (mark-held held (node rp-mk)) (make-analyze-ctx "user") U))))
+              (set-optimize! #f)
+              e)))
+(gate-check "with-redefs reaches the calls of a factory the program holds"
+            (jolt-final-str (evals (string-append "(pr-str (rp-mk 1) " redefs ")")))
+            "#user.RP{:x 1, :y 2, :z 3} [1 2 3]")
+
 (gate-summary "recfold")

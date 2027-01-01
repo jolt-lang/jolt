@@ -48,6 +48,17 @@ expect "large literals, on demand" '^literals ok$' literals JOLT_ON_DEMAND=1 JOL
 # 1d. The heap ceiling's own Error gives its memory back once caught.
 expect "a caught OutOfMemoryError" '^oom ok$' oom JOLT_MAX_HEAP=256m JOLT_STACK_LIMIT=off
 
+# 1e. Either Error is found wherever the thread is when a collection comes, and thrown
+#     only where the runtime is not in the middle of something.
+T=test/limits_safe_point_test.clj
+expect "limits found at an unsafe point" '^limits ok$' all JOLT_GC_TRIP_BYTES=1m JOLT_MAX_HEAP=256m
+
+# 1f. The runtime's own threads hold both Errors off around the program's code, and lose
+#     no task to one.
+T=test/worker_threads_test.clj
+expect "limits found on the runtime's own threads" '^workers ok$' all JOLT_GC_TRIP_BYTES=1m
+T=test/stack_limit_test.clj
+
 # 2. Legitimate depth under the default.
 expect "1M frames under the default" '^1000000$' deep
 

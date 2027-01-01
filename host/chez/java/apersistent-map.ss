@@ -15,11 +15,47 @@
 ;; map? (which associative?, counted? and ifn? derive from). get, seq, keys and
 ;; vals already reach a reify's written valAt and seq.
 ;;
-;; One departure: keySet / values / entrySet are snapshots built from seq, where
-;; the JVM's are live views over iterator(). A proxy that writes seq and not
-;; iterator gets an answer here where the JVM raises UnsupportedOperationException.
+;; One departure: keySet / values / entrySet of a proxy read its seq, where the
+;; JVM's read iterator(). A proxy that writes seq and not iterator gets an answer
+;; here where the JVM raises UnsupportedOperationException.
 
 (define apm-class "clojure.lang.APersistentMap")
+
+;; ---- keySet, values, entrySet -------------------------------------------------
+;; An AbstractSet, an AbstractCollection and an AbstractSet over the map itself, a
+;; new one on every call, whose iterators refuse remove; the rest of what they
+;; answer is java.util's (coll-defaults.ss). State #(map).
+(define (pmv-map v) (vector-ref (jhost-state v) 0))
+(define (pmv-has-entry? v e)
+  (let ((kv (map-entry-kv e)) (m (pmv-map v)))
+    (and kv (jolt-contains? m (car kv)) (objects-equals? (jolt-get m (car kv)) (cdr kv)))))
+;; the elements of a view as a list, in the map's order: OF each key and value of a
+;; hash or array map, the seq PART answers of any other
+(define (pmv-elems m part of)
+  (define (add k v acc) (cons (of k v) acc))
+  (cond ((not (pmap? m)) (seq->list (part m)))
+        ((hnode? (pmap-root m)) (reverse! (pmap-fold-fwd m add '())))
+        (else (pmap-fold m add '()))))
+(define (pmv-register! tag fqn super kind part of has?)
+  (jx-class! tag fqn (list super))
+  (jx-register! tag kind (lambda (v) (pmv-elems (pmv-map v) part of)) (lambda (v) (jolt-count (pmv-map v))) has? #f)
+  (register-view-seq! tag (lambda (v) (part (pmv-map v))))
+  (register-host-methods! tag
+    (list (cons "size" (lambda (self) (->num (jolt-count (pmv-map self)))))
+          (cons "isEmpty" (lambda (self) (eqv? 0 (jolt-count (pmv-map self)))))
+          (cons "iterator" (lambda (self) (make-jiterator (part (pmv-map self)))))))
+  (when has? (register-host-methods! tag (list (cons "contains" has?)))))
+(pmv-register! "jx-pm-keyset" "clojure.lang.APersistentMap$5" "java.util.AbstractSet" 'set
+               jolt-keys (lambda (k v) k) (lambda (v k) (jolt-contains? (pmv-map v) k)))
+(pmv-register! "jx-pm-values" "clojure.lang.APersistentMap$6" "java.util.AbstractCollection" 'coll jolt-vals (lambda (k v) v) #f)
+(pmv-register! "jx-pm-entryset" "clojure.lang.APersistentMap$4" "java.util.AbstractSet" 'entries
+               jolt-seq make-map-entry pmv-has-entry?)
+(define-jhost-tag-pred (pm-view? t) (member t '("jx-pm-keyset" "jx-pm-values" "jx-pm-entryset")))
+(set! jolt-inert-source-hook pm-view?)
+(set! persistent-map-view
+  (lambda (m name)
+    (make-jhost (cond ((string=? name "keySet") "jx-pm-keyset") ((string=? name "values") "jx-pm-values") (else "jx-pm-entryset"))
+                (vector m))))
 
 ;; A reify (no base instance) whose declared classes include APersistentMap.
 ;; Memoized by the reify's interned protos list, as abs-proxy-kind is.
@@ -119,9 +155,9 @@
                               (and (exists (lambda (e) (objects-equals? v (cdr (apm-entry-kv e))))
                                            (apm-entries self))
                                    #t)))
-    (list "keySet" 0 (lambda (self) (apply jolt-hash-set (map (lambda (e) (car (apm-entry-kv e))) (apm-entries self)))))
-    (list "values" 0 (lambda (self) (list->cseq (map (lambda (e) (cdr (apm-entry-kv e))) (apm-entries self)))))
-    (list "entrySet" 0 (lambda (self) (apply jolt-hash-set (apm-entries self))))
+    (list "keySet" 0 (lambda (self) (persistent-map-view self "keySet")))
+    (list "values" 0 (lambda (self) (persistent-map-view self "values")))
+    (list "entrySet" 0 (lambda (self) (persistent-map-view self "entrySet")))
     (list "clear" 0 apm-uoe)
     (list "put" 2 apm-uoe)
     (list "putAll" 1 apm-uoe)
@@ -143,6 +179,11 @@
 (register-str-render! apm-proxy? (lambda (x) (apm-call x "toString")))
 (register-pr-str-arm! apm-proxy? (lambda (x) (apm-render x jolt-pr-str)))
 (register-pr-readable-arm! apm-proxy? (lambda (x) (apm-render x jolt-pr-readable)))
+(register-pr-stream-arm! apm-proxy?
+  (lambda (p x)
+    (if (jolt-print-hash?)
+        (put-string p "#")
+        (with-deeper-print (pr-entries-to! p (jolt-seq (apm-call x "seq")))))))
 (register-map-pred-arm! apm-proxy?)
 (def-var! "clojure.core" "map?" jolt-map?)
 
@@ -152,8 +193,7 @@
 ;; dissoc: the first key is the proxy's own without; what that returns takes the rest
 (define (apm-dissoc-many coll ks)
   (fold-left (lambda (m k) (if (apm-proxy? m) (apm-call m "without" k) (jolt-dissoc2 m k))) coll ks))
-(define %apm-dissoc jolt-dissoc)
-(set! jolt-dissoc (dissoc-override apm-proxy? apm-dissoc-many %apm-dissoc))
+(register-dissoc-arm! apm-proxy? apm-dissoc-many)
 (define %apm-dissoc2 jolt-dissoc2)
 (set! jolt-dissoc2 (lambda (coll k)
   (if (apm-proxy? coll) (apm-call coll "without" k) (%apm-dissoc2 coll k))))

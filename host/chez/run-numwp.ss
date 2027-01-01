@@ -17,7 +17,7 @@
 (define analyze              (var-deref "jolt.analyzer" "analyze"))
 (define set-record-shapes!   (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
-(define wp-infer!            (var-deref "jolt.passes.types" "wp-infer!"))
+(define wp-infer!            (var-deref "jolt.passes.types.whole" "wp-infer!"))
 (define param-num-seeds-for  (var-deref "jolt.passes.types" "param-num-seeds-for"))
 (define inject-wp-nhints     (var-deref "jolt.passes" "inject-wp-nhints"))
 (define annotate             (var-deref "jolt.passes.numeric" "annotate"))

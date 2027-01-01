@@ -16,7 +16,7 @@
 (define analyze (var-deref "jolt.analyzer" "analyze"))
 (define set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
-(define wp-infer! (var-deref "jolt.passes.types" "wp-infer!"))
+(define wp-infer! (var-deref "jolt.passes.types.whole" "wp-infer!"))
 (define contagion-specialize-arity (var-deref "jolt.passes.types" "contagion-specialize-arity"))
 (define numeric-annotate (var-deref "jolt.passes.numeric" "annotate"))
 (define emit (var-deref "jolt.backend-scheme" "emit"))
@@ -89,7 +89,7 @@
 (gate-check "(4) devirt-resolve-fl falls back when no clone (Square.area)"
        (eq? (devirt-resolve-fl "user.Square" "user/Shape" "area" (var-deref "user" "sq"))
             (devirt-resolve "user.Square" "user/Shape" "area" (var-deref "user" "sq"))) #t)
-;; a re-extend re-registers the impl -> register-protocol-method invalidates the clone
+;; a re-extend files a new impl -> file-impls! drops the clone
 ;; for exactly (Circle/Shape/area) -> devirt-resolve-fl falls back to the fresh impl.
 (evals "(extend-type Circle Shape (area [s] (:r s)))")
 (gate-check "(4) clone invalidated on re-register (epoch)"

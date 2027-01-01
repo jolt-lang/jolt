@@ -27,6 +27,11 @@
     :arity   predicate on the call's arg count — a use of another arity is not
              lowered (falls back to a var call).
     :fixed   {arg-count -> specialized proc} for a hot fixed arity.
+    :paired? clojure.core inlines the op with nary-inline: a call of more than two
+             arguments is left-nested pairs, (op (op a b) c), so an argument from
+             the third on is evaluated once the pair before it has answered, and
+             not at all if that raises (calls.clj paired-call, ondemand.ss
+             od-paired-form).
 
   Classifier facts (booleans) used by the type/inference/fold passes. Each was
   formerly a hand-maintained set in a separate namespace; the value in each
@@ -37,7 +42,10 @@
                      its type ((min 2.5 1) must stay 1). Comparisons are OUT
                      (bool result).
     :num-result?     result is provably a number (lattice/num-ret-fns).
-    :num-args?       every argument must be a number (check/num-ops).
+    :num-args?       every argument must be a number, so a call runs no jolt fn
+                     (backend_scheme/calls no-jolt-call-procs). What a call may
+                     be handed is jolt.passes.types.signatures' to say; the
+                     op-facts gate holds the two together.
     :pure?           pure AND total — never throws on a legal input, so a fold may
                      duplicate or discard the call (inline/pure-fns). `/`/quot/rem/
                      mod throw on a zero divisor and are OUT; even?/odd? throw on a
@@ -53,8 +61,6 @@
                      peek, ...); derived elem-fns / elem-or-nil-fns.
     :hof-pos         fn-arg index a HOF seeds with the collection's element type
                      (map/mapv/filter/...); derived hof-table.
-    :arg0-seqable?   arg 0 must be seqable/countable; derived seq-ops for the
-                     success-type error domain.
     :str-prim        {arity proc} friendly primitive a proven-string call lowers
                      to (count -> jolt-str-count, str -> jolt-str-cat2/3).
     :may-nil?        the result may be nil at a non-identity arity; derived
@@ -69,13 +75,13 @@
 (def op-registry
   ;; arithmetic
   {"+"   {:call "jolt-n+"    :value "jolt-add"   :dbl "fl+"  :lng "jolt-l+"    :bd "jbd-add"
-          :arg1-identity? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
+          :paired? true :arg1-identity? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
    "-"   {:call "jolt-n-"    :value "jolt-sub"   :dbl "fl-"  :lng "jolt-l-"    :bd "jbd-sub"
-          :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
+          :paired? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
    "*"   {:call "jolt-n*"    :value "jolt-mul"   :dbl "fl*"  :lng "jolt-l*"    :bd "jbd-mul"
-          :arg1-identity? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
+          :paired? true :arg1-identity? true :dbl-contagion? true :num-result? true :num-args? true :pure? true :foldable? true}
    "/"   {:call "jolt-n-div" :value "jolt-div"   :dbl "fl/"                   :bd "jbd-div"
-          :dbl-contagion? true :num-result? true :num-args? true :foldable? true}
+          :paired? true :dbl-contagion? true :num-result? true :num-args? true :foldable? true}
    ;; comparisons: vacuously true at arity 1 and don't inspect the arg, but
    ;; Scheme's < demands a number even there — cmp1-ops special-cases that.
    "<"   {:cmp1? true :arity #(>= % 1) :call "jolt-n<"   :value "jolt-lt" :bool? true
@@ -98,11 +104,16 @@
    "not" {:call "jolt-not" :value "jolt-not-fn" :arity #(= % 1) :bool? true :pure? true}
    "min" {:call "jolt-n-min" :value "jolt-min"
           :dbl "flmin" :lng "jolt-l-min" :bd "jbd-min"
-          :arg1-identity? true :num-result? true :num-args? true :pure? true}
+          :paired? true :arg1-identity? true :num-result? true :num-args? true :pure? true}
    "max" {:call "jolt-n-max" :value "jolt-max"
           :dbl "flmax" :lng "jolt-l-max" :bd "jbd-max"
-          :arg1-identity? true :num-result? true :num-args? true :pure? true}
-   "abs" {:num-result? true :num-args? true :pure? true}  ; overlay fn, not a native op
+          :paired? true :arg1-identity? true :num-result? true :num-args? true :pure? true}
+   "abs" {:num-result? true :num-args? true :pure? true}  ; a var the runtime defines, not a native op
+   ;; clojure.core fns, not native ops
+   "+'" {:paired? true}
+   "-'" {:paired? true}
+   "*'" {:paired? true}
+   "bit-and-not" {:paired? true}
    ;; no :bd — there is no jbd-mod. The bigdec kind is only assigned to quot/rem
    ;; (passes.numeric bd-result-kind), so a "jbd-mod" here never reached emission;
    ;; it did reach registry-emitted-names, reserving a name nothing defines and
@@ -212,9 +223,9 @@
    "__deftype-mutable-slot" {:call "jrec-slot-read" :arity #(= % 4)}
    "__deftype-slot-set!" {:call "jrec-slot-write!" :arity #(= % 5)}
    "nth"         {:call "jolt-nth"     :arity #(or (= % 2) (= % 3))
-                  :elem :or-raise :arg0-seqable? true :may-nil? true}
+                  :elem :or-raise :may-nil? true}
    "count"       {:call "jolt-count"   :arity #(= % 1) :num-result? true
-                  :arg0-seqable? true :str-prim {1 "jolt-str-count"}}
+                  :str-prim {1 "jolt-str-count"}}
    "assoc"       {:call "jolt-assoc"   :arity #(and (>= % 3) (odd? %))
                   :fixed {3 "jolt-assoc3"}}
    "dissoc"      {:call "jolt-dissoc"  :arity #(>= % 1) :fixed {2 "jolt-dissoc2"}}
@@ -230,11 +241,13 @@
    ;; lazy-seq walk (lazy-bridge.ss).
    "make-lazy-seq" {:call "jolt-make-lazy-seq/once" :arity #(= % 1)}
    "coll->cells"   {:call "jolt-coll->cells" :arity #(= % 1)}
+   ;; ...and what a `delay` form makes its value with (30-macros.clj)
+   "make-delay"    {:call "jolt-make-delay" :arity #(= % 1)}
    ;; Asked of every element by the lazy-seq fns that keep a chunked source
    ;; chunked (keep, keep-indexed, ...); through the var it cost a deref and a
    ;; generic invoke each time. The overlay's placeholder (21-coll.clj) still binds
    ;; the var until post-prelude.ss re-asserts it.
-   "chunked-seq?"  {:call "na-chunked-seq?" :arity #(= % 1) :bool? true :pure? true}
+   "chunked-seq?"  {:call "jolt-chunked-seq?" :arity #(= % 1) :bool? true :pure? true}
    ;; doseq's chunk walk (00-syntax.clj, natives-transduce.ss): its expansion is
    ;; their only caller, so nothing rebinds them, and through their vars each
    ;; step would pay a deref and a generic invoke
@@ -243,6 +256,8 @@
    "__chunk-end"   {:call "doseq-chunk-end" :arity #(= % 1) :num-result? true}
    "__chunk-after" {:call "doseq-chunk-after" :arity #(= % 1)}
    "__chunk-nth"   {:call "doseq-chunk-nth" :arity #(= % 2)}
+   ;; case's own: the number a case of int constants looks its value up by
+   "__case-int"  {:call "jolt-case-int" :arity #(= % 1)}
    "empty?"      {:call "jolt-empty?"   :arity #(= % 1) :bool? true}
    "peek"        {:call "jolt-peek"    :arity #(= % 1) :elem :or-nil :may-nil? true}
    "pop"         {:call "jolt-pop"     :arity #(= % 1)}
@@ -268,10 +283,10 @@
    "aset"    {:call "jolt-aset3"  :arity #(= % 3) :inline-only? true}
    "alength" {:call "jolt-alength" :arity #(= % 1) :num-result? true}
    ;; seq
-   "first"   {:call "jolt-first"   :arity #(= % 1) :elem :or-nil :arg0-seqable? true :may-nil? true}
-   "rest"    {:call "jolt-rest"    :arity #(= % 1) :arg0-seqable? true}
-   "next"    {:call "jolt-next"    :arity #(= % 1) :arg0-seqable? true :may-nil? true}
-   "seq"     {:call "jolt-seq"     :arity #(= % 1) :arg0-seqable? true :may-nil? true}
+   "first"   {:call "jolt-first"   :arity #(= % 1) :elem :or-nil :may-nil? true}
+   "rest"    {:call "jolt-rest"    :arity #(= % 1)}
+   "next"    {:call "jolt-next"    :arity #(= % 1) :may-nil? true}
+   "seq"     {:call "jolt-seq"     :arity #(= % 1) :may-nil? true}
    "cons"    {:call "jolt-cons"    :arity #(= % 2)}
    "list"    {:call "jolt-list"}
    "reverse" {:call "jolt-reverse" :arity #(= % 1)}
@@ -303,7 +318,7 @@
    "some?"    {:call "jolt-some?"  :value "jolt-some?-fn"  :arity #(= % 1) :bool? true :pure? true}
    ;; double? is flonum? (host/chez/predicates.ss). Native, like nil?/some?, because
    ;; the numeric pass narrows a local it tests to :double and runs unsafe fl ops
-   ;; on it in the guarded branch (jolt.passes.fold/test-facts): the test
+   ;; on it in the guarded branch (jolt.passes.outcomes): the test
    ;; must be the host predicate, not whatever the var holds.
    "double?"  {:call "jolt-double?" :arity #(= % 1) :bool? true :pure? true}
    ;; the reference inlines identical? (:inline -> Util/identical); a var call
@@ -320,11 +335,11 @@
    ;; Scheme impl is 2-arg, so a value-position arity-3 use (via the variadic
    ;; overlay) would mis-emit.
    "bit-and"                 {:call "jolt-bit-and"  :value "jolt-bit-and*" :arity #(= % 2)
-                              :num-result? true :num-args? true :pure? true :foldable? true}
+                              :paired? true :num-result? true :num-args? true :pure? true :foldable? true}
    "bit-or"                  {:call "jolt-bit-or"   :value "jolt-bit-or*"  :arity #(= % 2)
-                              :num-result? true :num-args? true :pure? true :foldable? true}
+                              :paired? true :num-result? true :num-args? true :pure? true :foldable? true}
    "bit-xor"                 {:call "jolt-bit-xor"  :value "jolt-bit-xor*" :arity #(= % 2)
-                              :num-result? true :num-args? true :pure? true :foldable? true}
+                              :paired? true :num-result? true :num-args? true :pure? true :foldable? true}
    "bit-not"                 {:call "jolt-bit-not"  :arity #(= % 1) :num-args? true}
    "bit-shift-left"          {:call "jolt-bit-shift-left"          :arity #(= % 2) :num-args? true}
    "bit-shift-right"         {:call "jolt-bit-shift-right"         :arity #(= % 2) :num-args? true}
@@ -401,11 +416,9 @@
 (def num-result-ops (keys-with :num-result?))
 ;; Ops whose 1-arg call answers its argument unchanged, number or not, as the
 ;; JVM's do: (+ nil) and (* nil) are nil, (min "s") is "s". So at arity 1 the
-;; result has the argument's type (not :num), and a non-number argument is no
-;; error for the checker. Found by the return-type gate (test/chez/rettype-test.ss).
+;; result has the argument's type (not :num). Found by the return-type gate
+;; (test/chez/rettype-test.ss).
 (def arg1-identity-ops (keys-with :arg1-identity?))
-;; check/num-ops: ops that require every argument to be a number.
-(def num-arg-ops (keys-with :num-args?))
 ;; inline/pure-fns: pure AND total ops (a fold may duplicate or discard them).
 (def pure-ops (keys-with :pure?))
 ;; fold/foldable's key set: seed-tier pure numeric fns that constant-fold.
@@ -435,8 +448,6 @@
                    (when (contains? spec :hof-pos)
                      [op {:epos (get spec :hof-pos)}]))
                  op-registry)))
-;; success-type error domain arg 0 (types.check/seq-ops)
-(def seq-ops (keys-with :arg0-seqable?))
 ;; nil-result contracts (nil may flow out of these)
 (def may-nil-ops (keys-with :may-nil?))
 

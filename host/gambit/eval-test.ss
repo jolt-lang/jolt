@@ -25,6 +25,12 @@
 (check "(+ 1 2)" "3")
 (check "(* 2/3 6)" "4")
 (check "(+ 9007199254740993 1)" "9007199254740994")
+;; comparisons of proven doubles, whose heads are the op registry's :dbl names
+(check "[((fn [^double a ^double b] [(= a b) (== a b) (< a b) (> a b) (<= a b) (>= a b)]) 1.0 1.0) (== 1 1.0) (case 1.5 1.5 :a :b) (loop [i 0 s 0.0] (if (= s 2.0) i (recur (inc i) (+ s 0.5))))]"
+       "[[true true false false true true] true :a 4]")
+;; the random draws: a double's from [0, n), an integer's below its bound
+(check "[(every? (fn [_] (<= 0.0 (rand) 1.0)) (range 20)) (every? (fn [_] (<= 0 (rand-int 10) 9)) (range 50)) (contains? #{1 2 3} (rand-nth [1 2 3])) (count (random-sample 1 [1 2])) (sort (shuffle [3 1 2])) (vector? (shuffle '(1))) (count (distinct (repeatedly 20 rand)))]"
+       "[true true true 2 (1 2 3) true 20]")
 ;; collections + rendering
 (check "{:a 1 :b 2}" "{:a 1, :b 2}")
 (check "(conj [1 2] 3)" "[1 2 3]")
@@ -251,6 +257,9 @@
        "[true false true true true]")
 (check "(count (supers Long))" "4")
 (check "(do (defmulti m1 (fn [x] (class x))) (defmethod m1 Number [x] :num) (m1 1))" ":num")
+;; a type's own deref, and a reify's; one that declares IDeref without it
+(check "(do (deftype Dr [x] clojure.lang.IDeref (deref [_] x)) [@(Dr. 1) (deref (reify clojure.lang.IDeref (deref [_] 2))) (.deref (Dr. 3))])" "[1 2 3]")
+(check "(do (deftype Dn [] clojure.lang.IDeref) (try @(Dn.) (catch AbstractMethodError e :abstract)))" ":abstract")
 ;; the prelude's own (import '(clojure.lang … Sequential …)) binds under
 ;; clojure.core now that the boot brackets the prelude in that namespace
 (check "(instance? Sequential (eduction (map inc) [1 2]))" "true")
@@ -296,6 +305,9 @@
 (check "(let [sb (StringBuilder. \"abc\")] [(.length sb) (.charAt sb 1) (str (.reverse sb)) (count sb) (instance? CharSequence sb)])"
        "[3 \\b \"cba\" 3 true]")
 (check "(with-out-str (clojure.pprint/pprint {:a [1 2] :b \"x\"}))" "\"{:a [1 2], :b \\\"x\\\"}\\n\"")
+;; a reference prints its identity, System/identityHashCode's
+(check "(clojure.string/replace (with-out-str (clojure.pprint/pprint (atom {:a 1}))) #\"@[0-9a-f]+\" \"@\")" "\"#<Atom@: {:a 1}>\\n\"")
+(check "[(System/identityHashCode nil) (let [x (Object.)] (= (System/identityHashCode x) (System/identityHashCode x)))]" "[0 true]")
 (check "(clojure.pprint/cl-format nil \"~5d|~a|~{~a~^,~}\" 42 :x [1 2 3])" "\"   42|:x|1,2,3\"")
 ;; code-dispatch's table: pprint-if is a top-level formatter with a numeric
 ;; param (~1I), compiled while the seed prelude loads; an instance? miss there
@@ -553,6 +565,27 @@
        "[9223372036854775807 -9223372036854775808 2147483647 -2147483648]")
 (check "[(Integer/parseInt \"42\") (Integer/parseInt \"ff\" 16) (Integer/valueOf \"-7\")]" "[42 255 -7]")
 (check "(try (Integer/parseInt \"3000000000\") (catch NumberFormatException e :nfe))" ":nfe")
+
+;; the vars a session binds once (repl-main.ss): what one text set!s the next finds,
+;; *ns* included, and it is over with the session
+(jolt-with-entry-vars
+  (lambda ()
+    (check "(set! *print-length* 2)" "2")
+    (check "(range 5)" "(0 1 ...)")
+    (check "(set! *print-length* nil)" "nil")
+    (check "{:a/b 1 :a/c 2}" "#:a{:b 1, :c 2}")
+    (check "(do (set! *ns* (create-ns 'zork)) (clojure.core/str clojure.core/*ns*))" "\"zork\"")))
+(check "[*print-length* {:a/b 1 :a/c 2} (str *ns*)]" "[nil {:a/b 1, :a/c 2} \"user\"]")
+(check "(try (set! *print-length* 2) (catch IllegalStateException e (ex-message e)))"
+       "\"Can't change/establish root binding of: *print-length* with set\"")
+
+;; String.repeat, and StringBuilder's
+(check "[(.repeat \"ab\" 3) (.repeat \"\" 5) (str (.repeat (StringBuilder. \"x\") \"ab\" 2))]" "[\"ababab\" \"\" \"xabab\"]")
+(check "(try (.repeat \"ab\" -1) (catch IllegalArgumentException e (ex-message e)))" "\"count is negative: -1\"")
+
+;; clojure.core's docs reach a var that is defined after them, and make none of a
+;; name this target does not have
+(check "[(mapv (fn [v] (string? (:doc (meta v)))) [#'eval #'load-string #'parse-uuid]) (resolve 'load-file) (resolve 'clojure.java.io/reader)]" "[[true true true] nil nil]")
 
 (printf "eval-test: ~a failure(s)\n" failures)
 (if (= failures 0)

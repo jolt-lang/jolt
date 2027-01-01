@@ -14,7 +14,7 @@
 ;;
 ;; args: <jolt-vars.edn> <out-dir>
 (require 'clojure.string 'clojure.walk 'clojure.template 'clojure.edn
-         'clojure.set 'clojure.pprint 'clojure.repl 'clojure.java.io)
+         'clojure.set 'clojure.pprint 'clojure.repl 'clojure.java.io 'clojure.math)
 
 (def forms-per-shard
   "Each attach form is four lines, so 225 keeps a shard near 900 lines."
@@ -22,6 +22,13 @@
 
 (defn shard-path [out-dir i]
   (str out-dir "/" (+ 90 i) "-docs.clj"))
+
+(defn arglists-str
+  "ARGLISTS as source, each with the ^tag that types a call of it: the compiler reads it
+  off the var, as the reference's does (Compiler.sigTag)."
+  [arglists]
+  (let [arglist (fn [al] (str (when-let [t (:tag (meta al))] (str "^" (pr-str t) " ")) (pr-str al)))]
+    (str "'(" (clojure.string/join " " (map arglist arglists)) ")")))
 
 (defn shard-header [i]
   (str ";; clojure.core overlay shard " (+ 90 i) " — continues 90-docs.clj (reference\n"
@@ -41,22 +48,24 @@
               ";; :doc or :arglists the jolt source itself declares always wins — this file\n"
               ";; only fills what the source did not carry: native primitives (map/reduce/+\n"
               ";; are def-var!'d in Scheme with no meta) and ported sources whose docstrings\n"
-              ";; were dropped. Lookup goes through jolt.host/find-var, NOT clojure.core\n"
+              ";; were dropped. Lookup goes through jolt.host/documented-var, NOT clojure.core\n"
               ";; find-var/resolve, so a tree-shaken build neither bails nor roots the\n"
-              ";; documented vars; a var absent at runtime is silently skipped.\n"
+              ";; documented vars, and a var the files after the prelude define (eval, load)\n"
+              ";; has its docs waiting for it.\n"
               "\n"
               ";; :tag is the reference's own: a Class where the reference wrote the tag in a\n"
               ";; metadata map ((defn not {:tag Boolean} ...) evaluates it), a symbol where it\n"
-              ";; wrote a ^Hint.\n"
+              ";; wrote a ^Hint, a string for an array class.\n"
               "\n"
               "(defn- attach-core-doc-meta!\n"
-              "  [ns-name var-name doc args tag]\n"
-              "  (when-let [v (jolt.host/find-var ns-name var-name)]\n"
-              "    (alter-meta! v\n"
-              "      (fn [m]\n"
-              "        (let [m (if (and doc (nil? (get m :doc))) (assoc m :doc doc) m)\n"
-              "              m (if (and tag (nil? (get m :tag))) (assoc m :tag tag) m)]\n"
-              "          (if (and args (nil? (get m :arglists))) (assoc m :arglists args) m))))))\n")
+              "  ([ns-name var-name doc args tag] (attach-core-doc-meta! ns-name var-name doc args tag nil))\n"
+              "  ([ns-name var-name doc args tag deprecated]\n"
+              "   (alter-meta! (jolt.host/documented-var ns-name var-name)\n"
+              "     (fn [m]\n"
+              "       (let [m (if (and doc (nil? (get m :doc))) (assoc m :doc doc) m)\n"
+              "             m (if (and tag (nil? (get m :tag))) (assoc m :tag tag) m)\n"
+              "             m (if (and deprecated (nil? (get m :deprecated))) (assoc m :deprecated deprecated) m)]\n"
+              "         (if (and args (nil? (get m :arglists))) (assoc m :arglists args) m))))))\n")
       forms (for [[nsn var-names] (sort-by key inventory)
                   :let [ns-sym (symbol nsn)]
                   var-name var-names
@@ -68,11 +77,13 @@
                   :when (or (:doc m) (:arglists m) (:tag m))]
               (str "(attach-core-doc-meta! " (pr-str nsn) " " (pr-str var-name)
                    "\n  " (pr-str (:doc m))
-                   "\n  " (if (:arglists m) (str "'" (pr-str (:arglists m))) "nil")
+                   "\n  " (if (:arglists m) (arglists-str (:arglists m)) "nil")
                    "\n  " (let [t (:tag m)]
                             (cond (class? t) (str "(jolt.host/jolt-class-for " (pr-str (.getName ^Class t)) ")")
                                   (symbol? t) (str "'" (pr-str t))
+                                  (string? t) (pr-str t)
                                   :else "nil"))
+                   (when-let [d (:deprecated m)] (str " " (pr-str d)))
                    ")"))
       shards (vec (partition-all forms-per-shard forms))]
   (when (> (count shards) 10)

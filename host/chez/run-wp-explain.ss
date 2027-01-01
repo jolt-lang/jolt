@@ -10,8 +10,8 @@
 (define analyze               (var-deref "jolt.analyzer" "analyze"))
 (define new-unit              (var-deref "jolt.passes.types" "new-unit"))
 (define set-record-shapes!    (var-deref "jolt.passes.types" "set-record-shapes!"))
-(define wp-infer!             (var-deref "jolt.passes.types" "wp-infer!"))
-(define wp-explain!           (var-deref "jolt.passes.types" "wp-explain!"))
+(define wp-infer!             (var-deref "jolt.passes.types.whole" "wp-infer!"))
+(define wp-explain!           (var-deref "jolt.passes.types.whole" "wp-explain!"))
 (define param-num-seeds-for   (var-deref "jolt.passes.types" "param-num-seeds-for"))
 (define report-of             (var-deref "jolt.passes.types.explain" "report"))
 (define (evals src) (jolt-compile-eval (string-append "(do " src ")") "user"))
@@ -55,7 +55,7 @@
           "(def again (fn [b] b))"))
 (has e1 "  fn user/typed" "    param a: :double" "    param b: :str" "  fn user/use-typed")
 (gate-check "each fn is listed once" (count-sub e1 "  fn user/typed\n") 1)
-(has e1 "  fn user/mixed" "    param x: untyped" "      conflicting types reach it:")
+(has e1 "  fn user/mixed" "    param x: :double or :map" "      conflicting types reach it:")
 (gate-check "a conflict lists each call, its place and the type it passes"
             (and (gate-sub? e1 "user/use-map at <source>:1:") (gate-sub? e1 "passes {:a :num}")
                  (gate-sub? e1 "user/use-num at <source>:1:") (gate-sub? e1 "passes :double"))
@@ -125,6 +125,29 @@
 (has e3 "    field :us: untyped" "      the program uses :us as a value, which may be a key to write")
 (has e3 "    field :no: untyped" "      nothing constructs the record")
 (gate-check "a deftype has no field types to report" (gate-sub? e3 "->Typ") #f)
+
+;; A field's ^Record hint is no proof, since the constructor stores what it is given: the
+;; field is that record where every write gives one, and then its own fields are typed too.
+(evals "(defrecord Pt [x y])")
+(evals "(defrecord Seg [^Pt a ^Pt b])")
+(evals "(defrecord Loose [^Pt p])")
+(evals "(defrecord Half [^Pt q])")
+(evals "(defrecord Wrong [^Pt w])")
+(define e4
+  (report "(def seg (fn [] (->Seg (->Pt 1.5 2.5) (->Pt 3.5 4.5))))"
+          ;; written from fields that have the hint
+          "(def turn (fn [s] (->Seg (:b s) (:a s))))"
+          "(def use-turn (fn [] (turn (seg))))"
+          "(def tell (fn [n] n))"
+          "(def use-tell (fn [] (tell (:x (:b (use-turn))))))"
+          "(def loose (fn [v] (->Loose v)))"
+          "(def half (fn [c] (->Half (if c (->Pt 1.5 2.5) nil))))"
+          "(def wrong (fn [] (->Wrong (->Good 1.5))))"))
+(has e4 "  record user/->Seg" "    field :a: user.Pt" "    field :b: user.Pt")
+(has e4 "  fn user/tell" "    param n: :double")
+(has e4 "    field :p: untyped" "      an untyped value reaches it:")
+(has e4 "    field :q: user.Pt or nil")
+(has e4 "    field :w: user.Good")
 
 ;; --- the whole ----------------------------------------------------------------------
 (define srcs '("(def sq (fn [x] (* x x)))" "(def use-sq (fn [] (sq 1.5)))"))

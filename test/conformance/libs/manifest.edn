@@ -296,10 +296,10 @@
    ;; The suite checks jolt's base64 against commons-codec's, which the
    ;; jolt.shim.commons-codec shim registers ahead of the library's sources.
    ;; The 2 remaining failures are clojure.lang.IFn$O..O primitive-interface
-   ;; instance? checks — JVM function interfaces jolt has no model for.
+   ;; instance? checks — jolt knows the interfaces and not which fns have hints.
    :shims ["!test/conformance/libs/shims/data.codec"]
    :preload ["jolt.shim.commons-codec"]
-   :note "IFn$O..O primitive function interfaces are JVM-only"
+   :note "a fn with primitive hints is no instance of its IFn$O..O interface"
    :expect {:tests 14 :pass 12 :fail 2 :error 0}}
 
   {:name "data.json"
@@ -430,7 +430,7 @@
    :paths ["src" "resources" "test"]
    :deps ["@spec.alpha/src/main/clojure"
           "@test.check/src/main/clojure" "@spec-tools/src"
-          "@test.chuck/src" "@ordered/src"]
+          "@test.chuck/src" "@test.chuck/resources" "@ordered/src"]
    ;; sci is what malli.core/eval runs on: malli's own :test alias carries it,
    ;; and malli.sci's evaluator dynaloads sci.core/eval-string* and fails with
    ;; ::sci-not-available when it is absent — 72 errors' worth across
@@ -445,8 +445,10 @@
    ;; already needs 2400s, and 0.12.51 ran past it.
    :local-deps ["~time" "!vendor/sci"]
    ;; malli's own deps, from the upstream deps.edn; jolt resolves the source out
-   ;; of the Maven jars.
+   ;; of the Maven jars. instaparse is test.chuck's, whose generators malli asks for
+   ;; when a schema has a regex.
    :extra-deps {borkdude/dynaload {:mvn/version "0.3.5"}
+                instaparse/instaparse {:mvn/version "1.4.10"}
                 borkdude/edamame {:mvn/version "1.5.37"}
                 fipp/fipp {:mvn/version "0.6.29"}
                 mvxcvi/arrangement {:mvn/version "2.1.0"}}
@@ -487,13 +489,9 @@
    ;;     eduction validates and parses; that is the 104 identical? failures in
    ;;     parser-test and the 12 in core-test.
    ;;
-   ;; Where the residue sits, per target/libconformance/malli.log: 9 of the 18
-   ;; failures are malli.transform-test, then core-test (3), instrument-test
-   ;; (3), error-test (1), provider-test (1) and registry-test (1). The 9 errors
-   ;; are generator-test (7), instrument-test (1) and parser-test (1). Several
-   ;; draw from (mg/sample s {:seed 0}), and a fixed seed drawing different
-   ;; values here than on the JVM is the same family as test.check's :tolerance,
-   ;; not a malli bug.
+   ;; Where the residue sits, per target/libconformance/malli.log: the three of
+   ;; instrument-test ask whether a fn with primitive hints implements a
+   ;; clojure.lang.IFn$O..O interface.
    ;;
    ;; The heaviest row in the gate, and the cost is jolt's, not the assertion
    ;; count. malli.core-test's validation-test deliberately abandons a
@@ -511,7 +509,7 @@
    ;;     allocation (4.6x the collections, each stopping the world); the row
    ;;     runs in ~4 minutes, and :timeout 2400 is headroom for a loaded CI
    ;;     runner, not the expected cost.
-   :expect {:tests 250 :pass 13600 :fail 13 :error 8}}
+   :expect {:tests 250 :pass 18769 :fail 1 :error 2}}
 
   ;; ---------------------------------------------------------- web
   {:name "ring-codec"

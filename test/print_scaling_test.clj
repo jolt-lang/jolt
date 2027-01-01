@@ -32,6 +32,15 @@
   (let [r (reduce (fn [r i] (assoc r (keyword (str "k" i)) i)) (->ExtRec) (range n))]
     (count (pr-str r))))
 
+;; What a PrintWriter-on was given goes to its flush-fn as one string, which a writer that
+;; appends each piece to a growing one copies again for every write.
+(defn- write-pieces [n]
+  (let [got (volatile! 0)
+        w ^java.io.PrintWriter (PrintWriter-on (fn [s] (vreset! got (count s))) nil)]
+    (dotimes [_ n] (.write w "0123456789"))
+    (.flush w)
+    @got))
+
 ;; --- timing ---------------------------------------------------------------------
 ;; The harness of read_scaling_test.clj (and test/complexity_test.clj before it):
 ;; one sample of each arm per round, the order swapped every round, so a busy
@@ -123,6 +132,28 @@
       (println (str "FAIL print-scaling: " fail-msg))
       (swap! failures inc))))
 
+;; Once clojure.pprint is loaded every printed string is offered to its hook, which takes
+;; text for its own pretty writer alone. An ordinary *out* must not pay for the question,
+;; so a print is measured against the writes it makes: about 5 times those, and 32 when the
+;; question was an (instance? PrettyWriter *out*) that asked every class arm.
+(def ^:private max-print-ratio 12.0)
+
+(defn- judge-pprint-loaded []
+  (require 'clojure.pprint)
+  (let [w (java.io.StringWriter.)
+        empty-w #(.setLength (.getBuffer w) 0)
+        writes #(do (empty-w) (dotimes [i 200] (.write w (str i)) (.append w " ") (.write w "x")))
+        prints #(do (empty-w) (binding [*out* w] (dotimes [i 200] (print i "x"))))
+        measure #(paired writes prints factor)
+        [tw tp ratio :as m] (measure)
+        [tw tp ratio] (if (<= ratio max-print-ratio) m (measure))]
+    (println (format "print-scaling: clojure.pprint loaded, 600 writes %.3fms, the 200 prints that make them %.3fms, ratio %.2f (ceiling %.1f)"
+                     tw tp ratio max-print-ratio))
+    (when (> ratio max-print-ratio)
+      (println (str "FAIL print-scaling: every print costs more once clojure.pprint is loaded. "
+                    "jolt-write asks its hook about a writer that cannot be a pretty writer (pprint-takes?, printing.ss)."))
+      (swap! failures inc))))
+
 (defn -main [& _]
   ;; exact small renders: separators, map commas, sorted-map arm
   (when-not (and (= (pr-str [1 2 3]) "[1 2 3]")
@@ -149,6 +180,13 @@
   (judge "record " #(render-rec n1) #(render-rec (* factor n1))
          (str "record rendering scaled worse than linearly in the entry count. "
               "jrec-field-pr is appending each entry to a growing accumulator (host/chez/records.ss)."))
+  (when-not (= (write-pieces 10) 100)
+    (println "FAIL print-scaling: a PrintWriter-on lost part of what was written")
+    (System/exit 1))
+  (judge "PrintWriter-on " #(write-pieces n1) #(write-pieces (* factor n1))
+         (str "writing to a PrintWriter-on scaled worse than linearly in the number of writes. "
+              "pwo-add! is appending each piece to a growing string (host/chez/java/host-static-classes.ss)."))
+  (judge-pprint-loaded)
   (if (pos? @failures)
     (System/exit 1)
     (println "print-scaling: passed")))

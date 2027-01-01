@@ -116,14 +116,29 @@
                    (fn [x y & r] (concat [x y] r))
                    (fn [x y z & r] (concat [x y z] r))
                    (fn [x y z w & r] (concat [x y z w] r))])" "app"))
-;; Hand-written wrappers may have the same code but different fixed counts.
-(let* ((factory (lambda (x) (lambda args (cons x args))))
-       (a (factory 1)) (b (factory 2)) (c (factory 3)))
+;; Hand-written wrappers may have the same code but different fixed counts. Defined at
+;; top level, so that each call answers a closure of the one lambda.
+(define (rest-wrapper x) (lambda args (cons x args)))
+(define (rest-wrapper2 x) (lambda args (cons args x)))
+(let ((a (rest-wrapper 1)) (b (rest-wrapper 2)) (c (rest-wrapper 3)))
+  (ok "wrappers share code" (eq? (sa-procedure-code a) (sa-procedure-code b)))
   (jolt-register-variadic! 0 a)
   (jolt-register-variadic! 2 b)
   (ok "per-instance registrations stay separate"
       (and (eqv? (variadic-fixed-arity-of a) 0) (eqv? (variadic-fixed-arity-of b) 2)
-           (not (variadic-fixed-arity-of c)))))
+           (not (variadic-fixed-arity-of c))))
+  (jolt-register-variadic-literal! 1 c)
+  (ok "...and beside a count registered for the code"
+      (and (eqv? (variadic-fixed-arity-of a) 0) (eqv? (variadic-fixed-arity-of b) 2)
+           (eqv? (variadic-fixed-arity-of c) 1))))
+(let* ((a (jolt-register-variadic-literal! 1 (rest-wrapper2 1)))
+       (b (jolt-register-variadic! 3 (rest-wrapper2 2))))
+  (ok "...whichever was first"
+      (and (eqv? (variadic-fixed-arity-of a) 1) (eqv? (variadic-fixed-arity-of b) 3))))
+(let ((f (jolt-fnil values 0)))
+  (ok "an fnil closure answers by its code"
+      (and (eqv? (variadic-fixed-arity-of f) 3)
+           (not (hashtable-contains? variadic-fixed-arity-tbl f)))))
 
 ;; --- clojure.core's own literals are registered too ---
 ;; They used to be excluded, so the seed prelude would stay byte-identical across

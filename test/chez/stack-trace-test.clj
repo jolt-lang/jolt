@@ -35,6 +35,7 @@
        (filter (fn [[c _]] (str/starts-with? c "stack_trace_test$")))
        vec))
 
+(defn- line-of [v] (:line (meta v)))
 ;; The stack read in a non-tail position, as callers do: its frame stays live.
 (defn- here [] (let [st (.getStackTrace (Thread/currentThread))] st))
 
@@ -203,8 +204,189 @@
   (ok= (first (own-frames (.getStackTrace e2))) ["stack_trace_test$thrower" "stack-trace-test.clj"]
        "a rethrow keeps the original frames"))
 (ok= (StackTraceElement->vec (first (.getStackTrace (catch-it))))
-     ['stack_trace_test$thrower 'invoke "stack-trace-test.clj" 163]
+     ['stack_trace_test$thrower 'invoke "stack-trace-test.clj" (line-of #'thrower)]
      "StackTraceElement->vec names class and method as symbols")
+
+;; what the host's own primitives raise -- a wrong argument count, an index past the
+;; end of an array, a nil where a string is wanted -- is made a Throwable by the catch,
+;; and has the frames of the call that failed all the same
+(defn- one-arg [x] x)
+(defn- fail-arity [n] (inc (one-arg n 2)))
+(defn- fail-index [n] (inc (aget (long-array 2) n)))
+(defn- fail-string [n] (str (.toUpperCase ^String n)))
+(defn- fail-length [n] (.length ^String n))
+(defn- fail-append [n] (.append ^StringBuilder n "a"))
+(defn- via [f x] (let [r (f x)] r))
+(defn- own-names [e] (distinct (map first (own-frames (.getStackTrace ^Throwable e)))))
+(doseq [[f x nm] [[fail-arity 1 "fail_arity"] [fail-index 5 "fail_index"] [fail-string nil "fail_string"]
+                    [fail-length nil "fail_length"] [fail-append nil "fail_append"]]
+        :let [want [(str "stack_trace_test$" nm) "stack_trace_test$via"]
+              frames (fn [e] (vec (take 2 (drop-while (fn [c] (= c "stack_trace_test$one_arg")) (own-names e)))))]]
+  (ok= (frames (try (via f x) (catch Throwable e e))) want (str nm ", caught in place"))
+  (ok= (frames (try (try (via f x) (finally (count "x"))) (catch Throwable e e))) want
+       (str nm ", through a finally"))
+  (ok= (frames (try (try (via f x) (catch java.io.IOException e nil)) (catch Throwable e e))) want
+       (str nm ", past a catch of another class"))
+  (ok= (frames (try @(future (via f x)) (catch Throwable e (.getCause e)))) want
+       (str nm ", as the cause of a future's exception")))
+;; a finally that fails after its try threw: the throw's frames are no part of it
+(defn- thrown-below [n] (throw (ex-info "first" {:n n})))
+(defn- fail-in-finally [n] (try (via thrown-below n) (finally (.length ^String n) nil)))
+(ok= (take 2 (own-names (try (via fail-in-finally nil) (catch Throwable e e))))
+     ["stack_trace_test$fail_in_finally" "stack_trace_test$via"]
+     "a finally's own failure has no frame of the throw before it")
+
+;; --- a body that locking or with-out-str hands over as a fn ------------------------
+;; The reference has that code inline, so its frame is one of the fn around it -- or,
+;; where the macro is not in return position, of the fn its try is compiled as.
+(defn- locked-tail [o] (locking o (let [st (here)] st)))
+(defn- locked-inside [o] (let [st (locking o (let [st (here)] st))] st))
+(defn- printed-tail [a] (with-out-str (let [st (here)] (reset! a st))))
+(defn- printed-inside [a] (let [s (with-out-str (let [st (here)] (reset! a st)))] [s @a]))
+
+(defn- classes [st] (vec (distinct (map (comp nN first) (own-frames st)))))
+
+(let [here "stack_trace_test$here" a (atom nil)]
+  (ok= (take 2 (classes (locked-tail a))) [here "stack_trace_test$locked_tail"]
+       "a locking body in return position is its fn's code")
+  (ok= (take 3 (classes (locked-inside a)))
+       [here "stack_trace_test$locked_inside$fn__N" "stack_trace_test$locked_inside"]
+       "a locking body elsewhere is in the fn its try is compiled as")
+  (printed-tail a)
+  (ok= (take 2 (classes @a)) [here "stack_trace_test$printed_tail"]
+       "a with-out-str body in return position is its fn's code")
+  (ok= (take 3 (classes (second (printed-inside a))))
+       [here "stack_trace_test$printed_inside$fn__N" "stack_trace_test$printed_inside"]
+       "a with-out-str body elsewhere is in the fn its try is compiled as"))
+
+;; --- the methods of a type and of a reify ------------------------------------------
+;; The reference compiles one as a method of the class, so its frame has the class's name
+;; and the method's, munged, and a fn in it is a class named after the type.
+(defn- raise [x] (throw (ex-info "raised" {:x x})))
+(defprotocol ^:private Framed (fr-one [this x]) (fr-two [this]))
+(def ^:private before-types nil)
+(deftype FrType [a ^:unsynchronized-mutable m]
+  Framed
+  (fr-one [this x]
+    (set! m 1)
+    (inc (raise x)))
+  (fr-two [this]
+    (inc (reduce (fn [acc y]
+                   (inc (raise y))) 0 [1 2])))
+  Object
+  (toString [_]
+    (str "T" (raise 1))))
+(defrecord FrRecord [a]
+  Framed
+  (fr-one [this x]
+    (inc (raise x))))
+(defn- a-reify [z]
+  (reify Framed
+    (fr-one [this x]
+      (inc (raise [z x])))))
+(def ^:private top-reify
+  (reify Framed
+    (fr-one [this x]
+      (inc (raise x)))))
+(defn- call-one [r] (inc (fr-one r 1)))
+(defn- frames-past-raise
+  "The frames of the throw of raise that F ends in, from its caller to call-one."
+  [f]
+  (let [e (try (f) (catch clojure.lang.ExceptionInfo e e))]
+    (->> (.getStackTrace e)
+         (filter #(str/starts-with? (.getClassName %) "stack_trace_test"))
+         (drop-while #(= "stack_trace_test$raise" (.getClassName %)))
+         (take-while #(not (re-find #"call_one|frames_past|eval" (.getClassName %))))
+         (mapv (fn [e] [(nN (.getClassName e)) (.getMethodName e) (.getFileName e)
+                        (- (.getLineNumber e) (line-of #'before-types))])))))
+(let [file "stack-trace-test.clj"]
+  (ok= (frames-past-raise #(call-one (->FrType 1 2))) [["stack_trace_test.FrType" "fr_one" file 5]]
+       "a deftype's method is a method of its class")
+  (ok= (frames-past-raise #(fr-two (->FrType 1 2)))
+       [["stack_trace_test.FrType$fn__N" "invoke" file 8] ["stack_trace_test.FrType" "fr_two" file 7]]
+       "...and a fn in it is named after the type")
+  (ok= (frames-past-raise #(str (->FrType 1 2))) [["stack_trace_test.FrType" "toString" file 11]]
+       "a deftype's method of Object")
+  (ok= (frames-past-raise #(call-one (->FrRecord 1))) [["stack_trace_test.FrRecord" "fr_one" file 15]]
+       "a defrecord's method")
+  (ok= (frames-past-raise #(call-one (a-reify 1)))
+       [["stack_trace_test$a_reify$reify__N" "fr_one" file 19]]
+       "a reify's method")
+  (ok= (frames-past-raise #(call-one top-reify)) [["stack_trace_test$reify__N" "fr_one" file 23]]
+       "a reify's method outside any fn"))
+
+;; --- a frame's line is that of the call it waits in -----------------------------------
+;; Not of the last call among its arguments, which are evaluated after the line of the
+;; call itself has been passed.
+(def ^:private raise-var raise)
+(defn- waits-in-local-call [f]
+  (let [r (f
+            (identity 1))]
+    (inc r)))
+(defn- waits-in-apply []
+  (inc
+    (apply raise
+      (list
+        (identity 1)))))
+(defn- waits-in-computed-call [m]
+  (inc
+    ((:f m)
+      (identity
+        1))))
+(defn- waits-in-value-call []
+  (inc
+    (raise-var
+      (identity
+        2))))
+(doseq [[v args line] [[#'waits-in-local-call [raise] 1] [#'waits-in-apply [] 2]
+                       [#'waits-in-computed-call [{:f raise}] 2] [#'waits-in-value-call [] 2]]
+        :let [e (try (apply v args) (catch clojure.lang.ExceptionInfo e e))
+              s (second (filter #(str/starts-with? (.getClassName %) "stack_trace_test$") (.getStackTrace e)))]]
+  (ok= [(.getClassName s) (- (.getLineNumber s) (line-of v))]
+       [(str "stack_trace_test$" (munge (name (:name (meta v))))) line]
+       (str (:name (meta v)) " has the line of the call")))
+;; A dot call, a field's read or write and a cast have one too, whether the frame waits
+;; there or fails.
+(defn- waits-in-method-call [r]
+  (identity 1)
+  (inc
+    (.fr-one r 1)))
+(defn- fails-in-method-call [s]
+  (identity 1)
+  (inc
+    (.length s)))
+(defn- fails-in-hinted-call [^String s]
+  (identity 1)
+  (inc
+    (.length s)))
+(defn- fails-in-made-call [s]
+  (identity 1)
+  (inc
+    (-> s .length)))
+(defn- fails-in-field-read [r]
+  (identity 1)
+  (identity
+    (.-nosuch r)))
+(defn- fails-in-cast [x]
+  (identity 1)
+  (inc
+    (long x)))
+(defn- fails-in-test [x]
+  (identity 1)
+  (not
+    (pos? x)))
+(defn- fails-in-field-set [r]
+  (identity 1)
+  (identity
+    (set! (.-a r) 1)))
+(doseq [[v arg] [[#'waits-in-method-call (->FrRecord 1)] [#'fails-in-method-call nil] [#'fails-in-hinted-call nil]
+                 [#'fails-in-made-call nil] [#'fails-in-field-read (->FrRecord 1)] [#'fails-in-cast nil]
+                 [#'fails-in-test nil] [#'fails-in-field-set (->FrRecord 1)]]
+        :let [cls (str "stack_trace_test$" (munge (name (:name (meta v)))))
+              e (try (v arg) (catch Throwable e e))
+              s (first (filter #(= cls (.getClassName %)) (.getStackTrace ^Throwable e)))]]
+  (ok= (when s (- (.getLineNumber s) (line-of v))) 3
+       (str (:name (meta v)) " has the line of its own form")))
 
 ;; --- a tail call that RETURNED is not a frame of a later throw ------------------
 ;; A tail call stores its site pair and nothing cleared it when the call returned,
@@ -408,7 +590,6 @@
   (let [e (try (f) (catch Throwable x x))
         s (first (filter #(str/starts-with? (.getClassName %) "stack_trace_test$") (.getStackTrace e)))]
     (when s [(str/replace (nN (.getClassName s)) #"\$eval\d+" "\\$evalN") (.getFileName s) (.getLineNumber s)])))
-(defn- line-of [v] (:line (meta v)))
 (defn- ctor-dot []
   (count "")
   (throw (Exception. "x")))
@@ -448,8 +629,43 @@
 (defmethod mm :a [_] (throw (Exception. "x")))
 (ok= (nth (top-line #(mm :a)) 2) (inc (line-of #'mm)) "a defmethod's body has its line")
 
+;; --- a fn bound with def, and nth -------------------------------------------------
+(def ^:private def-fn
+  (fn []
+    (throw (Exception. "x"))))
+(def ^:private def-short #(throw (ex-info "x" {:a %&})))
+(def ^:private def-arities (fn ([] (throw (ex-info "x" {}))) ([a & _] a)))
+(def ^:private def-tail-call (fn [] (def-fn)))
+(ok= (top-line def-fn) ["stack_trace_test$def_fn" "stack-trace-test.clj" (+ 2 (line-of #'def-fn))]
+     "a fn bound with def has a frame named by its var")
+(ok= (top-line def-short) ["stack_trace_test$def_short" "stack-trace-test.clj" (line-of #'def-short)]
+     "...and a variadic #() one")
+(ok= (top-line def-arities) ["stack_trace_test$def_arities" "stack-trace-test.clj" (line-of #'def-arities)]
+     "...and one with several arities")
+(ok= (top-line def-tail-call) ["stack_trace_test$def_fn" "stack-trace-test.clj" (+ 2 (line-of #'def-fn))]
+     "...and one another calls last")
+(defn- nth-bound [v]
+  (count v)
+  (let [x (nth v 3)]
+    [x]))
+(defn- nth-index [v i]
+  (count v)
+  [(nth v i)])
+(defn- nth-arg [v]
+  [(nth v
+        (+ 1
+           (count v)))])
+(ok= (top-line #(nth-bound [1])) ["stack_trace_test$nth_bound" "stack-trace-test.clj" (+ 2 (line-of #'nth-bound))]
+     "nth past the end has its own line")
+(ok= (top-line #(nth-index [1] 5)) ["stack_trace_test$nth_index" "stack-trace-test.clj" (+ 2 (line-of #'nth-index))]
+     "...with an index that is not a literal")
+(ok= (top-line #(nth-arg [1])) ["stack_trace_test$nth_arg" "stack-trace-test.clj" (inc (line-of #'nth-arg))]
+     "...and not that of its last argument")
+
 (let [n @passes f @fails]
   (doseq [m f] (println "stack-trace FAIL " m))
   (println "STACK-TRACE-RESULT pass" n "fail" (count f))
   (println (if (zero? (count f)) "STACK-TRACE OK" "STACK-TRACE FAIL"))
   (flush))
+;; the pool a future ran on would keep the process for a minute
+(shutdown-agents)

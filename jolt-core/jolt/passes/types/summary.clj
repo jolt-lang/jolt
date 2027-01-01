@@ -1,46 +1,32 @@
 (ns jolt.passes.types.summary
-  "Constrained function summaries for jolt.passes.types: what a fn literal
-  returns in terms of its arguments' types, built once with a type variable per
-  param and instantiated at each direct call, plus the requirements its body
-  provably places on them. The inference walk calls in here; nothing here
-  recurses into it except through the infer fn it is handed."
-  (:require [jolt.op-registry :as op-registry]
-            [jolt.passes.types.check :refer [type-name not-number?]]
+  "What the definition of a fn says of a direct call of it, whoever makes it: how many
+  arguments it takes and of which kinds, and what it returns in terms of their types. It
+  is made once, with a type variable for each param, and instantiated at each call.
+
+  A summary is {:arities [arity ..]}, an arity being
+    :params :rest  the names of its params, as in the fn literal
+    :sig           {:takes [domain ..]}, what it takes, as a library fn's signature has it
+                   (jolt.passes.types.signatures)
+    :forall :arrow :ret  its type: its variables, its params' types and its return type
+  where all but the names may be missing, so a fn literal stands for a summary that says
+  only how many arguments it takes.
+
+  The inference walk (jolt.passes.types) calls in here; nothing here recurses into it
+  except through the infer fn it is handed."
+  (:require [jolt.ir :refer [assoc-ir]]
+            [jolt.passes.loop-vars :refer [once-per-nest]]
+            [jolt.passes.outcomes :refer [both domain->fact fact->domain]]
+            [jolt.passes.types.check :refer [outside?]]
             [jolt.passes.types.constraint :as c]
-            [jolt.passes.types.lattice :refer [join erase-decl]]))
+            [jolt.passes.types.kinds :as k]
+            [jolt.passes.types.lattice :refer [join erase-decl]]
+            [jolt.passes.types.params :refer [reached-arity]]))
 
-;; A requirement is an argument a numeric op of the body is handed on every run
-;; of the body that returns or throws past it: the op is not under a branch, a
-;; nested fn, a catching try or a node this pass does not know
-;; (:summary-conditional?), and the argument is the param itself.
-(defn collect-requirements! [call arg-types env]
-  (when (and (:summary? env) (not (:summary-conditional? env)) (:cn call)
-             (contains? op-registry/num-arg-ops (:cn call))
-             (not (and (= 1 (count arg-types))
-                       (contains? op-registry/arg1-identity-ops (:cn call)))))
-    (doseq [t arg-types]
-      (let [argpos (get (:summary-params env) (:var t))]
-        (when (some? argpos)
-          (swap! (:requirements env) conj [t :num argpos]))))))
-
-(defn- instantiate-summary [state summary]
-  (c/instantiate state
-                 {:forall (:forall summary)
-                  :type {:arrow (:params summary) :ret (:ret summary)
-                         :requires (:requires summary)}}))
-
-(defn- report-rejection! [env pos argpos t fnode]
-  (when (get env :checking?)
-    (let [var? (= :var (get fnode :op))
-          fname (str (get fnode :ns) "/" (get fnode :name))]
-      (swap! (get env :diags) conj
-             {:op (if var? :user-call :local-call) :argpos argpos :type (type-name t)
-              :level (if (get env :caught?) :warn :error) :pos pos
-              :msg (if var?
-                     (str "argument " (inc argpos) " to `" fname "` is "
-                          (type-name t) ", which its body provably rejects")
-                     (str "argument " (inc argpos) " to a local function is "
-                          (type-name t) ", which its body provably rejects"))}))))
+(defn reached
+  "The arity of SUMMARY that a call of N arguments reaches, or nil."
+  [summary n]
+  (let [arities (get summary :arities) i (reached-arity arities n)]
+    (when i (nth arities i))))
 
 ;; Both types are sound for the call, so the one under the other is kept; of two
 ;; that do not compare, the summary's, which saw the arguments.
@@ -48,142 +34,87 @@
   (let [joined (join summary fallback)]
     (if (= joined summary) fallback summary)))
 
-(defn call-result
-  "The type of a direct call to a fn with SUMMARY given its ARG-TYPES, no less
-  precise than FALLBACK (what the call types as without the summary). An
-  argument the body provably rejects is reported, and the call keeps FALLBACK:
-  the diagnostic is the finding, not a type for code past it."
-  [summary arg-types env pos fnode fallback]
-  ;; a caller's ^String is its own contract, and no proof for the callee
-  (let [arg-types (mapv erase-decl arg-types)
-        state (get env :cstate)
-        instantiated (instantiate-summary state summary)
-        params (:arrow instantiated)]
-    (if (not= (count params) (count arg-types))
-      fallback
-      (let [unified (mapv (fn [p a] (c/unify state p a)) params arg-types)
-            conflict (first (keep-indexed (fn [i u] (when (= :none u) i)) unified))
-            rejected (if (some? conflict)
-                       [conflict (nth arg-types conflict)]
-                       (some (fn [[t domain argpos]]
-                               (let [actual (c/resolve-type state t)]
-                                 (when (and (= :num domain) (not-number? actual))
-                                   [argpos actual])))
-                             (:requires instantiated)))]
-        (if rejected
-          (do (report-rejection! env pos (nth rejected 0) (nth rejected 1) fnode) fallback)
-          (precise-result (c/ground state (:ret instantiated)) fallback))))))
+(defn- refused?
+  "Is an argument of the types ARG-TYPES one that ARITY does not take?"
+  [arity arg-types]
+  (let [takes (get (get arity :sig) :takes)]
+    (boolean (some (fn [i] (let [domain (nth takes i nil)]
+                             (and (get domain :kinds) (outside? (nth arg-types i) domain))))
+                   (range (count arg-types))))))
 
-;; One fixed arity, no rest param and no hint of any kind: a hint is a contract
-;; the body's emit relies on, which a summary over bare variables would not see.
-;; A top-level defn names its fn (allow-named?); a named local fn can call
-;; itself by that name, which its summary would not cover.
-(defn- eligible-fn? [node allow-named?]
-  (and (= :fn (get node :op))
-       (or allow-named? (nil? (get node :name)))
-       (not (get node :once))
-       (= 1 (count (get node :arities)))
-       (let [a (first (get node :arities))]
-         (and (nil? (get a :rest))
-              (nil? (get a :ret-nhint))
-              (empty? (get a :nhints))
-              (empty? (get a :ahints))
-              (empty? (get a :phints))
-              (empty? (get a :uphints))))))
+(defn call-result
+  "The type of a call that reaches ARITY with arguments of the types ARG-TYPES, no less
+  precise than FALLBACK, what the call types as without it. One with an argument it does not
+  take keeps FALLBACK: that is the finding, not a type for code past it."
+  [arity arg-types env fallback]
+  ;; a caller's ^String is its own contract, and no proof for the callee
+  (let [arg-types (mapv erase-decl arg-types)]
+    (if (or (nil? (get arity :ret)) (refused? arity arg-types))
+      fallback
+      (let [state (get env :cstate)
+            {:keys [arrow ret]} (c/instantiate state {:forall (get arity :forall)
+                                                      :type (select-keys arity [:arrow :ret])})]
+        (run! (fn [i] (c/unify state (nth arrow i) (nth arg-types i))) (range (count arrow)))
+        (precise-result (c/ground state ret) fallback)))))
+
+(def ^:private number {:need "a number" :kinds k/numbers})
+(defn hinted
+  "What a param or a field hinted ^double or ^long takes, which makes one of what it is
+  given. WHAT says which it is (jolt.passes.types.check reason)."
+  [what]
+  (assoc number :by [what nil number]))
+
+;; What the body says of its params by answering (jolt.passes.outcomes) is what it takes
+;; for them: a run handed anything else throws. Only a run that goes on for ever need not
+;; get that far, and the facts of one already allow for it (outcomes chosen). They hold of
+;; the first run through the body, so of the arguments, even for a param that a recur
+;; rebinds.
+(defn- duplicated-params [params]
+  (loop [i 0 seen #{} dups #{}]
+    (if (< i (count params))
+      (let [p (nth params i)]
+        (recur (inc i) (conj seen p) (if (contains? seen p) (conj dups p) dups)))
+      dups)))
+(defn- taken-by-arity
+  "The domain of each param of arity A whose body says FACTS, or nil for one that it says
+  nothing of."
+  [a facts]
+  (let [params (get a :params)
+        dups (duplicated-params params)
+        casts (reduce (fn [m [p hint]]
+                        (if (contains? dups p)
+                          m
+                          (assoc m p (domain->fact {:op :hint :name (name hint)} nil number))))
+                      {} (get a :nhints))
+        facts (or (both casts (or facts {})) casts)]
+    (vec (map-indexed (fn [i p]
+                        ;; of two params of one name the body sees the last
+                        (let [fact (when-not (some #{p} (subvec params (inc i))) (get facts p))]
+                          (when fact (fact->domain fact))))
+                      params))))
 
 (defn build
-  "{:summary s :node node'} for an eligible fn literal NODE, or nil. The body is
-  inferred with a fresh type variable per param; INFER-FN gives a param that a
-  recur or self-call rebinds none, so nothing is said of it."
-  ([infer-fn node tenv env] (build infer-fn node tenv env false))
-  ([infer-fn node tenv env allow-named?]
-   (when (eligible-fn? node allow-named?)
-     (let [params (get (first (get node :arities)) :params)
-           state (get env :cstate)
-           vars (mapv (fn [_] (c/fresh-var state)) params)
-           param-pos (into {} (map-indexed (fn [i t] [(:var t) i]) vars))
-           requirements (atom [])
-           sub (assoc env :summary? true :summary-conditional? false
-                      :summary-params param-pos :requirements requirements)
-           result (infer-fn node {:seeds vars :runs? true} tenv sub)
-           generalized (c/generalize state tenv
-                                     {:arrow vars :ret (nth result 0)
-                                      :requires @requirements})
-           t (:type generalized)]
-       {:summary {:forall (:forall generalized)
-                  :params (:arrow t)
-                  :ret (:ret t)
-                  :requires (:requires t)}
-        :node (nth result 1)}))))
-
-(defn collect-defs!
-  "Summarize each def in SPEC (jolt.passes.types.program/wp-specializable) whose
-  var a call can only reach that body: not ^:redef/^:dynamic. MK-ENV makes a
-  fresh walk env for the unit."
-  [mk-env infer-fn unit nodes spec]
-  (reset! (:fn-summaries unit) {})
-  (doseq [node nodes
-          :when (= :def (get node :op))
-          :let [k (str (get node :ns) "/" (get node :name)) s (get spec k)]
-          :when (and s (not (:rebindable? s)))]
-    (when-let [built (build infer-fn (get node :init) {} (mk-env unit false false) true)]
-      (swap! (:fn-summaries unit) assoc k (:summary built)))))
-
-(defn- all-any-env [params]
-  (reduce (fn [e p] (assoc e p :any)) {} params))
-
-(defn check-user-call
-  "Strict mode: report a call to a registered user fn that provably throws —
-  either a WRONG ARITY (the registered fn has one fixed arity, so a different
-  arg count always throws) or an argument whose concrete type the body
-  rejects. For the latter, re-check the body with ONLY that parameter bound to
-  its arg type (others :any); a diagnostic the all-:any body did not already
-  have means the argument alone is provably wrong. Monotonic — binding a
-  concrete type can only ADD error-domain hits — so no false positive.
-  Cycle-guarded (env's checking-set) so mutually recursive fns terminate.
-  INFER-COUNT types a body under a tenv and answers its diagnostic count."
-  [infer-count key sig arg-types pos env]
-  (let [cset (get env :checking-set)]
-    (when (not (contains? @cset key))
-      (let [prev @cset]
-        (reset! cset (conj prev key))
-        (let [params (:params sig)
-              body (:body sig)
-              npar (count params)
-              nargs (count arg-types)
-              memo (get env :diag-memo)]
-          (if (not= npar nargs)
-            ;; arity is provably wrong regardless of types — report and stop (the
-            ;; per-arg type re-check would bind params positionally, meaningless
-            ;; under a mismatch)
-            (swap! (get env :diags) conj
-                   {:op :user-call :type :arity :level :warn :pos pos
-                    :msg (str "wrong number of args (" nargs ") passed to `"
-                              (:name sig) "` (expected " npar ")")})
-            ;; each probe is memoized by [key i argtype] so the same fn re-checked
-            ;; across call sites in this form re-infers its body at most once per
-            ;; (param, type).
-            (let [base-env (all-any-env params)
-                  base (let [bk [:base key]]
-                         (if (contains? @memo bk)
-                           (get @memo bk)
-                           (let [b (infer-count body base-env env)]
-                             (swap! memo assoc bk b) b)))]
-              (reduce
-                (fn [_ i]
-                  (let [at (nth arg-types i)]
-                    (when (and (not= at :any) (not= at :truthy))
-                      (let [mk [:arg key i at]
-                            rejects (if (contains? @memo mk)
-                                      (get @memo mk)
-                                      (let [r (> (infer-count body (assoc base-env (nth params i) at) env) base)]
-                                        (swap! memo assoc mk r) r))]
-                        (when rejects
-                          (swap! (get env :diags) conj
-                                 {:op :user-call :argpos i :type (type-name at) :level :warn :pos pos
-                                  :msg (str "argument " (inc i) " to `" (:name sig)
-                                            "` is " (type-name at)
-                                            ", which its body provably rejects")})))))
-                  nil)
-                nil (range npar)))))
-        (reset! cset prev)))))
+  "[summary node'] of the fn literal NODE in the scope TENV. INFER-ARITY infers one of its
+  arities, given its index and the types of its params by index, answering [ret-type arity'
+  facts]; it gives a param that a recur or a self-call rebinds no type. A param with a hint
+  the compiler goes by has a type of its own. KNOWN!, unless nil, is told the summary as far
+  as it goes after each arity, the last one first: in (defn f ([x] (f x 1)) ([x y] ..)) the
+  first calls the second."
+  [infer-arity node tenv env known!]
+  (let [arities (get node :arities) state (get env :cstate)
+        summarize (fn [i a]
+                    (let [params (get a :params)
+                          typed (into #{} (map first) (concat (get a :nhints) (get a :phints)))
+                          vars (once-per-nest env a #(mapv (fn [p] (when-not (typed p) (c/fresh-var state))) params))
+                          [ret a' facts] (infer-arity i vars)
+                          {:keys [forall type]} (c/generalize state tenv {:arrow (mapv (fn [v] (or v :any)) vars)
+                                                                          :ret ret})]
+                      [(assoc type :params params :rest (get a :rest) :forall forall
+                                   :sig {:takes (taken-by-arity a facts)})
+                       a']))]
+    (loop [i (dec (count arities)) summary {:arities arities} out arities]
+      (if (neg? i)
+        [summary (assoc-ir node :arities out)]
+        (let [a (nth arities i) [arity a'] (summarize i a) summary (assoc-in summary [:arities i] arity)]
+          (when known! (known! summary))
+          (recur (dec i) summary (if (identical? a a') out (assoc out i a'))))))))

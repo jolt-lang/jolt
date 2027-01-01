@@ -4,9 +4,9 @@
 # (incl. a core fn once core-shaking lands) shows up as a diff or a crash. Covers a
 # pure-compute app and several that pull libraries via deps.edn (the key risk).
 #
-# Skips (like build-smoke) when the example repo or the Chez kernel dev files /
-# C compiler aren't available. Slow (two full binary builds per app); not in the
-# default gate — run with `make shakesmoke`.
+# Skips (like build-smoke) when the Chez kernel dev files / C compiler aren't
+# available, and fails without the examples repo. Slow (two full binary builds per
+# app); not in the default gate — run with `make shakesmoke`.
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
 
@@ -29,9 +29,11 @@ scope="${SHAKESMOKE_SCOPE:-all}"
 # of defs a fixture's own source adds. Per-case override: run_local_case's 6th
 # argument.
 shake_max_kept="${SHAKE_MAX_KEPT_PCT:-50}"
-examples="$root/../examples"
-[ -d "$examples" ] || examples="$HOME/src/jolt-lang/examples"
-if [ "$scope" != "local" ] && [ ! -d "$examples" ]; then echo "shake smoke: skipped (examples repo not found)"; exit 0; fi
+. host/chez/siblings-lib.sh
+examples="${JOLT_EXAMPLES:-$(checkout_parent "$root")/examples}"
+if [ "$scope" != "local" ] && [ ! -d "$examples" ]; then
+  echo "shake smoke: FAIL (no examples repo at $examples; set JOLT_EXAMPLES)"; exit 1
+fi
 
 csv="$JOLT_CHEZ_CSV"
 if [ -z "$csv" ]; then
@@ -54,7 +56,7 @@ fail=0
 # app-dir | main-ns | args — looked up under $examples
 run_case() {
   app="$examples/$1"; ns="$2"; args="$3"
-  [ -d "$app" ] || { echo "  - $1: skipped (not present)"; return; }
+  [ -d "$app" ] || { echo "  - $1: FAIL (no $app)"; fail=1; return; }
   b0="$tmp/$1-plain"; b1="$tmp/$1-shake"
   # the build's own output is kept, and shown on a failure: a "FAIL (default
   # build)" with nothing under it once cost a CI round trip to see the reason
@@ -105,7 +107,7 @@ run_case() {
 run_local_case() {
   app="$root/test/chez/$1"; ns="$2"; args="$3"; assert_missing="$4"; expect="${5:-shake}"
   max_kept="${6:-$shake_max_kept}"; expect_out="${7:-}"
-  [ -d "$app" ] || { echo "  - $1: skipped (not present)"; return; }
+  [ -d "$app" ] || { echo "  - $1: FAIL (no $app)"; fail=1; return; }
   b0="$tmp/$1-plain"; b1="$tmp/$1-shake"
   bdir="$tmp/$1-shake.build"
   if ! JOLT_PWD="$app" "$jolt" build -m "$ns" -o "$b0" >"$tmp/$1-plain-out" 2>&1; then
@@ -254,9 +256,12 @@ run_local_case allow-dynamic-eval-app app.core "" "" bail "" \
   "  app.core/compute -> clojure.core/eval"
 
 # Whole-program inference types a shaken program from the code it keeps:
-# wp-dead-app's dead def calls hot with a string, and hot unboxes to fl* only
-# when that call is left out.
+# wp-dead-app's dead def calls hot with a long, and hot unboxes to fl* only
+# when that call is left out, as the default build, which keeps dead, shows.
 run_local_case wp-dead-app app.core "" '"app.core" "dead"'
+if [ -d "$tmp/wp-dead-app-plain.build" ] && grep -q 'fl\*' "$tmp/wp-dead-app-plain.build"/app-[0-9]*.ss; then
+  echo "  - wp-dead-app: FAIL (dead's call did not widen hot in the default build: nothing for the shake to leave out)"; fail=1
+fi
 if [ -d "$tmp/wp-dead-app-shake.build" ] && ! grep -q 'fl\*' "$tmp/wp-dead-app-shake.build"/app-[0-9]*.ss; then
   echo "  - wp-dead-app: FAIL (the dead caller still widened hot: no fl* in the shaken app)"; fail=1
 fi

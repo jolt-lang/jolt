@@ -507,9 +507,7 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
 
 ;; A weak-eq side table hands each procedure (and each plain deftype instance —
 ;; records-coll.ss) a murmured id on first hash; see the Chez file for why it is
-;; a table and not an address hash. jolt-identity-hasheq-seed! pins a deftype
-;; token's hash to its Class's before anything asks (records.ss
-;; deftype-ctor-tag-set!, a shared file — which is why these are here).
+;; a table and not an address hash.
 (define proc-hasheq-tbl (make-weak-eq-hashtable))
 (define proc-hasheq-mu (make-mutex))
 (define proc-hasheq-counter 0)
@@ -528,23 +526,19 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
             (hashtable-set! proc-hasheq-tbl p h)
             h)))))
 (define (procedure-hasheq p) (jolt-identity-hasheq p))
-(define (jolt-identity-hasheq-seed! p h)
-  (jolt-with-mutex proc-hasheq-mu
-    (unless (hashtable-ref proc-hasheq-tbl p #f)
-      (hashtable-set! proc-hasheq-tbl p h))))
 
 ;; pvec hasheq cached in the record's field, computed by leaf runs with no seq
 ;; cells (collections.ss's jolt-coll-hash reads this). Plain arithmetic where
 ;; the Chez copy uses its hash-fx operators — the documented per-host split.
 (define (pvec-hasheq-cached p)
-  (let ((c (pvec-hasheq p)))
+  (let ((c (hash-slot-hasheq (pvec-hasheq p))))
     (if (and (fixnum? c) (not (= c 0)))
         c
         (let ((n (pvec-count p)))
           (let loop ((i 0) (h 1))
             (if (= i n)
                 (let ((r (mix-coll-hash h n)))
-                  (pvec-hasheq-set! p r)
+                  (pvec-hasheq-set! p (hash-slot-with-hasheq (pvec-hasheq p) r))
                   r)
                 (let-values (((leaf off) (pv-leaf-for p i)))
                   (let ((run (min (- (vector-length leaf) off) (- n i))))
@@ -559,15 +553,25 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
 ;; never change, so the ordered hash of a head is fixed once computed.
 (define seq-hasheq-tbl (make-weak-eq-hashtable))
 (define seq-hasheq-mu (make-mutex))
+;; Its values are what a collection's hasheq slot holds (values.ss hash-slot-hasheq).
+(define (seq-hash-slot x) (jolt-with-mutex seq-hasheq-mu (hashtable-ref seq-hasheq-tbl x 0)))
+(define (seq-hash-slot! x with h)
+  (jolt-with-mutex seq-hasheq-mu
+    (hashtable-set! seq-hasheq-tbl x (with (hashtable-ref seq-hasheq-tbl x 0) h)))
+  h)
 (define (seq-hasheq-cached x)
   (if (or (cseq? x) (jolt-lazyseq? x))
-      (or (jolt-with-mutex seq-hasheq-mu (hashtable-ref seq-hasheq-tbl x #f))
-          (let ((h (let ((s (jolt-seq x)))
-                     (seq-hash-refuse-unbounded! s)
-                     (hash-ordered s))))
-            (jolt-with-mutex seq-hasheq-mu (hashtable-set! seq-hasheq-tbl x h))
-            h))
+      (let ((c (hash-slot-hasheq (seq-hash-slot x))))
+        (if (not (eqv? c 0)) c
+            (seq-hash-slot! x hash-slot-with-hasheq
+                            (let ((s (jolt-seq x)))
+                              (seq-hash-refuse-unbounded! s)
+                              (hash-ordered s)))))
       (hash-ordered (jolt-seq x))))
+;; Its hashCode, which COMPUTE answers when it is not known.
+(define (seq-hashcode-cached x compute)
+  (or (hash-slot-hashcode (seq-hash-slot x))
+      (seq-hash-slot! x hash-slot-with-hashcode (compute))))
 
 ;; ============================================================================
 ;; jolt-hasheq — the top-level dispatch (mirrors Util.hasheq).
@@ -589,8 +593,7 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
     ((string? x) (string-hasheq x))
     ;; As on Chez: a char is in hash-fast-probes.
     ((char? x) (char->integer x))
-    ;; A procedure hashes by identity, ahead of the arm walk as on Chez: a
-    ;; deftype token's seeded hash (deftype-ctor-tag-set!) is read here.
+    ;; A procedure hashes by identity, ahead of the arm walk as on Chez.
     ((procedure? x) (procedure-hasheq x))
     (else
      (note-hashed! x)
@@ -633,23 +636,23 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
     ((jolt-sequential? x) (hash-ordered (jolt-seq x)))
     ;; Collections (map/set) → hashUnordered (Murmur3.hashUnordered)
     ((pmap? x)
-     (or (and (not (= 0 (pmap-hasheq x))) (pmap-hasheq x))
+     (or (let ((c (hash-slot-hasheq (pmap-hasheq x)))) (and (not (= 0 c)) c))
          (let* ((result (pmap-fold x
                          (lambda (k v acc)
                            (cons (add32 (car acc) (entry-hasheq k v))
                                  (+ (cdr acc) 1)))
                          (cons 0 0)))
                 (h (mix-coll-hash (car result) (cdr result))))
-           (pmap-hasheq-set! x h)
+           (pmap-hasheq-set! x (hash-slot-with-hasheq (pmap-hasheq x) h))
            h)))
     ((pset? x)
-     (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
+     (or (let ((c (hash-slot-hasheq (pset-hasheq x)))) (and (not (= 0 c)) c))
          (let* ((result (pset-fold x
                          (lambda (e acc) (cons (+ (car acc) (jolt-hasheq e))
                                                (+ (cdr acc) 1)))
                          (cons 0 0)))
                 (h (mix-coll-hash (car result) (cdr result))))
-           (pset-hasheq-set! x h)
+           (pset-hasheq-set! x (hash-slot-with-hasheq (pset-hasheq x) h))
            h)))
     ((jolt-identity-hashed? x) (jolt-identity-hasheq x))
     (else (equal-hash x))))
@@ -662,7 +665,7 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
   (cond ((and (number? v) (exact? v) (integer? v)) (i32 v))
         ((and (flonum? v) (finite? v)) (i32 (exact (truncate v))))
         (else v)))
-(define (call-declared-hash m x) (declared-hash-int (jolt-invoke m x)))
+(define (call-declared-hash m x) (hasheq-may-disagree!) (declared-hash-int (jolt-invoke m x)))
 
 ;; A record no eq arm claims is = only to itself, so it hashes by identity (see
 ;; the Chez file). Here a record is a vector tagged with its registered type id

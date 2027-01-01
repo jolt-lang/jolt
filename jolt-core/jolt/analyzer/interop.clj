@@ -54,10 +54,12 @@
         letter (get array-prim-letters cname)]
     (if letter
       (str prefix letter)
-      (let [r (resolve-global ctx (symbol cname))
-            fqn (cond (= :class (:kind r)) (:name r)
+      (let [own (deftype-ctor-class ctx cname)
+            r (when-not own (resolve-global ctx (symbol cname)))
+            fqn (cond own own
+                      (= :class (:kind r)) (:name r)
                       (resolve-class-hint cname) (resolve-class-hint cname)
-                      (host-class-name? cname) cname
+                      (host-class-name? ctx cname) cname
                       :else nil)]
         (when fqn (str prefix "L" fqn ";"))))))
 
@@ -67,7 +69,7 @@
 
 ;; `Class/new` and `Class/.method` in VALUE position (Clojure 1.12 method values)
 ;; are fns. With :param-tags (^[long String] Foo/.bar) the arity is known, so the
-;; fn calls the member directly; without them the fn is variadic and reaches the
+;; fn calls the member the tags pick; without them the fn is variadic and reaches the
 ;; member reflectively, which is what the JVM compiles an unresolved method value
 ;; to. The forms are analyzed like any written fn.
 (defn method-value-form [cname mname ptags]
@@ -79,7 +81,8 @@
         (if ctor?
           (list 'fn* ps (apply list 'new csym ps))
           (let [t (symbol "target__qm")]
-            (list 'fn* (into [t] ps) (apply list '. t (symbol (subs mname 1)) ps)))))
+            (list 'fn* (into [t] ps)
+                  (apply list (with-meta (symbol cname mname) {:param-tags ptags}) t ps)))))
       (let [a (symbol "args__qm")]
         (if ctor?
           (list 'fn* ['& a]
@@ -102,16 +105,16 @@
 ;; A registered class wins over the shape: (defrecord point [x]) makes
 ;; `point/create` a static call however lowercase the name, as the JVM's
 ;; macroexpand1 finds the class before resolveIn ever runs.
-;; A bare name a deftype or defrecord of THIS namespace defines is that type,
-;; its "ns.Name" tag, as a bare (Name. …) is (analyze-ctor): R/create in the
-;; ns that defined R is that R's, whichever other R was defined since, and a
-;; record named like a host class (Date) keeps its statics apart from it.
+;; A bare name THIS namespace maps to a class, a type it defines or an import, is
+;; that class in full, as a bare (Name. …) is (analyze-ctor): R/create in the
+;; ns that defined or imported R is that R's, whichever other R was defined since,
+;; and a record named like a host class (Date) keeps its statics apart from it.
 (defn static-class-ns [ctx ns nm]
   (let [target (namespace-for ctx ns)
         own (deftype-ctor-class ctx ns)]
     (cond
       own own
-      (host-class-name? ns) ns
+      (host-class-name? ctx ns) ns
       (and (ns-shaped-name? ns) (not target))
         (analysis-error :analyze/unknown-namespace
          (str "No such namespace: " ns)
@@ -194,8 +197,8 @@
           (= hname "short")  {:kind :long   :cast-fn "jolt-short-cast"}
           ;; char is a cast too, but its answer is not a numeric operand: kind
           ;; nil, which numeric/an and the back end's cond read as "no kind";
-          ;; types.clj's :coerce arm answers :truthy (a char's type) for a cast
-          ;; with no kind, never the operand's type. Being a :coerce node is what
+          ;; types.clj's :coerce arm answers a character for a cast with no
+          ;; kind, never the operand's type. Being a :coerce node is what
           ;; lets a proven-double operand take the inline window (:fl-arg).
           (= hname "char")   {:kind nil     :cast-fn "jolt-char"}
           ;; the unchecked casts are casts too: a primitive long/int on the JVM,

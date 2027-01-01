@@ -2,9 +2,10 @@
   "Walks the analyzer makes over its own analyzed IR: the recur tail-position
   check, a fn literal's free names, and the multi-arity clause rules; and a
   defmacro's arity lowering (its clauses with &form/&env in front)."
-  (:require [jolt.ir :refer [reduce-ir-children]]
+  (:require [jolt.ir :refer [reduce-ir-children site-names]]
             [jolt.host :refer [form-position form-list? form-map? form-elements
-                               form-coll-meta form-vec-items]]
+                               form-coll-meta form-vec-items form-sym? form-sym-name
+                               form-sym-meta]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data current-form-position]]))
 
 ;; `recur` rebinds and jumps, so it may only appear where its value IS the value
@@ -94,6 +95,10 @@
 ;; closure per park site) and 240 sites spent 1.4 s here. Reading takes it to 30 ms.
 ;; A node with no :free-names (one a pass built, rather than analyze-fn) is
 ;; descended as before, so the fallback cannot silently drop a capture.
+;;
+;; EMITTED? asks about a tree the passes have been over, where :free-names is what a
+;; literal read before them. There a nested literal is descended, and what its site
+;; reads though its body no longer does (ir/site-names) counts too.
 (declare walk-free-names)
 
 (defn- note-free! [refs bound nm]
@@ -106,12 +111,13 @@
     (conj (:params arity) rest-name)
     (:params arity)))
 
-(defn- walk-free-fn [refs n bound]
-  (if-let [inner (:free-names n)]
-    (doseq [nm inner] (note-free! refs bound nm))
+(defn- walk-free-fn [refs n bound emitted?]
+  (doseq [nm (if emitted? (site-names n) (:free-names n))] (note-free! refs bound nm))
+  (when (or emitted? (not (:free-names n)))
     (doseq [a (:arities n)]
       (walk-free-names refs (:body a)
-                       (into (if (:name n) (conj bound (:name n)) bound) (arity-params a))))))
+                       (into (if (:name n) (conj bound (:name n)) bound) (arity-params a))
+                       emitted?))))
 
 ;; letrec (letfn, and the state-machine loops core.async's CPS
 ;; transform builds from it) binds EVERY name across EVERY init,
@@ -122,47 +128,59 @@
 ;; and a name the literal itself binds has no captured value to
 ;; recover, so the closure refuses at dump for a variable that
 ;; was never a capture.
-(defn- walk-free-let [refs n bound]
+(defn- walk-free-let [refs n bound emitted?]
   (if (:letrec n)
     (let [b* (into bound (map first (:bindings n)))]
-      (doseq [b (:bindings n)] (walk-free-names refs (second b) b*))
-      (walk-free-names refs (:body n) b*))
+      (doseq [b (:bindings n)] (walk-free-names refs (second b) b* emitted?))
+      (walk-free-names refs (:body n) b* emitted?))
     (let [b* (reduce (fn [b [nm init]]
-                       (walk-free-names refs init b)
+                       (walk-free-names refs init b emitted?)
                        (conj b nm))
                      bound (:bindings n))]
-      (walk-free-names refs (:body n) b*))))
+      (walk-free-names refs (:body n) b* emitted?))))
 
-(defn- walk-free-try [refs n bound]
-  (walk-free-names refs (:body n) bound)
+(defn- walk-free-try [refs n bound emitted?]
+  (walk-free-names refs (:body n) bound emitted?)
   (when (:catch-body n)
     (walk-free-names refs (:catch-body n)
-                     (if (:catch-sym n) (conj bound (:catch-sym n)) bound)))
-  (when (:finally n) (walk-free-names refs (:finally n) bound)))
+                     (if (:catch-sym n) (conj bound (:catch-sym n)) bound)
+                     emitted?))
+  (when (:finally n) (walk-free-names refs (:finally n) bound emitted?)))
 
 ;; Add to refs every :local under n that `bound` (the names in scope) does not
 ;; bind.
-(defn- walk-free-names [refs n bound]
+(defn- walk-free-names [refs n bound emitted?]
   (let [op (:op n)]
     (cond
       (= op :local) (note-free! refs bound (:name n))
-      (= op :fn) (walk-free-fn refs n bound)
-      (or (= op :let) (= op :loop)) (walk-free-let refs n bound)
+      (= op :fn) (walk-free-fn refs n bound emitted?)
+      (or (= op :let) (= op :loop)) (walk-free-let refs n bound emitted?)
       (= op :let-values)
-      (do (walk-free-names refs (:init n) bound)
-          (walk-free-names refs (:body n) (into bound (:names n))))
-      (= op :try) (walk-free-try refs n bound)
+      (do (walk-free-names refs (:init n) bound emitted?)
+          (walk-free-names refs (:body n) (into bound (:names n)) emitted?))
+      (= op :try) (walk-free-try refs n bound emitted?)
       :else
-      (reduce-ir-children (fn [acc c] (walk-free-names refs c bound) acc) nil n))))
+      (reduce-ir-children (fn [acc c] (walk-free-names refs c bound emitted?) acc) nil n))))
 
-(defn fn-free-names [arities fn-name]
+(defn- arities-free-names [arities fn-name emitted?]
   (let [refs (atom #{})
         ;; each arity's params bind only in that arity: (fn ([x] y) ([y] y))
         ;; references y free in the first arity even though the second binds it
         arity-own (fn [a] (into (set (arity-params a))
                                 (when fn-name [fn-name])))]
-    (doseq [a arities] (walk-free-names refs (:body a) (arity-own a)))
+    (doseq [a arities] (walk-free-names refs (:body a) (arity-own a) emitted?))
     (vec (sort @refs))))
+
+(defn fn-free-names
+  "The names ARITIES of the fn FN-NAME, as analyzed, read from the scope around it."
+  [arities fn-name]
+  (arities-free-names arities fn-name false))
+
+(defn emitted-free-names
+  "Every name the code emitted for NODE, which the passes have been over, reads from
+  the scope around it."
+  [node]
+  (arities-free-names [{:params [] :body node}] nil true))
 
 ;; A multi-arity fn's clauses must be distinguishable by argument count, as the
 ;; JVM's FnExpr.parse requires: one variadic clause at most, no two fixed clauses
@@ -206,7 +224,7 @@
 ;; uses _ for both its &form and &env slots, so its param list is (_ _ …)); the
 ;; body binds the LAST occurrence. Chez rejects duplicate formals, so rename every
 ;; earlier duplicate to a fresh name (GEN-NAME, the analyzer's) — it is shadowed and unreferenceable.
-(defn uniquify-params [names gen-name]
+(defn- uniquify-params [names gen-name]
   (let [n (count names)]
     (loop [i 0 out []]
       (if (< i n)
@@ -217,6 +235,27 @@
                            :else (recur (inc j))))]
           (recur (inc i) (conj out (if dup? (gen-name (str nm "_")) nm))))
         out))))
+
+;; (loop* [a 1 a (inc a)] ..): the body sees the last a, and recur feeds both. A Scheme
+;; loop has no two variables of one name, so each earlier one is carried under a name
+;; from GEN-NAME, and the inits are bound first, in order, where a later one can read an
+;; earlier one. The form to analyze in its place, or nil when no name repeats: BVEC is
+;; its binding vector and ITEMS the whole form's.
+(defn loop-with-distinct-names [items bvec gen-name]
+  (let [binders (mapv first (partition 2 bvec))]
+    (when (and (every? form-sym? binders)
+               (not= (count binders) (count (distinct (map form-sym-name binders)))))
+      (let [names (uniquify-params (mapv form-sym-name binders) gen-name)
+            vars (mapv (fn [b nm] (if (= nm (form-sym-name b)) b (with-meta (symbol nm) (form-sym-meta b))))
+                       binders names)]
+        (list 'let*
+              (vec (mapcat (fn [b v [_ init]] (if (identical? b v) [b init] [v init b v]))
+                           binders vars (partition 2 bvec)))
+              (list* (first items) (vec (mapcat (fn [v] [v v]) vars)) (drop 2 items)))))))
+
+(defn uniquify-arity [raw rst gen-name]
+  (let [u (uniquify-params (cond-> raw rst (conj rst)) gen-name)]
+    (if rst (subvec u 0 (dec (count u))) u)))
 
 ;; ---- defmacro arities (analyzer analyze-defmacro, defmacro-expansion) -------
 ;; The JVM's macro calling convention: an expander fn's parameters are

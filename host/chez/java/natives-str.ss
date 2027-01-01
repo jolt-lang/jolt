@@ -107,15 +107,16 @@
                         (if (and (fx=? i 0) (fx=? j (fx- len 1)))
                             s
                             (substring s i (fx+ j 1))))))))))
-(define (str-triml s)
-  (let ((len (string-length (jolt-need-str s))))
+;; clojure.string's own fns take any CharSequence (regex.ss rx-charseq->string).
+(define (str-triml cs)
+  (let* ((s (rx-charseq->string cs)) (len (string-length s)))
     (let loop ((i 0))
       (cond ((fx=? i len) "")
             ((java-whitespace? (string-ref s i)) (loop (fx+ i 1)))
             ((fx=? i 0) s)
             (else (substring s i len))))))
-(define (str-trimr s)
-  (let ((len (string-length (jolt-need-str s))))
+(define (str-trimr cs)
+  (let* ((s (rx-charseq->string cs)) (len (string-length s)))
     (let loop ((j (fx- len 1)))
       (cond ((fx<? j 0) "")
             ((java-whitespace? (string-ref s j)) (loop (fx- j 1)))
@@ -128,8 +129,8 @@
 ;; a string that needed no trimming at all. Trimming short strings measured
 ;; ~15x babashka (183 ms vs 12 ms for 100k calls) almost entirely on those
 ;; copies, which is why the fix is the allocation and not the scan.
-(define (str-trim* s)
-  (let ((len (string-length (jolt-need-str s))))
+(define (str-trim* cs)
+  (let* ((s (rx-charseq->string cs)) (len (string-length s)))
     (let scan-l ((i 0))
       (cond ((fx=? i len) "")
             ((java-whitespace? (string-ref s i)) (scan-l (fx+ i 1)))
@@ -418,15 +419,41 @@
           (list (vector c-iconv-open c-iconv-conv c-iconv-close)
                 (vector c-libiconv-open c-libiconv-conv c-libiconv-close))))
 
+;; Where the JDK's table for a charset is not iconv's, for the characters text is likely
+;; to have: the charset's names, the first of them iconv's; the characters the JDK encodes
+;; otherwise, with their bytes; and the characters iconv decodes to where the JDK has the
+;; other. 5C and 7E are the yen sign and the overline in the Shift_JIS standard, which
+;; iconv keeps to; the JDK's is a superset of ASCII. The rest iconv has no code for.
+(define charset-jdk-codes
+  '((("shift_jis" "sjis" "shift-jis" "ms_kanji" "x-sjis" "csshiftjis")
+     ((#\\ #x5C) (#\~ #x7E))
+     ((#\xA5 . #\\) (#\x203E . #\~)))
+    (("cp932" "windows-31j" "ms932" "windows-932" "cswindows31j")
+     ((#\xA5 #x5C) (#\x203E #x7E) (#\xA2 #x81 #x91) (#\xA3 #x81 #x92) (#\xAB #x81 #xE1) (#\xAC #x81 #xCA)
+      (#\xAF #x81 #x50) (#\xB5 #x83 #xCA) (#\xB7 #x81 #x45) (#\xB8 #x81 #x43) (#\xBB #x81 #xE2) (#\x3094 #x83 #x94))
+     ())
+    (("euc-jp" "euc_jp" "eucjp" "eucjis" "x-euc-jp" "x-eucjp" "cseucpkdfmtjapanese")
+     ((#\xA5 #x5C) (#\x203E #x7E) (#\xFF5E #x8F #xA2 #xB7))
+     ())
+    (("gb18030" "gb18030-2022")
+     ((#\x20AC #xA2 #xE3))
+     ())
+    (("macintosh" "macroman" "x-macroman")
+     ((#\x7F #x7F))
+     ((#\xFFFD . #\x7F)))))
+(define (charset-jdk-codes-of name)
+  (let ((n (ascii-string-down name)))
+    (or (find (lambda (e) (member n (car e))) charset-jdk-codes) (list (list name) '() '()))))
 ;; The first provider that can name FROM->TO, as (provider . descriptor), or #f
 ;; when none can. A provider whose open raises is skipped too, not fatal. The
 ;; descriptor is the caller's to close, with that provider's close.
+;; A name no charset can have opens nothing: iconv takes "" for the locale's charset.
 (define (iconv-open-cd from to)
-  (let loop ((ps iconv-providers))
+  (let loop ((ps (if (and (charset-legal-name? from) (charset-legal-name? to)) iconv-providers '())))
     (and (pair? ps)
          (let ((p (car ps)))
            (guard (e (#t (loop (cdr ps))))
-             (let ((cd ((vector-ref p 0) to from)))
+             (let ((cd ((vector-ref p 0) (caar (charset-jdk-codes-of to)) (caar (charset-jdk-codes-of from)))))
                (if (or (= cd iconv-size-max) (= cd 0))
                    (loop (cdr ps))
                    (cons p cd))))))))
@@ -665,12 +692,18 @@
                (loop (fx+ i 1) d (fx+ i 1) d))))))))
 (define (make-iconv-decoder name)
   (iconv-drain!)
-  (let ((pcd (iconv-open-cd name "UTF-8")))
+  (let ((pcd (iconv-open-cd name "UTF-8")) (swaps (caddr (charset-jdk-codes-of name))))
     (and pcd
          (let ((st (vector (car pcd) (cdr pcd) (iso2022-family name) #f)))
            (jolt-with-mutex iconv-guardian-mu (iconv-guardian st))
-           (cons (lambda (bv lo hi eof?) (iconv-step st bv lo hi eof?))
+           (cons (lambda (bv lo hi eof?)
+                   (let-values (((str next) (iconv-step st bv lo hi eof?)))
+                     (values (if (null? swaps) str (string-swap-chars! str swaps)) next)))
                  (lambda () (iconv-state-close! st)))))))
+;; S, its characters that SWAPS, an alist, has an entry for replaced
+(define (string-swap-chars! s swaps)
+  (do ((i 0 (fx+ i 1))) ((fx=? i (string-length s)) s)
+    (let ((e (assv (string-ref s i) swaps))) (when e (string-set! s i (cdr e))))))
 (define (iconv-step st bv lo hi eof?)
   (let ((family (vector-ref st 2)))
     (if (not family)
@@ -977,11 +1010,14 @@
                (bytevector-u8-set! bv i (if (fx<=? c top) c 63))))))
         ((string=? cs "utf-16be") (string->utf16 s (endianness big)))
         ((string=? cs "utf-16le") (string->utf16 s (endianness little)))
+        ;; the mark stands before text, so no text has none
         ((string=? cs "utf-16")
-         (let ((be (string->utf16 s (endianness big))))
-           (let* ((n (bytevector-length be)) (bv (make-bytevector (+ n 2))))
-             (bytevector-u8-set! bv 0 #xfe) (bytevector-u8-set! bv 1 #xff)
-             (bytevector-copy! be 0 bv 2 n) bv)))
+         (let* ((be (string->utf16 s (endianness big))) (n (bytevector-length be)))
+           (if (fx=? n 0)
+               be
+               (let ((bv (make-bytevector (+ n 2))))
+                 (bytevector-u8-set! bv 0 #xfe) (bytevector-u8-set! bv 1 #xff)
+                 (bytevector-copy! be 0 bv 2 n) bv))))
         ((or (string=? cs "utf-32be") (string=? cs "utf-32"))
          (string->utf32 s (endianness big)))
         ((string=? cs "utf-32le") (string->utf32 s (endianness little)))
@@ -1008,6 +1044,22 @@
                (and back (bytevector=? (car back) u))))
          (car r))))
 (define (charset-encode-iconv s name unmappable)
+  (let* ((own (cadr (charset-jdk-codes-of name)))
+         (n (string-length s))
+         (next-own (lambda (i) (let loop ((i i)) (if (or (fx=? i n) (assv (string-ref s i) own)) i (loop (fx+ i 1)))))))
+    (if (or (null? own) (fx=? (next-own 0) n))
+        (charset-encode-iconv-run s name unmappable)
+        (let-values (((out extract) (open-bytevector-output-port)))
+          (unless (iconv-known? name) (unsupported-encoding-throw name))
+          (let loop ((from 0))
+            (let ((i (next-own from)))
+              (when (fx<? from i)
+                (put-bytevector out (charset-encode-iconv-run (substring s from i) name unmappable)))
+              (when (fx<? i n)
+                (for-each (lambda (b) (put-u8 out b)) (cdr (assv (string-ref s i) own)))
+                (loop (fx+ i 1)))))
+          (extract)))))
+(define (charset-encode-iconv-run s name unmappable)
   (cond
     ((iconv-exact-bytes s name))
     ((not (iconv-known? name)) (unsupported-encoding-throw name))
@@ -1018,8 +1070,7 @@
         s)
        (extract)))))
 (define (iconv-can-encode? s name)
-  (or (and (iconv-exact-bytes s name) #t)
-      (if (iconv-known? name) #f (unsupported-encoding-throw name))))
+  (call/cc (lambda (k) (charset-encode-iconv s name (lambda (c) (k #f))) #t)))
 
 ;; (Object.hashCode parity — jolt-s32, java-string-hash, java-symbol-hash — lives
 ;; in natives-misc.ss: records-dispatch.ss's keyword/symbol .hashCode arms read
@@ -1058,7 +1109,7 @@
                  (or (fx=? (string-length k) 2) (char=? (string-ref k 2) #\-))
                  (member (substring k 0 2) '("tr" "az"))
                  #t)))
-    (set! last-case-locale (cons l t))
+    (set! last-case-locale (jolt-published (cons l t)))
     t))
 (define (jolt-str-upcase-in s l)
   (if (turkic-locale? l)
@@ -1131,21 +1182,8 @@
 (define (jolt-str-blank? s)
   (let blank ((i 0))
     (cond ((fx=? i (string-length s)) #t)
-          ((char-whitespace? (string-ref s i)) (blank (fx+ i 1)))
+          ((java-whitespace? (string-ref s i)) (blank (fx+ i 1)))
           (else #f))))
-(define (jolt-str-repeat s n)
-  (let ((n (jolt->idx n)))
-    (when (fx<? n 0)
-      (throw-jvm 'IllegalArgumentException (string-append "count is negative: " (number->string n))))
-    ;; an empty string repeats to itself whatever the count: without the test
-    ;; (.repeat "" 1000000000) copied nothing a billion times, 7 s
-    (let ((m (string-length s)))
-      (if (or (fx=? n 0) (fx=? m 0)) ""
-          (let ((out (make-string (fx* n m))))
-            (let rep ((i 0) (at 0))
-              (if (fx=? i n)
-                  out
-                  (begin (sa-string-copy-range! out at s 0 m) (rep (fx+ i 1) (fx+ at m))))))))))
 (define (jolt-str-code-point-at s i)
   (let ((i (jolt->idx i)) (n (string-length s)))
     (unless (and (fixnum? i) (fx>=? i 0) (fx<? i n)) (char-index-oob i n))
@@ -1153,41 +1191,133 @@
 (define (jolt-str-last-index-of s needle)
   (if (str-unmatchable-code? needle) -1 (str-last-index-of s (str-needle needle))))
 (define (jolt-str-strip s left? right?) (str-strip s left? right?))
-(define (jolt-str-to-char-array s)
-  ;; na-char-array reads nil as an empty seq, but the JVM throws NPE here.
-  (if (jolt-nil? s)
-      (throw-jvm 'NullPointerException "Cannot invoke \"toCharArray\" because the target is null")
-      (na-char-array (jolt-str-self s))))
-;; T, the receiver of a String method the compiler calls directly from a hint. For
-;; the methods whose code would answer something for a value that is no string.
-(define (jolt-str-self t)
-  (if (string? t) t (jolt-cast-throw t "java.lang.String" (jolt-null-invoke "String.toString()" "s"))))
-;; A String method with no direct form of its own (backend_scheme/interop.clj), on
-;; a receiver the compiler takes for a String: it casts the receiver, as the
-;; JVM's compiled call does, where a call by name would look M up on whatever the
-;; hint lied about.
-(define (jolt-str-call t m . args)
-  (if (string? t)
-      (jolt-string-method m t args)
-      (jolt-cast-throw t "java.lang.String" (jolt-null-invoke (string-append "String." (jolt-str-call-sig m (length args))) "s"))))
-(define (jolt-str-call-sig m n)
-  (string-append m
-    (cond ((fx=? n 0) "()")
-          ((and (fx=? n 1) (member m '("substring" "codePointBefore"))) "(int)")
-          ((and (fx=? n 2) (member m '("codePointCount" "offsetByCodePoints"))) "(int, int)")
-          ((and (fx=? n 2) (string=? m "startsWith")) "(String, int)")
-          ((and (fx=? n 2) (string=? m "lastIndexOf")) "(String, int)")
-          ((string=? m "contentEquals") "(java.lang.CharSequence)")
-          (else "()"))))
-(define (jolt-str-substring-from t start)
-  (if (string? t)
-      (jolt-substr t (jolt->idx start) (string-length t))
-      (jolt-str-call t "substring" start)))
-;; .equals on a receiver hinted ^Keyword: Object's, so any receiver but nil has it
-(define (jolt-kw-equals? t a)
-  (if (jolt-nil? t)
-      (throw-jvm 'NullPointerException (jolt-null-invoke "Object.equals(Object)" "k"))
-      (eq? t a)))
+(define (jolt-str-to-char-array s) (na-char-array s))
+
+;; --- lines, and the methods of JDK 12 to 21 over them -------------------------
+;; String.lines: the pieces between line terminators (\n, \r or \r\n), with no
+;; empty one after a final terminator.
+(define (string-lines s)
+  (let ((n (string-length s)))
+    (let loop ((start 0) (acc '()))
+      (let ((i (line-end-in s start n)))
+        (cond
+          (i (loop (fx+ i (if (crlf-at? s i) 2 1)) (cons (substring s start i) acc)))
+          (else (reverse (if (fx=? start n) acc (cons (substring s start n) acc)))))))))
+;; Where the line that starts at START ends, its terminator's index, or #f when there is
+;; none before END.
+(define (line-end-in s start end)
+  (let loop ((i start))
+    (cond ((fx>=? i end) #f)
+          ((let ((c (string-ref s i))) (or (char=? c #\newline) (char=? c #\return))) i)
+          (else (loop (fx+ i 1))))))
+(define (crlf-at? s i)
+  (and (char=? (string-ref s i) #\return) (fx<? (fx+ i 1) (string-length s))
+       (char=? (string-ref s (fx+ i 1)) #\newline)))
+(define (line-indent line) (fx- (string-length line) (string-length (str-triml line))))
+(define (line-outdent line k)            ; without its first K whitespace characters, or all
+  (substring line (fxmin k (line-indent line)) (string-length line)))
+(define (jolt-str-indent s n)
+  (let ((n (jolt->idx n)))
+    (if (string=? s "")
+        ""
+        (string-append
+          (str-join-strs (map (lambda (line)
+                                (if (fx<? n 0)
+                                    (line-outdent line (fx- n))
+                                    (string-append (make-string n #\space) line)))
+                              (string-lines s))
+                         "\n")
+          "\n"))))
+;; stripIndent cuts what every line is indented by, and what stands behind each one.
+;; Blank lines do not count, the last one excepted; a text that ends its last line
+;; is cut by nothing.
+(define (jolt-str-strip-indent s)
+  (let* ((n (string-length s))
+         (ended? (and (fx>? n 0) (memv (string-ref s (fx- n 1)) '(#\newline #\return))))
+         (lines (string-lines s))
+         (cut (let loop ((ls lines) (cut (if ended? 0 n)))
+                (if (null? ls)
+                    cut
+                    (let ((k (line-indent (car ls))))
+                      (loop (cdr ls)
+                            (if (and (fx=? k (string-length (car ls))) (pair? (cdr ls))) cut (fxmin cut k))))))))
+    (string-append (str-join-strs (map (lambda (line) (line-outdent (str-trimr line) cut)) lines) "\n")
+                   (if ended? "\n" ""))))
+;; translateEscapes: the escapes of a string literal, \ooo up to \377 and a backslash
+;; before a line terminator, which joins the lines, among them.
+(define string-escape-chars
+  '((#\b . #\backspace) (#\f . #\page) (#\n . #\newline) (#\r . #\return) (#\s . #\space)
+    (#\t . #\tab) (#\' . #\') (#\" . #\") (#\\ . #\\)))
+(define (jolt-str-translate-escapes s)
+  (let ((n (string-length s)) (out (open-output-string)))
+    (define (at i) (if (fx<? i n) (string-ref s i) #\nul))
+    (define (copy i)
+      (cond ((fx>=? i n) (get-output-string out))
+            ((char=? (at i) #\\) (escape (fx+ i 1) (at (fx+ i 1))))
+            (else (write-char (at i) out) (copy (fx+ i 1)))))
+    (define (octal i end code)
+      (if (and (fx<? i end) (char<=? #\0 (at i) #\7))
+          (octal (fx+ i 1) end (fx+ (fx* 8 code) (char->digit (at i))))
+          (begin (write-char (integer->char code) out) (copy i))))
+    (define (char->digit c) (fx- (char->integer c) 48))
+    (define (escape i c)
+      (cond
+        ((assv c string-escape-chars) => (lambda (e) (write-char (cdr e) out) (copy (fx+ i 1))))
+        ((char<=? #\0 c #\7) (octal i (fxmin n (fx+ i (if (char<=? c #\3) 3 2))) 0))
+        ((char=? c #\newline) (copy (fx+ i 1)))
+        ((char=? c #\return) (copy (fx+ i (if (crlf-at? s i) 2 1))))
+        (else (throw-jvm 'IllegalArgumentException
+                (jvm-format-string "Invalid escape sequence: \\%c \\\\u%04X"
+                                   (list c (char->integer c)))))))
+    (copy 0)))
+;; indexOf(needle, begin, end): the search reads no further than END
+(define (jolt-str-index-within s needle b e)
+  (jvm-range-check 'StringIndexOutOfBoundsException (string-length s) b e)
+  (let ((i (str-index-of-any (substring s b e) needle 0)))
+    (if (fx<? i 0) i (fx+ i b))))
+(define (jolt-str-substring-from s start) (jolt-substr s (jolt->idx start) (string-length s)))
+;; T, the receiver of a compiled call of METHOD of CLASS (symbols) with ARGS, is none:
+;; the JVM's cast of the receiver refuses a value of another class, and the call nil.
+;; LOCAL is what the program calls T.
+(define (jolt-receiver-fail t class method local . args)
+  (let ((local (class-munge-name (srcreg-strip-il local))))
+    (jolt-cast-throw t (symbol->string class)
+      (if (eq? method 'sym)   ; Keyword's field
+          (string-append "Cannot read field \"sym\" because \"" local "\" is null")
+          (jolt-null-invoke (jvm-method-text (symbol->string class) (symbol->string method) args) local)))))
+;; A method as such a message has it, "String.indexOf(String, int)": the JDK leaves out
+;; the package of String and Object. The parameters are the signature table's, or below.
+(define (jvm-method-text cls m args)
+  (define (short c)
+    (cond ((string=? c "java.lang.String") "String") ((string=? c "java.lang.Object") "Object") (else c)))
+  (let* ((sig (method-sig-pick cls m #f (apply jolt-vector (map jolt-class-name args))))
+         (ps (if (vector? sig) (map short (vector-ref sig 2)) (string-method-params m args))))
+    (string-append (short cls) "." m "("
+                   (if (null? ps) "" (fold-left (lambda (s p) (string-append s ", " p)) (car ps) (cdr ps)))
+                   ")")))
+;; The methods called directly that the signature table does not list, since a call of
+;; one casts no argument, each with its parameters.
+(define string-methods-params
+  '(("charAt" "int") ("codePointAt" "int") ("codePointBefore" "int") ("codePointCount" "int" "int")
+    ("compareToIgnoreCase" "String") ("contains" "java.lang.CharSequence")
+    ("contentEquals" "java.lang.CharSequence") ("endsWith" "String") ("equals" "Object")
+    ("equalsIgnoreCase" "String") ("formatted" "Object[]") ("getBytes" "String")
+    ("getChars" "int" "int" "char[]" "int") ("indexOf" "String") ("indexOf" "String" "int")
+    ("lastIndexOf" "String") ("lastIndexOf" "String" "int") ("matches" "String")
+    ("offsetByCodePoints" "int" "int") ("regionMatches" "int" "String" "int" "int")
+    ("regionMatches" "boolean" "int" "String" "int" "int") ("repeat" "int")
+    ("replace" "java.lang.CharSequence" "java.lang.CharSequence") ("replaceAll" "String" "String")
+    ("replaceFirst" "String" "String") ("split" "String") ("split" "String" "int")
+    ("startsWith" "String") ("startsWith" "String" "int") ("subSequence" "int" "int")
+    ("substring" "int") ("substring" "int" "int") ("toLowerCase" "java.util.Locale")
+    ("toUpperCase" "java.util.Locale")))
+(define (string-method-params m args)
+  (let ((row (find (lambda (row) (and (string=? (car row) m) (fx=? (length (cdr row)) (length args))))
+                   string-methods-params)))
+    (cond ((not row) '())
+          ;; indexOf and lastIndexOf take a code point too
+          ((and (pair? args) (number? (car args)) (string=? (cadr row) "String")) (cons "int" (cddr row)))
+          (else (cdr row)))))
 ;; String.intern: one canonical object per content, the JVM's string pool. An
 ;; ephemeron table, because the entry's value is its own key and an ordinary
 ;; weak table would keep every interned string alive through that value. Lookup
@@ -1201,16 +1331,16 @@
 (define (str-intern=? a b) (and (string? a) (string? b) (string=? a b)))
 (define jolt-str-intern-pool (make-ephemeron-hashtable str-intern-hash str-intern=?))
 (define jolt-str-intern-mu (make-mutex))
-(define (jolt-str-intern s0)
-  (define s (jolt-str-self s0))
+(define (jolt-str-intern s)
   (or (hashtable-ref jolt-str-intern-pool s #f)
       (jolt-with-mutex jolt-str-intern-mu
         (or (hashtable-ref jolt-str-intern-pool s #f)
             (begin (hashtable-set! jolt-str-intern-pool s s) s)))))
 (define (jolt-str-get-bytes s cs) (na-byte-array (charset-encode-bv s cs)))
-(define (jolt-str-matches? s pat) (if (irregex-match (str-irx pat) (jolt-str-self s)) #t #f))
+(define (jolt-str-matches? s pat) (if (irregex-match (str-irx pat) s) #t #f))
 (define (jolt-str-replace-all s pat repl) (re-replace (str-irx pat) s repl #t))
-(define (jolt-str-replace-first s pat repl) (re-replace (str-irx pat) s repl #f))
+(define (jolt-str-replace-first s pat repl)
+  (re-replace (str-irx pat) s (replacement-given repl) #f))
 ;; re-split, not irregex-split: irregex-split collapses an empty field, so
 ;; ("a::b" ":") came back ("a" "b") where the JVM gives ("a" "" "b").
 ;; `limit` arrives raw from the direct-emit path (the JVM's 2-arg overload) and
@@ -1266,7 +1396,7 @@
         (mask (lambda (ns) (fold-left (lambda (m n) (bitwise-ior m (bitwise-arithmetic-shift-left 1 n))) 0 ns))))
     (for-each (lambda (e) (hashtable-set! h (car e) (mask (cdr e))))
       (append
-        '(("length" 0) ("charAt" 1) ("toString" 0) ("indexOf" 1 2) ("startsWith" 1 2)
+        '(("length" 0) ("charAt" 1) ("toString" 0) ("indexOf" 1 2 3) ("startsWith" 1 2)
           ("hashCode" 0) ("toLowerCase" 0 1) ("toUpperCase" 0 1) ("trim" 0)
           ("isEmpty" 0) ("isBlank" 0) ("repeat" 1) ("formatted" 1) ("codePointAt" 1)
           ("codePointBefore" 1) ("codePointCount" 2) ("offsetByCodePoints" 2)
@@ -1275,6 +1405,7 @@
           ("concat" 1) ("replace" 2) ("equalsIgnoreCase" 1) ("compareTo" 1)
           ("compareToIgnoreCase" 1) ("contentEquals" 1) ("regionMatches" 4 5)
           ("toCharArray" 0) ("strip" 0) ("stripLeading" 0) ("stripTrailing" 0)
+          ("indent" 1) ("stripIndent" 0) ("translateEscapes" 0) ("transform" 1)
           ("getBytes" 0 1) ("matches" 1) ("replaceAll" 2) ("replaceFirst" 2)
           ("split" 1 2) ("equals" 1) ("intern" 0) ("getChars" 4) ("subSequence" 2))
         jolt-string-delegated-method-arities))
@@ -1310,8 +1441,11 @@
     ((string=? method "charAt") (jolt-char-at s (arg 0)))
     ((string=? method "toString") s)
     ((string=? method "indexOf")
-     (str-index-of-any s (str-arg (arg 0))
-                   (if (fx>? (length rest) 1) (jolt->idx (arg 1)) 0)))
+     (let ((needle (str-arg (arg 0))))
+       (case (length rest)
+         ((1) (str-index-of-any s needle 0))
+         ((2) (str-index-of-any s needle (jolt->idx (arg 1))))
+         (else (jolt-str-index-within s needle (jolt->idx (arg 1)) (jolt->idx (arg 2)))))))
     ;; startsWith(prefix) and the JVM's startsWith(prefix, toffset), which asks the
     ;; same question at an offset and is false — not an error — off either end.
     ((string=? method "startsWith")
@@ -1376,7 +1510,7 @@
     ;; CharSequence content equality — the same characters, whatever the receiver's
     ;; concrete type (a StringBuilder compares equal to the String it holds).
     ((string=? method "contentEquals")
-     (string=? s (jolt-str-piece (arg 0))))
+     (string=? s (char-seq-cast (arg 0) (jolt-null-invoke "java.lang.CharSequence.length()" "cs"))))
     ;; (.regionMatches s toffset other ooffset len), plus the leading-boolean
     ;; ignore-case overload the JVM also has.
     ((string=? method "regionMatches")
@@ -1391,6 +1525,13 @@
     ((string=? method "strip") (jolt-str-strip s #t #t))
     ((string=? method "stripLeading") (jolt-str-strip s #t #f))
     ((string=? method "stripTrailing") (jolt-str-strip s #f #t))
+    ((string=? method "indent") (jolt-str-indent s (arg 0)))
+    ((string=? method "stripIndent") (jolt-str-strip-indent s))
+    ((string=? method "translateEscapes") (jolt-str-translate-escapes s))
+    ((string=? method "transform")
+     (when (jolt-nil? (arg 0))
+       (throw-jvm 'NullPointerException (jolt-null-invoke "java.util.function.Function.apply(Object)" "f")))
+     (jolt-fi-call (arg 0) "apply" s))
     ((string=? method "getBytes")
      ;; (.getBytes s) / (.getBytes s charset) -> a jolt byte-array (seqable /
      ;; countable / alength-able, like (byte-array …)); the JVM returns byte[].
@@ -1460,7 +1601,7 @@
 ;; charset name, a header key) and must not fold a non-ASCII character.
 (define (str-upper s) (string-upcase s))
 (define (str-lower s) (string-downcase s))
-(define (str-reverse-b s) (list->string (reverse (string->list (jolt-need-str s)))))
+(define (str-reverse-b s) (list->string (reverse (string->list (rx-charseq->string s)))))
 
 ;; (str-find needle haystack) -> exact int index of first occurrence, or nil.
 ;; optional third arg: search from that index (the IReader cursors use it so a
@@ -1517,12 +1658,15 @@
                  (and (char=? (string-ref s (fx+ (fx- n m) i)) (string-ref p i))
                       (loop (fx+ i 1)))))))))
 (define (str-includes? s p)
-  (fx>=? (str-index-of-any (str-coerce s) (if (jolt-nil? p) (throw-jvm 'NullPointerException (jolt-null-invoke "java.lang.CharSequence.toString()" "s")) p) 0) 0))
+  (let ((p (if (string? p) p (char-seq-cast p (jolt-null-invoke "java.lang.CharSequence.toString()" "s")))))
+    (fx>=? (str-index-of-any (str-coerce s) p 0) 0)))
+;; clojure.string/index-of looks for a char or a String, from an int a long is cut to
 (define (str-index-of* s v . opt)
   (let* ((s (str-coerce s))
+         (v (if (or (string? v) (char? v)) v (str-need-substr v "value")))
          (n (string-length s))
          (from (if (pair? opt)
-                   (min (max 0 (jnum->exact (car opt))) n)
+                   (min (max 0 (jvm-wrap (jolt-unbox-long (car opt)) 32)) n)
                    0))
          (i (str-index-of-any s v from)))
     (if (fx<? i 0) jolt-nil i)))

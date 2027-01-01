@@ -18,12 +18,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential git liblz4-dev zlib1g-dev libncurses-dev uuid-dev xxd
+      # ImageOS is the runner's own variable, which the env context does not have
+      - id: image
+        run: echo "os=$ImageOS" >> "$GITHUB_OUTPUT"
       - name: Cache Chez Scheme
         id: cache-chez
         uses: actions/cache@v5
         with:
           path: /opt/chez
-          key: chez-${{ runner.os }}-${{ env.ImageOS }}-v10.4.1-x11off-${{ hashFiles('host/chez/chez-patches/*.patch') }}
+          key: chez-${{ runner.os }}-${{ steps.image.outputs.os }}-v10.4.1-x11off-${{ hashFiles('host/chez/chez-patches/*.patch') }}
       - name: Build Chez Scheme from source
         if: steps.cache-chez.outputs.cache-hit != 'true'
         run: |

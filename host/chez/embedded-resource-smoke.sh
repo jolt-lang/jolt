@@ -42,6 +42,7 @@ run_mode() {
     mkdir -p "$run_dir"
     printf 'not a zip archive\n' > "$run_dir/jolt-embedded-resources.jar"
   fi
+  [ "$mode" = "--lookup" ] && run_dir="$app"
   got="$(cd "$run_dir" && "$out" "$mode")"
 
   case "$mode" in
@@ -52,6 +53,7 @@ run_mode() {
     --nio) want=':nio-ok' ;;
     --nio-read) want=':nio-read-ok' ;;
     --migratus) want=':migratus-ok' ;;
+    --lookup) want=':lookup-ok' ;;
     *)
       echo "embedded resource smoke: unknown mode $mode" >&2
       exit 2
@@ -70,7 +72,7 @@ run_mode() {
 }
 
 if [ "$#" -eq 0 ] || [ "$1" = "--all" ]; then
-  for mode in --names --jar --nio --nio-read --migratus; do
+  for mode in --names --jar --nio --nio-read --migratus --lookup; do
     run_mode "$mode"
   done
   run_big

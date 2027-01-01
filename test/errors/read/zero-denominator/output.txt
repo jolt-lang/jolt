@@ -1,0 +1,8 @@
+error[read/invalid-number]: Divide by zero
+  --> ./test/errors/read/zero-denominator/input.clj:5:10
+   |
+ 3 | (def odds
+ 4 |   {:even 1/2
+ 5 |    :none 1/0})
+   |          ^^^
+exit: 1

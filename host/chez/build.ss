@@ -127,13 +127,15 @@
 
 ;; The target machine: #f = build for the host; a Chez machine string
 ;; ("ta6osx", "tarm64le", "ta6nt", …) = cross-compile. Set by jolt build --target.
-(define bld-target (make-parameter #f))
+(define bld-target
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 ;; A prepared target pack: a directory holding the target's petite.boot,
 ;; scheme.boot, libkernel.a and scheme.h (the csv layout), the cross xpatch, a
 ;; `link-libs` file with the target link flags, and static lz4/zlib under lib/.
 ;; Required when bld-target is set. Produced by the one-time ChezScheme cross
 ;; setup — see tools/cross-compile/README.md.
-(define bld-target-pack (make-parameter #f))
+(define bld-target-pack
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 ;; --signable: force the spawned-cc build path (build-with-cc) for a
 ;; same-machine executable even when this process carries an embedded
 ;; launcher stub. A self-contained build appends the boot image as raw
@@ -148,7 +150,8 @@
 ;; kernel files (bld-embedded-kernel?) takes build-self-contained-cc instead:
 ;; the in-process compile, then the same cc link against its own kernel, so
 ;; it needs a C compiler but no Chez install (jolt#1255).
-(define bld-signable (make-parameter #f))
+(define bld-signable
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 ;; Does this process carry everything a cc link needs in place of a Chez install
 ;; — the boots, scheme.h and libkernel.a (the self-contained jolt does)? Then a
 ;; --signable build compiles in process and needs only the C compiler.
@@ -157,7 +160,8 @@
            '("stub/launcher" "csv/petite.boot" "csv/scheme.boot" "csv/scheme.h" "csv/libkernel.a")))
 ;; deps.edn :jolt/build {:exclude-resources [glob …]}: dependency-root files
 ;; NOT to bake into the binary (bld-dep-resources), as a list of glob strings.
-(define bld-exclude-resources (make-parameter '()))
+(define bld-exclude-resources
+  (sa-make-process-parameter '() "a build takes over the process, and its compile workers read it"))
 ;; The effective target machine, and whether this is a cross build.
 (define (bld-eff-machine) (or (bld-target) bld-machine))
 (define (bld-cross?) (and (bld-target) (not (string=? (bld-target) bld-machine)) #t))
@@ -482,7 +486,8 @@
 ;; They outrank the search below: the self-contained jolt has no Chez install to
 ;; look in, so it carries the archives its own kernel was linked against and
 ;; spills them for the one link it still performs (bld-relink-stub).
-(define bld-bundled-archives (make-parameter '()))
+(define bld-bundled-archives
+  (sa-make-process-parameter '() "a build takes over the process, and its compile workers read it"))
 
 ;; lib name -> (Homebrew keg, pkg-config module), for the macOS fallbacks.
 (define bld-archive-sources '(("lz4" "lz4" "liblz4") ("z" "zlib" "zlib")))
@@ -1275,9 +1280,15 @@
 ;; devirtualizes protocol calls at those sites (the back end reads the resulting
 ;; :hint/:devirt annotations). Optimized builds only; registries come from the
 ;; runtime tables populated as the app loaded.
-(define jolt-wp-infer!             (var-deref "jolt.passes.types" "wp-infer!"))
-(define jolt-wp-explain!           (var-deref "jolt.passes.types" "wp-explain!"))
-(define jolt-wp-converged?         (var-deref "jolt.passes.types" "wp-converged?"))
+(define jolt-wp-infer!             (var-deref "jolt.passes.types.whole" "wp-infer!"))
+(define jolt-wp-explain!           (var-deref "jolt.passes.types.whole" "wp-explain!"))
+(define jolt-wp-converged?         (var-deref "jolt.passes.types.whole" "wp-converged?"))
+(define jolt-wp-held-vars          (var-deref "jolt.passes.types.program" "held-vars"))
+(define jolt-wp-redefined          (var-deref "jolt.passes.types.program" "redefined"))
+(define jolt-wp-mark-held          (var-deref "jolt.passes.types.program" "mark-held"))
+(define jolt-wp-program-unit       (var-deref "jolt.passes.types.defs" "program-unit"))
+(define jolt-wp-check-in-program   (var-deref "jolt.passes.types.defs" "check-in-program"))
+(define jolt-wp-new-unit           (var-deref "jolt.passes.types" "new-unit"))
 (define jolt-wp-set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define jolt-wp-set-proto-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
 (define jolt-wp-host-record-shapes (var-deref "jolt.host" "record-shapes"))
@@ -1361,6 +1372,39 @@
                n
                (error 'jolt-build "JOLT_WP_MAX_ROUNDS must be a non-negative integer" s))))))
 
+;; A procedure that answers a node of the program with the vars the program holds marked
+;; in it (jolt.passes.types.program held-vars, mark-held). ALL is its nodes, NAMED the keys
+;; of the vars it reaches by a literal name. A program that is OPEN runs code the build
+;; cannot see, which can also replace any record's factory where calls go through vars; a
+;; linked call of one makes the record in place.
+(define (bld-held-marker all named open?)
+  (let* ((all-vec (apply jolt-vector all))
+         (factories (if (and open? (not hc-direct-link?))
+                        (seq->list (jolt-keys (jolt-wp-host-record-shapes #f)))
+                        '()))
+         (held (fold-left jolt-conj
+                          (jolt-wp-held-vars all-vec (apply jolt-vector (append named factories)) open?)
+                          (seq->list (jolt-seq (jolt-wp-redefined all-vec)))))
+         (marked (make-eq-hashtable)))
+    (if (jolt-truthy? (jolt-empty? held))
+        (lambda (node) node)
+        (lambda (node)
+          (or (hashtable-ref marked node #f)
+              (let ((m (jolt-wp-mark-held held node)))
+                (hashtable-set! marked node m)
+                m))))))
+
+;; What checks a form of the program whose forms are NODES, in load order, by all its
+;; definitions (jolt.passes.types.defs). CLOSED? when no other code can give one of its
+;; vars another value. #f when the checker fails: it must not fail a build.
+(define (bld-program-check nodes closed?)
+  (guard (_ (#t #f))
+    (let ((program (ei-timed "check: program"
+                     (lambda () (jolt-wp-program-unit (jolt-wp-host-record-shapes #f) (jolt-wp-host-proto-methods #f)
+                                                      (apply jolt-vector nodes)))))
+          (unit (jolt-wp-new-unit)))
+      (lambda (node) (jolt-wp-check-in-program program unit node closed?)))))
+
 ;; SELECT, given every analyzed node, answers (values NODES ESCAPES): the ones to
 ;; type the program from, all of them or what a tree-shaken binary keeps, and the
 ;; defs called where the fixpoint cannot see it, whose params stay untyped. NODES
@@ -1387,9 +1431,10 @@
           (dynamic-wind
             jolt-ns-load-vars-push!
             (lambda ()
-           (parameterize ((rdr-source-file (cdr nf)))
-             (jolt-enter-file! (cdr nf))   ; so a failure here names the file
-             (ei-walk-forms (car nf) (ei-timed "wp: parse" (lambda () (ei-read-all-for (car nf) src)))
+           (ei-with-source-file (cdr nf)
+             (lambda ()
+               (jolt-enter-file! (cdr nf))   ; so a failure here names the file
+               (ei-walk-forms (car nf) (ei-timed "wp: parse" (lambda () (ei-read-all-for (car nf) src)))
                (lambda (form ord)
                  ;; The form the emit walk compiles: its #tag literals rewritten.
                  (define f (hook form))
@@ -1436,7 +1481,7 @@
                     (let-values (((nm fn-form _) (ce-defmacro->fn f)))
                       (analyze! (jolt-list (jolt-symbol #f "def") (jolt-symbol #f nm) fn-form))
                       (cache! #f)))
-                   (else (cache! (analyze! f)))))))))
+                   (else (cache! (analyze! f))))))))))
              jolt-ns-load-vars-pop!)
           (set! ns-nodes (cons (cons (car nf) (reverse per-ns)) ns-nodes))))
       ordered)
@@ -1444,22 +1489,27 @@
     ;; has not seen can pass anything anywhere: then nothing is seeded, and the
     ;; emit falls back to per-form inference.
     ;; So too when SELECT says the program can call a def it cannot see called.
-    (unless skipped?
-      (let*-values (((all) (reverse nodes)) ((selected escapes) (select all)))
-       (when selected
+    (let*-values (((all) (reverse nodes))
+                  ((selected escapes) (if skipped? (values #f '()) (select all)))
+                  ((mark) (bld-held-marker all escapes (not selected))))
+       (ei-mark-node mark)
+       (set! ns-nodes (map (lambda (p) (cons (car p) (map (lambda (n) (and n (mark n))) (cdr p)))) ns-nodes))
+       (unless (or skipped? jolt-check-off? (getenv "JOLT_NO_WP_INFER"))
+         (jolt-check-program (bld-program-check (map mark all) (and selected hc-direct-link? #t))))
+       (when (and selected (not (getenv "JOLT_NO_WP_INFER")))
         (when (getenv "JOLT_WP_TRACE")
           (display (string-append "[wp] typing from " (number->string (length selected))
                                   " of " (number->string (length all)) " forms\n")))
         (ei-timed "wp: fixpoint"
           (lambda ()
-            (let* ((program (apply jolt-vector selected))
+            (let* ((program (apply jolt-vector (map mark selected)))
                    (cap (bld-wp-max-rounds))
                    (opts (jolt-hash-map (keyword #f "max-rounds") (or cap jolt-nil)
                                         (keyword #f "escapes") (apply jolt-vector escapes))))
               (if report!
                   (report! (jolt-wp-explain! (ei-unit) program opts))
                   (jolt-wp-infer! (ei-unit) program opts))
-              (done! (jolt-truthy? (jolt-wp-converged? (ei-unit))))))))))
+              (done! (jolt-truthy? (jolt-wp-converged? (ei-unit)))))))))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
     ;; devirtualized call site. Run per-ns after wp-infer! (rich field types must be
@@ -1475,11 +1525,10 @@
     (reverse ns-nodes)))
 
 ;; Strings emitted before each app ns's forms, replaying what the source loader
-;; does per file: (1) set chez-current-ns so runtime ns-sensitive setup forms
-;; (defmulti/defmethod resolve their target var through it) land in the right ns;
-;; (2) register the ns's :as aliases so a quoted alias resolves at runtime — a
-;; (defmethod ig/foo …) passes 'ig/foo to defmethod-setup, which needs ig -> the
-;; real ns, but the build strips the (ns …) form that would register it.
+;; does per file: (1) set chez-current-ns so what reads the current ns at runtime
+;; (*ns*, a resolve, an intern) sees the right one; (2) register the ns's :as aliases
+;; so a quoted alias resolves at runtime — (resolve 'ig/foo) needs ig -> the real ns,
+;; but the build strips the (ns …) form that would register it.
 (define (bld-scan-spec! ns-name spec emit!)
   (let ((items (cond ((pvec? spec) (seq->list spec))
                      ((cseq? spec) (seq->list spec))
@@ -1517,9 +1566,9 @@
                    (emit! (string-append "(chez-register-alias! " (ei-str-lit ns-name)
                                          " " (ei-str-lit (symbol-t-name v))
                                          " " (ei-str-lit target) ")")))
-                  ;; :refer [a b] / :refer :all — a defmethod on a referred multifn
-                  ;; resolves the bare name through the refer table at runtime, under
-                  ;; the name :rename gives it, as the loader registers it (ns.ss).
+                  ;; :refer [a b] / :refer :all — a resolve of the bare name goes
+                  ;; through the refer table at runtime, under the name :rename gives
+                  ;; it, as the loader registers it (ns.ss).
                   ((or (string=? (keyword-t-name k) "refer") (string=? (keyword-t-name k) "only"))
                    (cond
                      ((and (keyword? v) (string=? (keyword-t-name v) "all"))
@@ -1826,22 +1875,23 @@
             (lambda (nf)
               (let ((name (car nf)) (src (ldr-read-source (cdr nf))))
                 (put-string out (string-append "\n;; --- AOT " name " ---\n"))
-                (parameterize ((rdr-source-file (cdr nf)))
-                  (put-string out "(jolt-ns-load-vars-push!)\n")
-                  (for-each (lambda (s) (put-string out s) (put-string out "\n"))
-                            (bld-ns-prelude name src))
-                  (for-each (lambda (s) (put-string out s) (put-string out "\n"))
-                            (bld-emit-ns name src))
-                  (put-string out "(jolt-ns-load-vars-pop!)\n")
-                  ;; Record the ns as loaded so the runtime dispatch's
-                  ;; (load-namespace "jolt.main") in cli-core.ss is a no-op — the
-                  ;; defines above already installed every var. Without this the
-                  ;; loader sees an unmarked ns and recompiles it from source on the
-                  ;; first command that enters jolt.main/-main (run/build/version).
-                  (put-string out (string-append "(ldr-mark-loaded! " (ei-str-lit name) ")\n"))
-                  ;; ...and record that this ns is preloaded only because the CLI
-                  ;; image defines it, so an app build does not inherit the claim.
-                  (put-string out (string-append "(ldr-mark-cli-aot! " (ei-str-lit name) ")\n")))))
+                (ei-with-source-file (cdr nf)
+                  (lambda ()
+                    (put-string out "(jolt-ns-load-vars-push!)\n")
+                    (for-each (lambda (s) (put-string out s) (put-string out "\n"))
+                              (bld-ns-prelude name src))
+                    (for-each (lambda (s) (put-string out s) (put-string out "\n"))
+                              (bld-emit-ns name src))
+                    (put-string out "(jolt-ns-load-vars-pop!)\n")
+                    ;; Record the ns as loaded so the runtime dispatch's
+                    ;; (load-namespace "jolt.main") in cli-core.ss is a no-op — the
+                    ;; defines above already installed every var. Without this the
+                    ;; loader sees an unmarked ns and recompiles it from source on the
+                    ;; first command that enters jolt.main/-main (run/build/version).
+                    (put-string out (string-append "(ldr-mark-loaded! " (ei-str-lit name) ")\n"))
+                    ;; ...and record that this ns is preloaded only because the CLI
+                    ;; image defines it, so an app build does not inherit the claim.
+                    (put-string out (string-append "(ldr-mark-cli-aot! " (ei-str-lit name) ")\n"))))))
             ordered))
         (lambda ()
           (set-optimize! #f)
@@ -1962,7 +2012,8 @@
 ;;   'regions  no C compiler: it compiles the regions the program was built with
 ;;   'off      --no-jit
 ;;   'auto     neither flag; 'regions when it comes to that
-(define bld-jit (make-parameter 'auto))
+(define bld-jit
+  (sa-make-process-parameter 'auto "a build takes over the process, and its compile workers read it"))
 (define (bld-link-mir?) (and (memq (bld-jit) '(on regions)) #t))
 ;; What makes a region at run time, baked into a --jit binary (native.clj).
 (define bld-jit-namespace "jolt.native.make")
@@ -2645,11 +2696,16 @@
 ;;             namespaces inside the static :require closure also become lazy
 ;;             compiled units loaded on first var deref / require.
 ;;   'off      Everything eager in the boot image (legacy layout).
-(define bld-lazy-mode (make-parameter 'all))
-(define bld-eager-names (make-parameter '()))
-(define bld-app-blob-path (make-parameter #f))
-(define bld-lazy-unit-entries (make-parameter '()))
-(define bld-finalize-blob! (make-parameter #f))
+(define bld-lazy-mode
+  (sa-make-process-parameter 'all "a build takes over the process, and its compile workers read it"))
+(define bld-eager-names
+  (sa-make-process-parameter '() "a build takes over the process, and its compile workers read it"))
+(define bld-app-blob-path
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
+(define bld-lazy-unit-entries
+  (sa-make-process-parameter '() "a build takes over the process, and its compile workers read it"))
+(define bld-finalize-blob!
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 
 ;; Does NS (whose source file is FILE) consist solely of pure definitions so it
 ;; can safely defer loading until one of its vars or the namespace itself is
@@ -2888,23 +2944,6 @@
 (define (bld-library-suffix)
   (cond ((bld-tgt-nt?) ".dll") ((bld-tgt-osx?) ".dylib") (else ".so")))
 ;; --- derive namespace roots from the require graph ---------------------------
-;; Data-reader namespaces load during project setup, before build-binary arms its
-;; ns-loaded hook, so the entry walk records nothing for them. Collect their ns
-;; names (symbol ns parts) from *data-readers*; build-binary runs the require
-;; closure over them to pull in their transitive deps too.
-(define (bld-data-reader-ns-names)
-  (let ((tbl (var-deref "clojure.core" "*data-readers*")) (acc '()))
-    (when (pmap? tbl)
-      (pmap-fold tbl
-        (lambda (k v a)
-          (when (and (symbol-t? v) (symbol-t-ns v) (not (jolt-nil? (symbol-t-ns v))))
-            (let ((nm (symbol-t-ns v)))
-              (unless (member nm acc)
-                (set! acc (cons nm acc)))))
-          a)
-        #f))
-    (reverse acc)))
-
 ;; Walk top-level forms in a source file and return the list of namespace name
 ;; STRINGS that this file requires (via ns :require/:use clauses and top-level
 ;; require/use forms). Only top-level forms are inspected — no recursion into
@@ -3141,14 +3180,21 @@
       (and (fx>? (string-length nm) 1) (char=? (string-ref nm 0) #\.)))
     (define (undotted nm)
       (if (dotted? nm) (substring nm 1 (string-length nm)) nm))
-    ;; (Class/forName "java.net.Socket"). A class name in any other string may be
-    ;; just text, so only this call counts.
-    (define (for-name? items)
-      (and (pair? items) (pair? (cdr items)) (string? (cadr items))
-           (symbol-t? (car items))
-           (equal? (symbol-t-name (car items)) "forName")
-           (member (symbol-t-ns (car items)) '("Class" "java.lang.Class"))
-           #t))
+    ;; The class ITEMS, a call's, load by name: (Class/forName "java.net.Socket"), or
+    ;; the same with a dot, (. Class forName "..") and (. Class (forName "..")). A class
+    ;; name in any other string may be just text, so only this call counts.
+    (define class-names '("Class" "java.lang.Class"))
+    (define (named? x names) (and (symbol-t? x) (member (symbol-t-name x) names) #t))
+    (define (leading-string xs) (and (pair? xs) (string? (car xs)) (car xs)))
+    (define (for-name items)
+      (cond ((not (pair? items)) #f)
+            ((named? (car items) '("forName"))
+             (and (member (symbol-t-ns (car items)) class-names) (leading-string (cdr items))))
+            ((and (named? (car items) '(".")) (pair? (cdr items)) (named? (cadr items) class-names)
+                  (pair? (cddr items)))
+             (let ((call (if (cseq? (caddr items)) (seq->list (caddr items)) (cddr items))))
+               (and (named? (car call) '("forName")) (leading-string (cdr call)))))
+            (else #f)))
     (bld-walk-code forms
       (lambda (x)
         (let ((ns (symbol-t-ns x)) (nm (symbol-t-name x)))
@@ -3162,7 +3208,7 @@
             ((dotted? nm) (add! ns) (add-members! #f (undotted nm)))
             ;; a static a library claims on a runtime class
             (else (add! ns) (add-members! ns nm)))))
-      (lambda (items) (when (for-name? items) (add! (cadr items)))))
+      (lambda (items) (cond ((for-name items) => add!))))
     (filter (lambda (c) (find-ns-file c)) cands)))
 
 ;; jolt.io-poller, which nothing requires but jolt.socket. A fiber reading a child
@@ -3265,14 +3311,11 @@
     (reverse order)))
 
 ;; Bake the *data-readers* table into the binary so a runtime (read-string
-;; "#my/tag …") resolves its reader fn like it does under jolt run. A reader is
-;; written as the SYMBOL naming its var (a var value is written as its own name);
-;; the reader path var-derefs the fn at use time.
+;; "#my/tag …") resolves its reader fn like it does under jolt run.
 (define (bld-sym-lit s)
   (let ((ns (symbol-t-ns s)))
-    (if (and ns (not (jolt-nil? ns)))
-        (string-append "(jolt-symbol " (ei-str-lit ns) " " (ei-str-lit (symbol-t-name s)) ")")
-        (string-append "(jolt-symbol #f " (ei-str-lit (symbol-t-name s)) ")"))))
+    (string-append "(jolt-symbol " (if (string? ns) (ei-str-lit ns) "#f") " "
+                   (ei-str-lit (symbol-t-name s)) ")")))
 ;; A table entry's source text, or #f for one that cannot be written as a literal.
 ;; A FUNCTION value — the shape (alter-var-root #'*data-readers* assoc 'my/tag
 ;; (fn …)) leaves — is skipped rather than emitted: a closure has no literal form,
@@ -3282,10 +3325,11 @@
 ;; died in symbol-t-ns.
 (define (bld-data-reader-lit v)
   (cond ((symbol-t? v) (bld-sym-lit v))
-        ((var-cell? v) (bld-sym-lit (jolt-symbol (var-cell-ns v) (var-cell-name v))))
+        ((var-cell? v)
+         (string-append "(jolt-var " (ei-str-lit (var-cell-ns v)) " " (ei-str-lit (var-cell-name v)) ")"))
         (else #f)))
 (define (bld-emit-data-readers out)
-  (let ((tbl (var-deref "clojure.core" "*data-readers*")))
+  (let ((tbl (data-readers-root)))
     (when (pmap? tbl)
       (let ((pairs (pmap-fold tbl
                      (lambda (k v a)
@@ -3493,7 +3537,12 @@
   ;; is the order they ran in when they lived in the boot file. Being
   ;; inside the guard is a bonus — a throw from an app top-level form used
   ;; to escape as Chez's opaque dump, and now reports like any other.
-  (put-string out "      (jolt-app-init!)\n")
+  ;; They run in the frame clojure.main's -m gives a program (dyn-binding.ss), and
+  ;; -main in the same one. A library has no -main; what it exports runs on its
+  ;; caller's threads, after the frame.
+  (put-string out (if library?
+                      "      (jolt-with-entry-vars jolt-app-init!)\n"
+                      "      (jolt-with-app-entry-vars jolt-app-init! (lambda ()\n"))
   (bld-emit-natives out natives 'optional)
    (put-string out (string-append
                       "      (let ((base (or (getenv \"JOLT_PWD\") \".\")))\n"
@@ -3524,19 +3573,13 @@
                     ;; traced binary maps the fault to fn + line. jolt
                     ;; throws skip it (jolt-capture-fault! tests) and
                     ;; raise-continuable preserves warning semantics.
-                    ;; -main is user code running after the load, so it
-                    ;; gets the frame clojure.main's -m gives it
-                    ;; (dyn-binding.ss jolt-with-entry-vars; run-ns does the
-                    ;; same for the interpreted CLI).
                     "        (when (and maincell (var-cell-defined? maincell))\n"
                     "          (with-exception-handler\n"
                     "            (lambda (c) (when (serious-condition? c) (jolt-capture-fault! c)) (raise-continuable c))\n"
                     "            (lambda ()\n"
-                    "              (jolt-with-entry-vars\n"
-                    "                (lambda ()\n"
-                    "                  (let ((jolt-main-result (apply jolt-invoke (var-cell-root maincell) args)))\n"
-                    "                    " (bld-startup-profile-form "entry -main") "\n"
-                    "                    jolt-main-result))))))))\n"
+                    "              (let ((jolt-main-result (apply jolt-invoke (var-cell-root maincell) args)))\n"
+                    "                " (bld-startup-profile-form "entry -main") "\n"
+                    "                jolt-main-result))))))))\n"
                     ;; as the CLI: a non-daemon Thread the program started
                     ;; keeps the process alive until it finishes
                     "    (jolt-await-user-threads!)\n"
@@ -3617,6 +3660,110 @@
 (define (bld-note-jit)
   (display "jolt build: note: --jit keeps jolt's compiler in the binary, so --closed-world (--tree-shake) and whole-program inference do not apply\n"
            (current-error-port)))
+;; Emit code as a run does (compile-eval.ss), with frames and source registrations, which
+;; emit-image.ss turns off as this subsystem loads, or as the mint does, without.
+(define (bld-emit-as-run! on?)
+  ((var-deref "jolt.backend-scheme" "set-source-reg!") on?)
+  ((var-deref "jolt.backend-scheme" "set-trace-frames!") (and on? jolt-trace-on?)))
+;; Call THUNK with the compiler set to emit the namespaces NSS for a binary in MODE, and
+;; put it back as a run has it. The switches are process-wide, and a form that fails to
+;; compile, which ends the build, must not leave them on for a later caller. The corpus
+;; gate emits its rows in here as well (corpus-built.ss).
+(define (bld-call-emitting mode direct-link? nss thunk)
+  (let ((saved-unit (ei-save-unit)) (guarded-inline-was hc-guarded-inline-on))
+    (inline-forget-namespaces! nss)
+    (dynamic-wind
+      (lambda ()
+        ;; Create + publish this build's compilation unit FIRST, so every
+        ;; mode flag below lands on it (the unit the per-form emit reads).
+        ;; The build emits app + core forms that reference clojure.core, which
+        ;; must lower to var-deref, so prelude mode is on for the whole build.
+        (ei-fresh-unit!)
+        ((var-deref "jolt.backend-scheme" "set-prelude-mode!") #t)
+        ;; The passes run for every mode but dev. "release" and
+        ;; "optimized" differ only in the Chez compile parameters
+        ;; below (inspector + procedure-source info), not in what the
+        ;; compiler emits -- inlining follows direct-link, which both
+        ;; of them set.
+        (set-optimize! (not (string=? mode "dev")))
+        ;; a build is closed-world (direct-linked) or fully var-routed;
+        ;; neither takes the open world's guarded splices
+        (set-guarded-inline-flag! #f)
+        (when direct-link?
+          ((var-deref "jolt.backend-scheme" "set-direct-link!") #t)
+          ((var-deref "jolt.backend-scheme" "direct-link-reset!"))
+          (set-direct-link-flag! #t))
+        ;; Register each fn def's source, so an uncaught error in the built
+        ;; binary maps its frames to "ns/name (file:line)" instead of a bare
+        ;; procedure name. A direct-link build already emits these from
+        ;; emit-def-cached, which gates on direct-link — so WITHOUT it a
+        ;; built binary printed `deep-boom` where the direct-linked one
+        ;; printed `app.util/deep-boom (…/util.clj:24)`. On only for the
+        ;; open-world build, so a direct-link build's emitted bytes are
+        ;; unchanged and nothing registers twice. The runtime eval path
+        ;; turns this on for the same reason (compile-eval.ss); the seed
+        ;; mint keeps it off, since its output must not carry this machine's
+        ;; absolute paths (emit-image.ss).
+        ((var-deref "jolt.backend-scheme" "set-source-reg!") (not direct-link?))
+        ;; Bake tracing into built binaries by default (0.6.2): the tail-
+        ;; site instrumentation is marks at user tail sites plus one vreg
+        ;; store at native/throw tail sites — measured at ~1.0-1.3x of the
+        ;; untraced floor — and the chain's site literals carry their own
+        ;; lines, so a deployed binary's trace needs no marker files.
+        ;; JOLT_TRACE=0 or --no-trace at BUILD time opts out (build-time
+        ;; axis, like the dev-mode emission toggle; the baked binary has
+        ;; no runtime knob). The seed mint is untouched — its emission
+        ;; stays untraced.
+        ((var-deref "jolt.backend-scheme" "set-trace-frames!")
+         (not (jolt-trace-off?)))
+        ;; Cache resolved var cells per reference site in the APP forms
+        ;; (bld-emit-ns / ei-emit-ns-records). A user build is a single
+        ;; compile of fixed source, so the gensym-numbered cell names are
+        ;; deterministic — the byte-fixpoint concern (the compiler re-
+        ;; compiling itself) does NOT apply here, only to the seed mint,
+        ;; which keeps var-cache OFF (emit-image.ss). ON in both modes.
+        ((var-deref "jolt.backend-scheme" "set-var-cache!") #t))
+      thunk
+      (lambda ()
+        (set-optimize! #f)
+        (set-guarded-inline-flag! guarded-inline-was)
+        (set-direct-link-flag! #f)
+        ((var-deref "jolt.backend-scheme" "set-direct-link!") #f)
+        ((var-deref "jolt.backend-scheme" "set-emit-unlinked-defs!") #f)
+        ;; restore the DEV-mode emission state, not #f — an in-process
+        ;; build (nREPL, cmd-build without exec) must not turn off tracing
+        ;; for code the session compiles afterwards.
+        (bld-emit-as-run! #t)
+        ;; drop the accumulated direct-link fqn set too — a later
+        ;; in-process build would otherwise bind calls against defs
+        ;; recorded for THIS one. (bld-wp-infer!'s record/protocol
+        ;; seeds self-heal: the next build replaces them wholesale.)
+        ((var-deref "jolt.backend-scheme" "direct-link-reset!"))
+        ((var-deref "jolt.backend-scheme" "set-var-cache!") #f)
+        ;; clear the build unit's record-shapes: the emit pointer still
+        ;; points at this finished build unit, and the direct-ctor emit
+        ;; (make-jrecN) is gated only on shape presence, not direct-link —
+        ;; so a hypothetical in-process build-then-eval would otherwise fire
+        ;; it off stale build-time shapes. Harmless under today's control
+        ;; flow (build XOR eval per process), cheap to make robust.
+        (jolt-wp-set-record-shapes! (ei-unit) (jolt-hash-map))
+        (ei-clear-cached!)
+        ;; the parsed forms the wp walk stashed for this emit walk are
+        ;; done with; a later build re-parses whatever changed.
+        (ei-form-cache-clear!)
+        ;; put the caller's unit back: an in-process build (nREPL) must
+        ;; not leave the session compiling under this build's fresh unit,
+        ;; whose flags are all off (var-cache, source registration).
+        (ei-restore-unit! saved-unit)))))
+;; Load one of the program's namespaces into the building process: from source, never a
+;; compiled artifact, the AOT cache aside, which loads the same program and replays its
+;; def-ordinal stamps (loader.ss). In an entry frame, as the binary runs it, and one that
+;; closes here: a *print-length* the program set!s is not the emitter's. Compiled as a run
+;; compiles it, since `jolt run` loads what this leaves in the cache.
+(define (bld-load-app-namespace name)
+  (jolt-ce-runtime-settings!)
+  (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
+    (jolt-with-entry-vars (lambda () (load-namespace name)))))
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (ei-profile-init!)
   (bld-check-includes! includes)
@@ -3634,10 +3781,7 @@
         (unless (and (string=? name bld-jit-namespace) (not (eq? (bld-jit) 'on)))
           (set! app-order (cons (cons name file) app-order)))))
     (ei-mark! "startup")
-    ;; emit from source, never a compiled artifact — the AOT cache aside, which
-    ;; loads the same program and replays its def-ordinal stamps (loader.ss)
-    (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
-      (load-namespace entry-ns))
+    (bld-load-app-namespace entry-ns)
     (ei-mark! "load app from source")
     ;; Snapshot the namespaces step 1 loaded eagerly (the entry's static
     ;; closure plus anything its top-level forms triggered at load time).
@@ -3665,8 +3809,10 @@
                                      (list entry-ns))))))
            (graph0 (graph-from app-order))
            (_prof-graph (ei-mark! "require-graph DFS"))
-           ;; reader namespaces with transitive closure
-           (reader-ns-names (bld-data-reader-ns-names))
+           ;; reader namespaces with transitive closure: they load during project
+           ;; setup, before the ns-loaded hook is armed, so the entry walk records
+           ;; nothing for them
+           (reader-ns-names (ldr-reader-namespaces (data-readers-root)))
            (reader-pairs (bld-require-closure reader-ns-names))
            ;; Namespaces the CLASS scan pulled in (lib providers like jolt.time)
            ;; and the data-reader namespaces are in the closure without ever
@@ -3694,8 +3840,7 @@
                     (for-each
                       (lambda (p)
                         (unless (hashtable-ref loaded-ns (car p) #f)
-                          (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
-                            (load-namespace (car p)))))
+                          (bld-load-app-namespace (car p))))
                       (append graph reader-pairs))
                     (if (for-all (lambda (p) (or (assoc (car p) graph) (assoc (car p) reader-pairs)))
                                  app-order)
@@ -3773,10 +3918,6 @@
       ;; --dev / --no-direct-link. The defined-set accumulates across the
       ;; dependency-ordered namespaces, so a dep's defs are direct-linkable by the
       ;; time the entry that calls them is emitted.
-      ;; set-optimize!/set-direct-link! are process-global flags in the back end;
-      ;; dynamic-wind guarantees they revert even if a strict form errors mid-emit
-      ;; (a failing form errors the build by design), so the compiler isn't left in
-      ;; optimize/direct-link mode for a later caller.
       (let* ((core-records (dce-blob-records "host/chez/seed/prelude.ss"))
              (entry-main (string-append entry-ns "/-main"))
              ;; the nodes the last emission typed the program from, when a
@@ -3812,125 +3953,75 @@
         (define (all-wp-nodes nodes) nodes)
         ;; Emit every app namespace as DCE records, typed from what SELECT keeps.
         (define (emit-app-records select)
-            (let ((saved-unit (ei-save-unit)) (bld-guarded-inline-was hc-guarded-inline-on))
-            (set! wp-filtered #f)
-            (set! wp-converged 'not-run)
-            (inline-forget-namespaces! (map car ordered))
-            ;; A #tag data-reader literal must compile in the binary the same as
-            ;; it loads interpreted: both walks apply the reader rewrite to each
-            ;; form (no-op unless the app registered data readers).
-            (parameterize ((ei-emit-form-hook
-                            (lambda (form) (if (ldr-data-readers?) (ldr-apply-readers form) form)))
-                           (chez-record-shapes-exclude-ns
-                            (and (fx>? (hashtable-size lazy-set) 0) lazy-set)))
-            (dynamic-wind
+          (set! wp-filtered #f)
+          (set! wp-converged 'not-run)
+          ;; A #tag data-reader literal must compile in the binary the same as
+          ;; it loads interpreted: both walks apply the reader rewrite to each
+          ;; form (no-op unless the app registered data readers).
+          (parameterize ((jolt-check-program #f) ; bld-wp-infer! sets it
+                         (ei-mark-node (lambda (n) n))
+                         (ei-emit-form-hook
+                          (lambda (form) (if (ldr-data-readers?) (ldr-apply-readers form) form)))
+                         (chez-record-shapes-exclude-ns
+                          (and (fx>? (hashtable-size lazy-set) 0) lazy-set)))
+            (bld-call-emitting mode direct-link? (map car ordered)
               (lambda ()
-                ;; Create + publish this build's compilation unit FIRST, so every
-                ;; mode flag below lands on it (the unit the per-form emit reads).
-                ;; The build emits app + core forms that reference clojure.core, which
-                ;; must lower to var-deref, so prelude mode is on for the whole build.
-                (ei-fresh-unit!)
-                ((var-deref "jolt.backend-scheme" "set-prelude-mode!") #t)
-                ;; The passes run for every mode but dev. "release" and
-                ;; "optimized" differ only in the Chez compile parameters
-                ;; below (inspector + procedure-source info), not in what the
-                ;; compiler emits -- inlining follows direct-link, which both
-                ;; of them set.
-                (set-optimize! (not (string=? mode "dev")))
-                ;; a build is closed-world (direct-linked) or fully var-routed;
-                ;; neither takes the open world's guarded splices
-                (set-guarded-inline-flag! #f)
-                (when direct-link?
-                  ((var-deref "jolt.backend-scheme" "set-direct-link!") #t)
-                  ((var-deref "jolt.backend-scheme" "direct-link-reset!"))
-                  (set-direct-link-flag! #t))
-                ;; Register each fn def's source, so an uncaught error in the built
-                ;; binary maps its frames to "ns/name (file:line)" instead of a bare
-                ;; procedure name. A direct-link build already emits these from
-                ;; emit-def-cached, which gates on direct-link — so WITHOUT it a
-                ;; built binary printed `deep-boom` where the direct-linked one
-                ;; printed `app.util/deep-boom (…/util.clj:24)`. On only for the
-                ;; open-world build, so a direct-link build's emitted bytes are
-                ;; unchanged and nothing registers twice. The runtime eval path
-                ;; turns this on for the same reason (compile-eval.ss); the seed
-                ;; mint keeps it off, since its output must not carry this machine's
-                ;; absolute paths (emit-image.ss).
-                ((var-deref "jolt.backend-scheme" "set-source-reg!") (not direct-link?))
-                ;; Bake tracing into built binaries by default (0.6.2): the tail-
-                ;; site instrumentation is marks at user tail sites plus one vreg
-                ;; store at native/throw tail sites — measured at ~1.0-1.3x of the
-                ;; untraced floor — and the chain's site literals carry their own
-                ;; lines, so a deployed binary's trace needs no marker files.
-                ;; JOLT_TRACE=0 or --no-trace at BUILD time opts out (build-time
-                ;; axis, like the dev-mode emission toggle; the baked binary has
-                ;; no runtime knob). The seed mint is untouched — its emission
-                ;; stays untraced.
-                ((var-deref "jolt.backend-scheme" "set-trace-frames!")
-                 (not (jolt-trace-off?)))
-                ;; Cache resolved var cells per reference site in the APP forms
-                ;; (bld-emit-ns / ei-emit-ns-records). A user build is a single
-                ;; compile of fixed source, so the gensym-numbered cell names are
-                ;; deterministic — the byte-fixpoint concern (the compiler re-
-                ;; compiling itself) does NOT apply here, only to the seed mint,
-                ;; which keeps var-cache OFF (emit-image.ss). ON in both modes.
-                ((var-deref "jolt.backend-scheme" "set-var-cache!") #t)
-                ;; whole-program param-type fixpoint before per-form emit — runs in
-                ;; release and optimized (the inference modes). JOLT_NO_WP_INFER=1
-                ;; skips it: a documented escape for very large apps where the
-                ;; fixpoint's cost matters; emit then falls back to per-ns inference
-                ;; (run-passes still annotates from explicit ^double/^long hints).
-                (when (and (not (getenv "JOLT_NO_WP_INFER"))
-                           (or (string=? mode "release") (string=? mode "optimized")))
-                  (let ((wp-cached (bld-wp-infer! ordered select
-                                     (and wp-explain? (lambda (s) (set! wp-report s)))
-                                     (lambda (ok?) (set! wp-converged ok?)))))
-                    (for-each (lambda (p) (ei-set-cached! (car p) (cdr p))) wp-cached)))
-                (ei-mark! "whole-program inference")
-                (ei-acc-report!))
-              (lambda ()
-                ;; Every build emits its app namespaces as DCE records — the
-                ;; emitted Scheme plus the vars it references — and reads the
-                ;; prelude as records too, so the same reachability walk that
-                ;; drives --tree-shake also answers, for every build, whether
-                ;; the program can reach the compiler. A shake prunes on that
-                ;; graph; the default keeps every record and takes only the
-                ;; compiler verdict (dce-needs-compiler?).
-                ;;
-                ;; EAGER per-ns accumulation, NOT (apply append (map …)):
-                ;; `map` here is jolt's LAZY map, and the per-ns emit lambdas
-                ;; carry side effects — analysis, cell/gensym allocation,
-                ;; direct-link-defined registration — whose realization order
-                ;; under apply/append is not the list order, so an entry-ns
-                ;; lambda could run before a dependency's (var-routed calls,
-                ;; out-of-order cells). The named let runs strictly in
-                ;; `ordered` order (deps first), matching the loader.
-                (let ((per-ns '()))
-                 (ec-call-with-session (map car ordered) (ei-unit) (lambda ()
-                  (let loopfe ((rest ordered))
-                    (unless (null? rest)
-                      (let* ((nf (car rest))
-                             (ns-lazy? (hashtable-ref lazy-set (car nf) #f))
-                             (src (ei-timed "emit: read source"
-                                    (lambda () (ldr-read-source (cdr nf)))))
-                             (profile-form
-                               (bld-startup-profile-form
-                                 (string-append "namespace " (car nf)))))
-                        ;; Lazy units keep their own top-level defs unlinked
-                        ;; (not added to direct-link-defined) so cross-namespace
-                        ;; calls/reads into them go through 1-ns var-cell-deref
-                        ;; on a 'lazy cell and transparently load the unit on
-                        ;; first use, while pure lazy units keep direct-linking
-                        ;; and inlining active for calls into core/eager units.
-                        ;; Impure lazy units (Tier 1 :include / providers) also
-                        ;; suppress inline-stashing so their side effects are
-                        ;; never bypassed by splicing.
-                        (when (and direct-link? ns-lazy?)
-                          ((var-deref "jolt.backend-scheme" "set-emit-unlinked-defs!") #t)
-                          (when (eq? ns-lazy? 'impure)
-                            (set-direct-link-flag! #f)))
-                        (jolt-enter-file! (cdr nf))   ; name the file on a failure
-                        (bld-seed-name-counters! (car nf) 'emit)
-                        (parameterize ((rdr-source-file (cdr nf)))
+              ;; whole-program param-type fixpoint before per-form emit — runs in
+              ;; release and optimized (the inference modes). JOLT_NO_WP_INFER=1
+              ;; types nothing by it: a documented escape for very large apps where
+              ;; the fixpoint's cost matters; emit then falls back to per-ns inference
+              ;; (run-passes still annotates from explicit ^double/^long hints).
+              (when (or (string=? mode "release") (string=? mode "optimized"))
+                (let ((wp-cached (bld-wp-infer! ordered select
+                                   (and wp-explain? (lambda (s) (set! wp-report s)))
+                                   (lambda (ok?) (set! wp-converged ok?)))))
+                  (for-each (lambda (p) (ei-set-cached! (car p) (cdr p))) wp-cached)))
+              (ei-mark! "whole-program inference")
+              (ei-acc-report!)
+              ;; Every build emits its app namespaces as DCE records — the
+              ;; emitted Scheme plus the vars it references — and reads the
+              ;; prelude as records too, so the same reachability walk that
+              ;; drives --tree-shake also answers, for every build, whether
+              ;; the program can reach the compiler. A shake prunes on that
+              ;; graph; the default keeps every record and takes only the
+              ;; compiler verdict (dce-needs-compiler?).
+              ;;
+              ;; EAGER per-ns accumulation, NOT (apply append (map …)):
+              ;; `map` here is jolt's LAZY map, and the per-ns emit lambdas
+              ;; carry side effects — analysis, cell/gensym allocation,
+              ;; direct-link-defined registration — whose realization order
+              ;; under apply/append is not the list order, so an entry-ns
+              ;; lambda could run before a dependency's (var-routed calls,
+              ;; out-of-order cells). The named let runs strictly in
+              ;; `ordered` order (deps first), matching the loader.
+              (let ((per-ns '()))
+               (ec-call-with-session (map car ordered) (ei-unit) (lambda ()
+                (let loopfe ((rest ordered))
+                  (unless (null? rest)
+                    (let* ((nf (car rest))
+                           (ns-lazy? (hashtable-ref lazy-set (car nf) #f))
+                           (src (ei-timed "emit: read source"
+                                  (lambda () (ldr-read-source (cdr nf)))))
+                           (profile-form
+                             (bld-startup-profile-form
+                               (string-append "namespace " (car nf)))))
+                      ;; Lazy units keep their own top-level defs unlinked
+                      ;; (not added to direct-link-defined) so cross-namespace
+                      ;; calls/reads into them go through 1-ns var-cell-deref
+                      ;; on a 'lazy cell and transparently load the unit on
+                      ;; first use, while pure lazy units keep direct-linking
+                      ;; and inlining active for calls into core/eager units.
+                      ;; Impure lazy units (Tier 1 :include / providers) also
+                      ;; suppress inline-stashing so their side effects are
+                      ;; never bypassed by splicing.
+                      (when (and direct-link? ns-lazy?)
+                        ((var-deref "jolt.backend-scheme" "set-emit-unlinked-defs!") #t)
+                        (when (eq? ns-lazy? 'impure)
+                          (set-direct-link-flag! #f)))
+                      (jolt-enter-file! (cdr nf))   ; name the file on a failure
+                      (bld-seed-name-counters! (car nf) 'emit)
+                      (ei-with-source-file (cdr nf)
+                        (lambda ()
                           ;; RT.load-parity bracket (dyn-binding.ss): the
                           ;; ns's replayed forms run under fresh
                           ;; *warn-on-reflection*/*assert* bindings.
@@ -3946,48 +4037,16 @@
                                     (list
                                       (dce-rec #t #f '() "(jolt-ns-load-vars-pop!)")
                                       (dce-rec #t #f '() profile-form)))
-                                  per-ns)))
-                        (when (and direct-link? ns-lazy?)
-                          ((var-deref "jolt.backend-scheme" "set-emit-unlinked-defs!") #f)
-                          (when (eq? ns-lazy? 'impure)
-                            (set-direct-link-flag! #t)))
-                      (loopfe (cdr rest)))))))
-                  (set! app-ns-sizes
-                    (map (lambda (nf recs) (cons (car nf) (length recs)))
-                         ordered (reverse per-ns)))
-                  (apply append (reverse per-ns))))
-              (lambda ()
-                (set-optimize! #f)
-                (set-guarded-inline-flag! bld-guarded-inline-was)
-                (set-direct-link-flag! #f)
-                ((var-deref "jolt.backend-scheme" "set-direct-link!") #f)
-                ((var-deref "jolt.backend-scheme" "set-emit-unlinked-defs!") #f)
-                ((var-deref "jolt.backend-scheme" "set-source-reg!") #f)
-                ;; restore the DEV-mode emission state, not #f — an in-process
-                ;; build (nREPL, cmd-build without exec) must not turn off tracing
-                ;; for code the session compiles afterwards.
-                ((var-deref "jolt.backend-scheme" "set-trace-frames!") jolt-trace-on?)
-                ;; drop the accumulated direct-link fqn set too — a later
-                ;; in-process build would otherwise bind calls against defs
-                ;; recorded for THIS one. (bld-wp-infer!'s record/protocol
-                ;; seeds self-heal: the next build replaces them wholesale.)
-                ((var-deref "jolt.backend-scheme" "direct-link-reset!"))
-                ((var-deref "jolt.backend-scheme" "set-var-cache!") #f)
-                ;; clear the build unit's record-shapes: the emit pointer still
-                ;; points at this finished build unit, and the direct-ctor emit
-                ;; (make-jrecN) is gated only on shape presence, not direct-link —
-                ;; so a hypothetical in-process build-then-eval would otherwise fire
-                ;; it off stale build-time shapes. Harmless under today's control
-                ;; flow (build XOR eval per process), cheap to make robust.
-                (jolt-wp-set-record-shapes! (ei-unit) (jolt-hash-map))
-                (ei-clear-cached!)
-                ;; the parsed forms the wp walk stashed for this emit walk are
-                ;; done with; a later build re-parses whatever changed.
-                (ei-form-cache-clear!)
-                ;; put the caller's unit back: an in-process build (nREPL) must
-                ;; not leave the session compiling under this build's fresh unit,
-                ;; whose flags are all off (var-cache, source registration).
-                (ei-restore-unit! saved-unit))))))
+                                  per-ns))))
+                      (when (and direct-link? ns-lazy?)
+                        ((var-deref "jolt.backend-scheme" "set-emit-unlinked-defs!") #f)
+                        (when (eq? ns-lazy? 'impure)
+                          (set-direct-link-flag! #t)))
+                    (loopfe (cdr rest)))))))
+                (set! app-ns-sizes
+                  (map (lambda (nf recs) (cons (car nf) (length recs)))
+                       ordered (reverse per-ns)))
+                (apply append (reverse per-ns)))))))
         (define (app-records)
           (let ((records (emit-app-records (wp-select (if tree-shake? live-wp-nodes all-wp-nodes)))))
             (if (or (not wp-filtered)
@@ -4382,15 +4441,16 @@
       (let ((pv (lambda (k) (cadr (assq k params))))
             (use (bld-profile-use)))
         (when use (bld-profile-check! use src))
-        (guard (e ((and use (not (bld-profile-error? e)))
-                   ;; Chez raises when the blocks do not line up, which the
-                   ;; checksum test cannot see: the same text compiled under
-                   ;; other parameters (a --profile-gen release build used by an
-                   ;; --opt one)
-                   (bld-profile-fail! use src
-                     (string-append "its blocks do not line up with the profile's ("
-                                    (if (message-condition? e) (condition-message e) "compile failed")
-                                    "); build with --profile-gen in the same mode as this build"))))
+        (jolt-catch-when
+            (e ((and use (not (bld-profile-error? e)))
+                ;; Chez raises when the blocks do not line up, which the
+                ;; checksum test cannot see: the same text compiled under
+                ;; other parameters (a --profile-gen release build used by an
+                ;; --opt one)
+                (bld-profile-fail! use src
+                  (string-append "its blocks do not line up with the profile's ("
+                                 (if (message-condition? e) (condition-message e) "compile failed")
+                                 "); build with --profile-gen in the same mode as this build"))))
           (sa-compile-file src so
             `((optimize . ,(pv 'optimize-level))
               (inspector-info . ,(pv 'generate-inspector-information))
@@ -4418,7 +4478,8 @@
 ;; bld-block-profile: #f, 'gen, or (paths . digest) for --profile-use, the
 ;; digest of the files' bytes. A pair of strings, so it travels to the compile
 ;; workers inside their job vectors.
-(define bld-block-profile (make-parameter #f))
+(define bld-block-profile
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 (define (bld-profile-gen?) (eq? (bld-block-profile) 'gen))
 (define (bld-profile-use) (let ((p (bld-block-profile))) (and (pair? p) p)))
 (define (bld-profile-tag)
@@ -4682,7 +4743,8 @@
 ;; The mode is resolved once, in jolt.main (CLI flag > deps.edn > JOLT_BOOT /
 ;; JOLT_NO_VFASL > default) and passed down; nothing here re-reads the
 ;; environment, so there is one precedence rule rather than two.
-(define bld-boot-mode (make-parameter 'fast))
+(define bld-boot-mode
+  (sa-make-process-parameter 'fast "a build takes over the process, and its compile workers read it"))
 
 (define (bld-vfasl-disabled?) (eq? (bld-boot-mode) 'plain))
 
@@ -4728,7 +4790,8 @@
 ;; code that rots. test/chez/vfasl-ceiling-test.ss lowers the ceiling and drives
 ;; the whole path against a boot it can build in a second. Nothing in a build
 ;; moves it.
-(define bld-lz4-image-ceiling (make-parameter (expt 2 28)))
+(define bld-lz4-image-ceiling
+  (sa-make-process-parameter (expt 2 28) "a build takes over the process, and its compile workers read it"))
 
 ;; The largest uncompressed size any LZ4 entry of the boot file PATH declares, or
 ;; 0 when it has none. #f when the bytes do not parse as the framing below, which

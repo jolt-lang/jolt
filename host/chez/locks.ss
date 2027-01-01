@@ -66,6 +66,31 @@
 (define-syntax jolt-locks-exit!
   (syntax-rules ()
     ((_) (set-virtual-register! 7 (fx- (virtual-register 7) 1)))))
+;; Two more things count as a lock for whoever asks to switch or park, each in a unit of
+;; its own, so that it can be told from one: 20 bits of the register to a kind.
+;;
+;; A foreign callback's body (java/ffi.ss jolt-ffi-callable-body), 2^20: C frames sit
+;; under it. But a program can live in one, as everything a GUI's main loop calls does,
+;; and what is refused only in the middle of the runtime's own work must not be refused
+;; there for ever. jolt-locks-here leaves the callbacks out.
+;;
+;; A hold, 2^40: a stretch of the runtime's own code that has no lock to say so, from the
+;; claim of a task to its settling, or a worker's whole loop (rt.ss jolt-held).
+(define-syntax jolt-callback-enter!
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx+ (virtual-register 7) #x100000)))))
+(define-syntax jolt-callback-exit!
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx- (virtual-register 7) #x100000)))))
+(define-syntax jolt-hold-enter!
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx+ (virtual-register 7) #x10000000000)))))
+(define-syntax jolt-hold-exit!
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx- (virtual-register 7) #x10000000000)))))
+(define-syntax jolt-locks-here
+  (syntax-rules () ((_) (fxlogand (virtual-register 7) #xFFFFF00000FFFFF))))
+;; Of a count read before: is a hold in it, and what is left of it without one.
+(define-syntax jolt-count-held?
+  (syntax-rules () ((_ lv) (fx>=? lv #x10000000000))))
+(define-syntax jolt-count-unheld
+  (syntax-rules () ((_ lv) (fxlogand lv #xFFFFFFFFFF))))
 
 ;; --- winds an interrupt cannot split -------------------------------------------
 ;; run-interruptible leaves its body by jumping out of a timer interrupt, and a
@@ -247,6 +272,38 @@
        (unless got (jolt-locks-exit!))
        got))))
 (define (jolt-unlock! mu) (mutex-release mu) (jolt-locks-exit!))
+;; --- a monitor for a moment ---------------------------------------------------
+;; (monitor-quick m e): E with nobody else under the monitor M, or #f when somebody is.
+;; A monitor is otherwise entered by its owner's identity, under a wind that lets go of it
+;; whatever becomes of the body (java/concurrency.ss), and that costs more than a byte read
+;; from a buffer does. Here the owner word holds #t, which is nobody, and there is no
+;; wind: the lock count holds off the preemption, the interrupt, the kill and the limit
+;; error, each of which an event check in E could deliver. So E must be short, and may not
+;; raise, wait, enter a monitor or reach the program's code. park-lock-check.ss reads the
+;; procedures a stream call runs here (java/stream-lock.ss) and fails on one that could.
+;;
+;; A contender finds the word taken, marks it and waits, as for any owner. Then the
+;; compare-and-swap that frees the word fails, and monitor-quick-exit! wakes it.
+(define-syntax monitor-quick
+  (syntax-rules ()
+    ((_ m0 e)
+     (let ((m m0))
+       (set-virtual-register! 7 (sa-ufx+ (virtual-register 7) 1))
+       (if (sa-uvector-cas! m (monitor-word-slot) #f #t)
+           (let ((r (begin (memory-order-acquire) e)))
+             (memory-order-release)
+             (if (sa-uvector-cas! m (monitor-word-slot) #t #f)
+                 (set-virtual-register! 7 (sa-ufx- (virtual-register 7) 1))
+                 (monitor-quick-exit! m))
+             r)
+           (begin (set-virtual-register! 7 (sa-ufx- (virtual-register 7) 1)) #f))))))
+;; Where a monitor has its owner word, and the owner's count. Syntax, so that Chez
+;; open-codes the access.
+(define-syntax monitor-word-slot (syntax-rules () ((_) 1)))
+(define-syntax monitor-count-slot (syntax-rules () ((_) 2)))
+;; And where a stream's has whether a close went past its owner (concurrency.ss
+;; monitor-pass!).
+(define-syntax monitor-passed-slot (syntax-rules () ((_) 8)))
 
 ;; --- the invariant, checked where it can be broken ---------------------------
 ;; (jolt-locks-assert-none! who) — raise unless this carrier holds no counted
@@ -279,7 +336,7 @@
       (error who
         (string-append
          "a fiber cannot leave the CPU while its carrier holds a counted lock ("
-         (number->string n)
+         (number->string (fx+ (fxlogand n #xFFFFF) (fxlogand (fxsrl n 20) #xFFFFF) (fxsrl n 40)))
          " held). Commit under the lock and switch outside it — jolt-lock-wait,"
          " host/chez/locks.ss. A foreign callback's body counts as one (java/ffi.ss"
          " jolt-ffi-callable-body), so a callback that C calls on a fiber cannot park.")))))
@@ -433,21 +490,19 @@
 ;; TIMED_WAITING while it is in a condition wait (below), BLOCKED while it waits to
 ;; enter a monitor (java/concurrency.ss), nothing — RUNNABLE — otherwise. Another
 ;; thread reads it by the thread's id. The box is made on a thread's first wait and
-;; found again through a thread parameter; the parameter carries the owning id
-;; because a forked thread inherits it. Writing it costs a box store on a wait that
+;; found again through a thread parameter. Writing it costs a box store on a wait that
 ;; is about to block anyway. A fiber never waits here; its state is the fiber
 ;; layer's to report (jolt-thread-state-hook, java/concurrency.ss).
 (define thread-state-boxes (make-eqv-hashtable))          ; thread id -> box
 (define thread-state-mu (make-mutex))
-(define thread-state-cell (make-thread-parameter #f))     ; (thread id . box)
+(define thread-state-cell (sa-make-fresh-parameter #f))
 (define (thread-state-box)
-  (let ((c (thread-state-cell)) (id (get-thread-id)))
-    (if (and (pair? c) (eqv? (car c) id))
-        (cdr c)
-        (let ((b (box #f)))
-          (jolt-with-mutex thread-state-mu (hashtable-set! thread-state-boxes id b))
-          (thread-state-cell (cons id b))
-          b))))
+  (or (thread-state-cell)
+      (let ((b (box #f)))
+        (jolt-with-mutex thread-state-mu
+          (hashtable-set! thread-state-boxes (get-thread-id) b))
+        (thread-state-cell b)
+        b)))
 ;; The recorded state of thread ID — WAITING, TIMED_WAITING or BLOCKED — or #f.
 (define (thread-wait-state id)
   (let ((b (jolt-with-mutex thread-state-mu (hashtable-ref thread-state-boxes id #f))))
@@ -605,9 +660,18 @@
   (sealed #t))
 (define (jolt-make-cv) (make-jolt-cv (make-condition) '() 0))
 
-;; Called by the fiber about to park, inside decide, with mu held.
+;; Called by the fiber about to park, inside decide, with mu held; and for one whose
+;; wait ended without a wake, which cv would otherwise keep reachable until the next.
 (define (jolt-cv-register! cv f)
   (jolt-cv-fibers-set! cv (cons f (jolt-cv-fibers cv))))
+(define (jolt-cv-unregister! cv f)
+  (jolt-cv-fibers-set! cv (remq f (jolt-cv-fibers cv))))
+;; (jolt-cv-wake-fiber! cv f) — resume F if it still waits on cv, with mu held: for a
+;; deadline that is F's own, and no news to the others.
+(define (jolt-cv-wake-fiber! cv f)
+  (when (memq f (jolt-cv-fibers cv))
+    (jolt-cv-unregister! cv f)
+    (sa-fiber-resume f)))
 
 ;; (jolt-cv-wake! cv) — call with mu HELD, after changing the state decide reads.
 ;; The replacement for a bare condition-broadcast on any condition a fiber can wait
@@ -634,7 +698,7 @@
       (jolt-cv-fibers-set! cv '())
       (for-each sa-fiber-resume fs))))
 
-;; (jolt-cv-signal-one! cv) — wake exactly ONE thread waiting on cv, with mu held.
+;; (jolt-cv-signal-one! cv) — wake exactly ONE waiter of cv, with mu held.
 ;;
 ;; The narrow counterpart of jolt-cv-wake!, for a condition that carries a QUEUE of
 ;; interchangeable items to a crowd of interchangeable waiters: one item arrives,
@@ -642,20 +706,17 @@
 ;; that (java/concurrency.ss), plus the object monitor's entry condition
 ;; (monitor-claim-slow! there makes each new owner signal the next).
 ;;
-;; The two preconditions, both of which that condition meets and neither of which
-;; the caller can be trusted to remember, so they are stated where the call is:
-;;
-;;   NO FIBER MAY WAIT ON cv. There is no fiber half here — a parked fiber is on
-;;   the fiber list, which this does not read, so signalling would leave it parked. The executor's
-;;   workers are threads, and jolt-condition-wait REFUSES on a fiber, so the pool
-;;   cannot acquire a fiber waiter by accident; the pool's other waiters (its
-;;   awaitTermination, which a fiber can reach) wait on a second condition of their
-;;   own and are woken with jolt-cv-wake!.
+;; The precondition, which both conditions meet and no caller can be trusted to
+;; remember, so it is stated where the call is:
 ;;
 ;;   EVERY WAITER MUST WANT THE SAME THING. Broadcast is the default for the reason
 ;;   given above — when the state is true for only one waiter, the waker cannot pick
 ;;   which — and a signal here is right only because they are all waiting for "a
 ;;   task, any task", so the one that wakes can always use what arrived.
+;;
+;; A parked fiber is as good a taker as a blocked thread (a pool's workers are fibers
+;; when its ThreadFactory makes virtual threads), and is resumed when there is one:
+;; the one that parked last, which the list gives without a walk.
 ;;
 ;; What it buys, measured on the pool it was written for: an enqueue used to
 ;; broadcast, so a pool with 130 idle workers woke all 130 for one task, 129 of
@@ -664,7 +725,9 @@
 ;; needs for the same work from 134 threads to 7. Reference JVM Clojure dispatches
 ;; the same task in 5.2us.
 (define (jolt-cv-signal-one! cv)
-  (unless (fx=? 0 (jolt-cv-threads cv)) (condition-signal (jolt-cv-cond cv))))
+  (let ((fs (jolt-cv-fibers cv)))
+    (cond ((pair? fs) (jolt-cv-fibers-set! cv (cdr fs)) (sa-fiber-resume (car fs)))
+          ((fx>? (jolt-cv-threads cv) 0) (condition-signal (jolt-cv-cond cv))))))
 
 ;; A mono-millis deadline -> the time left until it, as the time-duration Chez's
 ;; condition-wait takes for a relative timeout. Relative and not an absolute
@@ -718,7 +781,7 @@
       (sleep (ms->duration ms))))
 
 (define (jolt-cv-wait mu cv deadline decide)
-  (jolt-cv-wait/ibox mu cv deadline decide #f #f))
+  (jolt-cv-wait/ibox mu cv deadline decide #f #f #f))
 
 ;; The wait itself. ibox is the caller's interrupt box, or #f for a wait that is
 ;; NOT interruptible — which is the default and what jolt-cv-wait above passes,
@@ -733,7 +796,9 @@
 ;; promise or a settled future runs decide once and returns. That cost a settled
 ;; deref 1.15x against a 1.1x ceiling (release binary, A/B/A). Threaded through,
 ;; the fast path is an `(if ibox ...)` that falls through (jolt-a0f1).
-(define (jolt-cv-wait/ibox mu cv deadline decide ibox who)
+;;
+;; SETTLES? is jolt-cv-await-settled's: decide is asked ahead of the flag.
+(define (jolt-cv-wait/ibox mu cv deadline decide ibox who settles?)
   ;; The deadline wake is registered only for a fiber; a thread waits on cv with
   ;; the deadline itself. It is cancelled as the wait ends, however it ends, so a
   ;; timed deref answered in a millisecond does not leave its wake — and, through
@@ -760,12 +825,12 @@
                            (v (raise-continuable e)))
                       (when pending? (set! timer (arm)))
                       v))
-                  (lambda () (jolt-cv-wait/park mu cv deadline decide ibox who)))))
+                  (lambda () (jolt-cv-wait/park mu cv deadline decide ibox who settles?)))))
         (jolt-timer-cancel! timer)
         r)
-      (jolt-cv-wait/park mu cv deadline decide ibox who)))
+      (jolt-cv-wait/park mu cv deadline decide ibox who settles?)))
 
-(define (jolt-cv-wait/park mu cv deadline decide ibox who)
+(define (jolt-cv-wait/park mu cv deadline decide ibox who settles?)
   (jolt-fiber-may-park! who)
   ;; The (mu . cv) this wait is findable by while it is willing to be interrupted,
   ;; or #f. It lives OUT here and not inside the thunk below because jolt-lock-wait
@@ -781,7 +846,7 @@
         ;; next wake.
         (let ((f (jolt-current-fiber)))
           (jolt-with-mutex mu
-            (jolt-cv-fibers-set! cv (remq f (jolt-cv-fibers cv)))
+            (jolt-cv-unregister! cv f)
             (when entry (jolt-interrupt-wait-remove! ibox entry))))
         (set! entry #f))
        (()
@@ -793,11 +858,11 @@
           ;; same check covers every wake for nothing extra. The read CLEARS, which
           ;; is java.lang.Thread's own rule: "the interrupted status is cleared and
           ;; an InterruptedException is thrown."
-          (when ibox
-            (when (unbox ibox)
-              (set-box! ibox #f)
-              (when entry (jolt-interrupt-wait-remove! ibox entry) (set! entry #f))
-              (jolt-interrupted-throw! who)))
+          ;;
+          ;; A wait that SETTLES asks decide first, and the flag only when it would
+          ;; have to go on waiting (the else arm below).
+          (when (and ibox (not settles?) (unbox ibox))
+            (let ((e entry)) (set! entry #f) (jolt-cv-interrupted! ibox e who)))
           (let ((r (if entry
                        ;; REGISTERED. decide throws on its own account (a failed
                        ;; agent is the live case), so that exit has to deregister
@@ -811,12 +876,12 @@
                        ;; the report would name this wait instead.
                        (with-exception-handler
                          (lambda (e) (jolt-interrupt-wait-remove! ibox entry) (raise-continuable e))
-                         (lambda () (decide (and deadline (jolt-deadline-due? deadline)))))
+                         (lambda () (decide (jolt-cv-timed-out? deadline ibox))))
                        ;; NOT REGISTERED — nothing to clean up, so decide runs with
                        ;; nothing wrapped around it. This is the arm every
                        ;; non-interruptible wait takes, and the one a wait that
                        ;; answers on its first run takes.
-                       (decide (and deadline (jolt-deadline-due? deadline))))))
+                       (decide (jolt-cv-timed-out? deadline ibox)))))
             (cond
               ((not (eq? r jolt-cv-again))
                (when entry (jolt-interrupt-wait-remove! ibox entry) (set! entry #f))
@@ -828,15 +893,13 @@
                ;; interrupter sets the flag BEFORE it reads the registry, so either
                ;; it found us, and its wake is already on its way to a mutex we
                ;; still hold, or it did not and its flag is set for this read.
-               (when (and ibox (not entry))
-                 (let ((e (cons mu cv)))
-                   (set! entry e)
-                   (jolt-interrupt-wait-add! ibox e)
-                   (when (unbox ibox)
-                     (set-box! ibox #f)
-                     (jolt-interrupt-wait-remove! ibox e)
-                     (set! entry #f)
-                     (jolt-interrupted-throw! who))))
+               (when ibox
+                 (unless entry
+                   (let ((e (cons mu cv)))
+                     (set! entry e)
+                     (jolt-interrupt-wait-add! ibox e)))
+                 (when (unbox ibox)
+                   (let ((e entry)) (set! entry #f) (jolt-cv-interrupted! ibox e who))))
                (cond
                  ((jolt-current-fiber)
                   => (lambda (f)
@@ -974,6 +1037,16 @@
 ;; "the interrupted status is cleared and an InterruptedException is thrown."
 (define (jolt-interrupt-take! b) (and (unbox b) (begin (set-box! b #f) #t)))
 
+;; ...out of a wait on a condition, whose registration ENTRY, or #f, ends with it.
+(define (jolt-cv-interrupted! ibox entry who)
+  (set-box! ibox #f)
+  (when entry (jolt-interrupt-wait-remove! ibox entry))
+  (jolt-interrupted-throw! who))
+;; Is a round of a wait to be told its time is up? Not with the flag set: a wait that is
+;; both is an interrupted one, as on the JVM.
+(define (jolt-cv-timed-out? deadline ibox)
+  (and deadline (not (and ibox (unbox ibox))) (jolt-deadline-due? deadline)))
+
 (define (jolt-interrupted-throw! who)
   (if (procedure? who)
       (who)
@@ -991,7 +1064,22 @@
 ;; interrupt is another exception (a pipe's InterruptedIOException) passes a
 ;; procedure that raises it.
 (define (jolt-cv-wait-interruptibly who mu cv deadline decide)
-  (jolt-cv-wait/ibox mu cv deadline decide (current-interrupt-box) who))
+  (jolt-cv-wait/ibox mu cv deadline decide (current-interrupt-box) who #f))
+
+;; (jolt-cv-await-settled who mu cv deadline decide)
+;;
+;; The same for what, once so, stays so: a Future's result, a thread's end, a pool's.
+;; Each round asks DECIDE first, so an answer that is there is given whatever the flag
+;; says, which is left set: FutureTask.get, Thread.join and awaitTermination on the JVM.
+;; Asking first takes only mu, so it may be done where a wait may not
+;; (jolt-fiber-may-park!). With WHO #f no interrupt ends the wait (CompletableFuture.join).
+;;
+;; Not for a latch, a permit or a queue, whose waits begin with the flag there.
+(define (jolt-cv-await-settled who mu cv deadline decide)
+  (let ((r (jolt-with-mutex mu (decide #f))))
+    (if (eq? r jolt-cv-again)
+        (jolt-cv-wait/ibox mu cv deadline decide (and who (current-interrupt-box)) who #t)
+        r)))
 
 ;; --- what a blocked context is waiting for -----------------------------------
 ;; A namespace load can wait on work it started: an install namespace's top level

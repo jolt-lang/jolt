@@ -90,7 +90,8 @@ sum: 10
 greet-default: greet:default
 greet-loud: greet:loud
 greet-soft: greet:soft
-boot-threads: :ran :ran'
+boot-threads: :ran :ran
+once: 3 1'
 if [ "$got" != "$want" ]; then
   echo "  FAIL: binary output mismatch"
   echo "--- want ---"; echo "$want"
@@ -196,6 +197,46 @@ done
 if [ "$("$tcapp/bin")" != built ]; then
   echo "  FAIL: the warning-only app's binary"; exit 1
 fi
+# The check goes by the program's own definitions too, in whichever namespace they are. A
+# call one of them rules out fails the build, unless that can change as the program runs:
+# its calls go through vars, or it runs code the build does not see. Then it warns.
+cat > "$tcapp/src/tc/lib.clj" <<'TCLIB'
+(ns tc.lib)
+(defprotocol Shape (area [s]))
+(defrecord Sq [^double w] Shape (area [_] (* w w)))
+(defn half [x] (/ x 2))
+TCLIB
+cat > "$tcapp/src/tc/core.clj" <<'TCOWN'
+(ns tc.core (:require [tc.lib :as lib]))
+(defn arg [] (lib/half "4"))
+(defn arity [] (lib/half 4 2))
+(defn field [] (lib/->Sq :wide))
+(defn method [] (lib/area 4))
+(defn -main [& code] (println (lib/half 4) (lib/area (lib/->Sq 3))))
+TCOWN
+if tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" 2>&1)"; then
+  echo "  FAIL: jolt build accepted a call its own definitions rule out"; exit 1
+fi
+case "$tcout" in
+  *'analyze/type-error'*'`tc.lib/half` requires a number (tc/lib.clj:4 passes it to `/`), but argument 1 ("4") is a string'*core.clj:2:14*) ;;
+  *) echo "  FAIL: a call its own definitions rule out failed the build with the wrong report:"; echo "$tcout"; exit 1 ;;
+esac
+for tcopen in --no-direct-link ""; do
+  if [ -z "$tcopen" ]; then
+    sed 's/(println/(run! load-string code) (println/' "$tcapp/src/tc/core.clj" > "$tcapp/open.clj"
+    mv "$tcapp/open.clj" "$tcapp/src/tc/core.clj"
+  fi
+  if ! tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" $tcopen 2>&1)"; then
+    echo "  FAIL: a program whose definitions can change did not build ($tcopen)"; echo "$tcout"; exit 1
+  fi
+  tcn="$(printf '%s\n' "$tcout" | grep -c 'core.clj:[2-5]:[0-9]*: warning: .*so this call always throws')"
+  if [ "$tcn" != 4 ]; then
+    echo "  FAIL: it was given $tcn warnings, not 4 ($tcopen)"; echo "$tcout"; exit 1
+  fi
+  if [ "$("$tcapp/bin")" != "2 9.0" ]; then
+    echo "  FAIL: its binary ($tcopen)"; exit 1
+  fi
+done
 rm -rf "$tcapp"
 
 # The cross-ns app.core -> app.util/shout reference is direct-linked in the plain
@@ -265,7 +306,7 @@ fi
 # that local and route no "append"/"toString" on it through the jhost method table.
 # The negative grep anchors the method name right after the target so unrelated
 # record-method-dispatch lines elsewhere in the closure cannot false-positive.
-if ! appsrc "$out.build" | grep -qF '(sb-append! sb (sb-piece'; then
+if ! appsrc "$out.build" | grep -qF '(sb-append! sb (sb-object-piece'; then
   echo "  FAIL: sb-target .append did not lower to the inline sb-append!"; exit 1
 fi
 if ! appsrc "$out.build" | grep -qF '(sb-str sb)'; then
@@ -355,15 +396,15 @@ fi
 # the binding split and never rejoin. The first three lines print the compiled
 # read and the var-cell read of the SAME var; before the fix the left half stayed
 # nil/:original in a built binary while the right half moved, and only in a built
-# binary. fn-direct pins the other half of the closed world, unchanged: an
-# inlined direct CALL keeps the body it was compiled with, and ^:redef opts out.
+# binary. fn-direct is the call: the program holds root-fn's var, so its calls read it
+# rather than a body copied in at compile time.
 got_vr="$(cd / && "$out" --varroot 2>&1)"
 # grep per line, not one equality: -main prints its unconditional output around
 # these, exactly as the --redef check above works around.
 for line in 'same-ns: :set / :set' \
             'cross-ns: :set / :set' \
             'fn-value: :patched / :patched' \
-            'fn-direct: :original' \
+            'fn-direct: :patched' \
             'with-redefs: :bound' \
             'after-redefs: :set'; do
   if ! printf '%s\n' "$got_vr" | grep -qxF "$line"; then
@@ -636,6 +677,7 @@ printf '{:paths ["src"]}\n' > "$nsl_app/deps.edn"
 cat > "$nsl_app/src/nsl/core.clj" <<'NSL_EOF'
 (ns nsl.core "doc" (:load "core_extra") (:load "clause_uses") (:load "clause_later"))
 (load "core_top" "more/nested")
+(defmacro here [] *file*)
 (declare sib-declared)
 (load "sib_zero" "sib_uses" "sib_later")
 ;; defined after the loads: code in the loaded files still means core's
@@ -645,14 +687,19 @@ cat > "$nsl_app/src/nsl/core.clj" <<'NSL_EOF'
   (println "top:" (top-helper) (uses-core-second [1 2]) (later-in-extra))
   (println "nested:" (nested-helper) (str/upper-case "required by a loaded file") (second [1 2]))
   (println "siblings:" (sib-uses-first [1 2]) (sib-uses-both) (sib-uses-declared) (first [1 2]) (sib-both))
-  (println "clauses:" (clause-uses-last [1 2]) (last [1 2])))
+  (println "clauses:" (clause-uses-last [1 2]) (last [1 2]))
+  (println "files:" (here) (sib-here) (= (class sib-r1) (class sib-r2)) (instance? Runnable sib-r1)))
 NSL_EOF
 # Files named by one load form share the outer file's form ordinal, so what tells
 # them apart is their order: a later sibling's def is not visible to an earlier one,
 # while an earlier sibling's, or one the outer file declared first, stays visible.
+# A macro expands under the *file* of the file its use is in, and two reifies at one
+# line and column are two classes when they are in two files.
 cat > "$nsl_app/src/nsl/sib_zero.clj" <<'NSL_EOF'
 (in-ns 'nsl.core)
+(def sib-r1 (reify Object (toString [_] "one")))
 (defn sib-both [] :zero)
+(defn sib-here [] (here))
 NSL_EOF
 cat > "$nsl_app/src/nsl/sib_uses.clj" <<'NSL_EOF'
 (in-ns 'nsl.core)
@@ -662,6 +709,7 @@ cat > "$nsl_app/src/nsl/sib_uses.clj" <<'NSL_EOF'
 NSL_EOF
 cat > "$nsl_app/src/nsl/sib_later.clj" <<'NSL_EOF'
 (in-ns 'nsl.core)
+(def sib-r2 (reify Runnable (run [_])))
 (defn first [_] :shadow-first)
 (defn sib-both [] :later)
 (defn sib-declared [] :declared)
@@ -698,7 +746,8 @@ nsl_want='helper: 40 doc
 top: 10 2 50
 nested: :deep REQUIRED BY A LOADED FILE :shadow
 siblings: 1 :later :declared :shadow-first :later
-clauses: 2 :shadow-last'
+clauses: 2 :shadow-last
+files: nsl/core.clj nsl/sib_zero.clj false false'
 if ! nsl_build="$(JOLT_PWD="$nsl_app" "$jolt" build -m nsl.core -o "$nsl_app/bin" 2>&1)"; then
   echo "  FAIL: an app with loaded files did not build:"; echo "$nsl_build"; exit 1
 fi
@@ -767,19 +816,22 @@ cat > "$mfn_app/src/mf/util.clj" <<'MFN_EOF'
 (defn fwd-second [coll] (second coll))
 
 ;; a macro defined more than once: each use expands with the version above it,
-;; in this file and in the one it loads; and a fn that becomes a macro is called
-;; as a fn until then
+;; in this file and in the one it loads; a fn that becomes a macro is called as a
+;; fn until then, and a macro that becomes a fn expands until then
 (defmacro ver [] 1)
 (defn ver-first [] (ver))
 (defmacro ver [] 2)
 (defn turns-macro [] :fn)
 (def before-macro (turns-macro))
 (defmacro turns-macro [] :macro)
+(defmacro turns-fn [] :macro)
+(defn before-fn [] (turns-fn))
+(defn turns-fn [] :fn)
 
 (load "util_extra")
 
 (defmacro ver [] 3)
-(defn vers [] [(ver-first) (ver-loaded) (ver) before-macro (turns-macro)])
+(defn vers [] [(ver-first) (ver-loaded) (ver) before-macro (turns-macro) (before-fn) (turns-fn)])
 
 ;; ...and after it: the ns-local redefinition and the loaded helper both win
 (defn after-load [req] [(second req) (extra-helper 4)])
@@ -824,7 +876,7 @@ for mfn_i in 1 2; do
     echo "--- jolt run --"; echo "$want_mfn"; exit 1
   fi
   for line in 'mfn-second: 8' 'mfn-after:  [{:req K, :seen-second true} 40]' \
-              'mfn-macro:  [1 2 3 :fn :macro]'; do
+              'mfn-macro:  [1 2 3 :fn :macro :macro :fn]'; do
     if ! printf '%s' "$got_mfn" | grep -qF "$line"; then
       echo "  FAIL: (load)ed redefinition (build $mfn_i) — want '$line'"
       echo "--- got ----"; echo "$got_mfn"; exit 1
@@ -1107,6 +1159,26 @@ if ! printf '%s' "$boom_err" | tr '\n' '|' \
   exit 1
 fi
 
+# A program that replaces its own defs, with with-redefs or alter-var-root, answers as it
+# does under `jolt run`: no call keeps the type, the copied body or the constructor of
+# the first definition.
+echo "build smoke: with-redefs in a release build"
+redefs_app="$root/test/chez/redefs-app"
+for redefs in "core" "core --no-direct-link" "by-value"; do
+  set -- $redefs
+  redefs_out="$(dirname "$out")/redefs-bin-$1${2:-}"
+  if ! JOLT_PWD="$redefs_app" "$jolt" build -m "app.$1" -o "$redefs_out" ${2:-} >/dev/null 2>&1; then
+    echo "  FAIL: redefs-app build of $redefs exited non-zero"; exit 1
+  fi
+  redefs_want="$(cat "$redefs_app/$1.txt")"
+  redefs_got="$(cd "$redefs_app" && "$redefs_out" 2>&1)"
+  if [ "$redefs_got" != "$redefs_want" ]; then
+    echo "  FAIL: a build of $redefs does not follow a redefinition"
+    echo "--- want ---"; echo "$redefs_want"; echo "--- got ----"; echo "$redefs_got"
+    exit 1
+  fi
+done
+
 # A pure-fn fold must not discard a throwing op. scalar-replace folds
 # (:a {:a 1 :b (/ 1 0)}) -> 1 under --opt --direct-link, dropping the sibling;
 # / (and quot/rem/mod/even?/odd?) are NOT pure, so the divisor still evaluates,
@@ -1190,9 +1262,29 @@ if ! JOLT_PWD="$rec_hint_app" "$jolt" build -m app.core -o "$rec_hint_out" --opt
   echo "  FAIL: rec-hint --opt build exited non-zero"; exit 1
 fi
 rec_hint_got="$(cd "$rec_hint_app" && "$rec_hint_out" 2>&1)"
-rec_hint_want="$(printf '1\nnil\nnil\n9\nfalse\ntrue\n25\n[:a 2.0]\n:fn\n:sp\n[:m 2.0 4]\n[7 :w :z]\n[7 4.0 nil]\n[7 4.0 6]\n7 25.0')"
+rec_hint_want="$(printf '1\nnil\nnil\n9\nfalse\ntrue\n25\n[:a 2.0]\n:fn\n:sp\n[:m 2.0 4]\n[7 :w :z]\n[7 4.0 nil]\n[7 4.0 6]\n5 nil nil 2\nfalse 6 9 :sw\n7 25.0')"
 if [ "$rec_hint_got" != "$rec_hint_want" ]; then
   echo "  FAIL: a ^Record hint taken as proof of the value — got \`$rec_hint_got\`, want \`$rec_hint_want\`"; exit 1
+fi
+
+# A class name means what its namespace maps it to: constructors, statics,
+# instance?, extend, hints and a macro's own names pick the imported type where
+# another namespace has one of the same simple name. The names are resolved as the
+# app is compiled, so the binary is checked beside `jolt run`; the lines are what
+# reference Clojure prints.
+sn_app="$root/test/chez/same-name-app"
+sn_out="$(dirname "$out")/same-name-bin"
+sn_want="$(cat "$sn_app/expected.txt")"
+sn_run="$(cd "$sn_app" && JOLT_PWD="$sn_app" "$joltabs" run -m app.core 2>&1)"
+if [ "$sn_run" != "$sn_want" ]; then
+  echo "  FAIL: same-named types under jolt run"; echo "$sn_run" | diff "$sn_app/expected.txt" -; exit 1
+fi
+if ! JOLT_PWD="$sn_app" "$jolt" build -m app.core -o "$sn_out" --opt >/dev/null 2>&1; then
+  echo "  FAIL: same-name --opt build exited non-zero"; exit 1
+fi
+sn_got="$(cd / && "$sn_out" 2>&1)"
+if [ "$sn_got" != "$sn_want" ]; then
+  echo "  FAIL: same-named types in a binary"; echo "$sn_got" | diff "$sn_app/expected.txt" -; exit 1
 fi
 
 # A body the inline pass splices into its callers keeps what the fn it came
@@ -1427,7 +1519,10 @@ dr_want='42
 olleh!
 3
 shout-value
-[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]'
+[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]
+[[:private 1] [:cljc 2] [:clj 3]]
+clojure.lang.Var
+[olleh! [:private 1] [:cljc 2] [:clj 3]]'
 if [ "$got_dr" != "$dr_want" ]; then
   echo "  FAIL: built data-reader output mismatch"
   echo "--- want ---"; echo "$dr_want"
@@ -1564,9 +1659,10 @@ fi
 # -main is user code after the load, so both the CLI's `run -m` and a built
 # binary's launcher run it under clojure.main's compiler-flag frame: a set! in
 # -main is legal and reads back. Before the fix both threw "Can't
-# change/establish root binding".
+# change/establish root binding". The namespaces load under it as well: a top-level
+# set! of *print-length* ran from source and failed the build.
 efapp="$root/test/chez/entry-flags-app"
-efwant="ENTRY-FLAGS true false"
+efwant="ENTRY-FLAGS true false [3 eflags.lib] (0 1 2 ...) eflags.other :refused"
 got_ef_src="$(cd "$efapp" && JOLT_PWD="$efapp" "$joltabs" run -m eflags.main 2>&1 | tail -1)"
 if [ "$got_ef_src" != "$efwant" ]; then
   echo "  FAIL: (set! *warn-on-reflection* …) in -main from source — want \`$efwant\`, got \`$got_ef_src\`"; exit 1
@@ -1578,6 +1674,10 @@ fi
 got_ef_bin="$(cd / && "$efout" 2>&1 | tail -1)"
 if [ "$got_ef_bin" != "$efwant" ]; then
   echo "  FAIL: (set! *warn-on-reflection* …) in -main in a built binary — want \`$efwant\`, got \`$got_ef_bin\`"; exit 1
+fi
+# a root the top level changed shows in -main too, as in a jar java starts
+if ! (cd / && "$efout" 2>&1) | grep -qxF "ROOT [[#]]"; then
+  echo "  FAIL: alter-var-root of an entry var at a binary's start does not reach -main"; exit 1
 fi
 
 # A built binary must have the vendored babashka.fs (via jolt.fs) available and
@@ -1818,17 +1918,18 @@ if [ "$got_pmb" != "member: pm:UTC 7 pq:UTC" ]; then
 fi
 
 # Every other way a program names a class: a constructor call (Class. ...), inside a
-# set literal, inside metadata, and in (Class/forName "..."). A provider each, since
-# one spelling alone would pull a shared one in for the others.
+# set literal, inside metadata, and in (Class/forName "...") with a slash or a dot. A
+# provider each, since one spelling alone would pull a shared one in for the others.
 echo "build smoke: provider of a class named by (Class. ...), in a set, in metadata, by Class/forName"
 ctp_app="$(mktemp -d)/ctp-app"
 mkdir -p "$ctp_app/src/ctp" "$ctp_app/lib/src/provct"
 echo '{:paths ["src"] :deps {local/provct {:local/root "lib"}}}' > "$ctp_app/deps.edn"
 cat > "$ctp_app/lib/deps.edn" <<'CTP_EOF'
 {:paths ["src"] :jolt/provides {provct.dot ["com.example.CtDot"] provct.set ["com.example.CtSet"]
-                                provct.meta ["com.example.CtMeta"] provct.forname ["com.example.CtForname"]}}
+                                provct.meta ["com.example.CtMeta"] provct.forname ["com.example.CtForname"]
+                                provct.dotname ["com.example.CtDotname"] provct.callname ["com.example.CtCallname"]}}
 CTP_EOF
-for ctp in Dot Set Meta Forname; do
+for ctp in Dot Set Meta Forname Dotname Callname; do
   ctp_ns="$(echo "$ctp" | tr 'A-Z' 'a-z')"
   cat > "$ctp_app/lib/src/provct/$ctp_ns.clj" <<CTP_EOF
 (ns provct.$ctp_ns)
@@ -1844,7 +1945,9 @@ cat > "$ctp_app/src/ctp/core.clj" <<'CTP_EOF'
            (t #(com.example.CtDot.))
            (t #(first #{(new com.example.CtSet)}))
            (t #(:a (meta ^{:a (new com.example.CtMeta)} [1])))
-           (t #(.getName (Class/forName "com.example.CtForname")))))
+           (t #(.getName (Class/forName "com.example.CtForname")))
+           (t #(.getName (. Class forName "com.example.CtDotname")))
+           (t #(.getName (. java.lang.Class (forName "com.example.CtCallname"))))))
 CTP_EOF
 ctp_out="$(dirname "$out")/ctp-bin"
 if ! JOLT_PWD="$ctp_app" "$jolt" build -m ctp.core -o "$ctp_out" >"$ctp_out.log" 2>&1; then
@@ -1852,8 +1955,9 @@ if ! JOLT_PWD="$ctp_app" "$jolt" build -m ctp.core -o "$ctp_out" >"$ctp_out.log"
 fi
 got_ctp="$(cd / && "$ctp_out" 2>&1)"
 rm -rf "$(dirname "$ctp_app")"
-if [ "$got_ctp" != "named: dot set meta com.example.CtForname" ]; then
-  echo "  FAIL: a class-spelling provider missing from the binary — want 'named: dot set meta com.example.CtForname', got \`$got_ctp\`"; exit 1
+want_ctp="named: dot set meta com.example.CtForname com.example.CtDotname com.example.CtCallname"
+if [ "$got_ctp" != "$want_ctp" ]; then
+  echo "  FAIL: a class-spelling provider missing from the binary — want '$want_ctp', got \`$got_ctp\`"; exit 1
 fi
 
 # Two providers no class name in the entry leads to. A runtime method can answer a

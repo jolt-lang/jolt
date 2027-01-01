@@ -9,8 +9,8 @@
 ;; buffer; a single-byte read fills the port's buffer first. After read!
 ;; answers 0 (the end), a later read calls read! again (Chez s/io.ss
 ;; binary-custom-port-get-some). Slot 5 of the in-stream state holds the zin
-;; record, which marks the stream for class, instance? and the method overrides
-;; at the end of this file. Those take arguments as zip-base.ss does, and a
+;; record, which marks the stream for instance? and the method overrides at the
+;; end of this file. Those take arguments as zip-base.ss does, and a
 ;; single-byte read() with nothing in the port's buffer reads one byte through
 ;; the class's own read, as the JDK's read() does, not a buffer's worth.
 
@@ -34,16 +34,19 @@
   (let ((st (and (in-stream? x) (jhost-state x))))
     (and (vector? st) (fx>? (vector-length st) 5) (vector-ref st 5))))
 
-;; An in-stream over Z. State #(port markable? mark-pos piped pushback zin):
-;; not markable, not piped, no pushback.
+;; An in-stream over Z, of Z's class. State #(port markable? mark-pos piped
+;; pushback zin): not markable, not piped, no pushback.
 (define (make-zin-stream z)
-  (make-jhost "in-stream"
-              (vector (make-custom-binary-input-port
-                       (zin-fqn z)
-                       (lambda (bv start count) ((zin-read-proc z) z bv start count))
-                       #f #f
-                       (lambda () ((zin-close-proc z) z)))
-                      #f 0 #f #f z)))
+  (stream-classed!
+   (make-jstream "in-stream"
+                 (vector (make-custom-binary-input-port
+                          (zin-fqn z)
+                          (lambda (bv start count) ((zin-read-proc z) z bv start count))
+                          #f #f
+                          (lambda () ((zin-close-proc z) z)))
+                         #f 0 #f #f z)
+                 (stream-lock-over (zin-inner z)))
+   (zin-fqn z)))
 
 ;; in.read(buf, 0, buf.length) on the wrapped stream; -1 at its end.
 (define (zin-read-inner z)
@@ -76,9 +79,9 @@
 (define (zin-inflate-read z bv start count)
   (if (fx= count 0)
       0
-      (guard (e ((zip-thrown? e "DataFormatException")
-                 (zip-throw "java.util.zip.ZipException"
-                            (or (zip-thrown-message e) "Invalid ZLIB data format"))))
+      (jolt-catch-when (e ((zip-thrown? e "DataFormatException")
+                           (zip-throw "java.util.zip.ZipException"
+                                      (or (zip-thrown-message e) "Invalid ZLIB data format"))))
         (let ((inf (zin-codec z)))
           (let loop ()
             (if (or (inflater-finished? inf) (inflater-needs-dictionary? inf))
@@ -159,12 +162,14 @@
 
 ;; close(): lines 126-139. The Deflater ends only if the stream made it. The
 ;; JDK clears the stream in a finally, so it is closed even when the wrapped
-;; close throws. EXTRA marks the stream closed before the wrapped close runs, and
-;; the throw goes to whatever closed the port: close, slurp or a reader. The port
-;; stays open when the throw leaves this, so the next use closes it quietly
-;; (zin-live-port).
+;; close throws. EXTRA, the stream's port while it is open, marks it closed before the
+;; wrapped close runs, and the throw goes to whatever closed the port: close, slurp or a
+;; reader. The port stays open when the throw leaves this, so it is emptied, for a read()
+;; of what it holds (io-streams.ss in-stream-held-byte), and the next use closes it
+;; quietly (zin-live-port).
 (define (zin-deflate-close z)
   (unless (eq? (zin-extra z) 'closed)
+    (set-port-input-size! (zin-extra z) 0)
     (zin-extra-set! z 'closed)
     (when (zin-owned z) (deflater-end! (zin-codec z)))
     (record-method-dispatch (zin-inner z) "close" jolt-nil)))
@@ -185,15 +190,17 @@
     (when (jolt-nil? in) (zip-throw "java.lang.NullPointerException" "Null input"))
     (when (jolt-nil? def) (zip-throw "java.lang.NullPointerException" "Null deflater"))
     (when (< size 1) (zip-throw "java.lang.IllegalArgumentException" "Buffer size < 1"))
-    (make-zin-stream
-     (make-zin "java.util.zip.DeflaterInputStream" in def owned (na-byte-array size) 0 #f
-               zin-deflate-read zin-deflate-available zin-deflate-close #f))))
+    (let* ((z (make-zin "java.util.zip.DeflaterInputStream" in def owned (na-byte-array size) 0 #f
+                        zin-deflate-read zin-deflate-available zin-deflate-close #f))
+           (self (make-zin-stream z)))
+      (zin-extra-set! z (in-stream-port self))
+      self)))
 
 ;; --- in-stream methods for these streams ------------------------------------
 ;; Each override answers for a zip stream and hands any other in-stream to the
 ;; method it replaces.
 (define (zin-prior name)
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) name #f))
+  (host-method-behind "in-stream" name))
 (define zin-prior-available (zin-prior "available"))
 (define zin-prior-skip (zin-prior "skip"))
 (define zin-prior-read (zin-prior "read"))
@@ -206,12 +213,14 @@
 ;; A method NAME of zip streams that takes one of ARITIES arguments; F gets the
 ;; stream, its zin record and the arguments.
 (define (zin-method name arities prior f)
+  (define (call self z args)
+    (if (memv (length args) arities)
+        (apply f self z args)
+        (no-method-throw name self (length args))))
   (host-arity-over prior arities
-    (lambda (self . args)
-      (let ((z (zin-of self)))
-        (cond ((not z) (apply prior self args))
-              ((memv (length args) arities) (apply f self z args))
-              (else (no-method-throw name self (length args))))))))
+    (case-lambda
+      ((self) (let ((z (zin-of self))) (if z (call self z '()) (prior self))))
+      ((self . args) (let ((z (zin-of self))) (if z (call self z args) (apply prior self args)))))))
 
 ;; A byte[] argument of a call that took its overload: nil passes.
 (define (zin-bytes-arg b)
@@ -231,11 +240,16 @@
 ;; available(): the class's own answer, or 1 when it says 0 while bytes still
 ;; wait in the port's buffer (the stream is not at its end). A ZipFile entry
 ;; stream answers a count of what is left, which already includes them. A
-;; closed stream is IOException "Stream closed".
+;; closed stream is IOException "Stream closed", but a ZipFile entry's has none left.
 (define (zin-available self z)
-  (let* ((port (zin-live-port self z))
-         (n ((zin-available-proc z) z)))
-    (->num (if (and (eqv? n 0) (fx> (port-buffered port) 0)) 1 n))))
+  (if (and (zin-of-zip-file? z) (or (eq? (zin-extra z) 'closed) (port-closed? (in-stream-port self))))
+      (->num 0)
+      (let* ((port (zin-live-port self z))
+             (n ((zin-available-proc z) z)))
+        (->num (if (and (eqv? n 0) (fx> (port-buffered port) 0)) 1 n)))))
+(define (zin-of-zip-file? z)
+  (member (zin-fqn z) '("java.util.zip.ZipFile$ZipFileInputStream"
+                        "java.util.zip.ZipFile$ZipFileInflaterInputStream")))
 
 ;; skip(n): a negative count is IllegalArgumentException; then read and drop up
 ;; to n bytes (at most Integer.MAX_VALUE), 512 at a time (lines 215-236).
@@ -299,23 +313,16 @@
 (define (zin-read-up-to port count)
   (let loop ((chunks '()) (total 0))
     (if (>= total count)
-        (zin-join chunks total)
+        (join-bytevectors chunks total)
         (let* ((bv (make-bytevector (min 16384 (- count total))))
                (n (get-bytevector-some! port bv 0 (bytevector-length bv))))
           (if (eof-object? n)
-              (zin-join chunks total)
+              (join-bytevectors chunks total)
               (loop (cons (if (fx= n (bytevector-length bv))
                               bv
                               (let ((c (make-bytevector n))) (bytevector-copy! bv 0 c 0 n) c))
                           chunks)
                     (+ total n)))))))
-(define (zin-join chunks total)
-  (let ((out (make-bytevector total)))
-    (let loop ((cs (reverse chunks)) (off 0))
-      (if (null? cs)
-          out
-          (begin (bytevector-copy! (car cs) 0 out off (bytevector-length (car cs)))
-                 (loop (cdr cs) (+ off (bytevector-length (car cs)))))))))
 
 ;; readNBytes(len) | readNBytes(byte[], off, len) (InputStream.java).
 (define (zin-read-n self z . args)
@@ -358,11 +365,8 @@
                                           (lambda (self z) (zin-prior-mark-supported self))))
         (cons "close" (zin-method "close" '(0) zin-prior-close zin-close))))
 
-;; class and instance? answer from the record's class name and the hierarchy: a
-;; known class the stream's class does not extend is #f, not the in-stream's
-;; general answer.
-(register-class-arm! (lambda (x) (and (zin-of x) #t))
-                     (lambda (x) (zin-fqn (zin-of x))))
+;; instance? answers from the record's class name and the hierarchy: a known class
+;; the stream's class does not extend is #f, not the in-stream's general answer.
 (register-instance-check-arm!
   (lambda (type-sym val)
     (let ((z (and (symbol-t? type-sym) (zin-of val))))

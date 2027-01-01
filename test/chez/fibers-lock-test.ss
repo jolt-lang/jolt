@@ -223,6 +223,54 @@
 (ok "4. preemption fired during the run" (> (jolt-fiber-preempts) l4-before))
 (ok "4. no lock left held on this thread" (= 0 (jolt-locks-held)))
 
+;; --- 4b. a monitor taken for a moment excludes the others, and they it ----------
+;; monitor-quick (locks.ss) takes the owner word for nobody and has no wind: it is how a
+;; stream call that stays within the buffer has its stream (java/stream-lock.ss). Here
+;; four fibers on two carriers and two threads come in both ways by turns, as such calls
+;; do, and add to a count that nothing else guards.
+(jolt-fiber-pool-reset!)
+(jolt-fiber-carrier-count-set! 2)
+(jolt-fiber-preempt-ticks-set! jolt-fiber-preempt-ticks-min)
+
+(define l4b-obj (make-monitor))
+(define l4b-count 0)
+(define l4b-occ 0)
+(define l4b-occ-max 0)
+(define l4b-quick 0)        ; the times monitor-quick got in
+(define l4b-uncounted 0)    ; the times it held no counted lock, so that a switch could land
+(define l4b-done (box 0))
+(define l4b-before (jolt-fiber-preempts))
+(define (l4b-add!)
+  (set! l4b-occ (+ l4b-occ 1))
+  (when (> l4b-occ l4b-occ-max) (set! l4b-occ-max l4b-occ))
+  (let ((n l4b-count)) (l4-burn 100) (set! l4b-count (+ n 1)))
+  (set! l4b-occ (- l4b-occ 1))
+  #t)
+(define (l4b-work)
+  (let loop ((j 0))
+    (when (< j L4-PER)
+      (unless (and (even? j)
+                   (monitor-quick l4b-obj
+                     (begin
+                       (set! l4b-quick (+ l4b-quick 1))
+                       (when (eqv? 0 (jolt-locks-held)) (set! l4b-uncounted (+ l4b-uncounted 1)))
+                       (l4b-add!))))
+        (jolt-call-with-monitor l4b-obj l4b-add!))
+      (l4-burn 100)
+      (loop (+ j 1))))
+  (let done () (let ((n (unbox l4b-done))) (unless (sa-box-cas! l4b-done n (+ n 1)) (done)))))
+(do ((i 0 (+ i 1))) ((= i L4-N)) (sa-fiber-spawn l4b-work))
+(do ((i 0 (+ i 1))) ((= i 2)) (fork-thread l4b-work))
+(jolt-fiber-ensure-carrier!)
+(wait-until (lambda () (= (unbox l4b-done) (+ L4-N 2))) 120.0 "4b. every fiber and thread finished")
+(ok "4b. no update lost between the two ways in" (= l4b-count (* (+ L4-N 2) L4-PER)))
+(ok "4b. never two inside at once" (= 1 l4b-occ-max))
+(ok "4b. the quick way in was taken" (> l4b-quick 0))
+(ok "4b. and always as a counted lock, which a fiber cannot park or be preempted under"
+    (= 0 l4b-uncounted))
+(ok "4b. preemption fired during the run" (> (jolt-fiber-preempts) l4b-before))
+(ok "4b. the monitor is free afterwards" (not (monitor-owner-id l4b-obj)))
+
 ;; --- 5. a thread and a fiber contend the same monitor -------------------------
 ;; Cross-thread is what the OS mutex was there for, and it has to keep working now
 ;; that ownership is a field. A fiber takes the monitor and parks inside it; a plain
@@ -936,6 +984,43 @@
                 "10f. a fiber after the refusals ran"))
 
 (jolt-fiber-pool-reset!)
+
+;; --- 11. a hold, and the program's code called out of it (locks.ss jolt-held) ---
+;; The count tells three things apart: locks, foreign callbacks and holds. The runtime's
+;; own errors keep off for a lock and a hold; the program's code is called with the holds
+;; let go and the rest as it was.
+(define (h11-throws?) (jolt-may-throw-here?))
+(ok "11. an error may be thrown with nothing held" (h11-throws?))
+(jolt-callback-enter!)
+(ok "11. and in a foreign callback" (h11-throws?))
+(ok "11. not in a hold" (not (jolt-held (h11-throws?))))
+(ok "11. but in the program's code called out of it" (equal? '(#t . #t) (jolt-held (jolt-call-program h11-throws?))))
+(ok "11. however deep the holds" (equal? '(#t . #t) (jolt-held (jolt-held (jolt-call-program h11-throws?)))))
+(ok "11. the callback stays counted there"
+    (equal? (cons #t (jolt-locks-held)) (jolt-held (jolt-call-program (lambda () (jolt-locks-held))))))
+(jolt-callback-exit!)
+(jolt-locks-enter!)
+(ok "11. and so does a lock" (equal? '(#t . #f) (jolt-held (jolt-call-program h11-throws?))))
+(jolt-locks-exit!)
+(ok "11. an error of the program's comes back as a value, into the hold"
+    (equal? '(#f boom #f)
+            (jolt-held (let ((r (jolt-call-program (lambda () (raise 'boom)))))
+                         (list (car r) (cdr r) (h11-throws?))))))
+(ok "11. a raise out of a hold leaves nothing counted"
+    (eq? 'boom (guard (e (#t e)) (jolt-held (raise 'boom)))))
+(ok "11. nothing is counted after all that" (= 0 (jolt-locks-held)))
+(define h11-seen #f)
+(sa-fiber-spawn
+ (lambda ()
+   (set! h11-seen
+     (jolt-held
+       (let ((r (jolt-call-program (lambda () (sa-fiber-yield) (jolt-locks-held)))))
+         (list r (h11-throws?)))))))
+(sa-fiber-spawn (lambda () (sa-fiber-yield)))
+(sa-fiber-run-all)
+(ok "11. a fiber may park in the program's code and comes back into its hold"
+    (equal? '((#t . 0) #f) h11-seen))
+(ok "11. and leaves its carrier with nothing counted" (= 0 (jolt-locks-held)))
 
 (printf "\nfibers-lock-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)

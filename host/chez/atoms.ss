@@ -51,10 +51,10 @@
 (define (jolt-validate-with vf v)
   (unless (jolt-nil? vf)
     (when (jolt-not
-           (guard (e ((jolt-checked-exception? (jolt-unwrap-throw e))
-                      (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
-                                                       "Invalid reference state"
-                                                       (jolt-unwrap-throw e)))))
+           (jolt-catch-when (e ((jolt-checked-exception? (jolt-unwrap-throw e))
+                                (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
+                                                                 "Invalid reference state"
+                                                                 (jolt-unwrap-throw e)))))
              (jolt-invoke1 vf v)))
       (jolt-iref-state-throw))))
 
@@ -142,6 +142,9 @@
   (cond
     ((jolt-atom? x) (jolt-atom-val x))
     ((jolt-reduced? x) (jolt-reduced-val x))
+    ;; a deftype's, record's or reify's own (records-dispatch.ss); java/concurrency.ss
+    ;; asks first where it loads
+    ((own-deref-method x 1) => (lambda (m) (jolt-invoke m x)))
     ((jolt-ref-iface? x "clojure.lang.IDeref") (abstract-method-throw x "deref"))
     ;; the reference's last resort is a Future cast: nil is a NullPointerException
     (else (jolt-cast-throw x "java.util.concurrent.Future"
@@ -292,17 +295,21 @@
 (define (iref-any?) (not (eqv? 0 (unbox iref-writes))))
 ;; call with iref-tbl-mu HELD — the read-modify-write is not atomic on its own.
 (define (iref-tbl-bump!) (set-box! iref-writes (fx+ 1 (unbox iref-writes))))
+;; The same for the validators alone: `binding` asks for one on every push, and a
+;; program that only watches a ref should not pay the lock there. HELD too.
+(define iref-validated (box #f))
+(define (iref-validators-bump!) (set-box! iref-validated #t) (iref-tbl-bump!))
 (define (iref-watches-of r)
   (if (iref-any?) (jolt-with-mutex iref-tbl-mu (hashtable-ref iref-watch-tbl r '())) '()))
 (define (iref-validator-of r)
-  (if (iref-any?)
+  (if (unbox iref-validated)
       (jolt-with-mutex iref-tbl-mu (hashtable-ref iref-validator-tbl r jolt-nil))
       jolt-nil))
 (define (iref-notify r old new)
   (for-each (lambda (kv) (jolt-invoke4 (cdr kv) (car kv) r old new))
             (reverse (iref-watches-of r))))
 (define (iref-validate r v)
-  (jolt-validate-with (iref-validator-of r) v))
+  (when (unbox iref-validated) (jolt-validate-with (iref-validator-of r) v)))
 
 ;; add-watch interns (key . fn) (replacing any existing key, keeping order);
 ;; remove-watch drops it; both return the reference. set-validator! installs a
@@ -331,7 +338,12 @@
       ;; NWS is a fresh alist that a swap! on another thread walks
       (memory-order-release)
       (unless (sa-record-cas! a jolt-atom-watches-slot ws nws) (retry)))))
+;; What clojure.core/ifn? says of X, a procedure without asking it.
+(define (jolt-ifn-value? x)
+  (or (procedure? x) (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "ifn?") x))))
 (define (jolt-add-watch a key f)
+  ;; IRef.addWatch's parameter is an IFn, and null is one until it is called
+  (unless (or (jolt-nil? f) (jolt-ifn-value? f)) (jolt-cast-throw f "clojure.lang.IFn"))
   (when (and (var-cell? a) (eq? (var-cell-dyn-bound? a) 'lazy))
     (jolt-force-lazy-cell! a))
   (cond
@@ -367,7 +379,7 @@
       ((iref? a)
        (jolt-validate-with vf (jolt-deref a))
        (jolt-with-mutex iref-tbl-mu
-         (iref-tbl-bump!)
+         (iref-validators-bump!)
          (hashtable-set! iref-validator-tbl a vf)))
       (else (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IRef" "setValidator" 2) a f)))
     jolt-nil))

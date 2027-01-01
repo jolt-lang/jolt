@@ -240,7 +240,7 @@
 ;; It is also where a new thread's per-thread state is reset. A Chez thread
 ;; parameter hands a forked thread the CREATING thread's value, and two of
 ;; jolt's are a read's transient state that must not travel: the reader's mode
-;; switches (rdr-edn-mode, rdr-scan-mode, …, reader.ss) and the STM transaction
+;; switches (rdr-data-read, rdr-scan-mode, …, reader.ss) and the STM transaction
 ;; (*txn*, refs.ss). A go block forked from inside an edn :readers fn used to
 ;; read every later form on that thread in edn mode, for the life of the
 ;; thread. Every spawn site did its own reset and five of them (core.async's
@@ -342,55 +342,54 @@
     (set! exit-nondaemon-live (fx- exit-nondaemon-live 1))
     (condition-broadcast exit-cv)))
 (define %ls-orig-fork-thread fork-thread)
-(define (%ls-fork-thread mark-mt? daemon thunk)
+;; A forked thread's whole run: its records, then THUNK, then what its end owes. What is
+;; around THUNK is a hold (locks.ss jolt-held): an error the runtime raises itself there
+;; would skip the rest of it. So is THUNK when HELD?.
+(define (%ls-run-thread d held? thunk)
+  (thread-daemon-record! (get-thread-id) d)
+  ;; a thread forked while the sampler runs is sampled from its start, and any
+  ;; other joins from its watch (ticks.ss)
+  (if jolt-tick-sampling? (jolt-tick-join-sampling!) (jolt-tick-watch!))
+  (let ((id (get-thread-id)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (unless held? (jolt-hold-exit!))
+        (thunk)
+        (jolt-hold-enter!))
+      (lambda ()
+        (jolt-hold-enter!)               ; again, for a THUNK that raised
+        ;; live-threads first, the exit hook after: Thread.start registers a
+        ;; handle only while jolt-started-thread? holds, so a hook that ran
+        ;; first could see its entries re-added by a late parent and kept forever
+        (jolt-with-mutex live-threads-mutex
+          (if (hashtable-contains? live-threads id)
+              (hashtable-delete! live-threads id)
+              (hashtable-set! live-threads id 'done)))
+        ;; the hook reads the daemon entry into the Thread object before it goes
+        (jolt-thread-exit-hook id)
+        (jolt-with-mutex live-threads-mutex
+          (hashtable-delete! thread-daemons id))
+        (unless d (exit-nondaemon-leave!))))))
+(define (%ls-fork-thread mark-mt? daemon held? thunk)
   (when mark-mt? (jolt-mark-mt!))
   ;; a second thread is what can call sample! while this one runs
   (jolt-tick-watch!)
   (let* ((d (if (eq? daemon 'inherit) (jolt-thread-daemon? (get-thread-id)) (and daemon #t)))
+         (locals (jolt-thread-locals-inherited))
          (_ (unless d (exit-nondaemon-enter!)))
          (t (guard (e (#t (unless d (exit-nondaemon-leave!)) (raise e)))
              (jolt-fork-sigmask-guard
              (lambda ()
                (%ls-orig-fork-thread
                 (lambda ()
+                  (jolt-hold-enter!)
+                  (when locals (jolt-thread-locals-set! locals))
                   (jolt-thread-start-hook)
-                  (*txn* #f)
-                  (rdr-default-modes!)
-                  ;; Chez thread parameters are copied at fork, so a thread
-                  ;; forked inside a with-out-str (a pool worker started by the
-                  ;; first future of a capture) kept that capture's port as its
-                  ;; current port for good, and every later root *out* print on
-                  ;; it went into a dead string. A JVM thread inherits no output
-                  ;; redirect: its root *out* is the process stream, and a
-                  ;; capture reaches it only through a conveyed *out* binding.
-                  ;; parameterize, not assignment: a Gambit child shares its
-                  ;; parent's parameter bindings, so assigning here would
-                  ;; repoint the PARENT's capture at the console.
-                  (parameterize ((current-output-port (console-output-port))
-                                 (current-error-port (console-error-port)))
-                  (thread-daemon-record! (get-thread-id) d)
-                  ;; a thread forked while the sampler runs is sampled from its
-                  ;; start, and any other joins from its watch (ticks.ss)
-                  (if jolt-tick-sampling? (jolt-tick-join-sampling!) (jolt-tick-watch!))
-                  (let ((id (get-thread-id)))
-                    (dynamic-wind
-                      (lambda () #f)
-                      thunk
-                      (lambda ()
-                        ;; live-threads first, the exit hook after: Thread.start
-                        ;; registers a handle only while jolt-started-thread?
-                        ;; holds, so a hook that ran first could see its entries
-                        ;; re-added by a late parent and kept forever
-                        (jolt-with-mutex live-threads-mutex
-                          (if (hashtable-contains? live-threads id)
-                              (hashtable-delete! live-threads id)
-                              (hashtable-set! live-threads id 'done)))
-                        ;; the hook reads the daemon entry into the Thread
-                        ;; object before it goes
-                        (jolt-thread-exit-hook id)
-                        (jolt-with-mutex live-threads-mutex
-                          (hashtable-delete! thread-daemons id))
-                        (unless d (exit-nondaemon-leave!))))))))))))
+                  ;; with nothing of what its creator was in the middle of
+                  ;; (scheme-adapter-runtime.ss sa-adopt-thread!)
+                  (sa-call-with-adopted-thread
+                    (lambda () (%ls-run-thread d held? thunk)))))))))
          (id (sa-thread-id-of t)))
     (when id
       (jolt-with-mutex live-threads-mutex
@@ -400,9 +399,13 @@
               (hashtable-set! live-threads id #t)
               (if d (hashtable-set! thread-daemons id #t) (hashtable-delete! thread-daemons id))))))
     t))
-(define (fork-thread thunk) (%ls-fork-thread #t 'inherit thunk))
+(define (fork-thread thunk) (%ls-fork-thread #t 'inherit #f thunk))
 ;; (fork-thread/daemon d thunk): a thread whose daemon status is D whoever forks it.
-(define (fork-thread/daemon d thunk) (%ls-fork-thread #t d thunk))
+(define (fork-thread/daemon d thunk) (%ls-fork-thread #t d #f thunk))
+;; (fork-runtime-thread d thunk): the same for a thread that runs the runtime's own code,
+;; a pool's worker or the timer. THUNK is a hold from end to end, so it calls whatever is
+;; the program's through jolt-call-program (locks.ss).
+(define (fork-runtime-thread d thunk) (%ls-fork-thread #t d #t thunk))
 
 ;; A thread that parks in a foreign call and runs no jolt code until something
 ;; wakes it has not made the process multi-threaded, and saying that it has is not
@@ -414,7 +417,8 @@
 ;; multi-threaded before any jolt code can reach it: for the watcher that is hook
 ;; registration (concurrency.ss), which is the moment a second mutator becomes
 ;; possible at all.
-(define (fork-thread-dormant thunk) (%ls-fork-thread #f #t thunk))
+(define (fork-thread-dormant thunk) (%ls-fork-thread #f #t #f thunk))
+(define (fork-runtime-thread-dormant thunk) (%ls-fork-thread #f #t #t thunk))
 
 ;; coll->cells: coerce a `lazy-seq` body's result to a seq | nil -- except a lazy
 ;; seq, handed back unforced for force-lazyseq to walk in its loop (the
@@ -464,16 +468,19 @@
   (lambda (x) (jolt-count (jolt-seq x))))
 (register-empty-arm! jolt-lazyseq? (lambda (x) (jolt-empty? (jolt-seq x))))
 (define %ls-nth jolt-nth)
+(define (lazy-nth-idx i) (let ((i (->idx i))) (index-int-check! i) i))
 (set! jolt-nth (case-lambda
-  ;; an empty lazy seq realizes to nil, but it is still a Sequential: RT.nthFrom
-  ;; walks it and throws, where (nth nil i) is nil
+  ;; the index is cast to an int before the seq is realized, and an empty lazy seq
+  ;; realizes to nil, but it is still a Sequential: RT.nthFrom walks it and throws,
+  ;; where (nth nil i) is nil
   ((coll i)   (if (jolt-lazyseq? coll)
-                  (let ((s (jolt-seq coll)))
+                  (let* ((i (lazy-nth-idx i)) (s (jolt-seq coll)))
                     (%ls-nth (if (jolt-nil? s) jolt-empty-list s) i))
                   (%ls-nth coll i)))
   ;; a negative index answers d unrealized (RT.nthFrom tests it first)
   ((coll i d) (if (jolt-lazyseq? coll)
-                  (%ls-nth (if (and (real? i) (< i 0)) jolt-empty-list (jolt-seq coll)) i d)
+                  (let ((i (lazy-nth-idx i)))
+                    (%ls-nth (if (fx<? i 0) jolt-empty-list (jolt-seq coll)) i d))
                   (%ls-nth coll i d)))))
 ;; a lazy seq prints as its realized seq — force, then re-dispatch through the
 ;; printer. An empty realized lazy seq is still a sequence, printing "()" (like a
@@ -488,8 +495,13 @@
   (lambda (x) (if (jolt-print-hash?) "#"
                   (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-pr-readable s))))))
 (register-pr-stream-arm! jolt-lazyseq?
-  (lambda (p x) (if (jolt-print-hash?) (put-string p "#")
-                    (let ((s (jolt-seq x))) (if (jolt-nil? s) (put-string p "()") (pr-to! p s))))))
+  (lambda (p x)
+    (if (jolt-print-hash?)
+        (put-string p "#")
+        (with-deeper-print
+          (put-string p "(")
+          (pr-seq-body-to! p (jolt-seq x))
+          (put-string p ")")))))
 (register-str-render! jolt-lazyseq?
   (lambda (x) (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-str-render-one s)))))
 

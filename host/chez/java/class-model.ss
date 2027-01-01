@@ -64,7 +64,7 @@
           ((and (char=? (string-ref cn i) #\$)
                 (let ((outer (substring cn 0 i)))
                   (or (hsc-java-nested? cn)
-                      (if (memv #\. (string->list outer)) (jch-known-exact? outer) (jch-known? outer)))))
+                      (if (dotted-name? outer) (jch-known-exact? outer) (jch-known? outer)))))
            i)
           (else (loop (fx- i 1))))))
 ;; Class.getSimpleName drops the package and, for a nested class, the enclosing
@@ -280,6 +280,37 @@
         (let ((v (hashtable-ref h "TYPE" #f)))
           (when (string? v) (class-statics-replace! cls (list (cons "TYPE" (jolt-class-for v)))))))))
   '("Long" "Integer" "Short" "Byte" "Character" "Boolean" "Double" "Float" "Void"))
+;; jclass-name-assignable? of two class tokens, CC and PP their names, kept by the tokens:
+;; finding an answer by name hashes both names, which was most of what isa? cost, and a
+;; multimethod on class asks it of every method it has. A child's row is (epoch . table by
+;; parent), good while the graph's epoch is the one it was made in. Reads take no lock.
+(define class-isa-rows (make-ephemeron-eq-hashtable))
+(define class-isa-mu (make-mutex))
+(define (class-token-isa? child parent cc pp)
+  (let* ((e (hashtable-ref class-isa-rows child #f))
+         (known (if (and e (fx= (car e) jch-graph-epoch)) (hashtable-ref (cdr e) parent 'ask) 'ask)))
+    (if (boolean? known)
+        known
+        (let* ((epoch (jch-epoch))          ; read BEFORE the walk — see jch-graph-epoch
+               (answer (jclass-name-assignable? pp cc)))
+          (jolt-with-mutex class-isa-mu
+            (let ((e (hashtable-ref class-isa-rows child #f)))
+              (if (and e (fx= (car e) epoch))
+                  (hashtable-set! (cdr e) parent answer)
+                  (let ((row (make-ephemeron-eq-hashtable)))
+                    (hashtable-set! row parent answer)
+                    (hashtable-set! class-isa-rows child (cons epoch row))))))
+          answer))))
+;; NAME joined the graph without a new epoch (jch-register-leaf!): what its token's row
+;; says was found while the graph had no such class. A row of no epoch goes in its place.
+;; Reads take no lock, and an entry deleted from an eq table loses its link to the next
+;; one in the bucket, which a reader may be about to follow.
+(define (class-isa-forget! name)
+  (let ((tok (hashtable-ref jolt-class-for-tbl name #f)))
+    (when tok
+      (jolt-with-mutex class-isa-mu
+        (when (hashtable-ref class-isa-rows tok #f)
+          (hashtable-set! class-isa-rows tok (cons -1 #f)))))))
 ;; A deftype registered AFTER its JVM spelling was interned — through resolve, an
 ;; :import, or a direct jolt-class-for call — left a token under that spelling
 ;; that is not the type's. Drop it, so the next lookup re-interns through the
@@ -288,6 +319,7 @@
 (set! jch-class-registered-hook
   ;; both spellings the JVM-name table maps back to NAME (jch-jvm-name-add!)
   (lambda (name)
+    (class-isa-forget! name)
     (for-each
      (lambda (m)
        (unless (string=? m name)
@@ -301,8 +333,6 @@
 (define (class-key x)
   (cond ((jclass? x) (jclass-name x))
         ((string? x) x)
-        ;; a deftype/defrecord NAME var holds its class token; treat it as the class
-        ((procedure? x) (deftype-ctor-tag x))
         (else #f)))
 ;; = compares jclass values by name (stable interning makes this eq?-level);
 ;; strings are no longer = to a jclass — class-key survives for internal
@@ -324,44 +354,19 @@
         (and (fx=? (vector-length sa) 1) (fx=? (vector-length sb) 1)   ; neither retired
              (string=? (vector-ref sa 0) (vector-ref sb 0))))))
 (register-eq-arm! (lambda (a b) (and (jclass? a) (jclass? b))) jclass-equiv=?)
-;; A deftype/defrecord TYPE TOKEN and (class inst) are the same Class object on
-;; the JVM — identical?, not merely =. jolt spells them differently (the token is
-;; the ctor procedure, so it stays callable) and they compared unequal, so
-;; (= Rec (class (->Rec 1))) was false and the two spellings were distinct keys in
-;; the same map. =/hash stay in step: the token's identity hash is seeded from its
-;; class name at registration (records.ss deftype-ctor-tag-set!), which costs the
-;; procedure-hash fast path nothing. Half of this pair alone would be worse than
-;; neither — that is the shape that makes a hash container answer nil for a key it
-;; contains.
-(register-eq-arm! (lambda (a b)
-                    (or (and (jclass? a) (procedure? b) (deftype-ctor-tag b) #t)
-                        (and (jclass? b) (procedure? a) (deftype-ctor-tag a) #t)))
-                  ;; a redefined type's old class is not its current type token
-                  (lambda (a b) (and (not (and (jclass? a) (jclass-retired? a)))
-                                     (not (and (jclass? b) (jclass-retired? b)))
-                                     (let ((ka (class-key a)) (kb (class-key b)))
-                                       (and ka kb (string=? ka kb) #t)))))
-;; A retired token is = only to itself, so it need not hash with its name; it
-;; hashes apart from it, as the JVM's two Class objects do.
-(define (jclass-hash x)
-  (if (jclass-retired? x)
-      (jolt-hash (string-append (jclass-name x) retired-tag-marker))
-      (jolt-hash (jclass-name x))))
+;; A class hashes as its name, a retired one too: a set or map made before the type
+;; was redefined has it under that hash.
+(define (jclass-hash x) (string-hasheq (jclass-name x)))
 (register-hash-arm! jclass? jclass-hash)
-;; (jclass-compare c x) — c a class, x anything not eq? to it: what the two eq
-;; arms above answer for the pair, or 'walk when neither claims it and the walk
-;; must decide. A class equals another class by jclass-equiv=?, and a deftype's
-;; class token of the same name unless c is retired (the second arm); a base
-;; scalar or any other procedure never. jolt=2 calls this ahead of its walk for
+;; (jclass-compare c x) — c a class, x anything not eq? to it: what the eq arm
+;; above answers for the pair, or 'walk when it does not claim it and the walk
+;; must decide. A class equals another class by jclass-equiv=?, and a base scalar
+;; or a procedure never. jolt=2 calls this ahead of its walk for
 ;; a pair with a class on either side. Fressian's handler table scans keys AND
 ;; handler fns with =, so class-vs-fn is its hottest pair.
 (define (jclass-compare c x)
   (cond ((jclass? x) (jclass-equiv=? c x))
-        ((procedure? x)
-         (and (deftype-ctor-tag x) (not (jclass-retired? c))
-              (let ((ka (class-key c)) (kb (class-key x)))
-                (and ka kb (string=? ka kb) #t))))
-        ((base-scalar? x) #f)
+        ((or (procedure? x) (base-scalar? x)) #f)
         (else 'walk)))
 ;; The arms above stay registered, so every walk still finds them (Gambit's
 ;; jolt-hasheq, jolt-identity-hashed?, the image writer); jolt=2, jolt-hash and
@@ -419,25 +424,59 @@
 (register-pr-arm! jclass? jclass-print-name)
 ;; print/println of a Class prints the bare name (getName), like pr — the JVM's
 ;; print-method for Class ignores *print-readably*. Only str is "class <name>".
-;; A deftype or defrecord name evaluates to its class token, which stands
-;; for the class (= to it, same hash, (class SomeType) is Class), so it prints
-;; as the class does rather than as an opaque fn.
-(define (deftype-token-class x)
-  (let ((tag (and (procedure? x) (deftype-ctor-tag x))))
-    (and tag (jolt-class-for tag))))
-(define (deftype-token? x) (and (deftype-token-class x) #t))
-(register-str-render! deftype-token? (lambda (x) (jclass-tostring (deftype-token-class x))))
-(register-pr-arm! deftype-token? (lambda (x) (jclass-print-name (deftype-token-class x))))
 (let ((prev (var-deref "clojure.core" "__print1")))
   (def-var! "clojure.core" "__print1"
     (lambda (x)
       (cond ((jclass? x) (jclass-print-name x))
-            ((deftype-token-class x) => jclass-print-name)
             (else (jolt-invoke1 prev x))))))
+;; A name split at its last $, ("java.util.Map" . "Entry"), or #f.
+(define (dollar-split n)
+  (let loop ((i (fx- (string-length n) 2)))
+    (cond ((fx<? i 1) #f)
+          ((char=? (string-ref n i) #\$) (cons (substring n 0 i) (substring n (fx+ i 1) (string-length n))))
+          (else (loop (fx- i 1))))))
+;; The class of a lambda, I$$Lambda (java/fi-defaults.ss), which the JVM hides.
+(define (jclass-lambda? x)
+  (let ((s (dollar-split (jclass-name x))))
+    (and s (char=? (string-ref (car s) (fx- (string-length (car s)) 1)) #\$))))
+;; The class a nested one is written in and its own name there, a number for an anonymous
+;; class; #f for any other, and for what Clojure compiles: a type named A$B, a fn and a
+;; reify are in no class.
+(define (jclass-nesting x)
+  (let ((n (jclass-jvm-name x)))
+    (and (not (jch-array-class-name? n)) (not (jch-fn-class-name? n)) (not (jclass-lambda? x)) (dollar-split n))))
+(define (jclass-anonymous? nesting) (and nesting (char-numeric? (string-ref (cdr nesting) 0))))
+(define (jclass-package-name x)
+  (let* ((n (jclass-jvm-name x)) (parts (hsc-array-parts n)) (c (if parts (car parts) n)))
+    (if (member c jclass-primitive-names)
+        "java.lang"
+        (let loop ((i (fx- (string-length c) 1)))
+          (cond ((fx<? i 0) "") ((char=? (string-ref c i) #\.) (substring c 0 i)) (else (loop (fx- i 1))))))))
+(define (jclass-type-name x)
+  (let* ((n (jclass-jvm-name x)) (parts (hsc-array-parts n)))
+    (if parts
+        (let loop ((s (car parts)) (k (cdr parts))) (if (fx=? k 0) s (loop (string-append s "[]") (fx- k 1))))
+        n)))
+(define (jclass-extends? x super) (and (member super (jch-direct-supers (jclass-name x))) #t))
 (register-host-methods! "class"
   (list (cons "getName" (lambda (self) (jclass-jvm-name self)))
         (cons "getCanonicalName" (lambda (self) (hsc-canonical-name (jclass-jvm-name self))))
         (cons "getSimpleName" (lambda (self) (hsc-simple-name (jclass-jvm-name self))))
+        (cons "getTypeName" jclass-type-name)
+        (cons "getPackageName" jclass-package-name)
+        (cons "getEnclosingClass" (lambda (self) (let ((in (jclass-nesting self))) (if in (jolt-class-for (car in)) jolt-nil))))
+        (cons "getDeclaringClass"
+              (lambda (self)
+                (let ((in (jclass-nesting self)))
+                  (if (and in (not (jclass-anonymous? in))) (jolt-class-for (car in)) jolt-nil))))
+        (cons "isMemberClass" (lambda (self) (let ((in (jclass-nesting self))) (and in (not (jclass-anonymous? in))))))
+        (cons "isAnonymousClass" (lambda (self) (jclass-anonymous? (jclass-nesting self))))
+        ;; no class jolt models is one
+        (cons "isLocalClass" (lambda (self) #f))
+        (cons "isSynthetic" jclass-lambda?)
+        (cons "isHidden" jclass-lambda?)
+        (cons "isAnnotation" (lambda (self) (jclass-extends? self "java.lang.annotation.Annotation")))
+        (cons "isRecord" (lambda (self) (jclass-extends? self "java.lang.Record")))
         (cons "toString" jclass-tostring)
         (cons "isArray" (lambda (self) (let ((n (jclass-name self)))
                                          (and (fx>? (string-length n) 0) (char=? (string-ref n 0) #\[)))))
@@ -451,8 +490,7 @@
         (cons "isInstance" (lambda (self o) (if (instance-check self o) #t #f)))
         ;; --- reflection over the jch graph (epic jolt-of08.3) -----------------
         ;; getSuperclass: the graph's class edge — nil for Object, for an
-        ;; interface (the JVM's null), and for a name the graph does not model
-        ;; (statics-only shims like Math; recorded divergence).
+        ;; interface (the JVM's null), and for a name jolt knows nothing about.
         (cons "getSuperclass" (lambda (self)
                                 (let ((name (jclass-name self)))
                                   (if (jch-array-class-name? name)
@@ -518,14 +556,13 @@
         (cons "getClass" (lambda (self) (jolt-class-for "java.lang.Class")))))
 
 
-;; JVM class assignability for isa? (20-coll): true when child and parent are both
-;; class values and parent is child, java.lang.Object (every class's root), or a
-;; modeled ancestor of child. A last-segment match counts only when one side is a
-;; simple name, as in jch-isa?: java.lang.Process is not babashka.process.Process.
-;; nil for non-class args, so isa? falls through to its hierarchy/vector logic.
+;; What every array is besides an array, by either spelling (natives-array.ss instance?).
 (define array-super-names
   '("java.io.Serializable" "Serializable" "java.lang.Cloneable" "Cloneable"
     "java.lang.Object" "Object"))
+;; JVM class assignability for isa? (20-coll): true when child and parent are both
+;; class values and parent.isAssignableFrom(child).
+;; nil for non-class args, so isa? falls through to its hierarchy/vector logic.
 (def-var! "jolt.host" "class-isa?"
   (lambda (child parent)
     (let ((cc (class-key child)) (pp (class-key parent)))
@@ -536,20 +573,10 @@
         ((and cc pp (jclass? child) (jclass-retired? child)
               (or (string=? cc pp) (string=? (hsc-last-segment cc) (hsc-last-segment pp))))
          jolt-nil)
-        ;; an array class against the three supers every array has, with no
-        ;; walk (class-hierarchy.ss jch-array-supers)
-        ((and cc pp (jch-array-class-name? cc) (member pp array-super-names)) #t)
-        ((and cc pp)
-          (let ((pseg (hsc-last-segment pp))
-                (pdot? (memv #\. (string->list pp))))
-            (if (let loop ((names (cons cc (jch-closure cc))))
-                  (cond ((string=? pp "java.lang.Object") #t)
-                        ((null? names) #f)
-                        ((or (string=? pp (car names))
-                             (and (not (and pdot? (memv #\. (string->list (car names)))))
-                                  (string=? pseg (hsc-last-segment (car names))))) #t)
-                        (else (loop (cdr names)))))
-                #t jolt-nil)))
+        ((and cc pp (if (and (jclass? child) (jclass? parent))
+                        (class-token-isa? child parent cc pp)
+                        (jclass-name-assignable? pp cc)))
+         #t)
         (else jolt-nil)))))
 
 ;; is NAME a class the host models (registered in the class graph, or a fn class)?
@@ -609,7 +636,7 @@
         (let* ((ds (jch-direct-supers name))
                ;; jch-superclass is "java.lang.Object" exactly for a known
                ;; concrete class with no modeled concrete super; #f for Object,
-               ;; an interface, or a name the graph does not model (a fn class
+               ;; an interface, or a name jolt knows nothing about (a fn class
                ;; keeps its AFunction row and nothing else, as on the JVM).
                (ds (if (and (equal? (jch-superclass name) "java.lang.Object")
                             (not (member "java.lang.Object" ds)))
@@ -635,15 +662,8 @@
           (if (and n (hsc-class-known? n)) #t jolt-nil)))))
 
 ;; a Class OBJECT specifically ((class x) result) — narrower than class-value?,
-;; which also admits deftype ctors and modeled name strings. The instance?
-;; macro needs exactly this: evaluate a var-held Class, keep quoting record names.
-;; class? is true for a modeled host Class value AND for a deftype/defrecord type
-;; token (protocols.ss make-type-token, the value instance?/ancestors dispatch on),
-;; so (class? Bar) holds like the JVM. ->Bar is the constructor, a fn and no class.
-(def-var! "jolt.host" "class-object?"
-  (lambda (x) (if (or (jclass? x)
-                      (and (procedure? x) (deftype-ctor-tag x) #t))
-                  #t #f)))
+;; which also admits modeled name strings: class?.
+(def-var! "jolt.host" "class-object?" jclass?)
 
 ;; --- class-token def-vars as Class objects -----------------------------------
 ;; Short names (String, Long, HashMap) and FQN value-class names (java.lang.Long,

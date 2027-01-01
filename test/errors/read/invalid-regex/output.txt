@@ -1,0 +1,9 @@
+error[read/invalid-regex]: Unclosed group near index 4
+(\w+
+  --> ./test/errors/read/invalid-regex/input.clj:4:11
+   |
+ 2 | 
+ 3 | (defn words [s]
+ 4 |   (re-seq #"(\w+" s))
+   |           ^
+exit: 1

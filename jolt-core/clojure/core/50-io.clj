@@ -5,378 +5,76 @@
 
 ;; clojure.core — IO tier: the *in* reader family.
 ;;
-;; *in* is a dynamic var holding a READER: a reify over IReader whose ops close
-;; over their source — a LINE (newline stripped, nil at EOF), a FORM (advancing
-;; past exactly that form; the eof sentinel at end of input), and a CHARACTER
-;; (a code point, -1 at end of input), all off one cursor so they interleave.
-;; clojure.main/repl-read is what wants the character: it skips whitespace one
-;; character at a time before handing the rest to a form read. The default *in*
-;; reads real stdin through the host seams __stdin-read-line, __stdin-read-raw-line
-;; for a form and, for a character read, __stdin-read-chunk, with a shared leftover
-;; buffer;
-;; with-in-str rebinds *in* to a string reader over one atom-held buffer, so
-;; (read) consumes its form and a following (read-line) returns the REST of
-;; that line — as in Clojure.
-;;
-;; Forms are parsed by the host seam __parse-next-numbered (one form + the index
-;; just past it, nil when only whitespace remains). A JVM *in* is a
-;; LineNumberingPushbackReader, so these readers number their reads the same
-;; way: each keeps the counters (__numbering) its buffer's index 0 stands at, a
-;; read error escapes as a LispReader$ReaderException at the stream's line and
-;; column, and an unclosed collection names the line it opened on. The readers hold a CURSOR
-;; into their input rather than the shrinking rest of the string: re-copied
-;; tails made line/form drains O(input x items) (`make ioscaling` gates the
-;; shape). Known wart shared with the parse contract: input that is only a
-;; comment reads as nil rather than EOF.
-
-(def ^:private reader-eof :jolt/reader-eof)
+;; *in* is a dynamic var holding a READER: a reify over IReader, whose ops are a LINE and a
+;; FORM, and over java.io.Reader's, a CHARACTER, off one place in the text, so that they
+;; interleave, as clojure.main/repl-read wants: it skips whitespace a character at a time
+;; before it hands the rest to a form read. The default *in* reads standard input, and
+;; with-in-str rebinds it to a reader over a string; (read) consumes its form, and a
+;; following (read-line) returns the REST of that line, as in Clojure. The text, the place
+;; in it, the pushback and the counting are the host's text reader (host/chez/reader.ss),
+;; which numbers its reads as the LineNumberingPushbackReader a JVM *in* is: a read error
+;; escapes as a LispReader$ReaderException at the stream's line and column.
 
 ;; *in* is a Reader, not a map — so (map? *in*) is false, matching the JVM
 ;; (java.io.Reader). The reader is a reify over IReader (a non-map value, unlike
 ;; a defrecord which IS a map); read/read-line/read+string dispatch through its
-;; methods. Each implementation closes over its own buffer atom: read may pull a
-;; whole line to parse a form and hands the remainder to the next read/read-line.
+;; methods.
 (defprotocol IReader
   (-read-line [rdr] "Next line, newline stripped; nil at EOF.")
-  (-read-form [rdr] "Next form; the reader-eof sentinel at end of input.")
+  (-read-form [rdr eof-error? eof-value]
+    "Next form. At end of input raises the LispReader$ReaderException a read does there,
+    or returns eof-value when eof-error? is false.")
+  (-read-edn [rdr make eof-error? eof-value]
+    "Next form of EDN, as clojure.edn/read has it: make is called with the tag and the
+    element of each tagged one, for its value.")
+  (-read-source [rdr blank? waiting]
+    "Next form as text for the host to compile, [text line column error], nil at end of input.
+    BLANK? takes the blank text after the form too; WAITING, a function or nil, is called
+    each time the rest of the form has to be waited for.")
   (-read+string [rdr eof-error? eof-value]
-    "Next form plus the text consumed, trimmed as String.trim does, as
-    [form text]. On EOF: throws, or returns [eof-value text] when eof-error? is false.")
-  (-read-eof [rdr]
-    "Raises end of input, as a read of this reader does when it finds nothing:
-    the LispReader$ReaderException standing past the input.")
-  (-read-char [rdr]
-    "Next character as a code point; -1 at end of input — java.io.Reader's
-    .read contract, which clojure.main/repl-read walks the input with.")
-  (-unread-char [rdr c]
-    "Steps back over the character just read, so the next -read-char,
-    -read-form or -read-line sees it again. A reader here holds a CURSOR into
-    its input rather than a pushback buffer, so unlike .unread on a
-    PushbackReader only the character just read can go back: c is the value
-    -read-char returned, and the step is what actually undoes the read.")
-  (-at-line-start? [rdr]
-    "True before anything is read, and afterwards whether the last read ended
-    a line or hit end of input — clojure.lang.LineNumberingPushbackReader's
-    .atLineStart, which clojure.main/repl asks before re-prompting."))
+    "As -read-form, plus the text consumed, trimmed as String.trim does: [form text]."))
 
-;; The two slots behind -at-line-start?: what the reader answers now, and what
-;; it answered before the last read, so an unread can put the first back — the
-;; same pair the host PushbackReader shim keeps (host-static-classes.ss).
-(defn- line-start! [a v] (swap! a (fn [st] [v (nth st 0)])) nil)
-(defn- line-start-undo! [a] (swap! a (fn [st] [(nth st 1) (nth st 1)])) nil)
-
-;; *in* is also a java.io.Reader, as the JVM's LineNumberingPushbackReader is,
-;; so io/reader, (.read *in*), (.readLine *in*) and (BufferedReader. *in*) take
-;; it (#1380). The Reader methods go through the same cursor the IReader ops
-;; read, so the two interleave. close is real: a read after it is the JVM's
-;; "Stream closed".
-(defn- reader-open! [closed]
-  (when @closed (throw (java.io.IOException. "Stream closed"))))
-
-;; Both readers hold their text as it is, \r and all, and so does a bulk read, a
-;; slurp's among them. Under a JVM *in* a LineNumberReader folds each line end to one
-;; \n for a character read, and a pushback above it holds the character a token stopped
-;; at or an unread put back. An `ahead` atom is what those two know that the cursor
-;; doesn't: :lf when a \r has been read, whose \n the next character, line or form
-;; read passes over (a bulk read hands it over), and :peeked when the character at the
-;; cursor came back folded, for a bulk read to take it so.
-;; What a read of c answers, or nil for a \n it passes over.
-(defn- read-unit [c ahead fold?]
-  (cond (and fold? (= ahead :lf) (= c \newline)) nil
-        (and (= c \return) (or fold? (= ahead :peeked))) 10
-        :else (int c)))
-(defn- ahead-after [c] (when (= c \return) :lf))
-(defn- form-ahead [s from end] (when (__read-ahead-cr? s from end) :peeked))
-(defn- pass-lf! [s pos ahead]
-  (when-let [a @ahead]
-    (when (and (= a :lf) (< @pos (count s)) (= \newline (nth s @pos)))
-      (swap! pos inc))
-    (reset! ahead nil)))
-
-;; read(cbuf, off, len): the first character blocks as .read does, the rest
-;; come while more? says the reader already holds them, so over stdin this
-;; answers what has arrived, up to the end of its line. The count, or
-;; -1 at end of input. read1 is a read of one character, unfolded.
-(defn- read-chars [read1 more? buf off len]
-  (if (zero? len)
-    0
-    (let [c (read1)]
-      (if (neg? c)
-        -1
-        (do (aset buf off (char c))
-            (loop [i 1]
-              (if (and (< i len) (more?))
-                (let [c (read1)]
-                  (if (neg? c)
-                    i
-                    (do (aset buf (+ off i) (char c)) (recur (inc i)))))
-                i)))))))
-
-;; The string reader's reads, over its cursor pos and line-start pair (see
-;; __string-reader). Each answers what the matching IReader op returns.
-(defn- string-read-line [s pos line-start closed ahead]
-  ;; \n, \r and \r\n all end a line, and none of them is part of it —
-  ;; java.io.BufferedReader's rule, which the host seam owns so this
-  ;; reader and the port-backed ones cannot disagree about CRLF input.
-  (reader-open! closed)
-  (pass-lf! s pos ahead)
-  (line-start! line-start true)
-  (if (and (< @pos (count s)) (= \return (nth s @pos)))
-    ;; an empty line is the one character LineNumberingPushbackReader reads of it
-    (do (swap! pos inc) (reset! ahead :lf) "")
-    (let [r (__string-line-from s @pos)]
-      (when-not (nil? r)
-        (reset! pos (nth r 1))
-        (nth r 0)))))
-
-;; Where the read at the cursor started, and the seam's [form end], nil when there is
-;; no form left.
-(defn- string-parse [s pos line-start closed numbering ahead]
-  (reader-open! closed)
-  (pass-lf! s pos ahead)
-  (let [p @pos
-        stop! (fn [end] (reset! pos end) (reset! ahead (form-ahead s p end)))
-        r (__parse-next-numbered s p numbering stop!)]
-    (line-start! line-start (nil? r))
-    (if (nil? r) (reset! pos (count s)) (stop! (nth r 1)))
-    [p r]))
-
-(defn- string-read-form [s pos line-start closed numbering ahead]
-  (let [r (nth (string-parse s pos line-start closed numbering ahead) 1)]
-    (if (nil? r) reader-eof (nth r 0))))
-
-;; read+string's text: what the read took, as the reference's reader hands it over
-(defn- read-text [s from to] (__jtrim (__fold-line-endings (subs s from to))))
-
-;; at-eof answers for a read that found no form, given the text it passed over
-(defn- string-read+string [s pos line-start closed numbering ahead at-eof]
-  (let [pr (string-parse s pos line-start closed numbering ahead)
-        p (nth pr 0)
-        r (nth pr 1)]
-    (if r
-      [(nth r 0) (read-text s p (nth r 1))]
-      (at-eof (read-text s p (count s))))))
-
-(defn- string-read-char [s pos closed ahead fold?]
-  (reader-open! closed)
-  (loop []
-    (let [p @pos]
-      (if (< p (count s))
-        (let [c (nth s p)
-              u (read-unit c @ahead fold?)]
-          (reset! pos (inc p))
-          (reset! ahead (ahead-after c))
-          (if (nil? u) (recur) u))
-        -1))))
+;; *in* is also the java.io.Reader a JVM *in* is, a LineNumberingPushbackReader, so
+;; io/reader, (.read *in*), (.readLine *in*) and (BufferedReader. *in*) take it (#1380).
+;; close is real: a read after it is the JVM's "Stream closed".
+(defn- no-mark [] (throw (java.io.IOException. "mark/reset not supported")))
+(defn- text-reader
+  "The reader over t, a text reader of the host's."
+  [t]
+  (reify IReader
+    (-read-line [_] (__text-read-line t))
+    (-read-form [_ eof-error? eof-value] (__text-read-form t eof-error? eof-value))
+    (-read-edn [_ make eof-error? eof-value]
+      (__text-read-edn t make eof-error? eof-value))
+    (-read-source [_ blank? waiting] (__text-read-source t blank? waiting))
+    (-read+string [_ eof-error? eof-value] (__text-read+string t eof-error? eof-value))
+    clojure.lang.LineNumberingPushbackReader
+    (read [_] (__text-read-char t))
+    (read [this buf] (__text-read-chars this t buf))
+    (read [this buf off len] (__text-read-chars this t buf off len))
+    (readLine [_] (__text-read-line t))
+    (unread [_ c]
+      (if (or (number? c) (char? c) (nil? c)) (__text-unread t c) (__text-unread-chars t c)))
+    (unread [_ buf off len] (__text-unread-chars t buf off len))
+    (atLineStart [_] (__text-line-start? t))
+    (getLineNumber [_] (__text-line t))
+    (setLineNumber [_ n] (__text-set-line t n))
+    (getColumnNumber [_] (__text-column t))
+    (captureString [_] (__text-capture t))
+    (getString [_] (__text-get-string t))
+    (skip [_ n] (__text-skip t n))
+    (ready [_] (__text-ready? t))
+    (markSupported [_] false)
+    (mark [_ _limit] (no-mark))
+    (reset [_] (no-mark))
+    (close [_] (__text-close t))))
 
 (defn __string-reader
   "A reader over string s (the with-in-str expansion calls this)."
   [s]
-  (let [pos (atom 0)
-        line-start (atom [true true])
-        ahead (atom nil)
-        closed (atom false)
-        more? (fn [] (< @pos (count s)))
-        read1 (fn [] (string-read-char s pos closed ahead false))
-        numbering (__numbering)]
-    (reify IReader
-      (-read-line [_] (string-read-line s pos line-start closed ahead))
-      (-read-form [_] (string-read-form s pos line-start closed numbering ahead))
-      (-read+string [_ eof-error? eof-value]
-        (string-read+string s pos line-start closed numbering ahead
-                            (fn [text] (if eof-error? (__read-eof s numbering) [eof-value text]))))
-      (-read-eof [_] (__read-eof s numbering))
-      (-read-char [_]
-        (let [c (string-read-char s pos closed ahead true)]
-          (line-start! line-start (or (= c 10) (neg? c)))
-          c))
-      (-unread-char [_ _c]
-        (reset! ahead :peeked)
-        (swap! pos (fn [p] (if (pos? p) (dec p) p)))
-        (line-start-undo! line-start)
-        nil)
-      (-at-line-start? [_] (nth @line-start 0))
-      java.io.Reader
-      (read [this] (-read-char this))
-      (read [this buf] (read-chars read1 more? buf 0 (alength buf)))
-      (read [this buf off len] (read-chars read1 more? buf off len))
-      (readLine [this] (-read-line this))
-      (unread [this c] (reader-open! closed) (-unread-char this c))
-      (atLineStart [this] (-at-line-start? this))
-      ;; StringReader.ready: true until it is closed, even at the end
-      (ready [_] (reader-open! closed) true)
-      (close [_] (reset! closed true) nil))))
+  (text-reader (__text-reader s)))
 
-;; Real stdin: a leftover [buffer cursor] shared by read and read-line. When a
-;; parse needs another line, the consumed prefix is dropped as the line is
-;; appended, so the buffer only ever holds the unread tail — a single form
-;; still arriving pays a copy and a re-parse per line (the parse seam is not
-;; incremental), but cost is bounded by that form, never the whole session.
-(def ^:private stdin-buf (atom ["" 0]))
-(def ^:private stdin-line-start (atom [true true]))
-(def ^:private stdin-ahead (atom nil))
-;; the counters index 0 of stdin-buf stands at: whatever the buffer drops, and
-;; every line read around it, moves them on
-(def ^:private stdin-numbering (__numbering))
-(def ^:private stdin-closed (atom false))
-;; characters of the current line still unread
-(defn- stdin-more? []
-  (let [sp @stdin-buf] (< (nth sp 1) (count (nth sp 0)))))
-(defn- stdin-drop! [s p] (__numbering-advance! stdin-numbering s 0 p))
-(defn- stdin-count! [text] (__numbering-advance! stdin-numbering text 0 (count text)))
-;; Is text's last character a line end?
-(defn- line-ended? [text]
-  (and (pos? (count text)) (let [c (nth text (dec (count text)))] (or (= c \newline) (= c \return)))))
-;; Lets go of what the buffer has had read.
-(defn- stdin-compact! []
-  (let [sp @stdin-buf
-        s (nth sp 0)
-        p (nth sp 1)]
-    (stdin-drop! s p)
-    (reset! stdin-buf [(subs s p) 0])))
-
-;; More of stdin, text, after what the buffer has unread; false when text is nil,
-;; the end of input.
-(defn- stdin-add! [text]
-  (if (nil? text)
-    false
-    (do (stdin-compact!)
-        (swap! stdin-buf (fn [sp] [(str (nth sp 0) text) (nth sp 1)]))
-        true)))
-
-;; pass-lf! for stdin, which takes more of it when the buffer ended at the \r.
-(defn- stdin-pass-lf! []
-  (when-let [a @stdin-ahead]
-    (when (and (= a :lf)
-               (or (stdin-more?) (stdin-add! (__stdin-read-raw-line))))
-      (swap! stdin-buf (fn [sp]
-                         (let [s (nth sp 0) p (nth sp 1)]
-                           (if (= \newline (nth s p)) [s (inc p)] sp)))))
-    (reset! stdin-ahead nil)))
-
-;; A character read can leave the buffer holding part of a line. A form parse
-;; must not see that part as the whole input, or a token cut off at its end
-;; reads short ("ab" of "abc"), so the rest of the line comes first. nil from
-;; the line seam means the input ended there, unterminated.
-(defn- stdin-finish-line! []
-  (when (and (stdin-more?) (not (line-ended? (nth @stdin-buf 0))))
-    (stdin-add! (__stdin-read-raw-line))))
-
-(defn- stdin-read-line []
-  (stdin-pass-lf!)
-  (let [sp @stdin-buf
-        s (nth sp 0)
-        p (nth sp 1)
-        r (__string-line-from s p)]
-    (cond
-      ;; an empty line is one character, as in string-read-line
-      (and r (= \return (nth s p)))
-      (do (reset! stdin-buf [s (inc p)]) (reset! stdin-ahead :lf) "")
-      (and r (or (< (nth r 1) (count s)) (line-ended? s)))
-      (do (reset! stdin-buf [s (nth r 1)]) (nth r 0))
-      ;; the rest of the line, all of it or what a character read left, is still
-      ;; to come off stdin, and nil there means it ended unterminated
-      :else
-      (let [head (when r (nth r 0))]
-        (stdin-drop! s (count s))
-        ;; the seam passes over the \n of a \r\n whose \r is read
-        (when (and (nil? r) (pos? (count s)) (= \return (nth s (dec (count s))))) (stdin-count! "\n"))
-        (reset! stdin-buf ["" 0])
-        (let [tail (__stdin-read-line)]
-          (cond
-            (nil? tail) head
-            ;; an empty line, with its end: the \r of it is read
-            (or (= tail "\r") (= tail "\r\n"))
-            (if (nil? head)
-              (do (reset! stdin-buf [tail 1]) (reset! stdin-ahead :lf) "")
-              (do (stdin-count! tail) head))
-            :else (do (stdin-count! (str tail "\n")) (str head tail))))))))
-
-;; Reads a form off the buffer, taking more of stdin until one is whole. Where the
-;; read started, and the seam's [text end form], end nil at end of input.
-(defn- stdin-parse []
-  (reader-open! stdin-closed)
-  (stdin-pass-lf!)
-  (stdin-finish-line!)
-  ;; the seam's text is the buffer's and more, so most of a buffer that is read goes
-  (let [sp @stdin-buf]
-    (when (> (* 2 (nth sp 1)) (count (nth sp 0))) (stdin-compact!)))
-  (let [sp @stdin-buf
-        p (nth sp 1)
-        r (__parse-next-arriving (nth sp 0) p stdin-numbering
-                                 (fn [s end]
-                                   (reset! stdin-buf [s end])
-                                   (reset! stdin-ahead (form-ahead s p end)))
-                                 __stdin-read-raw-line)
-        end (nth r 1)]
-    (reset! stdin-buf [(nth r 0) (if (nil? end) (count (nth r 0)) end)])
-    (reset! stdin-ahead (when end (form-ahead (nth r 0) p end)))
-    (line-start! stdin-line-start (nil? end))
-    [p r]))
-
-(defn- stdin-read-char [fold?]
-  (reader-open! stdin-closed)
-  (loop []
-    (if (or (stdin-more?) (stdin-add! (__stdin-read-chunk)))
-      (let [sp @stdin-buf
-            s (nth sp 0)
-            p (nth sp 1)
-            c (nth s p)
-            u (read-unit c @stdin-ahead fold?)]
-        (reset! stdin-buf [s (inc p)])
-        (reset! stdin-ahead (ahead-after c))
-        (if (nil? u) (recur) u))
-      -1)))
-
-(def ^:dynamic *in*
-  (reify IReader
-    (-read-line [_]
-      (reader-open! stdin-closed)
-      (line-start! stdin-line-start true)
-      (stdin-read-line))
-    (-read-form [_]
-      (let [r (nth (stdin-parse) 1)]
-        (if (nil? (nth r 1)) reader-eof (nth r 2))))
-    (-read+string [_ eof-error? eof-value]
-      (let [pr (stdin-parse)
-            p (nth pr 0)
-            r (nth pr 1)
-            s (nth r 0)
-            end (nth r 1)]
-        (cond
-          end        [(nth r 2) (read-text s p end)]
-          eof-error? (__read-eof s stdin-numbering)
-          :else      [eof-value (read-text s p (count s))])))
-    (-read-eof [_] (__read-eof (nth @stdin-buf 0) stdin-numbering))
-    ;; A character comes off the same buffer the form and line ops read, so the
-    ;; three interleave: clojure.main/repl-read skips whitespace character by
-    ;; character, unreads the one that ended the skip, and then reads a form
-    ;; from the very next position. The pull when the buffer runs dry takes
-    ;; what stdin already holds, up to the end of its line, and waits only
-    ;; for the first character, as .read on the JVM's stdin reader does.
-    (-read-char [_]
-      (let [c (stdin-read-char true)]
-        (line-start! stdin-line-start (or (= c 10) (neg? c)))
-        c))
-    (-unread-char [_ _c]
-      (reset! stdin-ahead :peeked)
-      (let [sp @stdin-buf
-            p (nth sp 1)]
-        (when (pos? p)
-          (reset! stdin-buf [(nth sp 0) (dec p)])))
-      (line-start-undo! stdin-line-start)
-      nil)
-    (-at-line-start? [_] (nth @stdin-line-start 0))
-    java.io.Reader
-    (read [this] (-read-char this))
-    (read [this buf] (read-chars #(stdin-read-char false) stdin-more? buf 0 (alength buf)))
-    (read [this buf off len] (read-chars #(stdin-read-char false) stdin-more? buf off len))
-    (readLine [this] (-read-line this))
-    (unread [this c] (reader-open! stdin-closed) (-unread-char this c))
-    (atLineStart [this] (-at-line-start? this))
-    ;; buffered here, or waiting on stdin for the next read to take
-    (ready [_] (reader-open! stdin-closed) (or (stdin-more?) (__stdin-ready?)))
-    (close [_] (reset! stdin-closed true) nil)))
+(def ^:dynamic *in* (text-reader (__stdin-reader)))
 
 (defn read-line
   "Reads the next line from the stream that is the current value of *in*.
@@ -397,23 +95,12 @@
   accepted and ignored. The 4-arity's recursive? flag is the JVM reader's own
   bookkeeping."
   ([] (read *in*))
-  ([stream]
-   (let [v (-read-form stream)]
-     (if (= v reader-eof)
-       (-read-eof stream)
-       v)))
+  ([stream] (-read-form stream true nil))
   ([opts stream]
-   (let [v (jolt.host/call-with-read-opts opts (fn [] (-read-form stream)))]
-     (if (= v reader-eof)
-       (if (contains? opts :eof)
-         (get opts :eof)
-         (-read-eof stream))
-       v)))
+   (jolt.host/call-with-read-opts
+     opts (fn [] (-read-form stream (not (contains? opts :eof)) (get opts :eof)))))
   ([stream eof-error? eof-value]
-   (let [v (-read-form stream)]
-     (if (= v reader-eof)
-       (if eof-error? (-read-eof stream) eof-value)
-       v)))
+   (-read-form stream eof-error? eof-value))
   ([stream eof-error? eof-value _recursive?]
    (read stream eof-error? eof-value)))
 
@@ -649,6 +336,9 @@
 
 (defn inst-ms [inst] (inst-ms* inst))
 (defn inst? [x] (satisfies? Inst x))
+(defn uri? [x] (instance? java.net.URI x))
+
+(defn uri? [x] (instance? java.net.URI x))
 
 ;; The rest of the reference clojure.core's public surface that code names, often
 ;; on a path that rarely runs ((catch … (resultset-seq rs))). Since a reference

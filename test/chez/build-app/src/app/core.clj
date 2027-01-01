@@ -4,17 +4,14 @@
             [clojure.java.io :as io]
             [jolt.image :as img]))
 
-;; An aliased cross-ns defmethod: 'util/greet is passed quoted to defmethod-setup,
-;; so the AOT build must register the `util` alias for app.core or it resolves to
-;; ns "util" and never reaches app.util/greet (the dispatch falls to :default).
+;; An aliased cross-ns defmethod adds to app.util/greet's own table.
 (defmethod util/greet :loud [_] "greet:loud")
 
 ;; jolt#1009, the same-namespace half: a plain def and the reads of it are linked
 ;; app->app within one unit. See --varroot in -main.
 (def same-ns-val nil)
 
-;; A defmethod on a REFERRED multifn (bare `greet`): the AOT build must register
-;; the :refer so the bare name resolves to app.util/greet, not a shadow.
+;; So does one on a REFERRED multifn (bare `greet`).
 (defmethod greet :soft [_] "greet:soft")
 
 ;; Namespace top-level code that WAITS on another thread. A built binary used to
@@ -72,10 +69,8 @@
     (println "cross-ns:" util/root-val "/" (var-get #'util/root-val))
     (alter-var-root #'util/root-fn (constantly (fn [] :patched)))
     (println "fn-value:" ((identity util/root-fn)) "/" ((var-get #'util/root-fn)))
-    ;; A DIRECT CALL is the other half of the closed world and is NOT expected to
-    ;; follow: the inline pass may have spliced root-fn's old body into this site
-    ;; (here it const-folds to :original outright), so there is no read left to
-    ;; redirect. ^:redef / ^:dynamic opt a var out of that, as --redef pins.
+    ;; and so must a direct call: the inline pass splices no body of a fn whose var
+    ;; the program holds
     (println "fn-direct:" (util/root-fn))
     (println "with-redefs:" (with-redefs [util/root-val :bound] util/root-val))
     (println "after-redefs:" util/root-val))
@@ -218,6 +213,8 @@
   (println "greet-loud:" (util/greet :loud))
   (println "greet-soft:" (util/greet :soft))
   (println "boot-threads:" boot-future boot-thread)
+  ;; a receiver known to be a String, and a call: it runs once
+  (let [n (atom 0)] (println "once:" (.length (str (do (swap! n inc) "abc"))) @n))
   ;; the future above ran on the agent system's pool: end it, as a JVM program
   ;; does, so the binary exits now rather than after the pool's keep-alive
   (shutdown-agents))

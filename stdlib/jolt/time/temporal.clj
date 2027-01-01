@@ -40,6 +40,11 @@
 (defn- nm-of [x] (if (impl/jt? x) (impl/field x :name) (u/upper (name x))))
 
 (defn unsupported-field! [field] (f/unsupported-field! field))
+(defn- temporal-arg
+  "T, an argument that takes a Temporal, asked once T has turned out to be none of the
+  types this file adds to. A MonthDay, a Month and a DayOfWeek are not Temporals."
+  [t]
+  (impl/arg #(instance? java.time.temporal.Temporal %) t "java.time.temporal.Temporal" "temporal"))
 
 ;; --- isSupported -------------------------------------------------------------
 (def ^:private own-fields
@@ -78,11 +83,9 @@
           (boolean (.isSupported t (field-of fl))))))))
 (defn supports-unit? [t unit]
   (let [un (u/upper unit)]
-    (if (iso-units un)
-      (supports-field? t "EPOCH_DAY")
-      (if-let [own (own-units (tof t))]
-        (contains? own un)
-        (boolean (.isSupported t (unit-of un)))))))
+    (if-let [own (own-units (tof t))]
+      (if (iso-units un) (supports-field? t "EPOCH_DAY") (contains? own un))
+      (boolean (.isSupported (temporal-arg t) (unit-of un))))))
 
 ;; --- get ---------------------------------------------------------------------
 (defonce get-field-fns (atom {}))
@@ -182,7 +185,7 @@
         YEAR (year-plus t n un)
         (if-let [g (get @plus-unit-fns (tof t))]
           (g t n un)
-          (.plus t n (unit-of un)))))))
+          (.plus (temporal-arg t) n (unit-of un)))))))
 (defn- minus-unit "T minus N of a unit; there is no long that negates the least one." [t n unit]
   (if (= n Long/MIN_VALUE)
     (-> t (plus-unit Long/MAX_VALUE unit) (plus-unit 1 unit))
@@ -197,7 +200,8 @@
     DT (l/ldt-plus-nanos t nanos)
     (if-let [g (get @plus-nanos-fns (tof t))]
       (g t nanos)
-      (let [secs (u/floor-div nanos u/nanos-per-sec) left (u/floor-mod nanos u/nanos-per-sec)
+      (let [t (when-not (and (nil? t) (zero? nanos)) (temporal-arg t)) ; no nanos to nil is nil on the JVM
+            secs (u/floor-div nanos u/nanos-per-sec) left (u/floor-mod nanos u/nanos-per-sec)
             t (if (zero? secs) t (plus-unit t secs "SECONDS"))]
         (if (zero? left) t (plus-unit t left "NANOS"))))))
 
@@ -259,22 +263,25 @@
 (defn unit-between "The whole units named UNIT from A to B, which is first made one of A's type." [unit a b]
   (let [un (u/upper unit)]
     (condp = (tof a)
-      DATE (let [b (LocalDate/from b)]
+      DATE (let [b (if (l/ld? b) b (LocalDate/from (temporal-arg b)))]
              (case un
                "QUARTER_YEARS" (quot (date-between "MONTHS" a b) 3)
                "WEEK_BASED_YEARS" (- (get-field b "WEEK_BASED_YEAR") (get-field a "WEEK_BASED_YEAR"))
                (date-between un a b)))
       (let [of-a? (= (tof a) (tof b))
-            b (condp = (tof a)
-                DT (if of-a? b (LocalDateTime/from b))
-                TIME (if of-a? b (LocalTime/from b))
-                YM (if of-a? b (.from YearMonth b))
-                YEAR (if of-a? b (.from Year b))
-                b)
+            b (if of-a? b
+                (let [b (temporal-arg b)]
+                  (condp = (tof a)
+                    DT (LocalDateTime/from b)
+                    TIME (LocalTime/from b)
+                    YM (.from YearMonth b)
+                    YEAR (.from Year b)
+                    INSTANT (Instant/from b)
+                    b)))
             between (condp = (tof a) DT dt-between TIME time-between YM ym-between YEAR years-between
                       (get @between-fns (tof a)))]
         (cond
-          (nil? between) (.until a b (unit-of un))
+          (nil? between) (.until (temporal-arg a) b (unit-of un))
           (= un "QUARTER_YEARS") (quot (between "MONTHS" a b) 3)
           (= un "WEEK_BASED_YEARS") (- (get-field b "WEEK_BASED_YEAR") (get-field a "WEEK_BASED_YEAR"))
           :else (between un a b))))))
@@ -303,7 +310,7 @@
     YEAR (y/year (with-year-field (y/year-val t) fl v))
     (if-let [g (get @with-field-fns (tof t))]
       (g t fl v)
-      (.with t (field-of fl) v))))
+      (.with (temporal-arg t) (field-of fl) v))))
 ;; IsoFields' adjustInto, each in terms of the ChronoField or unit it moves
 (defn- with-iso [t fl v]
   (case fl
@@ -362,7 +369,9 @@
                                longest (impl/field (temporal-range t "DAY_OF_MONTH") :lmax)]
                            (with-field t "DAY_OF_MONTH" (min longest (y/md-day adj))))
     :jolt.time/temporal-adjuster ((impl/field adj :proc) t)
-    (.adjustInto adj t)))
+    (.adjustInto (impl/arg #(instance? java.time.temporal.TemporalAdjuster %) adj
+                           "java.time.temporal.TemporalAdjuster" "adjuster")
+                 t)))
 (defn apply-adjuster [t adj] (if (fn? adj) (adj t) (adjust-with t adj)))
 (doseq [tk [DATE TIME DT INSTANT YM YEAR :jolt.time/month :jolt.time/day-of-week :jolt.time/month-day]]
   (__register-class-methods! tk {"adjustInto" (fn [adj t] (adjust-with t adj))}))
@@ -397,13 +406,13 @@
      "firstDayOfYear" (fn [] (adjuster #(with-field % "DAY_OF_YEAR" 1)))
      "lastDayOfYear" (fn [] (adjuster #(with-field % "DAY_OF_YEAR" (longest % "DAY_OF_YEAR"))))
      "firstDayOfNextYear" (fn [] (adjuster #(-> % (with-field "DAY_OF_YEAR" 1) (plus-unit 1 "YEARS"))))
-     "dayOfWeekInMonth" (fn [ordinal dow] (adjuster #(dow-in-month % (u/->long ordinal) (dow-target dow))))
-     "firstInMonth" (fn [dow] (adjuster #(dow-in-month % 1 (dow-target dow))))
-     "lastInMonth" (fn [dow] (adjuster #(dow-in-month % -1 (dow-target dow))))
-     "next" (fn [dow] (adjuster #(next-dow % (dow-target dow) false)))
-     "nextOrSame" (fn [dow] (adjuster #(next-dow % (dow-target dow) true)))
-     "previous" (fn [dow] (adjuster #(prev-dow % (dow-target dow) false)))
-     "previousOrSame" (fn [dow] (adjuster #(prev-dow % (dow-target dow) true)))
+     "dayOfWeekInMonth" (fn [ordinal dow] (let [n (u/->long ordinal) target (dow-target dow)] (adjuster #(dow-in-month % n target))))
+     "firstInMonth" (fn [dow] (let [target (dow-target dow)] (adjuster #(dow-in-month % 1 target))))
+     "lastInMonth" (fn [dow] (let [target (dow-target dow)] (adjuster #(dow-in-month % -1 target))))
+     "next" (fn [dow] (let [target (dow-target dow)] (adjuster #(next-dow % target false))))
+     "nextOrSame" (fn [dow] (let [target (dow-target dow)] (adjuster #(next-dow % target true))))
+     "previous" (fn [dow] (let [target (dow-target dow)] (adjuster #(prev-dow % target false))))
+     "previousOrSame" (fn [dow] (let [target (dow-target dow)] (adjuster #(prev-dow % target true))))
      "ofDateAdjuster" (fn [g] (adjuster (fn [t] (adjust-with t (g (LocalDate/from t))))))}))
 
 (impl/register-type! :jolt.time/temporal-adjuster
@@ -436,8 +445,13 @@
 
 (doseq [tk [DATE TIME DT YM YEAR]]
   (__register-class-methods! tk generic-methods))
+;; these are no Temporals, and their isSupported takes fields alone
 (doseq [tk [:jolt.time/month-day :jolt.time/month :jolt.time/day-of-week]]
-  (__register-class-methods! tk accessor-methods))
+  (__register-class-methods! tk
+    (assoc accessor-methods
+      "isSupported" (fn [t x]
+                      (when (contains? unit-kinds (tof x)) (jolt.host/cast-throw x "java.time.temporal.TemporalField"))
+                      (supports? t x)))))
 
 ;; Month/from and DayOfWeek/from: the constant itself, or the field read off any
 ;; temporal through its own get, so a type a library adds (ZonedDateTime,
@@ -497,8 +511,8 @@
   {"addTo" (fn [d t] (plus-nanos t (a/dur-total-nanos d)))
    "subtractFrom" (fn [d t] (plus-nanos t (- (a/dur-total-nanos d))))})
 (__register-class-methods! :jolt.time/period
-  {"addTo" (fn [p t] (plus-period t p 1))
-   "subtractFrom" (fn [p t] (plus-period t p -1))})
+  {"addTo" (fn [p t] (plus-period (temporal-arg t) p 1))
+   "subtractFrom" (fn [p t] (plus-period (temporal-arg t) p -1))})
 
 ;; Duration.between is START's until in nanos or, where those overflow or are not
 ;; units it has, in seconds.
@@ -506,12 +520,13 @@
   (let [ta (tof a) f (a/nanos-fn ta)]
     (if (and f (identical? ta (tof b)))
       (a/of-total-nanos (- (f b) (f a)))
-      (let [b (condp = ta
-                INSTANT (Instant/from b)
-                DT (LocalDateTime/from b)
-                TIME (LocalTime/from b)
-                (do (when (or (own-units ta) (nil? a)) (unit-between "SECONDS" a b)) b))]
-        (a/of-total-nanos (- (a/temporal-nanos b) (a/temporal-nanos a)))))))
+      (let [a (temporal-arg a) b (temporal-arg b)
+            b (condp = ta INSTANT (Instant/from b) DT (LocalDateTime/from b) TIME (LocalTime/from b) b)]
+        (cond
+          f (a/of-total-nanos (- (a/temporal-nanos b) (f a)))
+          ;; a date, a month or a year has no such unit, which is what this says
+          (own-units ta) (unit-between "SECONDS" a b)
+          :else (a/of-total-nanos (.until a b (unit-of "NANOS"))))))))
 (doseq [n ["Duration" "java.time.Duration"]]
   (__register-class-statics! n {"between" duration-between}))
 

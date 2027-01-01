@@ -56,7 +56,16 @@
 
  :read/invalid-number
  "A token that starts like a number but is not one — `1a`, `08`, `0x2g`, `2r2`.
-  A `NumberFormatException` on both runtimes."
+  A `NumberFormatException` on both runtimes. `1/0` is an `ArithmeticException`."
+
+ :read/invalid-regex
+ "A regex literal in source whose pattern does not compile: `#\"a(\"`. A
+  `PatternSyntaxException` on both runtimes, with the JVM's message and index."
+
+ :read/invalid-tagged-literal
+ "The text of an `#inst` that is no instant, or of a `#uuid` that is no UUID, in
+  source: `#inst \"2024-02-30\"`. A `RuntimeException` or an
+  `IllegalArgumentException` on both runtimes, with the JVM's message."
 
  :read/duplicate-key
  "The same key twice in a map literal, or the same element twice in a set
@@ -149,14 +158,16 @@
   :suggestions and :ns alongside the position."
 
  :analyze/type-error
- "A call that can never succeed: a core op handed an argument PROVEN to be a
-  type it throws on (`(+ \"s\" 1)`, `(count :a)`, a local a `string?` test
-  narrowed passed to `inc`), or a value proven not to be a function called as
-  one. Only literals and what the compiler proves from them feed it, never a
-  type hint, a var's value or a caller, so it rejects nothing that could run.
-  A call inside a `try` that catches is a warning instead (a `thrown?`
-  assertion is a valid reason to write it). Carries :errors, one entry per
-  such call in the form."
+ "A call that can never succeed: a core function handed an argument PROVEN to
+  be of a kind it throws on (`(+ \"s\" 1)`, `(count :a)`, a local a `string?`
+  test narrowed passed to `inc`), a value proven not to be a function called as
+  one, or a local function called with a wrong number of arguments. Only what
+  the form proves feeds it, never a type hint or what a caller passes, so it
+  rejects nothing that could run. `jolt build` has every definition of the
+  program, so there it covers the calls of the program's own functions,
+  constructors and protocol methods too. A call inside a `try` that catches is
+  a warning instead (a `thrown?` assertion is a valid reason to write it).
+  Carries :errors, one entry per such call in the form."
 
  :analyze/unknown-namespace
  "A qualified symbol whose namespace half is namespace-shaped — dotted, with a
@@ -167,6 +178,13 @@
   deliberately NOT this error and reports at the call: it may be an
   `:import`-ed class short name whose provider has not autoloaded yet. Carries
   :symbol, :namespace and :ns alongside the position."
+
+ :analyze/class-called
+ "A class in call position: `(String 1)`, or `(Rec 1)` for a `defrecord` or
+  `deftype` `Rec`, where `(Rec. 1)` or `(->Rec 1)` was meant. The name is mapped to a
+  class in the namespace, so it is no function: `Expecting var, but Rec is mapped to
+  class user.Rec`, as the JVM's Compiler.lookupVar reports it. `macroexpand` of such
+  a form says the same."
 
  :analyze/no-such-var
  "A qualified symbol whose namespace half, an alias or a namespace name, names a

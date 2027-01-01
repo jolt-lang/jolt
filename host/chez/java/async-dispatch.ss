@@ -57,8 +57,8 @@
               (else (jolt-condition-wait (vector-ref w 1) (async-pool-mu p) (mono-duration-until deadline))
                     (wait)))))))
 
-;; A worker starts each task as a pool thread does: no transaction, no bindings
-;; (a go or thread body installs its own), and no interrupt left by the last one.
+;; A worker starts each task with no bindings, since a go or thread body installs a
+;; snapshot and leaves it (async.ss), and with no interrupt left by the last one.
 ;; A new thread's Scheme stack (about 84KB, Chez's default-stack-size) comes out
 ;; of the heap and counts toward the collect trip like any allocation, so a
 ;; burst of growth requests collections that cannot reclaim it: the stacks are
@@ -70,13 +70,12 @@
 (define pool-thread-stack-bytes (* 96 1024))
 (define (pool-spawn-worker! p n first)
   (sa-gc-trip-bytes! (+ (sa-gc-trip-bytes) pool-thread-stack-bytes))
-  (fork-thread/daemon #t
+  (fork-runtime-thread #t
     (lambda ()
       (jolt-thread-name-set! (get-thread-id) (string-append (async-pool-prefix p) (number->string n)))
       (let ((w (vector #f (jolt-make-cv))))
         (let loop ((task first))
           (when task
-            (*txn* #f)
             (dyn-binding-stack '())
             (chez-current-ns-param thread-root-ns)
             (jolt-interrupt-take! (current-interrupt-box))
@@ -98,7 +97,7 @@
   (let ((hit (assq kw factory-memo)))
     (if hit
         (cdr hit)
-        (let ((e (factory-lookup kw)))
+        (let ((e (jolt-run-program (lambda () (factory-lookup kw)))))
           (jolt-with-mutex factory-mu
             (let ((hit (assq kw factory-memo)))
               (if hit
@@ -131,14 +130,18 @@
             ((eq? kw kw-mixed) mixed-pool)
             ((eq? kw kw-compute) compute-pool)
             (else 'io))))
-;; Run THUNK on WORKLOAD's executor.
-(define (async-exec! kw thunk)
-  (let ((e (workload-executor kw)))
+;; Run THUNK on WORKLOAD's executor. A pool's worker calls it in a hold (locks.ss
+;; jolt-held): it calls the program's code itself, or it is that code
+;; (async-exec-program!).
+(define (async-exec! kw thunk*)
+  (let ((e (workload-executor kw)) (thunk (carry-load-record thunk*)))
     (cond ((async-pool? e) (async-pool-execute! e thunk))
           ((eq? e 'io) (async-fiber-execute thunk))
-          (else (record-method-dispatch e "execute" (jolt-list thunk))))))
+          (else (jolt-run-program (lambda () (record-method-dispatch e "execute" (jolt-list thunk))))))))
+(define (async-exec-program! kw thunk)
+  (async-exec! kw (lambda () (jolt-run-program thunk))))
 ;; :core-async-dispatch, the one callbacks and go blocks run on
-(define (async-mixed-execute! thunk) (async-exec! kw-core-async-dispatch thunk))
+(define (async-mixed-execute! thunk) (async-exec-program! kw-core-async-dispatch thunk))
 
 ;; --- callbacks ---------------------------------------------------------------
 ;; A pending op's callback: FN takes the op's value; INLINE? is on-caller?.
@@ -162,7 +165,8 @@
   (for-each (lambda (e)
               (let ((fn (vector-ref e 0)) (v (vector-ref e 1)))
                 (if (vector-ref e 2)
-                    (guard (x (#t (async-report-uncaught! "core.async callback" x))) (fn v))
+                    (let ((r (jolt-call-program (lambda () (fn v)))))
+                      (unless (car r) (async-report-uncaught! "core.async callback" (cdr r))))
                     (async-mixed-execute! (lambda () (fn v))))))
             (reverse d)))
 
@@ -191,7 +195,7 @@
   (lambda (r) (async-mixed-execute! (runnable->thunk r)) jolt-nil))
 ;; (__exec r workload) — upstream's dispatch/exec, with the factory honored
 (def-var! "clojure.core.async" "__exec"
-  (lambda (r kw) (async-exec! kw (runnable->thunk r)) jolt-nil))
+  (lambda (r kw) (async-exec-program! kw (runnable->thunk r)) jolt-nil))
 ;; (__executor-for workload) — the factory's Executor for it, or nil
 (def-var! "clojure.core.async" "__factory-executor"
   (lambda (kw) (or (factory-executor kw) jolt-nil)))
