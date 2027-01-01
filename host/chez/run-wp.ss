@@ -266,5 +266,20 @@
         (list "(name :a)" "(def hf 1)" (keyword #f "str"))))
 (gate-check "a native op compiles in place, whoever holds its var"
             (held-ret hf-held "(def hf 1)" "(inc 1)") (keyword #f "num"))
+(gate-check "intern with computed ns and quoted symbol holds same-named def"
+            (let* ((ns (jolt-vector (anode "(def hf 1)") (anode "(intern *ns* 'hf 2)")))
+                   (h (held-vars ns (jolt-vector) #f)))
+              (jolt-truthy? (jolt-contains? h "user/hf")))
+            #t)
+(gate-check "mark-held marks non-native arities of native ops"
+            (let* ((h (jolt-hash-set "clojure.core/bit-and"))
+                   (n (mark-held h (anode "(bit-and 1 2 3)"))))
+              (jolt-truthy? (jolt-get (jolt-get n (keyword #f "fn")) (keyword #f "held") jolt-nil)))
+            #t)
+(gate-check "mark-held leaves admitted native-op arities unmarked"
+            (let* ((h (jolt-hash-set "clojure.core/bit-and"))
+                   (n (mark-held h (anode "(bit-and 1 2)"))))
+              (jolt-truthy? (jolt-get (jolt-get n (keyword #f "fn")) (keyword #f "held") jolt-nil)))
+            #f)
 
 (gate-summary "wp")

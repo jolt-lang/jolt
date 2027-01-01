@@ -22,7 +22,8 @@
   Runs in every build and at `-e`/repl, but not the seed mint (which compiles with
   the passes off), so it stays out of the self-host fixpoint and benefits open and
   closed builds alike."
-  (:require [jolt.ir :refer [map-ir-children reduce-ir-children once-captures thread-bindings coerce-node assoc-ir]]
+  (:require [jolt.host :refer [var-redefined?]]
+            [jolt.ir :refer [map-ir-children reduce-ir-children once-captures thread-bindings coerce-node assoc-ir]]
             [jolt.passes.fold :refer [const-fold]]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.outcomes :refer [bind unbind branches spread native-only]]
@@ -221,7 +222,7 @@
 (defn- flonum-or-nil? [k] (or (= k :double) (= k :double?)))
 (defn- join-kind [a b]
   (cond (= a b) a
-        (no-value? a) (if (no-value? b) :throw b)
+        (no-value? a) (if (no-value? b) (if (or (= a :throw) (= b :throw)) :throw :case-throw) b)
         (no-value? b) a
         (and (contains? #{:lit :long} a) (contains? #{:lit :long} b)) :long
         (and (flonum-or-nil? a) (flonum-or-nil? b)) :double?
@@ -539,12 +540,13 @@
 (defn- array-invoke
   "An aget/aset/alength/aclone on a hinted array, lowered to its direct read or
   write (array-rules), or nil."
-  [nm n node1 ars]
-  (let [akind (when (pos? n) (nth (nth ars 0) 0))]
-    (some (fn [[op arity kinds lower]]
-            (when (and (= nm op) (= n arity) (contains? kinds akind))
-              (lower (assoc node1 :akind akind) ars)))
-          array-rules)))
+  [nm n node1 ars unheld?]
+  (when (or unheld? (not= nm "aclone"))
+    (let [akind (when (pos? n) (nth (nth ars 0) 0))]
+      (some (fn [[op arity kinds lower]]
+              (when (and (= nm op) (= n arity) (contains? kinds akind))
+                (lower (assoc node1 :akind akind) ars)))
+            array-rules))))
 
 ;; (nth coll i) / (get coll i) with a proven-:long index (a loop counter, a
 ;; literal): the back end tests for a vector and reads it inline, falling back to
@@ -556,15 +558,17 @@
 
 (defn- core-kind-invoke
   "The kind of a clojure.core call that answers one without being lowered, or nil."
-  [nm n node1 ars]
+  [nm n node1 ars unheld?]
   (cond
     ;; a bitwise and/or/xor of :long operands is a long: (bit-and i 1023)
     ;; indexes an array inline. Only the KIND; the back end keeps its own
     ;; fixnum fast path, since a :long may still be past the fixnum range.
-    (and (contains? #{"bit-and" "bit-or" "bit-xor"} nm) (>= n 2)
+    (and (contains? #{"bit-and" "bit-or" "bit-xor"} nm)
+         (or (= n 2) (and (> n 2) unheld?))
          (every? fixnum-operand? ars))
     [:long node1]
-    (and (contains? array-ctor-kinds nm)
+    (and unheld?
+         (contains? array-ctor-kinds nm)
          (contains? (nth (get array-ctor-kinds nm) 1) n))
     [(nth (get array-ctor-kinds nm) 0) node1]
     :else nil))
@@ -848,10 +852,11 @@
       ;; a deftype method's read of its own mutable ^double or ^float field
       (= nm "__deftype-mutable-slot") (or (jvm-prim-ret-kind node1) [nil node1])
       (nil? nm) (or (math-invoke fnode node1 ars n) (jvm-prim-ret-kind node1) [nil node1])
-      :else (or (array-invoke nm n node1 ars)
-                (indexed-invoke nm n node1 ars)
-                (core-kind-invoke nm n node1 ars)
-                (arith-invoke nm n node1 ars argnodes tenv)))))
+      :else (let [unheld? (and (not (get fnode :held)) (not (var-redefined? nil "clojure.core" nm)))]
+              (or (array-invoke nm n node1 ars unheld?)
+                  (indexed-invoke nm n node1 ars)
+                  (core-kind-invoke nm n node1 ars unheld?)
+                  (arith-invoke nm n node1 ars argnodes tenv))))))
 
 ;; The casts whose :coerce node takes the inline window fast path when its
 ;; operand is a proven double (:fl-arg, read by the back end's :coerce arm; the

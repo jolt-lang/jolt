@@ -88,11 +88,10 @@
      (let ((m (pset-m coll)))
        (thash-new 'set (pmap-root m) (pmap-cnt m)
          (if (stable-set-map? m) stable-set-marker #t))))
-    ;; a deftype implementing clojure.lang.IEditableCollection.asTransient
+    ;; a deftype/reify implementing clojure.lang.IEditableCollection.asTransient
     ;; (flatland's OrderedMap/OrderedSet) returns its OWN transient type, which
     ;; drives its declared ITransient* methods.
-    ;; find-method-any-protocol is a forward ref to records.ss (bound by call time).
-    ((and (jrec? coll) (find-method-any-protocol (jrec-rtag coll) "asTransient"))
+    ((user-trans-method coll "clojure.lang.IEditableCollection" "asTransient")
      => (lambda (m) (jolt-invoke m coll)))
     (else
      (jolt-cast-throw coll "clojure.lang.IEditableCollection"
@@ -488,12 +487,11 @@
     ((t . kvs0)
      (cond
        ((user-trans-method t "clojure.lang.ITransientAssociative" "assoc")
-        => (lambda (m)
-             (let ((kvs (assoc-pad kvs0)))
-               (when (odd? (length kvs))
-                 (throw-jvm (quote IllegalArgumentException) "assoc!: no value supplied for key"))
-               (let lp ((acc t) (xs kvs))
-                 (if (null? xs) acc (lp (jolt-invoke m acc (car xs) (cadr xs)) (cddr xs)))))))
+        (let ((kvs (assoc-pad kvs0)))
+          (when (odd? (length kvs))
+            (throw-jvm (quote IllegalArgumentException) "assoc!: no value supplied for key"))
+          (let lp ((acc t) (xs kvs))
+            (if (null? xs) acc (lp (jolt-assoc-one! acc (car xs) (cadr xs)) (cddr xs))))))
        (else
         (jolt-trans-check t "assoc!")
         (let ((kvs (assoc-pad kvs0)))
@@ -510,22 +508,42 @@
 ;; refused first, naming the transient's class as the JVM's cast does.
 (define (fun-shape-check t who . shapes)
   (unless (memq (jolt-transient-shape t) shapes) (jolt-trans-cast-throw t who)))
+(define (jolt-dissoc-one! t k)
+  (cond
+    ((jolt-transient? t)
+     (jolt-trans-check t "dissoc!")
+     (case (jolt-transient-kind t)
+       ((map) (tmap-del! t k) t)
+       ((fun) (fun-shape-check t "dissoc!" 'map) (make-fun-transient (jolt-dissoc (fun-coll! t) k)))
+       (else (jolt-trans-cast-throw t "dissoc!"))))
+    ((user-trans-method t "clojure.lang.ITransientMap" "without") => (lambda (m) (jolt-invoke m t k)))
+    (else (jolt-trans-check t "dissoc!") t)))
 (define (jolt-dissoc! t . ks)
   (cond
     ((null? ks)
      (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/dissoc!"))
     ((user-trans-method t "clojure.lang.ITransientMap" "without")
-     => (lambda (m) (fold-left (lambda (acc k) (jolt-invoke m acc k)) t ks)))
+     (fold-left jolt-dissoc-one! t ks))
     (else
   (jolt-trans-check t "dissoc!")
   (case (jolt-transient-kind t)
     ((map) (for-each (lambda (k) (tmap-del! t k)) ks) t)
     ((fun) (fun-shape-check t "dissoc!" 'map) (make-fun-transient (apply jolt-dissoc (fun-coll! t) ks)))
     (else (jolt-trans-cast-throw t "dissoc!"))))))
+(define (jolt-disj-one! t x)
+  (cond
+    ((jolt-transient? t)
+     (jolt-trans-check t "disj!")
+     (case (jolt-transient-kind t)
+       ((set) (thash-del! t x) t)
+       ((fun) (fun-shape-check t "disj!" 'set) (make-fun-transient (jolt-disj (fun-coll! t) x)))
+       (else (jolt-trans-cast-throw t "disj!"))))
+    ((user-trans-method t "clojure.lang.ITransientSet" "disjoin") => (lambda (m) (jolt-invoke m t x)))
+    (else (jolt-trans-check t "disj!") t)))
 (define (jolt-disj! t . xs)
   (cond
     ((user-trans-method t "clojure.lang.ITransientSet" "disjoin")
-     => (lambda (m) (fold-left (lambda (acc x) (jolt-invoke m acc x)) t xs)))
+     (fold-left jolt-disj-one! t xs))
     (else
   (jolt-trans-check t "disj!")
   (case (jolt-transient-kind t)

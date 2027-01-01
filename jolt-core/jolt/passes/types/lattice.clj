@@ -160,7 +160,7 @@
 (def ^:private max-fields 64)
 (defn- bounded [t]
   (if (and (nil? (get t :shape)) (> (count (sfields t)) max-fields))
-    (from-kinds (kinds-of (dissoc t :nilable)))
+    (from-kinds (kinds-of t))
     t))
 ;; A map whose keys are all known: the fields, and no others. Reading any other
 ;; key answers nil, and so may one whose type includes nil: it need not be there.
@@ -188,6 +188,7 @@
   (cond
     (some? (decl-of t)) (if (k/within? r (kinds-of (decl-of t))) (from-kinds r) (assoc t :kinds r))
     (vec-type? t) (mk-items (velem t) r)
+    (set-type? t) t
     (struct-type? t) (if (= r (kinds-of (dissoc t :kinds))) (dissoc t :kinds) (assoc t :kinds r))
     :else (from-kinds r)))
 (defn restrict
@@ -196,8 +197,8 @@
   [t m]
   (let [ks (kinds-of t) r (bit-and ks m)]
     (cond
-      (= r ks) t
       (zero? r) nil
+      (= r ks) t
       (= r k/nil-kind) :nil
       (nilable? t) (let [base (restrict-value (strip-nilable t) (k/without r k/nil-kind))]
                      (if (k/overlap? r k/nil-kind) (or-nil base) base))

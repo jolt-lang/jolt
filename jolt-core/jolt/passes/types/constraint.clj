@@ -119,16 +119,19 @@
         right (resolve-type state right)]
     (cond
       (= left right) left
-      (or (= :any left) (= :any right)) :any
       ;; no value is of an empty type, so it fits any other (an empty vector's element)
       (bottom? left) right
       (bottom? right) left
       (or (= :none left) (= :none right)) :none
       (var-type? left) (bind-var state left right)
       (var-type? right) (bind-var state right left)
+      (or (= :any left) (= :any right)) :any
       (and (vec-type? left) (vec-type? right))
-      (let [el (unify state (velem left) (velem right))]
-        (if (= :none el) :none (mk-items el (kinds-of left))))
+      (let [ks (bit-and (kinds-of left) (kinds-of right))]
+        (if (zero? ks)
+          :none
+          (let [el (unify state (velem left) (velem right))]
+            (if (= :none el) :none (mk-items el ks)))))
       (and (set-type? left) (set-type? right))
       (let [el (unify state (selem left) (selem right))]
         (if (= :none el) :none (mk-set el)))

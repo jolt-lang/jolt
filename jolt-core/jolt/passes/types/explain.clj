@@ -152,7 +152,7 @@
   registry also holds the runtime's own. A deftype's fields have no keyword read,
   so inference keeps no type for one."
   [sol]
-  (let [nses (into #{} (keep (fn [n] (get n :ns))) (:nodes sol))
+  (let [nses (into #{} (keep (fn [n] (or (get n :ns) (get n :fnsrc-ns)))) (:nodes sol))
         used (into (set (map first (keys (:field-sites sol)))) (keys (:demote-sites sol)))]
     (sort (keep (fn [[ck e]]
                   (when (and (:record e)

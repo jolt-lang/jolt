@@ -27,7 +27,7 @@
   "Core fns that give another root to the var they are handed or name, or to each key of
   the map."
   #{"alter-var-root" "with-redefs-fn" "intern"})
-(def ^:private root-methods "Var's methods that do." #{"bindRoot" "alterRoot" "unbindRoot"})
+(def ^:private root-methods "Var's methods that do." #{"bindRoot" "alterRoot" "unbindRoot" "setDynamic"})
 
 (defn- core-name [n]
   (when (and (contains? #{:var :the-var} (get n :op)) (= "clojure.core" (get n :ns))) (get n :name)))
@@ -59,52 +59,6 @@
                                             :else [arg])
           (and (= :host-call (get n :op)) (contains? root-methods (get n :method))) [(get n :target)])))
 
-(defn held-vars
-  "The keys of the vars that NODES, top-level forms, hold: each one that a call giving it
-  another root names, (alter-var-root #'f ..). When they give one to a var they do not name,
-  or OPEN? code the build cannot see may, also each of NAMED, the keys of those reached by a
-  literal name, and each that NODES take as a value for more than to read it. What a def
-  answers is its var, taken unless it is what the form itself answers, which goes nowhere."
-  [nodes named open?]
-  (letfn [(names? [v] (or (= :the-var (get v :op)) (= :def (get v :op))))
-          (taken [acc n]
-            (let [op (get n :op) vars (rerooted n)]
-              (cond (= :def op) (update (untaken acc n) :taken conj (var-key n))
-                    (contains? root-setters (core-name n)) (assoc acc :any? true)
-                    (= :the-var op) (update acc :taken conj (var-key n))
-                    vars (reduce taken (reduce (fn [a v] (if (names? v)
-                                                           (update a :named conj (var-key v))
-                                                           (assoc a :any? true)))
-                                               acc vars)
-                                 (if (= :invoke op) (get n :args) (cons (get n :target) (get n :args))))
-                    (contains? var-readers (core-call n)) (let [[v & more] (get n :args)]
-                                                            (reduce taken (untaken acc v) more))
-                    :else (reduce-ir-children taken acc n))))
-          (untaken [acc n]
-            (case (get n :op)
-              :the-var acc
-              :def (reduce-ir-children taken acc n)
-              (:do :if :try) (reduce-ir-children untaken acc n)
-              :let (untaken (reduce (fn [a b] (taken a (nth b 1))) acc (get n :bindings)) (get n :body))
-              (taken acc n)))]
-    (let [found (reduce untaken {:named #{} :taken #{} :any? open?} nodes)]
-      (if (:any? found)
-        (into (into (:named found) (:taken found)) named)
-        (:named found)))))
-
-(defn mark-held
-  "NODE with each :var and :def node in it that names one of the vars HELD, a set of keys,
-  marked :held. A native op's is not: it is compiled in place and never reads its var."
-  [held node]
-  (letfn [(held? [n]
-            (and (contains? held (var-key n))
-                 (not (and (= "clojure.core" (get n :ns))
-                           (contains? op-registry/native-ops (get n :name))))))
-          (walk [n]
-            (let [op (get n :op) n (map-ir-children walk n)]
-              (if (and (or (= :var op) (= :def op)) (held? n)) (assoc n :held true) n)))]
-    (walk node)))
-
 (defn redefined
   "The keys that more than one def in NODES gives a value, wherever the def sits: which
   definition a call reaches depends on when it runs, so no one body types them."
@@ -116,6 +70,83 @@
                             :else (update acc 0 conj k))]
               (reduce-ir-children walk acc n)))]
     (nth (reduce walk [#{} #{}] nodes) 1)))
+
+(defn- def-keys-by-name [nodes]
+  (letfn [(walk [acc n]
+            (let [acc (if (= :def (get n :op))
+                        (update acc (get n :name) (fnil conj #{}) (var-key n))
+                        acc)]
+              (reduce-ir-children walk acc n)))]
+    (reduce walk {} nodes)))
+
+(defn- intern-simple-name [n]
+  (when (= "intern" (core-call n))
+    (let [[_ nm & root] (get n :args)]
+      (when (and root (= :quote (get nm :op)) (form-sym? (get nm :form)))
+        (form-sym-name (get nm :form))))))
+
+(defn held-vars
+  "The keys of the vars that NODES, top-level forms, hold: each one that a call giving it
+  another root names, (alter-var-root #'f ..). When they give one to a var they do not name,
+  or OPEN? code the build cannot see may, also each of NAMED, the keys of those reached by a
+  literal name, and each that NODES take as a value for more than to read it. What a def
+  answers is its var, taken unless it is what the form itself answers, which goes nowhere."
+  [nodes named open?]
+  (letfn [(names? [v] (or (= :the-var (get v :op)) (= :def (get v :op))))
+          (taken [acc n]
+            (let [op (get n :op) vars (rerooted n)]
+              (cond (= :def op) (update (untaken acc n) :taken conj (var-key n))
+                    (= :set-var op) (reduce-ir-children taken (update acc :named conj (var-key n)) n)
+                    (contains? root-setters (core-name n)) (assoc acc :any? true)
+                    (= :the-var op) (update acc :taken conj (var-key n))
+                    vars (let [acc (if-let [sn (intern-simple-name n)]
+                                     (update acc :simple conj sn)
+                                     acc)]
+                           (reduce taken (reduce (fn [a v] (if (names? v)
+                                                             (update a :named conj (var-key v))
+                                                             (assoc a :any? true)))
+                                                 acc vars)
+                                   (if (= :invoke op) (get n :args) (cons (get n :target) (get n :args)))))
+                    (contains? var-readers (core-call n)) (let [[v & more] (get n :args)]
+                                                            (reduce taken (untaken acc v) more))
+                    :else (reduce-ir-children taken acc n))))
+          (untaken [acc n]
+            (case (get n :op)
+              :the-var acc
+              :def (reduce-ir-children taken acc n)
+              (:do :if :try) (reduce-ir-children untaken acc n)
+              :let (untaken (reduce (fn [a b] (taken a (nth b 1))) acc (get n :bindings)) (get n :body))
+              (taken acc n)))]
+    (let [found (reduce untaken {:named #{} :taken #{} :simple #{} :any? open?} nodes)
+          base (if (:any? found)
+                 (into (into (:named found) (:taken found)) named)
+                 (:named found))
+          by-simple (when (seq (:simple found))
+                      (let [by-nm (def-keys-by-name nodes)]
+                        (mapcat (fn [sn] (get by-nm sn)) (:simple found))))]
+      (into base by-simple))))
+
+(defn mark-held
+  "NODE with each :var and :def node in it that names one of the vars HELD, a set of keys,
+  marked :held. A native op's direct call at an admitted arity is not: it is compiled in
+  place and never reads its var."
+  [held node]
+  (letfn [(native-call? [n]
+            (let [f (get n :fn) nm (get f :name) arity? (get op-registry/op-arity nm)]
+              (and (= :var (get f :op))
+                   (= "clojure.core" (get f :ns))
+                   (contains? op-registry/native-ops nm)
+                   (or (nil? arity?) (arity? (count (get n :args)))))))
+          (held? [n] (contains? held (var-key n)))
+          (walk [n]
+            (let [op (get n :op)]
+              (cond
+                (and (= :invoke op) (native-call? n))
+                (assoc n :args (mapv walk (get n :args)))
+                (and (or (= :var op) (= :def op)) (held? n))
+                (assoc (map-ir-children walk n) :held true)
+                :else (map-ir-children walk n))))]
+    (walk node)))
 
 (defn- untyped-reason
   "Why NODE, a def of a fn, gets no param types from its callers, or nil when it
@@ -251,9 +282,8 @@
   [spec ks seed-ptypes keep?]
   (reduce (fn [m k]
             (let [s (get spec k)
-                  pm (reduce (fn [pm pr]
-                               (let [nm (nth pr 0) t (nth pr 1)]
-                                 (if (and t (keep? t)) (assoc pm nm t) pm)))
-                             {} (map vector (:params s) (get seed-ptypes k)))]
+                  by-name (into {} (map vector (:params s) (get seed-ptypes k)))
+                  pm (reduce-kv (fn [pm nm t] (if (and t (keep? t)) (assoc pm nm t) pm))
+                                {} by-name)]
               (if (seq pm) (assoc m k pm) m)))
           {} ks))

@@ -664,6 +664,7 @@
 ;; The build's success-type check and its warnings run here: every app form passes
 ;; on every build (compile-eval.ss). A form that is broken does not hide an error
 ;; in emitting one before it.
+(define ei-mark-node (make-parameter (lambda (n) n)))
 (define (ei-analyze-ns ns-name src)
   (let ((acc '()))
     (with-exception-handler
@@ -680,8 +681,9 @@
             (let* ((macro? (eq? kind 'macro))
                    (ctx (make-analyze-ctx ns))
                    (node (or (ei-next-cached ns)
-                             (ei-timed "emit: analyze (uncached)"
-                               (lambda () (jolt-ce-analyze ctx (if macro? (car f) f)))))))
+                             ((ei-mark-node)
+                              (ei-timed "emit: analyze (uncached)"
+                                (lambda () (jolt-ce-analyze ctx (if macro? (car f) f))))))))
               (jolt-check-build-node! node)
               (set! acc (cons (make-ei-form node (and macro? nm) (and macro? (cdr f)) ctx
                                             (jolt-current-source))

@@ -1279,6 +1279,7 @@
 (define jolt-wp-explain!           (var-deref "jolt.passes.types.whole" "wp-explain!"))
 (define jolt-wp-converged?         (var-deref "jolt.passes.types.whole" "wp-converged?"))
 (define jolt-wp-held-vars          (var-deref "jolt.passes.types.program" "held-vars"))
+(define jolt-wp-redefined          (var-deref "jolt.passes.types.program" "redefined"))
 (define jolt-wp-mark-held          (var-deref "jolt.passes.types.program" "mark-held"))
 (define jolt-wp-program-unit       (var-deref "jolt.passes.types.defs" "program-unit"))
 (define jolt-wp-check-in-program   (var-deref "jolt.passes.types.defs" "check-in-program"))
@@ -1372,11 +1373,13 @@
 ;; cannot see, which can also replace any record's factory where calls go through vars; a
 ;; linked call of one makes the record in place.
 (define (bld-held-marker all named open?)
-  (let* ((factories (if (and open? (not hc-direct-link?))
+  (let* ((all-vec (apply jolt-vector all))
+         (factories (if (and open? (not hc-direct-link?))
                         (seq->list (jolt-keys (jolt-wp-host-record-shapes #f)))
                         '()))
-         (held (jolt-wp-held-vars (apply jolt-vector all) (apply jolt-vector (append named factories))
-                                  open?))
+         (held (fold-left jolt-conj
+                          (jolt-wp-held-vars all-vec (apply jolt-vector (append named factories)) open?)
+                          (seq->list (jolt-seq (jolt-wp-redefined all-vec)))))
          (marked (make-eq-hashtable)))
     (if (jolt-truthy? (jolt-empty? held))
         (lambda (node) node)
@@ -1483,10 +1486,11 @@
     (let*-values (((all) (reverse nodes))
                   ((selected escapes) (if skipped? (values #f '()) (select all)))
                   ((mark) (bld-held-marker all escapes (not selected))))
+       (ei-mark-node mark)
        (set! ns-nodes (map (lambda (p) (cons (car p) (map (lambda (n) (and n (mark n))) (cdr p)))) ns-nodes))
        (unless (or skipped? jolt-check-off? (getenv "JOLT_NO_WP_INFER"))
          (jolt-check-program (bld-program-check (map mark all) (and selected hc-direct-link? #t))))
-       (when selected
+       (when (and selected (not (getenv "JOLT_NO_WP_INFER")))
         (when (getenv "JOLT_WP_TRACE")
           (display (string-append "[wp] typing from " (number->string (length selected))
                                   " of " (number->string (length all)) " forms\n")))
@@ -3632,6 +3636,7 @@
             ;; it loads interpreted: both walks apply the reader rewrite to each
             ;; form (no-op unless the app registered data readers).
             (parameterize ((jolt-check-program #f) ; bld-wp-infer! sets it
+                           (ei-mark-node (lambda (n) n))
                            (ei-emit-form-hook
                             (lambda (form) (if (ldr-data-readers?) (ldr-apply-readers form) form))))
             (dynamic-wind
@@ -3691,8 +3696,7 @@
                 ;; the fixpoint's cost matters; emit then falls back to per-ns inference
                 ;; (run-passes still annotates from explicit ^double/^long hints).
                 (when (or (string=? mode "release") (string=? mode "optimized"))
-                  (let ((wp-cached (bld-wp-infer! ordered
-                                     (if (getenv "JOLT_NO_WP_INFER") (lambda (nodes) (values #f '())) select)
+                  (let ((wp-cached (bld-wp-infer! ordered select
                                      (and wp-explain? (lambda (s) (set! wp-report s)))
                                      (lambda (ok?) (set! wp-converged ok?)))))
                     (for-each (lambda (p) (ei-set-cached! (car p) (cdr p))) wp-cached)))

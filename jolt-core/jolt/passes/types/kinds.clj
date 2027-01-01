@@ -128,7 +128,8 @@
        [(among :symbol) ["simple-symbol?" "qualified-symbol?"]]
        [(among :keyword :symbol) ["simple-ident?" "qualified-ident?"]]
        [(among :number) ["integer?" "int?" "nat-int?" "pos-int?" "neg-int?" "ratio?" "decimal?" "rational?"]]
-       [(among :object) ["delay?" "future?" "var?" "volatile?" "uuid?" "bytes?" "class?" "reduced?"]]])))
+       [(among :record :object) ["future?"]]
+       [(among :object) ["delay?" "var?" "volatile?" "uuid?" "bytes?" "class?" "reduced?"]]])))
 
 (def classes
   "What instance? answers of the classes a program asks about most, by full name. Of any

@@ -161,7 +161,7 @@
 ;; Could a value of type T be a map's entry under a keyword, or hold some? A vector
 ;; is an entry, its first item the key, and any other collection is conj'd entry by
 ;; entry.
-(def ^:private entry-kinds (k/mask :vector :object))
+(def ^:private entry-kinds (k/mask :vector :record :object))
 (def ^:private holder-kinds (k/mask :vector :seq :map :set :record :object))
 (defn- maybe-entries? [t0]
   (let [t (strip-nilable t0) holds-entry? (fn [el] (k/overlap? (kinds-of el) entry-kinds))]
@@ -277,19 +277,21 @@
 ;; apply with a target say what that is, and a fn-applier what keys; anything else may
 ;; hand it any record and any key.
 (defn- passed-writer [cn args shapes types]
-  (let [i (some (fn [i] (when (contains? writer-fns (core-name (nth args i))) i))
-                (range (count args)))
-        nm (core-name (nth args i))]
+  (let [ws (keep (fn [i] (when-let [nm (core-name (nth args i))]
+                           (when (contains? writer-fns nm) [i nm])))
+                 (range (count args)))]
     (concat (demote-records shapes types)
-            (cond
-              ;; the -in forms and update may also write to a value inside the target
-              (and (contains? #{"reduce" "apply"} cn) (= 3 (count args)) (= 0 i)
-                   (contains? #{"assoc" "conj" "into" "merge"} nm))
-              (open-target shapes (rest args) (rest types))
-              (and (= i (get fn-appliers cn))
-                   (keyed-tail? nm (drop (inc i) args) (drop (inc i) types)))
-              nil
-              :else [[:demote every-record]]))))
+            (mapcat (fn [[i nm]]
+                      (cond
+                        ;; the -in forms and update may also write to a value inside the target
+                        (and (contains? #{"reduce" "apply"} cn) (= 3 (count args)) (= 0 i)
+                             (contains? #{"assoc" "conj" "into" "merge"} nm))
+                        (open-target shapes (rest args) (rest types))
+                        (and (= i (get fn-appliers cn))
+                             (keyed-tail? nm (drop (inc i) args) (drop (inc i) types)))
+                        nil
+                        :else [[:demote every-record]]))
+                    ws))))
 
 (defn call-writes
   "The field writes of a call of FNODE with ARGS of TYPES."
@@ -303,19 +305,19 @@
       nil)
     (let [nm (get fnode :name)
           entry (when (= :var (get fnode :op)) (factory-entry shapes fnode))
-          cn (core-name fnode)]
-      (cond
-        entry (ctor-writes (str (get fnode :ns) "/" nm) entry types)
-        (and nm (.startsWith ^String nm "map->"))
-        (let [ck (str (get fnode :ns) "/->" (.substring ^String nm 5))]
-          (when (contains? shapes ck) [[:demote ck]]))
-        (and (= cn "assoc") (> (count args) 2)) (assoc-writes shapes args types)
-        ;; (reduce conj r kvs), (apply assoc r kvs): the writer runs on what
-        ;; this call hands it
-        (some (fn [a] (contains? writer-fns (core-name a))) args)
-        (concat (passed-writer cn args shapes types) (open-writes cn args shapes types))
-        cn (open-writes cn args shapes types)
-        :else nil))))
+          cn (core-name fnode)
+          has-writer? (some (fn [a] (contains? writer-fns (core-name a))) args)
+          base (cond
+                 entry (ctor-writes (str (get fnode :ns) "/" nm) entry types)
+                 (and nm (.startsWith ^String nm "map->"))
+                 (let [ck (str (get fnode :ns) "/->" (.substring ^String nm 5))]
+                   (when (contains? shapes ck) [[:demote ck]]))
+                 (and (= cn "assoc") (> (count args) 2)) (assoc-writes shapes args types)
+                 cn (open-writes cn args shapes types)
+                 :else nil)]
+      (if has-writer?
+        (concat (passed-writer cn args shapes types) base)
+        base))))
 
 (defn new-writes
   "The field writes of (new CLASS args...)."

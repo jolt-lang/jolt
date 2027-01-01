@@ -6,7 +6,7 @@
   Pure over IR and types; the inference walk (jolt.passes.types) seeds bodies with
   these."
   (:require [jolt.ir :refer [reduce-ir-children ann-ir]]
-            [jolt.passes.types.lattice :refer [type-depth]]
+            [jolt.passes.types.lattice :refer [type-depth bottom?]]
             [jolt.passes.types.records :refer [record-type-from-entry]]))
 
 (defn- node-binds
@@ -74,13 +74,23 @@
 ;; hint casts the argument to.
 (def ^:private hint-seed {:double :double :long :num})
 
+(defn- duplicated-params [params]
+  (loop [i 0 seen #{} dups #{}]
+    (if (< i (count params))
+      (let [p (nth params i)]
+        (recur (inc i) (conj seen p) (if (contains? seen p) (conj dups p) dups)))
+      dups)))
+
 ;; param -> type for an arity: the type seeded at its index, unless the body
 ;; REBOUND it or its hint says otherwise; else the record type a :phint proves
 ;; (defrecord/extend-type's `this`, which then reads its fields with no runtime tag
 ;; guard); else :any. A walk whose node is compiled leaves what a primitive hint says to
 ;; the numeric pass, and one that only reports (HINTED?) has it here.
 (defn param-types [a seeds rebound shapes hinted?]
-  (let [phints (into {} (get a :phints)) nhints (into {} (get a :nhints))]
+  (let [params (get a :params)
+        dups (duplicated-params params)
+        phints (into {} (get a :phints))
+        nhints (into {} (remove (fn [[p _]] (contains? dups p))) (get a :nhints))]
     (reduce-kv (fn [m i p]
                  (let [rebound? (contains? rebound i)
                        s (when-not rebound? (get seeds i))
@@ -90,16 +100,24 @@
                                     ent (record-type-from-entry ent ck type-depth shapes)
                                     (and hinted? hinted (not rebound?)) hinted
                                     :else :any))))
-               {} (get a :params))))
+               {} params)))
 
 ;; What a call of arity A answers, T being its body's type: a return hint casts it.
 (defn arity-ret [a t]
-  (case (get a :ret-nhint) nil t :double :double :long :num :any))
+  (if (bottom? t)
+    t
+    (case (get a :ret-nhint) nil t :double :double :long :num :any)))
 
 ;; A :double param of a body that answers a double becomes a ^double nhint, so the
 ;; numeric pass unboxes it (a reduce accumulator over 0.0).
 (defn nhint-seeded-doubles [a seeds ptypes ret]
-  (let [nh (when (= ret :double)
-             (reduce-kv (fn [m i p] (if (and (= :double (get seeds i)) (= :double (get ptypes p))) (assoc m p :double) m))
-                        {} (get a :params)))]
+  (let [params (get a :params)
+        dups (duplicated-params params)
+        nh (when (= ret :double)
+             (reduce-kv (fn [m i p]
+                          (if (and (not (contains? dups p))
+                                   (= :double (get seeds i))
+                                   (= :double (get ptypes p)))
+                            (assoc m p :double) m))
+                        {} params))]
     (if (seq nh) (ann-ir a :nhints (into nh (get a :nhints))) a)))

@@ -8,7 +8,7 @@
   (:require [jolt.host :refer [type-factory?]]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer
-             [struct-type? mk-struct vec-type? mk-vec velem set-type? mk-set selem
+             [struct-type? mk-struct vec-type? mk-vec mk-items velem set-type? mk-set selem
               join nilable? strip-nilable decl kinds-of]]))
 
 ;; inferred record field types: ctor-key "ns/->Name" -> {field-kw -> type}. Each
@@ -60,7 +60,7 @@
   (let [dot (if class (.lastIndexOf ^String class ".") -1)
         ck (when (pos? dot) (str (subs class 0 dot) "/->" (subs class (inc dot))))]
     (cond (contains? shapes ck) ck
-          (and ck (pos? (.indexOf ^String class "_")))
+          (and ck (not (neg? (.indexOf ^String class "_"))))
           (some (fn [e] (when (= class (munged (get (val e) :type))) (key e))) shapes)
           :else nil)))
 ;; defrecord emits a map->Name fn whose body is the (->Name (get m :f) ...) site —
@@ -159,7 +159,7 @@
     (nilable? t)
     (let [b (strip-nilable t)]
       (cond (= b :num) (if rich? t :any)
-            (vec-type? b) (join :nil (mk-vec (shallow-field-type* (velem b) rich?)))
+            (vec-type? b) (join :nil (mk-items (shallow-field-type* (velem b) rich?) (kinds-of b)))
             (set-type? b) (join :nil (mk-set (shallow-field-type* (selem b) rich?)))
             :else t))
     :else :any))

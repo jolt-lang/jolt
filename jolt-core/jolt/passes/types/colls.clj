@@ -9,7 +9,7 @@
             [jolt.passes.types.lattice :refer
              [kinds-of from-kinds join nilable? strip-nilable erase-decl cap type-depth map-t
               vec-type? velem set-type? selem struct-type? sfields mk-map with-field
-              mk-vec mk-set mk-items field-type]]
+              mk-vec mk-set mk-items field-type restrict]]
             [jolt.passes.types.signatures :refer [signature answer items-of]]))
 
 (def ^:private colls (k/mask :nil :vector :seq :map :set :record :object))
@@ -96,8 +96,7 @@
       (vec-type? t) (mk-items (join (velem t) item) (kinds-of t))
       (set-type? t) (mk-set (join (selem t) item))
       ;; into of an empty collection answers what it was given
-      (k/overlap? (kinds-of t) k/nil-kind) (join :nil (by-kind conj-kinds t))
-      :else (by-kind conj-kinds t))))
+      :else (join (from-kinds (kinds-of t)) (by-kind conj-kinds t)))))
 
 (defn- assoc-type [args ats]
   (loop [t (nth ats 0) i 1]
@@ -127,10 +126,19 @@
   (reduce-kv (fn [m f v]
                (assoc m f (if (k/overlap? (kinds-of v) k/nil-kind) (join v (get fs f :nil)) v)))
              fs more))
+(def ^:private false-kind (k/mask :false))
+(def ^:private not-false (k/without k/all false-kind))
+(defn- merge-one [base]
+  (cond
+    (= :nil base) :nil
+    (k/overlap? (kinds-of base) false-kind)
+    (join :nil (or (restrict base not-false) :nil))
+    :else base))
 (defn- falsy? [t] (k/overlap? (kinds-of t) k/falsy))
 (defn- merge-type [args ats]
   (let [present (remove (fn [t] (= :nil t)) ats) base (nth ats 0)]
     (cond
+      (= 1 (count ats)) (merge-one base)
       (empty? present) :nil
       (every? (fn [t] (and (get t :closed) (not (nilable? t)))) present)
       (mk-map (reduce merged-fields (map sfields present)))

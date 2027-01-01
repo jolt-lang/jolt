@@ -62,6 +62,7 @@
     {:kinds (reduce (fn [m tag] (bit-or m (get kinds tag))) mask tags) :types [mask tags]
      :need (str "a value that implements `" method "` of `" proto "`")}))
 
+(defn- munged [s] (apply str (map (fn [c] (if (= c \-) \_ c)) s)))
 (defn- know-type!
   "Register on UNIT what makes one of the type that the def D belongs to: its factory, or the
   class that a constructor call names."
@@ -69,7 +70,10 @@
   (let [key (var-key d) class (str (get d :ns) "." (get d :name)) ck (str (get d :ns) "/->" (get d :name))
         know! (fn [k ck] (swap! (:fn-summaries unit) assoc k (constructor (get shapes ck) ck shapes)))]
     (when (contains? shapes key) (know! key key))
-    (when (= class (get (get shapes ck) :type)) (know! class ck))))
+    (when (= class (get (get shapes ck) :type))
+      (know! class ck)
+      (let [mc (munged class)]
+        (when-not (= mc class) (know! mc ck))))))
 
 (defn- know-fn!
   "Register on UNIT the summary of the fn that D defines. That of a protocol method is its
@@ -87,6 +91,9 @@
   shapes and protocol methods."
   [shapes proto-methods nodes]
   (let [unit (new-unit)
+        again (redefined nodes)
+        shapes (apply dissoc shapes again)
+        proto-methods (apply dissoc proto-methods again)
         kinds (into {} (map (fn [shape] [(get shape :type) (k/mask (if (get shape :record) :record :object))]))
                     (vals shapes))
         impls (method-impls nodes)

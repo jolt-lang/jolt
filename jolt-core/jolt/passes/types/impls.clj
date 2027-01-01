@@ -60,7 +60,11 @@
 
 ;; (extend type proto map proto map ...): the maps are not read.
 (defn- extended [acc args]
-  (reduce (fn [acc p] (unknown acc (when (= :var (get p :op)) (str (get p :ns) "/" (get p :name)))))
+  (reduce (fn [acc p]
+            (if (= :var (get p :op))
+              (let [k (str (get p :ns) "/" (get p :name))]
+                (update (unknown acc k) :extended conj k))
+              (all-unknown acc)))
           acc (take-nth 2 (rest args))))
 
 (defn- proxied [acc args]
@@ -83,8 +87,10 @@
     (get givers (str (get node :ns) "/" (get node :name)))))
 
 (defn- walk [acc node]
-  (let [f (get node :fn)
-        give (when (and (= :invoke (get node :op)) (= :var (get f :op))) (var-giver f))]
+  (let [op (get node :op)
+        acc (if (= :def op) (update acc :defs conj (str (get node :ns) "/" (get node :name))) acc)
+        f (get node :fn)
+        give (when (and (= :invoke op) (= :var (get f :op))) (var-giver f))]
     (cond
       give (reduce walk (give acc (get node :args)) (get node :args))
       ;; one of them used as a value
@@ -97,11 +103,12 @@
   impls outside them), whose impls are all fn literals. WHO one is for is the name of a
   type, as written in the namespace NS, :reified, or nil where it is computed."
   [nodes]
-  (let [{:keys [impls unknown declared all-unknown?]}
+  (let [{:keys [impls unknown declared extended defs all-unknown?]}
         (reduce (fn [acc node] (walk (assoc acc :ns (get node :fnsrc-ns)) node))
-                {:impls {} :unknown #{} :declared #{} :all-unknown? false} nodes)
-        proto (fn [k] (subs k 0 (.lastIndexOf ^String k "/")))]
-    (if all-unknown?
+                {:impls {} :unknown #{} :declared #{} :extended #{} :defs #{} :all-unknown? false} nodes)
+        proto (fn [k] (subs k 0 (.lastIndexOf ^String k "/")))
+        aliased? (some (fn [k] (and (contains? defs k) (not (contains? declared k)))) extended)]
+    (if (or all-unknown? aliased?)
       {}
       (into {} (remove (fn [[k _]] (let [p (proto k)]
                                      (or (unknown k) (unknown p) (not (declared p))))))

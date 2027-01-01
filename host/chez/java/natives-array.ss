@@ -67,7 +67,7 @@
 ;; is a map here, not a class, and any reference type will do for it. Nothing else is
 ;; a type: a string is no class name. The last answer is kept, a pair replaced whole:
 ;; a loop making arrays asks about one class, and a class never changes its kind.
-(define na-type-memo (cons #f #f))
+(define na-type-memo (cons (list 'none) #f))
 (define (na-type-kind t)
   (let ((m na-type-memo))
     (if (eq? t (car m))
@@ -89,13 +89,20 @@
 (hashtable-set! na-name-kind-tbl na-string-kind na-string-kind)
 (define (na-name-kind n)
   (or (hashtable-ref na-name-kind-tbl n #f)
-      (let* ((hit (assoc n na-prim-type-kinds))
-             (k (if hit
-                    (cdr hit)
-                    (let ((jvm (jch-jvm-spelling n)))
-                      (if (or (string=? jvm "java.lang.Object") (string=? jvm "Object")) 'object jvm)))))
-        (jolt-with-mutex na-name-kind-mu (hashtable-set! na-name-kind-tbl n k))
-        k)))
+      (if (string=? n "void")
+          (throw-jvm 'IllegalArgumentException jolt-nil)
+          (let* ((hit (assoc n na-prim-type-kinds))
+                 (k (if hit
+                        (cdr hit)
+                        (let ((jvm (jch-jvm-spelling n)))
+                          (if (or (string=? jvm "java.lang.Object") (string=? jvm "Object")) 'object jvm)))))
+            (jolt-with-mutex na-name-kind-mu
+              (or (hashtable-ref na-name-kind-tbl n #f)
+                  (let ((t (hashtable-copy na-name-kind-tbl #t)))
+                    (hashtable-set! t n k)
+                    (memory-order-release)
+                    (set! na-name-kind-tbl t)
+                    k)))))))
 ;; The kind of an array whose elements are arrays of KIND — make-array's outer
 ;; dimensions, and (class (make-array String 1 1)) is String[][].
 (define (na-array-of-kind k) (na-kind-class-name k))
@@ -957,6 +964,8 @@
 (define (na-make-array a . rest)
   (when (and (na-number? a) (pair? rest)) (jolt-cast-throw a "java.lang.Class"))
   (let* ((typed? (not (na-number? a)))
+         (_ (when (and typed? (null? rest))
+              (throw-jvm 'ArityException "Wrong number of args (1) passed to: clojure.core/make-array")))
          (kind (if typed? (na-type-kind a) 'object))
          (dims (if typed? rest (list a))))
     (let build ((kind kind) (dims dims))
@@ -1515,7 +1524,7 @@
         ;; a typed reference array (its kind is a string, its backing a plain vector)
         ;; and a value it is known to take. nil passes that test whatever the array, so
         ;; the kind is asked too.
-        ((and (na-store-ok-fast? k v) (string? k) (fixnum? i) (fx<? -1 i (vector-length bk)))
+        ((and (string? k) (na-store-ok-fast? k v) (fixnum? i) (fx<? -1 i (vector-length bk)))
          (sa-uvector-set! bk i v) v)
         (else (jolt-vaset-coerce a bk i v))))))
 (define (jolt-vaset-coerce a bk i v)

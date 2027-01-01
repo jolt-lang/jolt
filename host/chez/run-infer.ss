@@ -775,6 +775,13 @@
   '("(fn [x y] (if (or (string? x) y) (inc x) 0))" "(fn [x] (if (or (string? x) (number? x)) (inc x) 0))"
     "(fn [x y] (if (and (string? x) y) 0 (inc x)))" "(fn [x] (if (and (string? x) (keyword? x)) (inc x) 0))"
     "(fn [x] (if (:a x) 0 (inc x)))" "(fn [x y] (if (if y (string? x) (number? x)) (inc x) 0))"
-    "(fn [x] (if (let [x (first x)] (string? x)) (inc x) 0))" "(fn [x] (if (or (string? x) (throw (ex-info \"\" {}))) (count x) (inc x)))"))
+    "(fn [x] (if (let [x (first x)] (string? x)) (inc x) 0))" "(fn [x] (if (or (string? x) (throw (ex-info \"\" {}))) (count x) (inc x)))"
+    "(fn [x] (let [pick (fn [a b] (if (pos? (rand)) a b))] (inc (pick x \"s\"))))"
+    "(fn [x] (let [a (atom 0)] (if (instance? (do (swap! a inc) String) nil) (inc x) 0)))"
+    "(fn [x] (if (= x (float 1.0)) (inc x) 0))"))
+(gate-check "instance? with a computed class expression does not fold away side effects"
+       (gate-sub? (pr-str (run-inference U (anode "(fn [a] (instance? (do (swap! a inc) String) nil))"))) "swap!") #t)
+(gate-check "unify binds a type var to :any before matching a concrete sibling"
+       (ret-of "(let [pick (fn [a b] (if (pos? (rand)) a b))] (pick x \"s\"))") (kw "any"))
 
 (gate-summary "infer")

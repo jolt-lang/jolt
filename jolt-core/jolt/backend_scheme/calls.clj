@@ -854,7 +854,7 @@
 (defn emit-seed-callable-invoke [fnode args tail? tl ich order-args]
   (when (and (direct-link?) (not (seed-mint?)))
     (let [sc (seed-callable? nil (:ns fnode) (:name fnode) (count args))
-          head (cond (string? sc) sc
+          head (cond (and (string? sc) (not (:held fnode))) sc
                      (and sc (not (:held fnode))) (hoist-seed-root (:ns fnode) (:name fnode))
                      :else nil)]
       (when head

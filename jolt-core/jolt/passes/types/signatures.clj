@@ -83,7 +83,8 @@
 (def ^:private a-seq (mk-seq :any))
 (def ^:private object-kind (k/mask :object))
 (def ^:private chars-kinds (k/mask :nil :string))
-(def ^:private entries-kinds (k/mask :nil :map :record))
+(def ^:private entries-kinds (k/mask :nil :map))
+(def ^:private user-seq-t (from-kinds (k/mask :seq :record :object)))
 ;; What a transient op answers, and persistent!: a method of a user's own transient
 ;; may answer nil, or any collection for persistent.
 (def ^:private transient-t (from-kinds (k/mask :nil :record :object)))
@@ -102,48 +103,57 @@
           :else :any)))
 (defn- joined-items [ats] (reduce (fn [t at] (join t (items-of at))) :throws ats))
 (defn- joined [ats] (reduce join :throws ats))
-(defn- first-arg [ats] (nth ats 0))
+(defn- first-arg [ats] (if (seq ats) (nth ats 0) :any))
 
-;; A seq over the items of a collection of type T. An object answers with whatever
+;; A seq over the items of a collection of type T. A user type answers with whatever
 ;; its own seq, next and more do.
 (defn- walk-of [t]
-  (if (k/overlap? (kinds-of t) object-kind)
-    (from-kinds (k/mask :seq :record :object))
+  (if (k/overlap? (kinds-of t) k/user)
+    user-seq-t
     (mk-seq (items-of t))))
-(defn- walk [ats] (walk-of (nth ats 0)))
-(defn- walk-or-nil [ats] (or-nil (walk ats)))
-(defn- seq-of-last [ats] (mk-seq (items-of (peek ats))))
-(defn- parts-of-last [ats] (mk-seq (mk-seq (items-of (peek ats)))))
+(defn- walk [ats] (if (seq ats) (walk-of (nth ats 0)) :any))
+(defn- walk-or-nil [ats] (if (seq ats) (or-nil (walk ats)) :any))
+(defn- seq-of-last [ats] (if (seq ats) (mk-seq (items-of (peek ats))) :any))
+(defn- parts-of-last [ats] (if (seq ats) (mk-seq (mk-seq (items-of (peek ats)))) :any))
 ;; a lazy fn's answer: a transducer where it is called without a collection
 (defn- lazy [at-least gives]
   (fn [ats] (cond (< (count ats) at-least) fn-t (fn? gives) (gives ats) :else gives)))
 
 ;; T from a fn that answers nil when its first argument is nil, and only then
 (defn- unless-nil [t]
-  (fn [ats] (if (k/overlap? (kinds-of (nth ats 0)) k/nil-kind) (or-nil t) t)))
+  (fn [ats]
+    (if (empty? ats)
+      :any
+      (if (k/overlap? (kinds-of (nth ats 0)) k/nil-kind) (or-nil t) t))))
 (def ^:private string-unless-nil (unless-nil :str))
 
-;; The first argument again, or one of its own type. An object answers with whatever
+;; The first argument again, or one of its own type. A user type answers with whatever
 ;; its own method does.
 (defn- same [ats]
-  (let [t (nth ats 0)] (if (k/overlap? (kinds-of t) object-kind) :any t)))
+  (if (empty? ats)
+    :any
+    (let [t (nth ats 0)] (if (k/overlap? (kinds-of t) k/user) :any t))))
 
 (def ^:private keyword-names (k/mask :string :keyword :symbol))
 (defn- keyword-answer [ats]
-  (let [ks (kinds-of (nth ats 0))]
-    (cond (= 2 (count ats)) :kw
-          (= ks k/nil-kind) :nil
-          (k/within? ks keyword-names) :kw
-          :else (or-nil :kw))))
+  (if (empty? ats)
+    :any
+    (let [ks (kinds-of (nth ats 0))]
+      (cond (= 2 (count ats)) :kw
+            (= ks k/nil-kind) :nil
+            (k/within? ks keyword-names) :kw
+            :else (or-nil :kw)))))
 
 ;; An element of the first argument: nil when there is none (OR-NIL?), else a throw
 ;; or what nth was told to answer.
 (defn- element [or-nil?]
   (fn [ats]
-    (let [t (nth ats 0) el (items-of t)]
-      (cond (and (not or-nil?) (= 3 (count ats))) (join el (nth ats 2))
-            (or or-nil? (k/overlap? (kinds-of t) k/nil-kind)) (join :nil el)
-            :else el))))
+    (if (empty? ats)
+      :any
+      (let [t (nth ats 0) el (items-of t)]
+        (cond (and (not or-nil?) (= 3 (count ats))) (join el (nth ats 2))
+              (or or-nil? (k/overlap? (kinds-of t) k/nil-kind)) (join :nil el)
+              :else el)))))
 
 ;; --- the rows ------------------------------------------------------------------
 (defn- each [row names] (into {} (map (fn [nm] [nm row])) names))
@@ -178,7 +188,8 @@
 
 (def ^:private seq-rows
   [(each {:takes [seqable]} ["first" "second" "last" "fnext" "ffirst" "empty?"])
-   (each {:takes [seqable] :gives (or-nil a-seq)} ["keys" "vals" "nfirst" "nthnext"])
+   (each {:takes [seqable] :gives (or-nil a-seq)} ["keys" "vals"])
+   (each {:takes [seqable] :gives (or-nil user-seq-t)} ["nfirst" "nthnext"])
    (each {:takes [seqable] :gives seq-of-last} ["reverse" "cycle"])
    (each {:last seqable :gives seq-of-last} ["sort"])
    (each {:last seqable :from 2 :gives seq-of-last} ["sort-by"])
@@ -190,28 +201,30 @@
    (each {:gives (lazy 1 seq-of-last)} ["distinct" "dedupe"])
    (each {:gives (lazy 2 parts-of-last)} ["partition-by" "partition-all"])
    (each {:gives (fn [ats] (mk-seq (joined-items ats)))} ["concat" "interleave"])
-   (each {:gives (fn [ats] (mk-seq (peek ats)))} ["repeat"])
+   (each {:gives (fn [ats] (if (seq ats) (mk-seq (peek ats)) :any))} ["repeat"])
    (each {:gives a-seq} ["iterate" "repeatedly" "flatten" "reductions" "tree-seq" "make-lazy-seq"])
    (each {:takes [nil reducible]} ["mapv"])
-   (each {:gives (fn [ats] (mk-vec (mk-seq (items-of (peek ats)))))} ["split-at" "split-with"])
+   (each {:gives (fn [ats] (if (seq ats) (mk-vec (mk-seq (items-of (peek ats)))) :any))} ["split-at" "split-with"])
    {"count" {:takes [countable]}
     "rest" {:takes [seqable] :gives walk}
-    "butlast" {:takes [seqable] :gives (fn [ats] (or-nil (seq-of-last ats)))}
-    "take-last" {:takes [nil seqable] :gives (fn [ats] (or-nil (seq-of-last ats)))}
+    "butlast" {:takes [seqable] :gives (fn [ats] (if (seq ats) (or-nil (seq-of-last ats)) :any))}
+    "take-last" {:takes [nil seqable] :gives (fn [ats] (if (seq ats) (or-nil (seq-of-last ats)) :any))}
     "drop-last" {:gives seq-of-last}
     ;; (partition n step pad coll) fills its last part from pad
     "partition" {:gives (fn [ats]
-                          (mk-seq (mk-seq (join (items-of (peek ats))
-                                                (if (= 4 (count ats)) (items-of (nth ats 2)) :throws)))))}
+                          (if (seq ats)
+                            (mk-seq (mk-seq (join (items-of (peek ats))
+                                                  (if (= 4 (count ats)) (items-of (nth ats 2)) :throws))))
+                            :any))}
     "interpose" {:gives (lazy 2 (fn [ats] (mk-seq (join (nth ats 0) (items-of (nth ats 1))))))}
-    "not-empty" {:takes [seqable] :gives (fn [ats] (join :nil (nth ats 0)))}
-    "cons" {:takes [nil seqable] :gives (fn [ats] (mk-seq (join (nth ats 0) (items-of (peek ats)))))}
+    "not-empty" {:takes [seqable] :gives (fn [ats] (if (seq ats) (join :nil (nth ats 0)) :any))}
+    "cons" {:takes [nil seqable] :gives (fn [ats] (if (seq ats) (mk-seq (join (nth ats 0) (items-of (peek ats)))) :any))}
     "list" {:gives (fn [ats] (mk-seq (joined ats)))}
     "list*" {:last seqable :gives (fn [ats] (if (next ats) a-seq (walk-or-nil ats)))}
-    "sequence" {:last seqable :gives a-seq}
+    "sequence" {:last seqable :gives (fn [ats] (if (= 1 (count ats)) (walk ats) a-seq))}
     "some" {:takes [nil seqable]}
     "apply" {:takes [callable] :last seqable :from 2}
-    "doall" {:last seqable :gives peek}
+    "doall" {:last seqable :gives (fn [ats] (if (seq ats) (peek ats) :any))}
     "dorun" {:last seqable :gives :nil}
     "to-array" {:takes [seqable] :gives object-t}
     ;; reduce goes through a protocol a program can extend to anything
@@ -229,11 +242,11 @@
    (each {:takes [a-transient] :gives transient-t} ["pop!" "assoc!" "dissoc!"])
    (each {:takes [kv-reducible]} ["update-vals" "update-keys"])
    {"vector" {:items joined}
-    "vec" {:takes [seqable] :items (fn [ats] (items-of (nth ats 0)))}
-    "subvec" {:takes [a-vector number number] :items (fn [ats] (items-of (nth ats 0)))}
-    "filterv" {:takes [nil reducible] :items (fn [ats] (items-of (peek ats)))}
-    "set" {:takes [seqable] :gives (fn [ats] (mk-set (items-of (nth ats 0))))}
-    "shuffle" {:takes [shufflable] :gives (fn [ats] (mk-vec (items-of (nth ats 0))))}
+    "vec" {:takes [seqable] :items (fn [ats] (if (seq ats) (items-of (nth ats 0)) :any))}
+    "subvec" {:takes [a-vector number number] :items (fn [ats] (if (seq ats) (items-of (nth ats 0)) :any))}
+    "filterv" {:takes [nil reducible] :items (fn [ats] (if (seq ats) (items-of (peek ats)) :any))}
+    "set" {:takes [seqable] :gives (fn [ats] (if (seq ats) (mk-set (items-of (nth ats 0))) :any))}
+    "shuffle" {:takes [shufflable] :gives (fn [ats] (if (seq ats) (mk-vec (items-of (nth ats 0))) :any))}
     "conj" {:takes [collection] :from 2}
     "into" {:last reducible :from 2}
     "merge" {:takes [mergeable] :from 2}
@@ -244,9 +257,10 @@
     "disj" {:takes [a-set] :from 2 :gives same}
     "contains?" {:takes [keyed] :from 2}
     "find" {:takes [associative]
-            :gives (fn [ats] (if (k/overlap? (kinds-of (nth ats 0)) object-kind)
-                               (from-kinds (k/mask :nil :vector :record :object))
-                               (or-nil (mk-vec :any))))}
+            :gives (fn [ats] (cond (empty? ats) :any
+                                   (k/overlap? (kinds-of (nth ats 0)) k/user)
+                                   (from-kinds (k/mask :nil :vector :record :object))
+                                   :else (or-nil (mk-vec :any))))}
     "rand-nth" {:takes [indexed]}
     "peek" {:takes [stack]}
     "pop" {:takes [stack] :gives same}

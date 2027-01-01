@@ -15,7 +15,8 @@
             is nil for a call of the local itself, and DOMAIN is what it takes
             (jolt.passes.types.signatures). [] when that took more than one
     :thrown the kinds of value that went to a throw the program writes instead (let-by)"
-  (:require [jolt.ir :refer [letrec? written-at]]
+  (:require [jolt.host :refer [var-redefined?]]
+            [jolt.ir :refer [letrec? written-at]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.signatures :refer [core-fn signature takes-at]]))
@@ -81,12 +82,14 @@
 (defn- beside-throw
   "What the outcome ON of a test and then FACTS say, beside a throw after the outcome OFF.
   What OFF lets by goes to the throw: anything, of a local the test asked about, where OFF
-  does not say."
-  [on facts off]
+  does not say. When NEVER? is true, the off branch diverges rather than throws, so a local
+  OFF does not mention never makes the call always throw."
+  [on facts off never?]
   (when-let [said (both on facts)]
     (reduce-kv (fn [m nm f]
                  (let [here (get on nm) there (get off nm)
                        ks (cond there (get there :kinds)
+                                never? k/all
                                 (and here (nil? (get here :by))) k/all
                                 :else 0)]
                    (if (zero? ks) m (assoc m nm (assoc f :thrown (bit-or ks (get f :thrown 0)))))))
@@ -94,13 +97,13 @@
 (defn chosen
   "What holds once an `if` has answered, or its test did and an arm goes on for ever: what
   the arm that ran says, and the outcome that chose it. ON-TRUE and ON-FALSE are what each
-  outcome says, and THN and ELS what the arms do, nil for one that never runs and :throws
-  for one that throws. That one goes no further, so says nothing here: after
-  (when-not (string? x) (throw e)) x is a string."
+  outcome says, and THN and ELS what the arms do, nil for one that never runs, :throws for
+  one that throws, and :never for one that diverges. That one goes no further, so says
+  nothing here: after (when-not (string? x) (throw e)) x is a string."
   [on-true on-false thn els]
   (cond (and (map? thn) (map? els)) (either (both on-true thn) (both on-false els))
-        (map? thn) (if els (beside-throw on-true thn on-false) (both on-true thn))
-        (map? els) (if thn (beside-throw on-false els on-true) (both on-false els))
+        (map? thn) (if els (beside-throw on-true thn on-false (= :never els)) (both on-true thn))
+        (map? els) (if thn (beside-throw on-false els on-true (= :never thn)) (both on-false els))
         :else nil))
 
 ;; --- what one local says of another ---------------------------------------------------
@@ -146,7 +149,8 @@
   the host's."
   [f]
   (or (core-fn f)
-      (when (and (= :var (get f :op)) (= "jolt.host" (get f :ns)) (= "instance-of" (get f :name)))
+      (when (and (= :var (get f :op)) (= "jolt.host" (get f :ns)) (= "instance-of" (get f :name))
+                 (not (get f :held)) (not (var-redefined? nil "jolt.host" "instance-of")))
         "instance-check")))
 ;; Is a call of the fn the node F names, with N arguments, sure to call the library's own?
 (defn- believed? [known f n]
@@ -169,7 +173,11 @@
                (keep-of (forget known nm) :same nm held [held])))
     :var (let [f (core-name init)]
            (cond-> (forget known nm)
-             (contains? condp-tests f) (keep-of :fns nm f nil)))
+             (and (contains? condp-tests f)
+                  (or (not (get known :native?))
+                      (= f "instance-check")
+                      (contains? op-registry/core-value-procs f)))
+             (keep-of :fns nm f nil)))
     (:invoke :if :let :do)
     (let [[t f] (outcomes init known) t (dissoc t nm) f (dissoc f nm)]
       (cond-> (forget known nm)
@@ -279,10 +287,12 @@
     nil))
 (def ^:private flonum (k/mask :double))
 (def ^:private sequential (k/mask :vector :seq))
+(defn- const-float? [node]
+  (and (= :const (get node :op)) (float? (get node :val))))
 (defn- equal-kinds
   "The kinds of value that can be = to a literal of kind KS: a user's type may say it is."
-  [ks]
-  (bit-or k/user (cond (= ks flonum) k/numbers       ; a Float is = to a Double
+  [ks node]
+  (bit-or k/user (cond (or (= ks flonum) (const-float? node)) k/numbers ; a Float is = to a Double
                        (k/overlap? ks sequential) sequential
                        :else ks)))
 ;; a value that is not = to a literal can still be of its kind, but for these
@@ -290,17 +300,24 @@
 
 (defn- comparison [nm x literal known]
   (if-let [ks (literal-kind literal)]
-    (about known x (if (= nm "=") (equal-kinds ks) ks) (k/without k/all (bit-and ks kinds-of-one)))
+    (about known x (if (= nm "=") (equal-kinds ks literal) ks)
+           (k/without k/all (bit-and ks kinds-of-one)))
     nothing))
 
-(defn- class-name
+(defn class-name
   "The full name of the class the node C is, or nil when it is computed or k/classes has
   no row for it. A host class is a var of clojure.core."
   [c]
   (let [nm (get c :name)]
     (case (get c :op)
-      :var (if (= "clojure.core" (get c :ns)) (k/class-named nm) (str (get c :ns) "." nm))
-      :invoke (when (= "jolt-class-for" (get (get c :fn) :name)) (get (nth (get c :args) 0) :val))
+      :var (when (and (not (get c :held)) (not (var-redefined? nil (get c :ns) nm)))
+             (if (= "clojure.core" (get c :ns)) (k/class-named nm) (str (get c :ns) "." nm)))
+      :invoke (let [f (get c :fn) args (get c :args)]
+                (when (and (= :var (get f :op)) (= "jolt.host" (get f :ns))
+                           (= "jolt-class-for" (get f :name)) (not (get f :held))
+                           (= 1 (count args)) (= :const (get (nth args 0) :op))
+                           (string? (get (nth args 0) :val)))
+                  (get (nth args 0) :val)))
       nil)))
 (def ^:private not-nil (k/without k/all k/nil-kind))
 (defn class-test
@@ -328,9 +345,9 @@
 (defn- membership
   "What a value X being in the set literal NODE says of it."
   [node x known]
-  (let [ks (map literal-kind (get node :items))]
+  (let [items (get node :items) ks (map literal-kind items)]
     (if (every? some? ks)
-      (about known x (reduce (fn [m l] (bit-or m (equal-kinds l))) 0 ks) k/all)
+      (about known x (reduce (fn [m [l it]] (bit-or m (equal-kinds l it))) 0 (map vector ks items)) k/all)
       nothing)))
 (defn- lookup [m k known]
   (if (and (= :const (get k :op)) (keyword? (get k :val))) (about known m k/keyed k/all) nothing))

@@ -158,7 +158,7 @@
               :hint (str "it is hinted ^" (get what :name))
               :field (str "the field `" (get what :name) "` is ^" (get what :hint))
               (when line
-                (str (if (= file (get pos :file)) "line " (str file ":")) line
+                (str (if (and file (not= file (get pos :file))) (str file ":") "line ") line
                      (case (get what :op)
                        nil " calls it"
                        :host-call (str " calls its `." (get what :method) "`")

@@ -69,12 +69,22 @@
 ;; get that far, and the facts of one already allow for it (outcomes chosen). They hold of
 ;; the first run through the body, so of the arguments, even for a param that a recur
 ;; rebinds.
+(defn- duplicated-params [params]
+  (loop [i 0 seen #{} dups #{}]
+    (if (< i (count params))
+      (let [p (nth params i)]
+        (recur (inc i) (conj seen p) (if (contains? seen p) (conj dups p) dups)))
+      dups)))
 (defn- taken-by-arity
   "The domain of each param of arity A whose body says FACTS, or nil for one that it says
   nothing of."
   [a facts]
   (let [params (get a :params)
-        casts (reduce (fn [m [p hint]] (assoc m p (domain->fact {:op :hint :name (name hint)} nil number)))
+        dups (duplicated-params params)
+        casts (reduce (fn [m [p hint]]
+                        (if (contains? dups p)
+                          m
+                          (assoc m p (domain->fact {:op :hint :name (name hint)} nil number))))
                       {} (get a :nhints))
         facts (or (both casts (or facts {})) casts)]
     (vec (map-indexed (fn [i p]

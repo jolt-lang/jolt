@@ -14,7 +14,7 @@
             [jolt.op-registry :as op-registry]
             [jolt.passes.fold :refer [const-fold scalar-const? kw-callee? get-callee?]]
             [jolt.passes.loop-vars :refer [settle]]
-            [jolt.passes.outcomes :refer [bind unbind branches both chosen answered is-of]]
+            [jolt.passes.outcomes :refer [bind unbind branches both chosen answered is-of class-name]]
             [jolt.passes.types.annotations :refer [annotate-numeric-read str-prim-op]]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.check :refer [check-invoke check-callee check-arity]]
@@ -28,7 +28,7 @@
             [jolt.passes.types.signatures :refer [signature core-fn core answer items-of cast-names callable]]
             [jolt.passes.types.colls :refer [edited]]
             [jolt.passes.types.records :refer
-             [*field-type-box* factory-shape record-type-from-entry record-t? map->-self-for-record?]]
+             [*field-type-box* factory-shape record-type-from-entry record-t? map->-self-for-record? class-ctor-key]]
             [jolt.passes.types.fields :refer [call-writes new-writes method-writes every-record]]
             [jolt.passes.types.program :refer [var-key dl-call-mark held-vars mark-held]]
             [jolt.passes.types.params :refer [rebound-params param-types arity-ret nhint-seeded-doubles]]
@@ -400,7 +400,7 @@
         ar (infer (peek args) tenv env)
         rs (if cr [cr ar] [ar])
         v (if class (class-on class (ty ar) (get env :record-shapes)) (pred-on (:cn c) (ty ar)))]
-    (if (and (some? v) (pure-node? (nd ar)))
+    (if (and (some? v) (pure-node? (nd ar)) (or (nil? class) (some? (class-name class))))
       [(const-type v) {:op :const :val v}]
       [(after rs (if (some? v) (const-type v) boolean-t)) (assoc-ir node :args (nds args rs)) (said rs)])))
 
@@ -442,7 +442,7 @@
                      r (infer (get node :body) (unbind (into scope (map vector names types)) names)
                               (assoc env :in-loop? true :loop-recurs recurs))]
                  [[(ty r) (fs r)] (nd r) @recurs]))
-        [_ [t facts] body] (settle types-lattice node (mapv ty inits) [scope] env walk)]
+        [_ [t facts] body] (settle types-lattice node (mapv ty inits) [scope (get env :chosen-by)] env walk)]
     [(after inits t)
      (assoc-ir node
                :bindings (keep-bindings binds (mapv (fn [nm r] [nm (nd r)]) names inits))
@@ -756,9 +756,11 @@
 ;; :fl when it can be an fl op (dbl-arith?), :generic when the generic op does
 ;; (dbl-beside?), or nil.
 (defn- dbl-result [c ats]
-  (when (contains? dbl-arith-ops (:cn c))
-    (cond (dbl-arith? ats (:args c)) :fl
-          (dbl-beside? ats (:args c)) :generic)))
+  (when-let [cn (and (contains? dbl-arith-ops (:cn c)) (:cn c))]
+    (let [arity? (get op-registry/op-arity cn)]
+      (when (or (nil? arity?) (arity? (:n c)))
+        (cond (dbl-arith? ats (:args c)) :fl
+              (dbl-beside? ats (:args c)) :generic)))))
 
 (defn- infer-call
   "Everything else: type the args, collect the call (var callee) for whole-program
@@ -921,10 +923,12 @@
 ;; proven error: it is checked against a scratch diags cell. That is what lets
 ;; (let [x 5] (when (string? x) (count x))) and a macro's
 ;; (if (number? ~x) (inc ~x) (count ~x)) compile.
-(defn- dead-arm-env [env] (assoc env :diags (atom [])))
+(defn- dead-arm-env [env]
+  (cond-> (assoc env :diags (atom []))
+    (get env :loop-recurs) (assoc :loop-recurs (atom []))))
 
 ;; What an arm of an `if` or a try does, given its [type node' facts] (outcomes chosen).
-(defn- arm-says [r] (if (= :throws (ty r)) :throws (or (fs r) {})))
+(defn- arm-says [r] (if (bottom? (ty r)) (ty r) (or (fs r) {})))
 
 (defn- infer-if [node tenv env]
   (let [test (get node :test) shapes (get env :record-shapes)
@@ -1037,9 +1041,11 @@
 (defn- infer-fn-arity [a node seeds rebound tenv env]
   (let [ptypes (param-types a seeds rebound (get env :record-shapes) (get env :report-only?))
         opaque (fn [te nm t] (if nm (bind (assoc te nm t) nm nil) te))
-        ;; a (fn f [] ..) self-reference shadows a same-named outer local
-        pe (-> tenv (opaque (get node :name) {:fn-scheme node}) (opaque (get a :rest) :any)
-               (into ptypes) (unbind (get a :params)))
+        ;; a (fn f [] ..) self-reference shadows a same-named outer local;
+        ;; a rest param shadows any earlier fixed param of the same name.
+        pe (-> tenv (opaque (get node :name) {:fn-scheme node})
+               (into ptypes) (unbind (get a :params))
+               (opaque (get a :rest) :any))
         _ (when (get env :checking?) (report-dead-hints! a node env))
         br (infer (get a :body) pe env)
         ret (arity-ret a (ty br))]
@@ -1068,7 +1074,7 @@
         ;; not both be nil, nor does a test's answer say what it did.
         tenv (if (get node :once)
                (let [tenv (dissoc tenv :known)]
-                 (reduce (fn [e k] (if (contains? e k) (assoc e k (join-t :nil (get e k))) e))
+                 (reduce (fn [e k] (if (contains? e k) (assoc e k (join-t :nil (or (get e k) :any))) e))
                          tenv (or (once-captures node) (keys tenv))))
                tenv)]
     (fn [i seeds] (infer-fn-arity (nth arities i) node seeds (get rebound i) tenv fenv))))
@@ -1119,7 +1125,8 @@
 (defn- infer-try [node tenv env]
   (let [benv (if (get node :catch-body) (assoc env :caught? true) env)
         br (infer (get node :body) tenv benv)
-        cr (when (get node :catch-body) (infer (get node :catch-body) tenv env))
+        ctenv (if-let [cs (get node :catch-sym)] (bind (assoc tenv cs :any) cs nil) tenv)
+        cr (when (get node :catch-body) (infer (get node :catch-body) ctenv env))
         fr (when (get node :finally) (infer (get node :finally) tenv env))
         n (assoc-ir node :body (nd br))
         n (if cr (assoc-ir n :catch-body (nd cr)) n)
@@ -1166,7 +1173,7 @@
                               (method-writes (get node :method) (get node :target) (get node :args)
                                              (arg-tys rs) shapes)))
     [(after rs (if rt rt :any)) n
-     (said (is-of tenv (get node :target) node (written-at node) some-target) rs)]))
+     (said (when-not (after rs nil) (is-of tenv (get node :target) node (written-at node) some-target)) rs)]))
 
 ;; The inline pass wraps a spliced body in :coerce to preserve the callee's
 ;; ^double/^long return coercion (passes/inline.clj, `rbody`). Without an arm
@@ -1195,7 +1202,7 @@
                       cast char-t
                       :else (nth r 0)))
      (assoc-ir node :expr (nth r 1))
-     (said (when cast (answered tenv c (:sig c))) [r])]))
+     (said (when (and cast (not (bottom? (ty r)))) (answered tenv c (:sig c))) [r])]))
 
 ;; A load-time value's expression runs once, as the unit loads, outside the fn,
 ;; loop and try it is written in and with none of their locals: it is inferred as a
@@ -1368,13 +1375,13 @@
 (defn- impl-rets
   "{arg count -> return type} of one impl of a method (jolt.passes.types.impls), or :any
   for a variadic one."
-  [unit [who fnn]]
+  [unit [who fnn ns]]
   (let [arities (get fnn :arities) rebound (rebound-params fnn)]
     (if (some :rest arities)
       :any
       (reduce-kv (fn [m i a]
                    (let [params (get a :params)
-                         rtype (inline-impl-receiver-type unit (when (string? who) who) params)
+                         rtype (inline-impl-receiver-type unit ns (when (string? who) who) params)
                          tenv (impl-param-types fnn i rtype rebound)]
                      (assoc m (count params) (arity-ret a (nth (infer-body unit (get a :body) tenv) 0)))))
                  {} arities))))
@@ -1404,26 +1411,31 @@
   \"Circle\") and the fn's param names, return the record type for seeding
   param 0, or nil if type-name is not a known record (e.g. a host type name
   from extend-type)."
-  [unit type-name params]
+  [unit ns type-name params]
   (when (and type-name (seq params))
     (let [shapes (get @(:config unit) :record-shapes)
-          target (str "->" type-name)
-          matches (filterv (fn [[k v]] (.endsWith k target)) shapes)]
-      ;; only use suffix match when exactly one shape matches; zero or >1
-      ;; is ambiguous (two same-named records in different namespaces) and
-      ;; no seeding is safer than wrong seeding
-      (when (= 1 (count matches))
-        (let [ctor-key (key (first matches))]
-          (record-type-from-entry (get shapes ctor-key) ctor-key type-depth shapes))))))
+          ctor-key (cond
+                     (pos? (.indexOf ^String type-name "."))
+                     (class-ctor-key shapes type-name)
+                     (and ns (contains? shapes (str ns "/->" type-name)))
+                     (str ns "/->" type-name)
+                     (k/class-named type-name)
+                     nil
+                     :else
+                     (let [target (str "/->" type-name)
+                           matches (filterv (fn [[k _]] (.endsWith ^String k target)) shapes)]
+                       (when (= 1 (count matches)) (key (first matches)))))]
+      (when ctor-key
+        (record-type-from-entry (get shapes ctor-key) ctor-key type-depth shapes)))))
 
 (defn- reinfer-impl-registration
   "The register-(inline-)method invoke `n` with every arity of its fn re-inferred
   under param 0 (the receiver) seeded as the record type, or nil when `n` is no
   such registration or its type name is no known record."
-  [unit n]
+  [unit ns n]
   (when-some [[type-name _ _ fnn] (register-impl-invoke? n)]
     (when (seq (get fnn :arities))
-      (let [rtype (inline-impl-receiver-type unit type-name
+      (let [rtype (inline-impl-receiver-type unit ns type-name
                      (get (first (get fnn :arities)) :params))
             rebound (rebound-params fnn)
             env (mk-env unit false)
@@ -1449,8 +1461,9 @@
   ;; the receiver-type build + body infer read the unit's lean field types, so an
   ;; untagged record field a ctor site fills with a flonum reads :double and unboxes.
   (binding [*field-type-box* (:field-types unit)]
-    (let [walk (fn walk [n]
-                 (let [r (reinfer-impl-registration unit n)]
+    (let [ns (or (get node :fnsrc-ns) (get node :ns))
+          walk (fn walk [n]
+                 (let [r (reinfer-impl-registration unit ns n)]
                    (if r r (map-ir-children walk n))))]
       (walk node))))
 
@@ -1491,14 +1504,14 @@
           tenv-of (fn [rtype] (impl-param-types fnn 0 rtype (rebound-params fnn)))
           body (get arity :body)
           rich-rtype (binding [*field-type-box* (:rich-field-types unit)]
-                       (inline-impl-receiver-type unit type-name params))]
+                       (inline-impl-receiver-type unit nil type-name params))]
       (if (not rich-rtype)
         [arity false false]
         (let [env (mk-env unit false)
               rich-res (infer body (tenv-of rich-rtype) env)
               rich-body (nth rich-res 1)
               rich-ret (nth rich-res 0)
-              lean-rtype (inline-impl-receiver-type unit type-name params)
+              lean-rtype (inline-impl-receiver-type unit nil type-name params)
               lean-body (if lean-rtype
                           (nth (infer body (tenv-of lean-rtype) env) 1)
                           body)]

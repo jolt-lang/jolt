@@ -260,6 +260,21 @@
 (quiet "a value the program replaces" '("(def limit nil)" "(alter-var-root #'limit (fn [_] [1]))") "(count limit)")
 (quiet "a multimethod" '("(defmulti f (fn [& xs] (count xs)))" "(defmethod f 2 [a b] a)") "(f 1 2)")
 
+;; --- regression checks for soundness edge cases --------------------------------------------------------
+(define div-guard '("(defn f [x] (when (string? x) (loop [] (recur))) (inc x))"))
+(quiet "a guard that diverges protects its kinds" div-guard "(f \"hi\")")
+(bad "a guard that diverges still rejects other kinds" div-guard "(f :k)"
+     (arg-msg "a number" "line 1 passes it to `inc`" "argument 1 (:k)" "a keyword"))
+(define aliased-ext '("(defprotocol P (pm [x]))" "(def ap P)" "(defrecord R [a] P (pm [_] a))"
+                      "(extend String ap {:pm (fn [s] s)})"))
+(fine "extend via a protocol alias does not reject extended types" aliased-ext "(pm \"ok\")")
+(fine "into on a union with an empty source" '("(defn f [c] (inc (into (if c 42 [1]) [])))") "(f true)")
+(fine "1-arg merge on a union" '("(defn f [c] (inc (merge (if c 42 {:a 1}))))") "(f true)")
+(bad "wrong-arity core call does not disable later checks in the form" one "(do (first) (inc \"a\"))"
+     (inc-msg "argument 1 (\"a\")" "a string"))
+(define const-float-eq '("(def ^:const fl1 (float 1.0))" "(defn f [x] (if (= x fl1) (inc x) 0))"))
+(fine "equality against a Float constant keeps doubles" const-float-eq "(f 1.0)")
+
 ;; --- how it is reported ---------------------------------------------------------------------------------
 (says "under a catching try" one "(try (f 1 2) (catch Exception _ 0))" 'warn (arity-msg 2 "`app/f`" "1"))
 (says "in a fn handed to a call" one "(map (fn [x] (f x 2)) [1])" 'warn (arity-msg 2 "`app/f`" "1"))

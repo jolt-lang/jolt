@@ -770,7 +770,8 @@
       ;; held in a var) isn't a Scheme procedure, so it falls through to jolt-invoke
       ;; below (which still uses the direct binding as the invoke target). A defn's
       ;; call to itself is direct while the binding still holds the fn.
-      (and (direct-linkable? (:ns fnode) (:name fnode))
+      (and (not (:held fnode))
+           (direct-linkable? (:ns fnode) (:name fnode))
            (direct-link-fn? (:ns fnode) (:name fnode))
            (direct-link-callable? (:ns fnode) (:name fnode) (count args)))
       (let [binding-nm (dl-name (:ns fnode) (:name fnode))]

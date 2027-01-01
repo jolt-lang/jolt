@@ -176,10 +176,11 @@
 (gate-check "by-name: a def inside a do is one too"
             (by-name "(def -main (fn [] ((resolve 'inner) 3)))" "(do (def inner (fn [x] x)))")
             '(#f ("user/inner")))
-;; A def only a literal name reaches runs, so its own calls count.
+;; A def only a literal name reaches runs, so its own calls count; its literal-name
+;; escape stays in escapes even when the program opens, so bld-held-marker holds it.
 (gate-check "by-name: a computed resolve in a fn reached by name opens the program"
             (by-name "(def -main (fn [] ((resolve 'go) \"hot\")))"
-                     "(def go (fn [s] ((resolve (symbol s)) 3)))") '(#t ()))
+                     "(def go (fn [s] ((resolve (symbol s)) 3)))") '(#t ("user/go")))
 (gate-check "by-name: a literal one in it escapes what it names"
             (by-name "(def -main (fn [] ((resolve 'go))))"
                      "(def go (fn [] ((resolve 'hot) 3)))") '(#f ("user/go" "user/hot")))

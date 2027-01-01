@@ -501,9 +501,13 @@
 (define jolt-check-unit #f)
 (define (jolt-check-init!)
   (unless jolt-check-form-fn
-    (set! jolt-check-form-fn (var-deref "jolt.passes.types" "check-form"))
-    (set! jolt-check-raise-fn (var-deref "jolt.passes.types" "raise-check-errors!"))
-    (set! jolt-check-unit ((var-deref "jolt.passes.types" "new-unit")))))
+    (let ((f (var-deref "jolt.passes.types" "check-form"))
+          (r (var-deref "jolt.passes.types" "raise-check-errors!"))
+          (u ((var-deref "jolt.passes.types" "new-unit"))))
+      (set! jolt-check-raise-fn r)
+      (set! jolt-check-unit u)
+      (memory-order-release)
+      (set! jolt-check-form-fn f))))
 (define (jolt-check-form node)
   (jolt-check-init!)
   ;; on a unit of its own: only what the form itself proves of its calls of core

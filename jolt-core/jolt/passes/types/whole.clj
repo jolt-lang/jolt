@@ -5,7 +5,7 @@
   once per build, through wp-infer! or wp-explain!. The bookkeeping it is made of is
   jolt.passes.types.program's and the walk is jolt.passes.types'."
   (:require [jolt.passes.types :refer
-             [infer-body set-rtenv! reset-escapes! collected-escapes collect-pm-rets!
+             [infer-body set-rtenv! set-vtypes! reset-escapes! collected-escapes collect-pm-rets!
               summarize-defs! *collect-self-rec?* *forced-escapes*]]
             [jolt.passes.types.explain :as explain]
             [jolt.passes.types.fields :refer [literal-field-keys fold-writes every-record]]
@@ -36,7 +36,7 @@
         extra {:field-writes writes :escapes escapes :self-sensitive self-sensitive}
         r (binding [*field-type-reads* fields]
             (if s
-              (let [r (infer-body unit (:body s) (zipmap (:params s) seeds) (merge (self-env s k) extra))]
+              (let [r (infer-body unit (:body s) (zipmap (:params s) (map #(or % :any) seeds)) (merge (self-env s k) extra))]
                 (if-let [me (get node :meta-expr)]
                   (update r 2 into (nth (infer-body unit me {} extra) 2))
                   r))
@@ -249,8 +249,10 @@
     ;; what an earlier run on this unit derived is no input to this one: its
     ;; return types and field types would type the pm-rets walk below
     (set-rtenv! unit {})
+    (set-vtypes! unit {})
     (reset! (:field-types unit) {})
     (reset! (:rich-field-types unit) {})
+    (reset! (:clone-double-ret unit) #{})
     (reset! (:wp-converged? unit) nil)
     (collect-pm-rets! unit nodes)
     (let [spec (wp-specializable nodes)

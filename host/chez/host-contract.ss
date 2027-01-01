@@ -1562,14 +1562,19 @@
 ;; seed var -> the fn it booted with, kept from the first time its root is written again
 (define seed-fn-roots (make-eq-hashtable))
 (define seed-fn-roots-mu (make-mutex))
+(define seed-fn-roots-any? #f)
 (define (seed-fn-root-written! c)
   (let ((root (var-cell-root c)))
     (when (and (procedure? root) (hc-seed-ns? (var-cell-ns c)))
       (jolt-with-mutex seed-fn-roots-mu
-        (unless (hashtable-contains? seed-fn-roots c) (hashtable-set! seed-fn-roots c root))))))
+        (unless (hashtable-contains? seed-fn-roots c)
+          (hashtable-set! seed-fn-roots c root)
+          (memory-order-release)
+          (set! seed-fn-roots-any? #t))))))
 (define (seed-fn-replaced? ns-name nm)
-  (and (fx> (hashtable-size seed-fn-roots) 0)
-       (let* ((c (var-cell-lookup ns-name nm)) (own (and c (hashtable-ref seed-fn-roots c #f))))
+  (and seed-fn-roots-any?
+       (let* ((c (var-cell-lookup ns-name nm))
+              (own (and c (jolt-with-mutex seed-fn-roots-mu (hashtable-ref seed-fn-roots c #f)))))
          (and own (not (eq? own (var-cell-root c)))))))
 (define (hc-stash-inline! ctx ns-name nm m)
   (let ((fqn (string-append ns-name "/" nm)))

@@ -46,6 +46,7 @@
 ;; and the fixpoint traverse.
 (defn- inline-eligible? [ctx node]
   (and (jolt.ir/single-fixed-arity-fn-def? node)
+       (not (:held node))
        (not (jolt.ir/closed-world-opt-out? (:meta node)))
        ;; ...and not a var this program defines more than once. A stash is a
        ;; promise that the body a call site copies is the body that var will
