@@ -167,13 +167,9 @@
 (define (jx-list-family x) (if (or (pvec? x) (jx-random-access? x)) 'ralist 'list))
 
 ;; Collection.remove(Object) on X through a view that is a Collection and no List:
-;; the element goes, even where X is itself a List, whose own one-argument remove
-;; takes an integer for an index.
+;; the element goes, even where X is itself a List.
 (define (jx-remove-object x o)
-  (if (memq (jutil-coll-kind x) '(list ralist))
-      (let ((i (jnum->exact (jx-call x "indexOf" (list o)))))
-        (and (fx>=? i 0) (begin (jx-call x "remove" (list (->num i))) #t)))
-      (jx-call x "remove" (list o))))
+  (jolt-coll-remove-object x o))
 
 ;; What a view hands back from METHOD, for the family it is: views of views are
 ;; wrapped the same way, iterators unmodifiably (an unmodifiable view) or not
@@ -306,6 +302,13 @@
                       (and map? jxw-sync-get)))))
   jx-families)
 (register-host-methods! "jx-sync-coll" (list (cons "remove" jx-sync-remove-object)))
+(for-each (lambda (t)
+            (register-list-removers! t
+              jx-sync-remove-object
+              (lambda (self i)
+                (jolt-call-with-monitor (jxw-lock self)
+                  (lambda () (jolt-list-remove-index (jxw-inner self) i))))))
+          '("jx-sync-list" "jx-sync-ralist"))
 (jx-register-sequenced-entries! "jx-unmod-sortedmap" #f)
 (jx-register-sequenced-entries! "jx-sync-sortedmap" #t)
 ;; the unmodifiable entry set's toArray and forEach hand out wrapped entries too

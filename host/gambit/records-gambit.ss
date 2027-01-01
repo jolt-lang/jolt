@@ -5190,6 +5190,70 @@
 
 (def-var! "jolt.host" "map-for-each" jolt-map-for-each)
 
+(define rd-list-remove-object-tbl
+  (make-hashtable string-hash string=?))
+
+(define rd-list-remove-index-tbl
+  (make-hashtable string-hash string=?))
+
+(define (register-list-removers! tag by-obj by-idx)
+  (hashtable-set! rd-list-remove-object-tbl tag by-obj)
+  (hashtable-set! rd-list-remove-index-tbl tag by-idx))
+
+(define (jolt-coll-remove-object self x)
+  (let ((f (and (jhost? self)
+                (hashtable-ref
+                  rd-list-remove-object-tbl
+                  (jhost-tag self)
+                  #f))))
+    (cond
+      (f (f self x))
+      ((and (jreify? self)
+            (not (reify-method-ref self "remove"))
+            (reify-delegate self)) =>
+       (lambda (d) (jolt-coll-remove-object d x)))
+      (else
+       (record-method-dispatch
+         self
+         "remove"
+         (list->cseq (list x)))))))
+
+(define (jolt-list-remove-index self i)
+  (let ((f (and (jhost? self)
+                (hashtable-ref
+                  rd-list-remove-index-tbl
+                  (jhost-tag self)
+                  #f))))
+    (cond
+      (f (f self i))
+      ((and (jreify? self)
+            (not (reify-method-ref self "remove"))
+            (reify-delegate self)) =>
+       (lambda (d) (jolt-list-remove-index d i)))
+      ((and (jreify? self)
+            (not (reify-method-ref self "remove"))
+            (reify-isa? self "java.util.AbstractList"))
+       (throw-jvm 'UnsupportedOperationException jolt-nil))
+      ((and (jhost? self)
+            (not (host-method-ref (jhost-tag self) "remove"))
+            (rd-instance-of? "java.util.List" self))
+       (throw-jvm 'UnsupportedOperationException jolt-nil))
+      (else
+       (record-method-dispatch
+         self
+         "remove"
+         (list->cseq (list i)))))))
+
+(def-var!
+  "jolt.host"
+  "coll-remove-object"
+  jolt-coll-remove-object)
+
+(def-var!
+  "jolt.host"
+  "list-remove-index"
+  jolt-list-remove-index)
+
 (define dot-coll-kind-arms '())
 
 (define (register-dot-coll-kind! pred kind)

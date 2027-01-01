@@ -6049,4 +6049,7 @@
  {:suite "host / java api inventory" :label "java.io.Reader API inventory includes markSupported and transferTo"
   :expr "(do (require '[jolt.host :as host]) (let [inv (host/java-api-inventory) cls (first (filter #(= \"java.io.Reader\" (:name %)) (:classes inv))) ms (set (map (juxt :name :arities) (:methods cls)))] [(contains? ms [\"markSupported\" [0]]) (contains? ms [\"transferTo\" [1]])]))"
   :expected "[true true]"}
+ {:suite "type hints / unknown class" :label "array-class-tag rejects array aliases and tag-jtype ignores namespaced prim names"
+  :expr "(do (require '[jolt.analyzer.hints :as h]) (let [ctx {:imports {} :ns \"user\"}] [(h/tag-class ctx 'chars/1) (h/tag-class ctx 'foo/int) (boolean (re-matches #\"\\[C@[0-9a-f]+\" ((fn [^chars/1 x] (String/valueOf x)) (char-array \"ok\")))) ((fn [^foo/int x] (String/valueOf x)) \"abc\")]))"
+  :expected "[nil nil true \"abc\"]"}
 ]

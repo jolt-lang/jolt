@@ -51,7 +51,7 @@
                                                deny-macro-value check-def-form]]
             [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
-                                         sym-tag-class init-jclass add-jclass
+                                         sym-tag-class tag-class node-jclass jvm-type init-jclass add-jclass
                                          binding-jlocal binding-pcast loop-boolean-prims set-field-node add-jlocal loop-body note-recur! *jmemo* jmemo
                                          host-call-arg-casts host-call-entry field-read-member static-invoke host-call-target-class stamp-prim-ret
                                          with-ret-nhint drop-shadowed
@@ -871,7 +871,12 @@
         [pairs env*] (analyze-bindings ctx bvec env)
         hm (form-sym-meta (first items))
         env* (if (and (map? hm) (get hm :jolt/case)) (assoc env* :case-value? true) env*)
-        node (let-node pairs (analyze-body ctx (drop 2 items) env* (or (:here env) :expression)))]
+        body (analyze-body ctx (drop 2 items) env* (or (:here env) :expression))
+        jc (node-jclass ctx body env*)
+        jt (jvm-type ctx body env*)
+        node (cond-> (let-node pairs body)
+               jc (assoc :let-jclass jc)
+               (string? jt) (assoc :let-jtype jt))]
     node))
 
 (defn- analyze-loop* [ctx form items env]
@@ -1089,16 +1094,10 @@
         cls (host-call-target-class ctx raw target env)
         args (mapv #(analyze ctx % env) (drop 2 items))
         casts (host-call-arg-casts ctx cls (subs hname 1) args env)
-        entry (when casts (host-call-entry ctx cls (subs hname 1) args env))]
-    (if entry
-      ;; an overload that answers differently from the method of that name on
-      ;; some receiver (Map.forEach on a jolt map, an Iterable too)
-      (invoke (var-ref "jolt.host" entry) (into [target] args))
-      ;; a receiver of a known class resolves the method, and its primitive
-      ;; double or float result types the call: (.doubleValue ^Long x)
-      (let [hname (str "." (field-read-member cls (subs hname 1) args))
-            node (host-call-node hname raw target cls args casts)]
-        (if cls (stamp-prim-ret ctx node env) node)))))
+        entry (when casts (host-call-entry ctx cls (subs hname 1) args env))
+        hname (str "." (field-read-member cls (subs hname 1) args))
+        node (host-call-node hname raw target cls args casts entry)]
+    (if cls (stamp-prim-ret ctx node env) node)))
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
 ;; token and the analyzed args. The Chez back end lowers it to a runtime
@@ -1842,11 +1841,15 @@
                                          (form-map-pairs form)))
         :else (set-node (mapv #(analyze ctx % env) (form-set-items form)))))))
 
-;; A form written with a ^tag: the JVM compiler types it by the tag, which jolt
-;; does not model for an argument's type (hints.clj jvm-type takes it as
-;; :unknown).
-(defn- jtag-node [node m]
-  (if (and (map? m) (get m :tag)) (assoc node :jtag true) node))
+;; A form written with a ^tag: the JVM compiler types it by the tag. Class and
+;; array tags carry :jtag-class so overload selection sees them; primitive or
+;; unknown tags keep :jtag alone so jvm-type treats them as :unknown.
+(defn- jtag-node [ctx node m]
+  (if (and (map? m) (get m :tag))
+    (let [c (tag-class ctx (get m :tag))]
+      (cond-> (assoc node :jtag true)
+        c (assoc :jtag-class c)))
+    node))
 
 (defn analyze
   ([ctx form]
@@ -1878,7 +1881,7 @@
   ([ctx form env]
    (cond
      (form-literal? form) (const form)
-     (form-sym? form) (jtag-node (analyze-symbol ctx form env) (form-sym-meta form))
+     (form-sym? form) (jtag-node ctx (analyze-symbol ctx form env) (form-sym-meta form))
      (and (coll-form? form)
           (or (:top? env) (:def-name env) (not (contains? #{:expression :eval} (:cx env)))))
      ;; a collection's elements are expressions (:eval under :eval); at top
@@ -1886,5 +1889,5 @@
      (analyze ctx form (assoc (dissoc (if (:top? env) (top-eval-env ctx form env) env) :def-name)
                               :cx (if (and (not (:top? env)) (= :eval (:cx env))) :eval :expression)))
      (coll-form? form) (analyze-coll ctx form env)
-     (form-list? form) (jtag-node (analyze-list ctx form env) (form-coll-meta form))
+     (form-list? form) (jtag-node ctx (analyze-list ctx form env) (form-coll-meta form))
      :else (analyze-leaf ctx form env))))
