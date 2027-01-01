@@ -4625,7 +4625,8 @@
 ;; branch answers: nth is a call, and Clojure evaluates every argument of one,
 ;; so its side effect or throw is never skipped by an in-range index (#1767).
 ;; A literal index reads through pvec-nth-const/i (collections.ss), any other
-;; through pvec-nth-in-range.
+;; through pvec-nth-in-range. The macros keep the call's position, so an index out
+;; of range is reported at the nth and not at its fn's first line.
 (sa-define-sourced-syntax jolt-nth/i
   (lambda (x)
     (syntax-case x ()

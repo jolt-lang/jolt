@@ -128,13 +128,10 @@
                                                       (let ((old (al-ref (vec-al self) i))) (al-set! (vec-al self) i x) old)))))
       (cons "remove" (lambda (self x)
                        (with-vec self
-                         (if (and (fixnum? x) (not (jfloat? x)))
-                             (begin (vec-index! self x) (vec-mod! self)
-                                    (let ((old (al-ref (vec-al self) x))) (al-remove-at! (vec-al self) x) old))
-                             ;; remove(Object) is removeElement, which counts a change found or not
-                             (let ((i (vec-index-from (al->list (vec-al self)) x 0 1)))
-                               (vec-mod! self)
-                               (if (fx<? i 0) #f (begin (al-remove-at! (vec-al self) i) #t)))))))
+                         ;; remove(Object) is removeElement, which counts a change found or not
+                         (let ((i (vec-index-from (al->list (vec-al self)) x 0 1)))
+                           (vec-mod! self)
+                           (if (fx<? i 0) #f (begin (al-remove-at! (vec-al self) i) #t))))))
       (cons "elementAt" (lambda (self i)
                           (with-vec self
                             (let ((i (jnum->exact i)))
@@ -240,6 +237,14 @@
 (jx-class! "jx-vector" "java.util.Vector" '("java.util.AbstractList" "java.util.List" "java.util.RandomAccess" "java.lang.Cloneable" "java.io.Serializable"))
 (jx-class! "jx-stack" "java.util.Stack" '("java.util.Vector"))
 (register-host-methods! "jx-vector" vector-methods)
+(let ((vec-rm-obj (cdr (assoc "remove" vector-methods)))
+      (vec-rm-idx (lambda (self x)
+                    (with-vec self
+                      (let ((i (if (fixnum? x) x (jnum->exact x))))
+                        (vec-index! self i) (vec-mod! self)
+                        (let ((old (al-ref (vec-al self) i))) (al-remove-at! (vec-al self) i) old))))))
+  (register-list-removers! "jx-vector" vec-rm-obj vec-rm-idx)
+  (register-list-removers! "jx-stack" vec-rm-obj vec-rm-idx))
 (register-modcount! "jx-vector" vec-mod)
 (register-modcount! "jx-stack" vec-mod)
 (register-host-methods! "jx-stack" (append vector-methods stack-methods))
@@ -1394,11 +1399,8 @@
                                  (unless (null? new) (cow-publish! self (cow-insert v (vector-length v) new)))
                                  (->num (length new)))))))
     (cons "remove" (lambda (self x)
-                     (if (and (fixnum? x) (not (jfloat? x)))
-                         (with-cow self (let ((v (cow-vec self))) (cow-aindex! x (vector-length v))
-                                          (let ((old (vector-ref v x))) (cow-publish! self (cow-delete v x)) old)))
-                         (with-cow self (let* ((v (cow-vec self)) (i (cow-index-of v x 0 (vector-length v))))
-                                          (if (fx<? i 0) #f (begin (cow-publish! self (cow-delete v i)) #t)))))))
+                     (with-cow self (let* ((v (cow-vec self)) (i (cow-index-of v x 0 (vector-length v))))
+                                      (if (fx<? i 0) #f (begin (cow-publish! self (cow-delete v i)) #t))))))
     (cons "clear" (lambda (self) (with-cow self (cow-publish! self (vector))) jolt-nil))
     (cons "contains" (lambda (self x) (let ((v (cow-vec self))) (fx>=? (cow-index-of v x 0 (vector-length v)) 0))))
     (cons "indexOf" (case-lambda
@@ -1450,6 +1452,13 @@
     (cons "clone" (lambda (self) (make-jhost "jx-cow-list" (vector (cow-vec self) (make-monitor)))))))
 (jx-class! "jx-cow-list" "java.util.concurrent.CopyOnWriteArrayList" '("java.util.List" "java.util.RandomAccess" "java.lang.Cloneable" "java.io.Serializable"))
 (register-host-methods! "jx-cow-list" cow-list-methods)
+(register-list-removers! "jx-cow-list"
+  (cdr (assoc "remove" cow-list-methods))
+  (lambda (self x)
+    (with-cow self
+      (let ((i (if (fixnum? x) x (jnum->exact x))) (v (cow-vec self)))
+        (cow-aindex! i (vector-length v))
+        (let ((old (vector-ref v i))) (cow-publish! self (cow-delete v i)) old)))))
 (jx-register! "jx-cow-list" 'ralist cow-list cow-n #f #f)
 (register-class-ctor! "java.util.concurrent.CopyOnWriteArrayList"
   (case-lambda (() (make-jx-cow "jx-cow-list" '()))
@@ -1490,6 +1499,11 @@
 (define (cows-resync! s dn) (vector-set! (jhost-state s) 2 (fx+ (cows-n s) dn)) (vector-set! (jhost-state s) 3 (cow-vec (cows-l s))))
 (define (cows-elems s) (cows-check! s) (let ((v (cow-vec (cows-l s)))) (let loop ((i (fx- (cows-n s) 1)) (acc '())) (if (fx<? i 0) acc (loop (fx- i 1) (cons (vector-ref v (fx+ (cows-off s) i)) acc))))))
 (define (cows-locked s thunk) (with-cow (cows-l s) (cows-check! s) (thunk)))
+(define (cows-remove-object self x)
+  (cows-locked self
+    (lambda ()
+      (let ((i (cow-index-of (cow-vec (cows-l self)) x (cows-off self) (fx+ (cows-off self) (cows-n self)))))
+        (if (fx<? i 0) #f (begin (jolt-list-remove-index (cows-l self) (->num i)) (cows-resync! self -1) #t))))))
 (jx-class! "jx-cow-sublist" "java.util.concurrent.CopyOnWriteArrayList$COWSubList" '("java.util.List" "java.util.RandomAccess"))
 (register-host-methods! "jx-cow-sublist"
   (list (cons "size" (lambda (self) (cows-check! self) (->num (cows-n self))))
@@ -1500,16 +1514,18 @@
                       ((self x) (cows-locked self (lambda () (jx-call (cows-l self) "add" (list (->num (fx+ (cows-off self) (cows-n self))) x)) (cows-resync! self 1) #t)))
                       ((self i x) (cows-locked self (lambda () (let ((i (jnum->exact i))) (cow-add-index! i (cows-n self))
                                                                  (jx-call (cows-l self) "add" (list (->num (fx+ (cows-off self) i)) x)) (cows-resync! self 1) jolt-nil))))))
-        (cons "remove" (lambda (self x)
-                         (cows-locked self
-                           (lambda ()
-                             (if (and (fixnum? x) (not (jfloat? x)))
-                                 (begin (cow-index! x (cows-n self))
-                                        (let ((old (jx-call (cows-l self) "remove" (list (->num (fx+ (cows-off self) x)))))) (cows-resync! self -1) old))
-                                 (let ((i (cow-index-of (cow-vec (cows-l self)) x (cows-off self) (fx+ (cows-off self) (cows-n self)))))
-                                   (if (fx<? i 0) #f (begin (jx-call (cows-l self) "remove" (list (->num i))) (cows-resync! self -1) #t))))))))
-        (cons "clear" (lambda (self) (cows-locked self (lambda () (let loop () (when (fx>? (cows-n self) 0) (jx-call (cows-l self) "remove" (list (->num (cows-off self)))) (cows-resync! self -1) (loop))))) jolt-nil))
+        (cons "remove" cows-remove-object)
+        (cons "clear" (lambda (self) (cows-locked self (lambda () (let loop () (when (fx>? (cows-n self) 0) (jolt-list-remove-index (cows-l self) (->num (cows-off self))) (cows-resync! self -1) (loop))))) jolt-nil))
         (cons "iterator" (lambda (self) (make-jhost "jx-cow-sublist-itr" (vector (list->vector (cows-elems self)) 0))))))
+(register-list-removers! "jx-cow-sublist"
+  cows-remove-object
+  (lambda (self x)
+    (cows-locked self
+      (lambda ()
+        (let ((i (if (fixnum? x) x (jnum->exact x))))
+          (cow-index! i (cows-n self))
+          (let ((old (jolt-list-remove-index (cows-l self) (->num (fx+ (cows-off self) i)))))
+            (cows-resync! self -1) old))))))
 (jx-register! "jx-cow-sublist" 'ralist cows-elems (lambda (s) (cows-check! s) (cows-n s)) #f #f)
 (jx-class! "jx-cow-sublist-itr" "java.util.concurrent.CopyOnWriteArrayList$COWSubListIterator" '("java.util.ListIterator"))
 (register-host-methods! "jx-cow-sublist-itr" (host-method-entries "jx-cow-itr"))

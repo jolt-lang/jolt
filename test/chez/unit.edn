@@ -4810,7 +4810,7 @@
   {:suite "unchecked-int" :label "the JVM's fixed arities: a var call at another arity is an ArityException" :expr "[(try (apply unchecked-add-int [1 2 3]) (catch clojure.lang.ArityException e :arity)) (try (apply unchecked-add-int [1]) (catch clojure.lang.ArityException e :arity)) (try (apply unchecked-inc-int [1 2]) (catch clojure.lang.ArityException e :arity)) (try (apply unchecked-divide-int [1]) (catch clojure.lang.ArityException e :arity))]" :expected "[:arity :arity :arity :arity]"}
   {:suite "unchecked-int" :label "narrow and non-fixnum operands the JVM also accepts" :expr "[(unchecked-add-int 1.5 1) (unchecked-inc-int 3.7) (unchecked-add-int (byte 1) (short 2)) (unchecked-add-int 1N 1)]" :expected "[2 4 3 2]"}
   {:suite "unchecked-int" :label "areduce and amap step with unchecked-inc-int" :expr "(let [a (int-array [1 2 3 4])] [(areduce a i s 0 (+ s (aget a i))) (vec (amap a i r (inc (aget a i))))])" :expected "[10 [2 3 4 5]]"}
-  {:suite "unchecked-int" :label "a direct call lowers to the fixed-arity helper and skips the var" :expr "(let [ctx (jolt.host/ctx-for-ns \"app.core\") e (fn [f] (jolt.backend-scheme/emit-top-form (jolt.analyzer/analyze ctx f (@#'jolt.analyzer/empty-env)))) s (e (quote (def f2 (fn [a b] [(unchecked-add-int a b) (unchecked-multiply-int a b) (unchecked-inc-int a)]))))] [(boolean (re-find #\"jolt-uncaddi2\" s)) (boolean (re-find #\"jolt-uncmuli2\" s)) (boolean (re-find #\"jolt-uncinci\" s)) (boolean (re-find #\"unchecked-add-int\" s))])" :expected "[true true true false]"}
+  {:suite "unchecked-int" :label "a direct call lowers to the fixed-arity helper and skips the var" :expr "(let [ctx (jolt.host/ctx-for-ns \"app.core\") e (fn [f] (jolt.backend-scheme/emit-top-form (jolt.analyzer/analyze ctx f (@#'jolt.analyzer/empty-env)))) s (e (quote (def f2 (fn [a b] [(unchecked-add-int a b) (unchecked-multiply-int a b) (unchecked-inc-int a)]))))] [(boolean (re-find #\"jolt-uncaddi2\" s)) (boolean (re-find #\"jolt-uncmuli2\" s)) (boolean (re-find #\"jolt-uncinci\" s)) (boolean (re-find #\"unchecked-add-int\" (clojure.string/replace s #\"\\(jolt-register-callsite! [^)]*\\)\" \"\")))])" :expected "[true true true false]"}
   ;; Indexed reads (#1652): a vector's in-range element is read with no call
   ;; past jolt-nth / jolt-get / jolt-invoke (collections.ss pvec-ref-or), and a
   ;; proven-:long index reads it at the call site (jolt.passes.numeric
@@ -6049,4 +6049,7 @@
  {:suite "host / java api inventory" :label "java.io.Reader API inventory includes markSupported and transferTo"
   :expr "(do (require '[jolt.host :as host]) (let [inv (host/java-api-inventory) cls (first (filter #(= \"java.io.Reader\" (:name %)) (:classes inv))) ms (set (map (juxt :name :arities) (:methods cls)))] [(contains? ms [\"markSupported\" [0]]) (contains? ms [\"transferTo\" [1]])]))"
   :expected "[true true]"}
+ {:suite "type hints / unknown class" :label "array-class-tag rejects array aliases and tag-jtype ignores namespaced prim names"
+  :expr "(do (require '[jolt.analyzer.hints :as h]) (let [ctx {:imports {} :ns \"user\"}] [(h/tag-class ctx 'chars/1) (h/tag-class ctx 'foo/int) (boolean (re-matches #\"\\[C@[0-9a-f]+\" ((fn [^chars/1 x] (String/valueOf x)) (char-array \"ok\")))) ((fn [^foo/int x] (String/valueOf x)) \"abc\")]))"
+  :expected "[nil nil true \"abc\"]"}
 ]
