@@ -345,6 +345,48 @@
   (ok= [(.getClassName s) (- (.getLineNumber s) (line-of v))]
        [(str "stack_trace_test$" (munge (name (:name (meta v))))) line]
        (str (:name (meta v)) " has the line of the call")))
+;; A dot call, a field's read or write and a cast have one too, whether the frame waits
+;; there or fails.
+(defn- waits-in-method-call [r]
+  (identity 1)
+  (inc
+    (.fr-one r 1)))
+(defn- fails-in-method-call [s]
+  (identity 1)
+  (inc
+    (.length s)))
+(defn- fails-in-hinted-call [^String s]
+  (identity 1)
+  (inc
+    (.length s)))
+(defn- fails-in-made-call [s]
+  (identity 1)
+  (inc
+    (-> s .length)))
+(defn- fails-in-field-read [r]
+  (identity 1)
+  (identity
+    (.-nosuch r)))
+(defn- fails-in-cast [x]
+  (identity 1)
+  (inc
+    (long x)))
+(defn- fails-in-test [x]
+  (identity 1)
+  (not
+    (pos? x)))
+(defn- fails-in-field-set [r]
+  (identity 1)
+  (identity
+    (set! (.-a r) 1)))
+(doseq [[v arg] [[#'waits-in-method-call (->FrRecord 1)] [#'fails-in-method-call nil] [#'fails-in-hinted-call nil]
+                 [#'fails-in-made-call nil] [#'fails-in-field-read (->FrRecord 1)] [#'fails-in-cast nil]
+                 [#'fails-in-test nil] [#'fails-in-field-set (->FrRecord 1)]]
+        :let [cls (str "stack_trace_test$" (munge (name (:name (meta v)))))
+              e (try (v arg) (catch Throwable e e))
+              s (first (filter #(= cls (.getClassName %)) (.getStackTrace ^Throwable e)))]]
+  (ok= (when s (- (.getLineNumber s) (line-of v))) 3
+       (str (:name (meta v)) " has the line of its own form")))
 
 ;; --- a tail call that RETURNED is not a frame of a later throw ------------------
 ;; A tail call stores its site pair and nothing cleared it when the call returned,
