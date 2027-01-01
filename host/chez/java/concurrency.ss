@@ -3414,7 +3414,7 @@
 ;; for from both ends, so that tasks joined in the order they were submitted in, or in the
 ;; reverse, are found at once.
 (define (executor-take-queued! st task)
-  (define (mine? e) (eq? (executor-entry-task e) task))
+  (define (mine? e) (executor-entry-is? e task))
   ;; from the list L, whose first pair FIRST! replaces
   (define (cut! l first!)
     (let loop ((prev #f) (l l))
@@ -3501,7 +3501,8 @@
 ;; forked-but-not-yet-arrived count the growth rule adds to idle-workers; see it
 ;; for why. The last three belong to the scheduled pools (further down): the
 ;; delayed tasks in due order, the token of the idle worker timing the head of
-;; that list, and the submission counter that orders equal due times.
+;; that list, and the submission counter that orders equal due times (#f in the
+;; other pools, executor-scheduled?).
 ;;
 ;; TWO CONDITIONS, one mutex. task-cond carries "a task is queued, or the pool is
 ;; shutting down" to the WORKERS, which are threads; term-cond carries "shut down
@@ -3562,7 +3563,7 @@
   (let ((self (make-jhost tag
                           (vector #f (box (cons '() '())) (make-mutex) (jolt-make-cv) 0
                                   cap core-n max-n keep-alive-ms 0 0 (jolt-make-cv) 0
-                                  '() #f 0
+                                  '() #f #f
                                   (and (pair? spec) (car spec) #t)
                                   (and (pair? spec) (pair? (cdr spec)) (cadr spec))
                                   '() #f #f 0 #f #f 0
@@ -3665,15 +3666,17 @@
 ;; newScheduledThreadPool, newSingleThreadScheduledExecutor and the
 ;; ScheduledThreadPoolExecutor constructor: N core workers, with the maximum and
 ;; the keep-alive that constructor passes. The queue has no bound, so the pool
-;; stays at core whatever its maximum (executor-admit). The tag adds the three
-;; schedule methods.
+;; stays at core whatever its maximum (executor-schedule-thunk!). The tag adds the
+;; three schedule methods.
 (define scheduled-pool-keep-alive-ms 10)   ; DEFAULT_KEEPALIVE_MILLIS
 (define (make-scheduled-executor n args)
   (executor-check-sizes! n executor-unbounded-workers scheduled-pool-keep-alive-ms)
   (let ((ex (make-executor* "scheduled-executor" n executor-unbounded-workers scheduled-pool-keep-alive-ms
                             lbq-unbounded-capacity #f (pool-thread-factory args))))
+    (vector-set! (jhost-state ex) 15 0)
     (vector-set! (jhost-state ex) 23 (rejection-handler-in args))
     ex))
+(define (executor-scheduled? self) (vector-ref (jhost-state self) 15))
 
 ;; The ThreadFactory argument of an Executors factory or a pool constructor, or
 ;; #f: anything answering newThread. (A RejectedExecutionHandler in the same
@@ -3805,7 +3808,18 @@
 ;; delete per task, and the collector's work on its entries, cost the enqueue-bound
 ;; benchmark rows a quarter of their time (executors' drain phase, 0.8.32).
 (define (executor-entry job task) (cons job task))
-(define (executor-entry-task e) (cdr e))
+(define (executor-entry-is? e task) (eq? (cdr e) task))
+;; What execute gave a scheduled pool has the pool's state in place of its task, which is
+;; a future that nobody was handed. That costs several times what the rest of such a task
+;; does, so it is made when the queue is read, and the entry is its from then on. With the
+;; mutex held.
+(define (executor-entry-task e)
+  (when (vector? (cdr e))
+    (let* ((st (cdr e))
+           (sf (make-scheduled-future (car e) 0 0 (executor-next-seq! st) st)))
+      (set-car! e (lambda () (scheduled-future-run! sf st)))
+      (set-cdr! e sf)))
+  (cdr e))
 ;; The task a RejectedExecutionHandler is handed: the caller's own, as the JVM's
 ;; reject(command) passes it (for submit, the FutureTask it answered). A Future
 ;; answers .run with the job it stands for, as shutdownNow's do.
@@ -4120,7 +4134,7 @@
     ;; back and, unless the pool is stopping, starts its replacement, as the
     ;; JVM's processWorkerExit does; then the throw goes on to end this thread,
     ;; where its uncaught-exception handler sees it (executor-spawn-worker!).
-    (define (work)
+    (define (work first)
       (when first
         (unless (executor-stopping? st) (set-box! (current-interrupt-box) #f))
         (first)
@@ -4148,15 +4162,21 @@
                  (executor-task-done! st)
                  (loop))
                 (own? (loop))))))   ; another worker took it
-    (let ((r (jolt-answer-held (begin (work) '(#t)))))
-      (unless (car r)
-        (executor-task-done! st)
-        (when (jolt-with-mutex (vector-ref st 2)
-                (arrived!) (executor-worker-exit! st)
-                (and (not (executor-stopping? st))
-                     (executor-claim-worker! st)))
-          (executor-spawn-worker! st))
-        (raise (cdr r))))))
+    (let run ((first first))
+      (let ((r (jolt-answer-held (begin (work first) '(#t)))))
+        (unless (car r)
+          (executor-task-done! st)
+          (cond
+            ;; What a scheduled pool's task throws is in its future, which execute hands
+            ;; to nobody, and the worker goes on.
+            ((and (vector-ref st 15) (not (jolt-fiber-dying-of? (cdr r)))) (run #f))
+            (else
+             (when (jolt-with-mutex (vector-ref st 2)
+                     (arrived!) (executor-worker-exit! st)
+                     (and (not (executor-stopping? st))
+                          (executor-claim-worker! st)))
+               (executor-spawn-worker! st))
+             (raise (cdr r)))))))))
 
 ;; shutdown: stop accepting, let what is queued drain — the delayed one-shots
 ;; included, which the workers wait out (executor-take-job!). The periodic tasks
@@ -4168,10 +4188,14 @@
 (define (executor-shutdown! st)
   (vector-set! st 0 #t)
   (jolt-with-mutex (vector-ref st 2)
-    (let ((delayed (vector-ref st 13)))
-      (unless (null? delayed)
-        (for-each (lambda (sf) (when (sf-periodic? sf) (j-future-cancel! sf))) delayed)
-        (vector-set! st 13 (filter (lambda (sf) (not (sf-settled? sf))) delayed))))
+    (when (vector-ref st 15)
+      (let ((q (unbox (vector-ref st 1))) (delayed (vector-ref st 13)))
+        (define (cancel-periodic! sf) (when (sf-periodic? sf) (j-future-cancel! sf)))
+        (for-each cancel-periodic! delayed)
+        (vector-set! st 13 (filter (lambda (sf) (not (sf-settled? sf))) delayed))
+        ;; one that came due while the workers were busy; its turn skips it
+        (for-each (lambda (e) (when (scheduled-future? (cdr e)) (cancel-periodic! (cdr e))))
+                  (append (car q) (cdr q)))))
     (jolt-cv-wake! (vector-ref st 3))       ; every idle worker: leave, or re-time the head
     (jolt-cv-wake! (vector-ref st 11))))    ; awaitTermination: re-read the flag
 
@@ -4189,25 +4213,22 @@
 ;; returned rather than discarded. They come back as the caller handed them over,
 ;; as the JVM's do: the Runnable execute took, and for submit the Future it
 ;; answered, whose .run runs the task on the caller's thread (j-future-runners).
-;; A scheduled pool hands back what its own queue holds, its wrappers, as the
-;; JVM's ScheduledThreadPoolExecutor does.
+;; A scheduled pool's are its futures, neither cancelled nor done, as the JVM's are.
 ;;
 ;; The other half of shutdownNow, interrupting the tasks already running, is in
 ;; executor-shutdown-now! below: each worker registers its interrupt box.
-(define (executor-drain-queue! st callers?)
-  (let* ((q (unbox (vector-ref st 1)))
-         (entries (append (car q) (reverse (cdr q))))
-         (out (if callers?
-                  (map (lambda (e)
-                         (let ((o (executor-entry-task e)))
-                           (when (j-future? o) (j-future-runner-set! o (car e)))
-                           o))
-                       entries)
-                  (map car entries))))
+(define (executor-drain-queue! st)
+  (let ((q (unbox (vector-ref st 1))) (tasks (executor-queued-tasks st)))
+    (define (keep-job! e)
+      (let ((task (executor-entry-task e)))
+        (when (j-future? task) (j-future-runner-set! task (car e)))))
+    (for-each keep-job! (car q))
+    (for-each keep-job! (cdr q))
     (set-car! q '())
     (set-cdr! q '())
     (vector-set! st 10 0)
-    out))
+    (vector-set! st 13 '())
+    tasks))
 ;; Slot 20: STOP, which only shutdownNow reaches — the state in which a worker
 ;; keeps its interrupt rather than having it cleared before a task.
 (define (executor-stopping? st) (vector-ref st 20))
@@ -4218,7 +4239,7 @@
   (let loop ()
     (let ((n (vector-ref st 21)))
       (unless (vector-cas! st 21 n (fx+ n 1)) (loop)))))
-(define (executor-shutdown-now! st . opt)
+(define (executor-shutdown-now! st)
   ;; STOP, and the queue drained, under ONE hold of the queue mutex, and the
   ;; workers interrupted only after it. A worker takes its next task under that
   ;; same mutex and takes none once it reads STOP (executor-take-job!), which is
@@ -4230,13 +4251,7 @@
          (dropped (jolt-with-mutex (vector-ref st 2)
                     (vector-set! st 0 #t)
                     (vector-set! st 20 #t)
-                    ;; the delayed tasks come back too, in due order after the
-                    ;; immediate ones, and come back AS THEY ARE — the JVM hands the
-                    ;; ScheduledFutureTasks over neither cancelled nor done, and each
-                    ;; still answers .run.
-                    (let ((jobs (append (executor-drain-queue! st (or (null? opt) (car opt)))
-                                        (vector-ref st 13))))
-                      (vector-set! st 13 '())
+                    (let ((jobs (executor-drain-queue! st)))
                       (set! boxes (vector-ref st 18))
                       (jolt-cv-wake! (vector-ref st 3))
                       (jolt-cv-wake! (vector-ref st 11))
@@ -4524,11 +4539,16 @@
   (when (jolt-nil? task) (throw-jvm 'NullPointerException jolt-nil))
   (runnable->thunk task))
 (define (executor-submit-thunk self thunk)
-  (let ((fut (make-j-future)))
-    (executor-run-future! self fut thunk)
-    fut))
+  (if (executor-scheduled? self)
+      (executor-schedule-thunk! self thunk 0 0)
+      (let ((fut (make-j-future)))
+        (executor-run-future! self fut thunk)
+        fut)))
 (define (executor-run-future! self fut thunk)
-  (executor-enqueue! self (lambda () (j-future-complete! fut thunk)) fut))
+  (let ((job (lambda () (j-future-complete! fut thunk))))
+    (if (executor-scheduled? self)
+        (executor-schedule-unseen! self job)
+        (executor-enqueue! self job fut))))
 (define (executor-task-list tasks)
   (when (jolt-nil? tasks) (throw-jvm 'NullPointerException jolt-nil))
   (let ((s (jolt-seq tasks))) (if (jolt-nil? s) '() (seq->list s))))
@@ -4573,8 +4593,11 @@
           (let ((thunk (executor-task-thunk thunk*)))
             ;; A task's throw is NOT caught here: on the JVM it ends the worker
             ;; running it, goes to that thread's uncaught-exception handler, and
-            ;; the pool starts a replacement (executor-worker-loop*).
-            (executor-enqueue! self (executor-runnable-job thunk) thunk*)
+            ;; the pool starts a replacement (executor-worker-loop*). A scheduled
+            ;; pool's stays in the future that nobody was handed.
+            (if (executor-scheduled? self)
+                (executor-schedule-unseen! self thunk)
+                (executor-enqueue! self (executor-runnable-job thunk) thunk*))
           jolt-nil)))
         ;; Shutdown wakes BOTH conditions, and every waiter on each: task-cond so
         ;; that all the idle workers see the flag and leave (the one place a
@@ -5355,9 +5378,10 @@
 ;; task's Runnable or Future (its entry's task), then the delayed ones. Under
 ;; the mutex.
 (define (executor-queued-tasks st)
-  (let ((q (unbox (vector-ref st 1))))
-    (append (map executor-entry-task (append (car q) (reverse (cdr q))))
-            (vector-ref st 13))))
+  (let* ((q (unbox (vector-ref st 1)))
+         (entries (append (car q) (reverse (cdr q)))))
+    (for-each executor-entry-task entries)       ; the futures made here get their numbers in order
+    (append (map executor-entry-task entries) (vector-ref st 13))))
 ;; ThreadPoolExecutor.remove: take TASK out of the queue if it is still there,
 ;; matched by identity against what the caller handed over, and answer whether
 ;; it was. A shut-down pool whose queue this empties can then terminate.
@@ -5367,7 +5391,7 @@
   (jolt-with-mutex (vector-ref st 2)
     (let* ((q (unbox (vector-ref st 1)))
            (all (append (car q) (reverse (cdr q))))
-           (hit (find (lambda (e) (or (eq? (car e) task) (eq? (executor-entry-task e) task))) all))
+           (hit (find (lambda (e) (or (eq? (car e) task) (executor-entry-is? e task))) all))
            (found (cond (own? #t)
                         (hit (set-car! q (remq hit all))
                              (set-cdr! q '())
@@ -5574,7 +5598,8 @@
 ;; THE FUTURE is the j-future's five slots — status, value, error, mutex, condition
 ;; — with five more behind them, so get, deref, cancel, isDone and isCancelled are
 ;; the j-future's procedures unchanged:
-;;   5 due      the mono-millis the task is next due
+;;   5 due      the mono-millis the task is next due, 0 for one without a delay: that one
+;;              is due before any with a delay, and nothing else asks when it came
 ;;   6 period   0 for a one-shot; >0 for fixed-rate; <0 for fixed-delay — the JVM's
 ;;              own encoding of the two periodic kinds, in ms
 ;;   7 thunk
@@ -5638,10 +5663,13 @@
 ;; A periodic task re-queues itself UNLESS the pool has shut down meanwhile,
 ;; in which case it is cancelled instead — what a periodic task that was mid-run
 ;; when shutdown dropped the rest of them from the queue gets on the JVM too
-;; (canRunInCurrentRunState).
+;; (canRunInCurrentRunState). So is one shutdownNow handed back, if its .run is
+;; called.
 (define (scheduled-future-run! sf pool-st)
   (let ((st (jhost-state sf)))
    (jolt-held
+    (when (or (executor-stopping? pool-st) (and (vector-ref pool-st 0) (sf-periodic? sf)))
+      (j-future-cancel! sf))
     (when (jolt-with-mutex (vector-ref st 3)
             (and (eq? (vector-ref st 0) 'new)
                  (begin (vector-set! st 0 'running) (task-runner-set! sf) #t)))
@@ -5663,33 +5691,56 @@
                   ;; place, which would break the list's order
                   ((memq sf (vector-ref pool-st 13)) (void))
                   (else (sf-advance! sf) (executor-delayed-add! pool-st sf))))))))))
-;; The three methods' shared entry: build the future under the mutex — its
-;; sequence number is the pool's counter — and queue it, or after shutdown reject
-;; it as the JVM's delayedExecute does; a handler that does not throw leaves the
-;; caller a future nothing runs. A negative delay is now, as on the JVM; a nil task
+;; The three methods' shared entry. A negative delay is now, as on the JVM; a nil task
 ;; is its NullPointerException.
 (define (executor-schedule! self task delay unit period-ms)
-  (when (jolt-nil? task) (throw-jvm (quote NullPointerException) jolt-nil))
+  (executor-schedule-thunk! self (executor-task-thunk task) (max 0 (tu->ms delay unit)) period-ms))
+;; A one-shot with no delay, which submit gives too, is due after all that is due already:
+;; it goes into the queue the other pools use, where a task is added in one step.
+(define (executor-schedule-thunk! self thunk delay-ms period-ms)
   (let* ((st (jhost-state self))
-         (thunk (carry-load-record (runnable->thunk task)))
-         (due (mono-deadline (max 0 (tu->ms delay unit))))
-         (spawn? #f)
-         (open? #f)
-         (sf (jolt-with-mutex (vector-ref st 2)
-               (let ((sf (make-scheduled-future thunk due period-ms (vector-ref st 15) st)))
-                 (vector-set! st 15 (fx+ (vector-ref st 15) 1))
-                 (unless (vector-ref st 0)
-                   (set! open? #t)
-                   (executor-delayed-add! st sf)
-                   ;; the JVM's ensurePrestart: a core worker to time it, or
-                   ;; one worker for a pool of core 0
-                   (set! spawn? (and (or (fx<? (vector-ref st 4) (vector-ref st 6))
-                                         (fx=? 0 (vector-ref st 4)))
-                                     (executor-claim-worker! st))))
-                 sf))))
-    (when spawn? (executor-spawn-worker! st))
-    (unless open? (executor-reject-shut! self sf))
+         (now? (and (eqv? 0 delay-ms) (eqv? 0 period-ms)))
+         (due (if now? 0 (mono-deadline delay-ms)))
+         (sf (make-scheduled-future (carry-load-record thunk) due period-ms 0 st)))
+    (executor-delayed-execute! self sf (and now? (scheduled-entry sf st)))
     sf))
+;; execute's: the same, with the future left out (executor-entry-task).
+(define (executor-schedule-unseen! self thunk)
+  (executor-delayed-execute! self #f
+    (executor-entry (executor-runnable-job (carry-load-record thunk)) (jhost-state self))))
+(define (scheduled-entry sf st) (executor-entry (lambda () (scheduled-future-run! sf st)) sf))
+;; The JVM's delayedExecute: put the task in the queue, when it has an ENTRY for that, or
+;; its future SF in the delayed list, or after shutdown reject it. A handler that does not
+;; throw leaves the caller a future nothing runs.
+(define (executor-delayed-execute! self sf entry)
+  (let* ((st (jhost-state self))
+         ;; spawn, or the task that is rejected, or #f
+         (action (jolt-with-mutex (vector-ref st 2)
+                   (when sf (vector-set! (jhost-state sf) 8 (executor-next-seq! st)))
+                   (cond ((vector-ref st 0) (or sf (executor-entry-task entry)))
+                         (else
+                          (if entry (executor-queue-undelayed! st entry) (executor-delayed-add! st sf))
+                          (and (executor-prestart! st) 'spawn))))))
+    (cond ((eq? action 'spawn) (executor-spawn-worker! st))
+          (action (executor-reject-shut! self action)))))
+;; A worker takes what is in the queue before it looks at the delayed list, so the delayed
+;; tasks that are due by now go in first.
+(define (executor-queue-undelayed! st entry)
+  (let loop ()
+    (when (executor-delayed-due? st)
+      (executor-queue-job! st (scheduled-entry (executor-delayed-pop! st) st) 'queue)
+      (loop)))
+  (executor-queue-job! st entry 'queue))
+;; The number of a scheduled pool's next future, with the mutex held.
+(define (executor-next-seq! st)
+  (let ((n (vector-ref st 15)))
+    (vector-set! st 15 (fx+ n 1))
+    n))
+;; The JVM's ensurePrestart: claim a core worker for what was queued, or one worker for a
+;; pool of core 0. Answers whether there is one to start.
+(define (executor-prestart! st)
+  (and (or (fx<? (vector-ref st 4) (vector-ref st 6)) (fx=? 0 (vector-ref st 4)))
+       (executor-claim-worker! st)))
 ;; The period, validated on the amount as GIVEN (the JVM throws a bare
 ;; IllegalArgumentException for period <= 0) and floored at the clock's 1ms after
 ;; conversion; SIGN is +1 for fixed-rate and -1 for fixed-delay.
@@ -5719,7 +5770,8 @@
     (hashtable-set! stpe-remove-on-cancel pool-st v)))
 (define (stpe-drop-cancelled! sf)
   (let ((pool-st (vector-ref (jhost-state sf) 9)))
-    (when (and (vector? pool-st) (stpe-remove-on-cancel? pool-st))
+    (when (and (vector? pool-st) (stpe-remove-on-cancel? pool-st)
+               (not (executor-take-queued! pool-st sf)))
       (jolt-with-mutex (vector-ref pool-st 2)
         (let ((d (vector-ref pool-st 13)))
           (vector-set! pool-st 13 (remq sf d))
@@ -5729,8 +5781,7 @@
             (vector-set! pool-st 14 #f)
             (jolt-cv-wake! (vector-ref pool-st 3))))))))
 (derive-host-methods! "scheduled-executor" "executor-service"
-  (list (cons "shutdownNow" (lambda (self) (executor-shutdown-now! (jhost-state self) #f)))
-        (cons "setRemoveOnCancelPolicy" (lambda (self v)
+  (list (cons "setRemoveOnCancelPolicy" (lambda (self v)
           (stpe-remove-on-cancel-set! (jhost-state self) (jolt-truthy? v))
           jolt-nil))
         (cons "getRemoveOnCancelPolicy" (lambda (self)
@@ -5869,7 +5920,7 @@
 ;; into a pool that is still open.
 (derive-host-methods! "scheduled-future" "j-future"
   (list (cons "getDelay" (lambda (self unit)
-          (let ((ms (mono-ms-until (sf-due self))))
+          (let ((ms (if (eqv? 0 (sf-due self)) 0 (mono-ms-until (sf-due self)))))
             (truncate (if (time-unit? unit) (/ (* ms 1000000) (time-unit-scale unit)) ms)))))
         (cons "compareTo" (lambda (self other)
           (unless (scheduled-future? other)

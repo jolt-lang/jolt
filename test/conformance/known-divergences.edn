@@ -250,10 +250,9 @@
    :check {:expr "(let [p (promise)] (.start (Thread. (fn [] (deliver p (try (in-ns 'kd-unbound-in-ns) (str *ns*) (catch Throwable e (str \"throws \" (.getSimpleName (class e))))))))) (deref p 5000 :timeout))"
            :jvm "\"throws IllegalStateException\""
            :jolt "\"kd-unbound-in-ns\""}}
-  ;; The scheduled pools (jolt-hgjo). Two class-model details of
-  ;; java.util.concurrent.ScheduledThreadPoolExecutor that jolt does not
-  ;; reproduce; the schedule methods' behaviour is certified by the corpus rows
-  ;; under "interop / scheduled executor".
+  ;; The scheduled pools (jolt-hgjo): a detail of the class model that jolt does
+  ;; not reproduce. Their behaviour is certified by the corpus rows under
+  ;; "interop / scheduled executor".
   {:category :host-model
    :behavior "(class (Executors/newSingleThreadScheduledExecutor))"
    :jvm "java.util.concurrent.Executors$DelegatedScheduledExecutorService — a private wrapper that hides the pool's configuration methods"
@@ -261,13 +260,6 @@
    :check {:expr "(let [ex (java.util.concurrent.Executors/newSingleThreadScheduledExecutor)] (try (.getName (class ex)) (finally (.shutdown ex))))"
            :jvm "\"java.util.concurrent.Executors$DelegatedScheduledExecutorService\""
            :jolt "\"java.util.concurrent.ScheduledThreadPoolExecutor\""}}
-  {:category :host-model
-   :behavior "(class (.submit scheduled-pool f))"
-   :jvm "ScheduledThreadPoolExecutor$ScheduledFutureTask — submit and execute on a scheduled pool are schedule with a zero delay, so every task goes through the delay queue"
-   :jolt "FutureTask — an immediate task takes the pool's FIFO queue (O(1)) rather than the due-ordered list; only the three schedule methods hand back a ScheduledFutureTask. invokeAll's futures are plain FutureTasks on both."
-   :check {:expr "(let [ex (java.util.concurrent.Executors/newScheduledThreadPool 1)] (try (.getName (class (.submit ex ^java.util.concurrent.Callable (fn [] 1)))) (finally (.shutdown ex))))"
-           :jvm "\"java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask\""
-           :jolt "\"java.util.concurrent.FutureTask\""}}
   {:category :host-model
    :behavior "(identical? q (.getQueue (ThreadPoolExecutor. ... q)))"
    :jvm "true — the pool works out of the queue it was given, so getQueue answers that object"
@@ -308,6 +300,16 @@
            :jvm "\"clojure.lang.Symbol\""
            :jolt "\"java.lang.Class\""}
    :note "Both name java.lang.String; only the kind of value differs. jolt's def is the one seam that resolves a ^tag, and it resolves this one too."}
+  ;; The JVM's def evaluates the metadata on its name, and a primitive's symbol names
+  ;; a function of clojure.core.
+  {:category :upstream-quirk
+   :behavior "(:tag (meta #'x)) after (def ^long x 1), and with any other primitive's name for a hint"
+   :jvm "the function clojure.core/long"
+   :jolt "the symbol long"
+   :check {:expr "(do (def ^long kd-long-tag 1) (symbol? (:tag (meta #'kd-long-tag))))"
+           :jvm "false"
+           :jolt "true"}
+   :note "(def ^String x ..) has the Class java.lang.String there on both."}
   ;; ^int on a parameter. Reference Clojure has long and double primitive
   ;; parameters and nothing else, and refuses any other primitive hint on one
   ;; outright — the fn does not compile there, whatever it is called with. jolt
@@ -671,6 +673,16 @@
            :jvm "throws IllegalArgumentException"
            :jolt "[\\b 1]"}
    :note "jolt-aenwy. Kept: libraries ported to jolt read vectors through aget, and making it strict would break them for no gain on portable code."}
+  ;; The JVM's insert moves its tail up and then copies the argument a character at a
+  ;; time, so from itself it copies what it has moved already.
+  {:category :impl-detail
+   :behavior "(.insert sb i sb), a StringBuilder into itself as a CharSequence"
+   :jvm "\"aaaabc\" for \"abc\" at 1"
+   :jolt "\"aabcbc\", the text it had"
+   :check {:expr "(let [b (StringBuilder. \"abc\")] (str (.insert b 1 ^CharSequence b)))"
+           :jvm "\"aaaabc\""
+           :jolt "\"aabcbc\""}
+   :note "As an Object, both insert the text it had."}
   ;; An overloaded String/StringBuilder method takes a double where it wants an
   ;; int index. The JVM's Reflector converts a double to an int parameter only
   ;; when one method has that name and arity (.charAt, StringBuilder's
@@ -1220,6 +1232,15 @@
    :check {:expr "(fn? (eval '(fn [] (Nope/foo 1))))"
            :jvm "throws RuntimeException"
            :jolt "true"}}
+  ;; The ns form of a portable library may import classes that only its JVM branches use.
+  {:category :permissive
+   :behavior "(import 'no.such.Klass), and :import in ns, of a class that jolt does not have"
+   :jvm "throws ClassNotFoundException"
+   :jolt "Klass stands for no.such.Klass, and the first use of the class throws"
+   :check {:expr "(try (import 'kd.no.such.Klass) :imported (catch ClassNotFoundException e :refused))"
+           :jvm ":refused"
+           :jolt ":imported"}
+   :note "A constructor or a static member of it raises IllegalArgumentException, Unknown class no.such.Klass; instance? answers false."}
   ;; a def/defn carries source position (:line/:column/:file) in its var meta, like
   ;; the JVM Compiler, for user code and loaded files. A var the seed mint builds
   ;; from Clojure source (a core overlay defn, a stdlib namespace in the image)
@@ -1332,6 +1353,15 @@
            :jvm "5"
            :jolt "1"}
    :note "Between values the calls match: each argument of print/pr/println/prn is its own write, the space and the newline are appends, and PrintWriter.printf writes each Formatter piece. The text is identical; only a Writer that logs its calls can tell. jolt renders a value in the host printer, which is also what keeps pr-str fast, rather than walking print-method once per element."}
+  ;; print and pr-str do not go through pr.
+  {:category :printer-model
+   :behavior "print, println and the -str functions while pr is rebound, by binding or with-redefs"
+   :jvm "each prints what the new pr writes"
+   :jolt "only prn, prn-str and pr itself do; print and pr-str call the host printer"
+   :check {:expr "(binding [pr (fn [& xs] (.write ^java.io.Writer *out* (str \"P\" (count xs))))] [(pr-str 1) (with-out-str (print 1 2)) (prn-str 1)])"
+           :jvm "[\"P1\" \"P2\" \"P1\\n\"]"
+           :jolt "[\"1\" \"1 2\" \"P1\\n\"]"}
+   :note "The compiler writes its output with pr-str, and compiles on first call, so a program's pr would reach it too."}
   ;; defonce takes a docstring, as def does; the JVM's defonce is [name expr] only.
   {:category :permissive
    :behavior "(defonce name \"doc\" init) — the (def sym doc-string? init) shape, on defonce"
