@@ -1067,6 +1067,15 @@
            :jvm "[5 2 55357]"
            :jolt "[4 1 128512]"}
    :note "One index model for the whole string API, the code point."}
+  ;; The same model in a reader's column, :column metadata and a read error's included.
+  {:category :string-model
+   :behavior "the column of what follows an astral character on its line, read from a LineNumberingPushbackReader"
+   :jvm "the character counts as two"
+   :jolt "the character counts as one"
+   :check {:expr "(let [r (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"(😀 (b))\"))] (:column (meta (second (read r)))))"
+           :jvm "5"
+           :jolt "4"}
+   :note "The column is the code point's place in the line, as an index into the line is."}
   ;; A surrogate unit is a value (char 0xD83D) but never part of a string: a
   ;; joiner pairs it with a low unit after it, and one left alone becomes U+FFFD,
   ;; what the JDK's UTF-8 encoder writes for it, so text leaving the process reads
@@ -1390,6 +1399,24 @@
            :jvm "throws ClassCastException"
            :jolt "\"(:a :b)\""}
    :note "jolt reads any 2-element vector as an entry, so a vector of pairs walks like a seq of map entries. Anything else — a string, a number, a longer vector — is the same ClassCastException the JVM throws, naming the same class; keys never returns a nil or an index into a non-entry."}
+  ;; Digit separators are syntax of jolt's own (#389), in every kind of number.
+  {:category :reader-model
+   :behavior "an underscore between two digits of a number: 1_000, 0xFF_FF, 1_0.5_5"
+   :jvm "throws: Invalid number: 1_000"
+   :jolt "1000, 65535, 10.55"
+   :check {:expr "(pr-str (read-string \"[1_000 0xFF_FF 1_0.5_5]\"))"
+           :jvm "throws NumberFormatException"
+           :jolt "\"[1000 65535 10.55]\""}
+   :note "Anywhere else an underscore means what it means on the JVM: 1_ is an invalid number and _1 a symbol. clojure.edn refuses 1_000, as there."}
+  ;; A read error in source being loaded points at the text that is wrong.
+  {:category :reader-model
+   :behavior "the line and column of a read error out of load-string, load-file or a namespace, e.g. (load-string \"(a\\n  1x 2)\")"
+   :jvm "where its reader stood when it gave up: after the 1x, or line 2, column 1 for a text of one line that ends too early"
+   :jolt "where the 1x begins, or the end of the text"
+   :check {:expr "(mapv (fn [s] ((juxt :clojure.error/line :clojure.error/column) (ex-data (try (load-string s) (catch Throwable e e))))) [\"(a\\n  1x 2)\" \"(a\"])"
+           :jvm "[[2 5] [2 1]]"
+           :jolt "[[2 3] [1 3]]"}
+   :note "The report of an uncaught error draws its caret there. read from a LineNumberingPushbackReader gives the JVM's line and column."}
   ;; #?(...) reader conditionals are read by default (JVM requires {:read-cond :allow}).
   {:category :reader-model
    :behavior "read-string of a #?(...) reader conditional"
