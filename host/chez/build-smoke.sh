@@ -768,19 +768,22 @@ cat > "$mfn_app/src/mf/util.clj" <<'MFN_EOF'
 (defn fwd-second [coll] (second coll))
 
 ;; a macro defined more than once: each use expands with the version above it,
-;; in this file and in the one it loads; and a fn that becomes a macro is called
-;; as a fn until then
+;; in this file and in the one it loads; a fn that becomes a macro is called as a
+;; fn until then, and a macro that becomes a fn expands until then
 (defmacro ver [] 1)
 (defn ver-first [] (ver))
 (defmacro ver [] 2)
 (defn turns-macro [] :fn)
 (def before-macro (turns-macro))
 (defmacro turns-macro [] :macro)
+(defmacro turns-fn [] :macro)
+(defn before-fn [] (turns-fn))
+(defn turns-fn [] :fn)
 
 (load "util_extra")
 
 (defmacro ver [] 3)
-(defn vers [] [(ver-first) (ver-loaded) (ver) before-macro (turns-macro)])
+(defn vers [] [(ver-first) (ver-loaded) (ver) before-macro (turns-macro) (before-fn) (turns-fn)])
 
 ;; ...and after it: the ns-local redefinition and the loaded helper both win
 (defn after-load [req] [(second req) (extra-helper 4)])
@@ -825,7 +828,7 @@ for mfn_i in 1 2; do
     echo "--- jolt run --"; echo "$want_mfn"; exit 1
   fi
   for line in 'mfn-second: 8' 'mfn-after:  [{:req K, :seen-second true} 40]' \
-              'mfn-macro:  [1 2 3 :fn :macro]'; do
+              'mfn-macro:  [1 2 3 :fn :macro :macro :fn]'; do
     if ! printf '%s' "$got_mfn" | grep -qF "$line"; then
       echo "  FAIL: (load)ed redefinition (build $mfn_i) — want '$line'"
       echo "--- got ----"; echo "$got_mfn"; exit 1

@@ -224,6 +224,7 @@
   ;; source analyzed before now names the old class (rt.ss jolt-resolve-epoch)
   (jolt-resolve-epoch-bump!)
   (jolt-with-mutex rec-tbl-mu
+    (hashtable-set! chez-redefined-type-tbl tag #t)
     (let ((rtag (retire-desc! old-desc))
           (ti (hashtable-ref type-registry tag #f))
           (mi (hashtable-ref type-method-index tag #f)))

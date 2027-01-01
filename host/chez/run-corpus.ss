@@ -14,6 +14,8 @@
 ;;   JOLT_CHEZ_ZJ_FLOOR=N   override the regression floor (default 4590)
 ;;   JOLT_CORPUS_LIMIT=N    every-Nth stride (fast iteration; floor drops to 0)
 ;;   JOLT_DUMP_CRASH_LABELS=1   list crash + allowlisted labels
+;;   JOLT_CORPUS_BUILT=1    each row answers what it would in a release binary
+;;                          (corpus-built.ss): typed as a whole, direct-linked, inlined
 ;;   JOLT_CORPUS_READS=1    with JOLT_ON_DEMAND=1: check only that no read of a local
 ;;                          finds the slot its last use emptied (ondemand.ss); what a
 ;;                          row answers there is the ondemand gate's
@@ -62,10 +64,13 @@
   ;; a var-table mutation, so it takes var-table-mu like every other one (rt.ss).
   ;; This harness is single-threaded, but the invariant is easier to keep if it
   ;; has no exceptions.
-  (jolt-with-mutex var-table-mu
-    (vector-for-each (lambda (k) (unless (hashtable-ref zj-base k #f) (hashtable-delete! var-table k)))
-                     (hashtable-keys var-table)))
-  (rebuild-ns-cells-index!)   ; the prune bypassed the ns->cells buckets (rt.ss)
+  (let ((pruned? #f))
+    (jolt-with-mutex var-table-mu
+      (vector-for-each (lambda (k) (unless (hashtable-ref zj-base k #f)
+                                     (set! pruned? #t)
+                                     (hashtable-delete! var-table k)))
+                       (hashtable-keys var-table)))
+    (when pruned? (rebuild-ns-cells-index!)))   ; the prune bypassed the ns->cells buckets (rt.ss)
   (for-each (lambda (cr) (unless (eq? (var-cell-root (car cr)) (cdr cr))
                            (var-root-set! (car cr) (cdr cr)))) zj-roots)   ; through the linked setter (rt.ss), or a core fn a case altered stays patched for direct callers
   (jolt-with-mutex ns-registry-mu (zj-prune! ns-registry zj-ns-base))  ; same rule as var-table (ns.ss)
@@ -144,6 +149,8 @@
         ((has? "not seqable") "runtime: not seqable")
         (else (substring m 0 (min 56 (string-length m))))))
 
+(define built? (equal? (getenv "JOLT_CORPUS_BUILT") "1"))
+(when built? (load "host/chez/corpus-built.ss"))
 
 ;; --- run ------------------------------------------------------------------------
 (define limit (let ((s (getenv "JOLT_CORPUS_LIMIT")))
@@ -162,6 +169,8 @@
 (define (corpus-eval src)
   (parameterize ((current-output-port (open-output-string))) (jolt-compile-eval src "user")))
 
+(define (row-eval src) (if built? (cb-eval src) (corpus-eval src)))
+
 (define reads? (equal? (getenv "JOLT_CORPUS_READS") "1"))
 (define emptied '())       ; (label . local)
 (define row-label #f)
@@ -179,13 +188,15 @@
       (cond
         ((hashtable-ref skip-blocking label #f)
          (set! throws (+ throws 1)))
+        ((and built? (member label cb-other-in-binary))
+         (set! known-hit (cons label known-hit)))
         ;; a :throws row asserts jolt RAISES evaluating :actual — a returned
         ;; value is a divergence. (These rows were previously skipped on the
         ;; jolt side and only certify checked the JVM half, so a jolt-side
         ;; behavioral regression on a :throws row was invisible.)
         ((eq? ev-src kw-throws)
          (let ((outcome (guard (e (#t 'raised))
-                          (jolt-with-entry-vars (lambda () (corpus-eval av-src)))
+                          (jolt-with-entry-vars (lambda () (row-eval av-src)))
                           'returned)))
            (if (eq? outcome 'raised)
                (set! throws (+ throws 1))
@@ -203,7 +214,7 @@
            ;; compared there too: = realizes what a row left lazy
            (jolt-with-entry-vars
              (lambda ()
-               (let* ((av (corpus-eval av-src)) (ev (corpus-eval ev-src)))
+               (let* ((av (row-eval av-src)) (ev (corpus-eval ev-src)))
                  (cond
                    ((jolt= ev av) (set! pass (+ pass 1)))
                    ((hashtable-ref known-fail label #f) (set! known-hit (cons label known-hit)))
@@ -227,6 +238,13 @@
         pass n-eval (/ (round (* secs 10)) 10.0))
 (printf "  crash: ~a   NEW divergence: ~a   known: ~a   (throws verified: ~a)\n"
         (length crashes) (length diverged) (length known-hit) throws)
+
+(when built?
+  (printf "  as a release build compiles it: ~a, as a run: ~a, which make a namespace\n"
+          cb-built cb-as-run)
+  (when (< cb-built (* 9 cb-as-run))
+    (printf "FAIL: fewer than nine rows in ten were compiled as a build does\n")
+    (exit 1)))
 
 (when (> (hashtable-size crash-keys) 0)
   (printf "\ncrash reasons:\n")

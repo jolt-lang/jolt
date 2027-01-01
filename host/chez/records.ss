@@ -517,6 +517,10 @@
 ;; ctor-key "ns/->Name" -> (vector field-kw-list field-tag-list type-tag).
 ;; field-tag-list parallels the fields: "num", a record simple-name string, or #f.
 (define chez-record-shapes-tbl (make-hashtable string-hash string=?))
+;; The tags of the types defined more than once (protocols.ss retire-type-desc!). Code that
+;; names one does not say which of its classes it will meet, with what fields and
+;; methods, so the inference gets no shape for it.
+(define chez-redefined-type-tbl (make-hashtable string-hash string=?))
 ;; method var-key "ns/method" -> (cons proto-name method-name).
 (define chez-protocol-methods-tbl (make-hashtable string-hash string=?))
 ;; type-tag "ns.Name" -> #(kind ...), the cast each field's hint asks of a value
@@ -748,13 +752,14 @@
           (let* ((fields (vector-ref v 0)) (tags (vector-ref v 1)) (type-tag (vector-ref v 2))
                  (owner-ns (chez-ctor-key-ns k))
                  (rtags (map (lambda (t) (chez-resolve-field-tag t owner-ns)) tags)))
-            (set! out (jolt-assoc out k
-                                  (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields)
-                                                          kw-tags   (apply jolt-vector rtags)
-                                                          kw-type   type-tag)))
-                                    (if (hashtable-ref chez-record-type-tbl type-tag #f)
-                                        (jolt-assoc m kw-record #t)
-                                        m))))))
+            (unless (hashtable-ref chez-redefined-type-tbl type-tag #f)
+              (set! out (jolt-assoc out k
+                                    (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields)
+                                                            kw-tags   (apply jolt-vector rtags)
+                                                            kw-type   type-tag)))
+                                      (if (hashtable-ref chez-record-type-tbl type-tag #f)
+                                          (jolt-assoc m kw-record #t)
+                                          m)))))))
         ks vs))
     out))
 
