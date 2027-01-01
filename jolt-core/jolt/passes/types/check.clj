@@ -237,6 +237,26 @@
                  :msg (str "cannot call " (type-name callee-t)
                            (let [d (arg-desc fnode)] (if d (str " " d) "")) (whence fnode node tenv)
                            " as a function, so this call always throws")})))
+;; The libc functions C declares with an ellipsis that programs bind most, by how many
+;; named arguments come before it.
+(def ^:private c-variadics
+  {"ioctl" 2 "fcntl" 2 "open" 2 "openat" 3 "sem_open" 2 "semctl" 3 "prctl" 1 "syscall" 1
+   "printf" 1 "fprintf" 2 "dprintf" 2 "sprintf" 2 "snprintf" 3 "asprintf" 2 "syslog" 2
+   "scanf" 1 "fscanf" 2 "sscanf" 2 "execl" 2 "execlp" 2 "execle" 2})
+(defn check-c-binding
+  "The C binding NODE, when it passes a variadic function more than its named arguments
+  and has no :& to say so. It works where C passes both kinds alike, so it only warns."
+  [node env]
+  (let [csym (get node :csym) argtypes (get node :argtypes)
+        named (get c-variadics csym) passed (count argtypes)]
+    (when (and named (< named passed) (not-any? #{"&" "varargs"} argtypes))
+      (emit-diag! env :warn node
+                  {:op csym :type :variadic
+                   :msg (str "C's `" csym "` is variadic after " named
+                             (if (= 1 named) " argument" " arguments") ", but this binding passes "
+                             passed " with no :& after the first" (if (= 1 named) "" (str " " named))
+                             ", so on Apple arm64 C reads the rest from the wrong place")}))))
+
 ;; A check's :error diagnostics are a compile error. The first one is the
 ;; message and names the position; the rest are listed under it, so one compile
 ;; reports every call in the form that can never succeed.
