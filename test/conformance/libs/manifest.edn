@@ -487,13 +487,11 @@
    ;;     eduction validates and parses; that is the 104 identical? failures in
    ;;     parser-test and the 12 in core-test.
    ;;
-   ;; Where the residue sits, per target/libconformance/malli.log: 9 of the 18
-   ;; failures are malli.transform-test, then core-test (3), instrument-test
-   ;; (3), error-test (1), provider-test (1) and registry-test (1). The 9 errors
-   ;; are generator-test (7), instrument-test (1) and parser-test (1). Several
-   ;; draw from (mg/sample s {:seed 0}), and a fixed seed drawing different
-   ;; values here than on the JVM is the same family as test.check's :tolerance,
-   ;; not a malli bug.
+   ;; Where the residue sits, per target/libconformance/malli.log: 7 of the 8
+   ;; errors, generator-test (6) and parser-test (1), ask for the generators of
+   ;; test.chuck, which does not load here. instrument-test has the other error
+   ;; and 2 of the 3 failures, all over fns with primitive hints, and error-test
+   ;; the last failure.
    ;;
    ;; The heaviest row in the gate, and the cost is jolt's, not the assertion
    ;; count. malli.core-test's validation-test deliberately abandons a
@@ -511,7 +509,7 @@
    ;;     allocation (4.6x the collections, each stopping the world); the row
    ;;     runs in ~4 minutes, and :timeout 2400 is headroom for a loaded CI
    ;;     runner, not the expected cost.
-   :expect {:tests 250 :pass 13600 :fail 13 :error 8}}
+   :expect {:tests 250 :pass 13610 :fail 3 :error 8}}
 
   ;; ---------------------------------------------------------- web
   {:name "ring-codec"
