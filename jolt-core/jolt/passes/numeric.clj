@@ -1033,11 +1033,15 @@
 (defn- an-fn [node tenv]
   (let [self (get node :name)
         ;; a recur in the fn's own body is the fn's
-        [node tenv] (once-scope node (dissoc tenv :loop-vars))]
+        [node tenv] (once-scope node (dissoc tenv :loop-vars))
+        base (if self
+               (-> (assoc tenv self nil)
+                   (rebind-boxed self false)
+                   (rebind-jvm-long self false))
+               tenv)]
     [nil (assoc node :arities
                 (mapv (fn [a]
-                        (let [e (arity-env tenv a)
-                              e (if self (rebind-boxed (assoc e self nil) self false) e)]
+                        (let [e (arity-env base a)]
                           (assoc a :body (nth (an (get a :body) e) 1))))
                       (get node :arities)))]))
 

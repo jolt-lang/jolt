@@ -357,6 +357,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused. Two threads matching one look-behind could read each other's bounds.
 - **A `TZ` such as `UTC+3` or `JST-9` is read as POSIX and the JDK read it**: the number is
   the hours behind UTC, so `UTC+3` is `GMT-03:00`. `GMT+3` stays three hours ahead.
+- **A local named after the fn it is in could only be called if it held a fn.** In
+  `(defn bag [] (let [bag {:a 1}] (bag :a)))` the call threw "attempt to apply
+  non-procedure", and so did one on a parameter, a destructured local or a `loop` or
+  `for` binding.
 - `uri?` answered false for a `java.net.URI`.
 - **`with-redefs`, `alter-var-root` and `intern` reach every call in a built binary.** The
   code around a call kept what it knew of the first definition: `(nil? (f x))` stayed false

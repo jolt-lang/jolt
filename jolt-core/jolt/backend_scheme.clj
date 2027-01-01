@@ -29,7 +29,7 @@
                      direct-link? direct-linkable? fresh-label marker-safe-fqn?
                      node-line note-tail-call! prelude-mode? record-shape-for-class
                      register-callsite! seed-mint? source-reg? static-callee
-                     target trace-callsite-reg unsafe-prefix var-cache? with-operands with-site marker-head]]
+                     target trace-callsite-reg unsafe-prefix var-cache? with-operands with-shadowed with-site marker-head]]
             [jolt.backend-scheme.hoist
              :refer [*const-pool* hoist-coll-literal
                      emit-init-cells emit-top-cells emit-with-cells hoist-const hoist-const-for
@@ -419,7 +419,7 @@
         ;; a hoisted param: the kind is tested once per binding, not per access
         aks (when-not (:letrec node) (:akinds node))]
     (if *dbg-scope*
-      (emit-let-dbg node kw names av-body)
+      (emit-let-dbg node kw names av-body sc-body)
       ;; bindings are non-tail; the body inherits the let's tail position
       (let [[binds av-body]
             (binding [*tail?* false
@@ -438,28 +438,33 @@
 ;; record holding it, so an init sees the locals bound before it and the body all
 ;; of them; a letrec's names get one record after the group. The body is emitted
 ;; as a tail region, so its leaves keep the innermost record live.
-(defn- emit-let-dbg [node kw names av-body]
+(defn- emit-let-dbg [node kw names av-body sc-body]
   (let [bs (:bindings node)]
     (if (:letrec node)
       (let [binds (binding [*tail?* false
                             *letrec-binders* (into *letrec-binders* (map #(nth % 0) bs))
-                            *array-vecs* av-body]
+                            *array-vecs* av-body
+                            *sentinel-catches* sc-body]
                     (str/join " " (mapv emit-binding bs)))
             v (fresh-label "_dl$")
             rec (dbg-record *dbg-scope* (map #(nth % 0) bs) names)]
         (str "(" kw " (" binds " (" v " " rec ")) "
-             (binding [*array-vecs* av-body *dbg-scope* v *tail?* true] (emit (:body node))) ")"))
-      (loop [bs bs av *array-vecs* scope *dbg-scope* acc []]
+             (binding [*array-vecs* av-body *sentinel-catches* sc-body *dbg-scope* v *tail?* true]
+               (emit (:body node))) ")"))
+      (loop [bs bs av *array-vecs* sc *sentinel-catches* scope *dbg-scope* acc []]
         (if (empty? bs)
           (str "(" kw " (" (str/join " " acc) ") "
-               (binding [*array-vecs* av-body *dbg-scope* scope *tail?* true] (emit (:body node))) ")")
+               (binding [*array-vecs* av-body *sentinel-catches* sc-body *dbg-scope* scope *tail?* true]
+                 (emit (:body node))) ")")
           (let [b (first bs)
                 nm (munge-name (nth b 0))
-                init (binding [*tail?* false *array-vecs* av *dbg-scope* scope] (emit-binding b))]
+                init (binding [*tail?* false *array-vecs* av *sentinel-catches* sc *dbg-scope* scope]
+                       (emit-binding b))
+                sc' (dissoc sc [:local (nth b 0)])]
             (if (dbg-hidden? (nth b 0))
-              (recur (rest bs) (dissoc av nm) scope (conj acc init))
+              (recur (rest bs) (dissoc av nm) sc' scope (conj acc init))
               (let [v (fresh-label "_dl$")]
-                (recur (rest bs) (dissoc av nm) v
+                (recur (rest bs) (dissoc av nm) sc' v
                        (conj acc init (str "(" v " " (dbg-record1 scope (nth b 0) nm) ")")))))))))))
 
 (defn- emit-loop [node]
@@ -502,7 +507,8 @@
 (defn- emit-let-values [node]
   (let [names (mapv munge-name (:names node))
         init (binding [*tail?* false] (emit (:init node)))
-        body (binding [*array-vecs* (apply dissoc *array-vecs* names)]
+        body (binding [*array-vecs* (apply dissoc *array-vecs* names)
+                       *sentinel-catches* (sentinel/dissoc-names *sentinel-catches* (:names node))]
                (emit (:body node)))]
     (str "(let-values (((" (str/join " " names) ") " init ")) " body ")")))
 
@@ -1147,7 +1153,7 @@
 ;; try/catch/finally emission and lexical sentinel-throw lowering live in
 ;; jolt.backend-scheme.sentinel.
 (defn- emit-try [node]
-  (sentinel/emit-try-node emit node))
+  (with-shadowed (when-let [e (:catch-sym node)] [e]) #(sentinel/emit-try-node emit node)))
 
 ;; Does this IR node emit to an expression that yields a Scheme boolean? Used to
 ;; drop the redundant jolt-truthy? on an :if test. Sees through the let*/if an
@@ -1590,6 +1596,8 @@
                *recur-target* nil
                *known-procs* {}
                *array-vecs* {}
+               session/*self-recs* {}
+               session/*proven-recs* {}
                ;; a sentinel try's escape continuation does not exist where
                ;; the hoisted expression runs
                *sentinel-catches* {}
@@ -1607,9 +1615,9 @@
 
 (defn- emit-binding-form [node]
   (case (:op node)
-    :let (emit-let node)
-    :let-values (emit-let-values node)
-    :loop (emit-loop node)
+    :let (with-shadowed (map first (:bindings node)) #(emit-let node))
+    :let-values (with-shadowed (:names node) #(emit-let-values node))
+    :loop (with-shadowed (map first (:bindings node)) #(emit-loop node))
     :recur (emit-recur node)))
 
 (defn emit* [node]
