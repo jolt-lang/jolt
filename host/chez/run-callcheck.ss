@@ -275,4 +275,17 @@
             (list (cons 'error (inc-msg "argument 1 (\"a\")" "a string"))
                   (cons 'warn (arity-msg 2 "`app/f`" "1"))))
 
+;; In a build that the AOT cache supplies every namespace of, the first form checked is one
+;; the program checks.
+(set! jolt-check-off? #f)
+(set! jolt-check-form-fn #f)
+(set! jolt-check-raise-fn #f)
+(gate-check "the first form checked"
+            (guard (e (#t 'threw))
+              (parameterize ((jolt-check-in-build #t)
+                             (jolt-check-program (lambda (node) (jolt-vector (jolt-hash-map (kw "level") (kw "lint") (kw "msg") "")))))
+                (jolt-check-build-node! jolt-nil))
+              'checked)
+            'checked)
+
 (gate-summary "callcheck")

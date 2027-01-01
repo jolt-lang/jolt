@@ -499,11 +499,13 @@
 (define jolt-check-form-fn #f)
 (define jolt-check-raise-fn #f)
 (define jolt-check-unit #f)
-(define (jolt-check-form node)
+(define (jolt-check-init!)
   (unless jolt-check-form-fn
     (set! jolt-check-form-fn (var-deref "jolt.passes.types" "check-form"))
     (set! jolt-check-raise-fn (var-deref "jolt.passes.types" "raise-check-errors!"))
-    (set! jolt-check-unit ((var-deref "jolt.passes.types" "new-unit"))))
+    (set! jolt-check-unit ((var-deref "jolt.passes.types" "new-unit")))))
+(define (jolt-check-form node)
+  (jolt-check-init!)
   ;; on a unit of its own: only what the form itself proves of its calls of core
   ;; fns — no var value, return type or caller from anywhere else, which a
   ;; redefinition could make wrong.
@@ -560,6 +562,7 @@
     (let ((diags (guard (_ (#t #f)) (check node))))
       (when (and diags (not (jolt-nil? (jolt-seq diags))))
         (jolt-print-diags! diags warn?)
+        (jolt-check-init!)
         ;; outside the guard: the verdict is the one thing allowed to fail a compile
         (jolt-check-raise-fn diags)))))
 ;; the runtime compile path: warnings only under JOLT_CHECK, and never in a
