@@ -644,8 +644,8 @@
   ;; A call the form itself proves can never succeed is refused at compile
   ;; time (:analyze/type-error), even in a branch that never runs. The JVM
   ;; compiles it and throws only if the call executes. Kept by decision for
-  ;; 0.8.32: the analysis uses only literals, core-op return types and
-  ;; type-test narrowing, so nothing that could run is rejected.
+  ;; 0.8.32: the analysis uses only what the form proves, and in a build what
+  ;; the program's definitions do, so nothing that could run is rejected.
   {:category :strictness
    :behavior "(defn f [] (+ \"s\" 1)), (when false (inc \"s\"))"
    :jvm "compiles; throws ClassCastException only if the call runs"
