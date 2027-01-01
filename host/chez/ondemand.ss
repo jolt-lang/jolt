@@ -2502,7 +2502,7 @@
          (named? (and (pair? rest0) (symbol-t? (car rest0))))
          (fn-name (and named? (symbol-t-name (car rest0))))
          (rest-items (if named? (cdr rest0) rest0))
-         (_ (when (od-mentions-typed-local? env rest-items)
+         (_ (when (od-mentions-typed-local? cctx env rest-items)
               (od-punt! cctx 'numeric-kind)))
          ;; metadata of its own is the fn's: the compiler puts it there
          (_ (when (od-own-meta? form) (od-punt! cctx 'fn-meta)))
@@ -3019,7 +3019,7 @@
                            (od-env-lookup env (symbol-t-name form)))
                       (od-compile-symbol form cctx env))
                      ((or (and recur-target (od-mentions-recur? (od-cctx-actx cctx) form))
-                          (od-mentions-typed-local? env form))
+                          (od-mentions-typed-local? cctx env form))
                       (od-compile form cctx env next-slot max-box recur-target tail?))
                      (else
                       (let-values (((env reads) (od-defer cctx env form)))
@@ -3296,7 +3296,7 @@
                (has-fin? (and fin #t))
                (body-tail? (and tail? (not has-catch?) (not has-fin?)))
                (body-fn (od-compile-body body-forms cctx env next-slot max-box #f body-tail?))
-               (_ (when (and has-catch? (od-mentions-typed-local? env catch-list))
+               (_ (when (and has-catch? (od-mentions-typed-local? cctx env catch-list))
                     (od-punt! cctx 'numeric-kind)))
                (_ (when (and has-catch? (od-mentions-foreign-macro? (od-cctx-actx cctx) catch-list))
                     (od-refuse-tier! cctx 'catch-macro)))
@@ -4302,27 +4302,29 @@
 
 ;; Code compiled apart from where its locals are bound (a lazy branch, a catch, a nested
 ;; fn) falls back with them as plain wrapper params, untyped. So code that names a numeric
-;; local, or that has a member its arguments' types pick and names a local that may be an
-;; array, is compiled with the binding: a branch eagerly, and a catch or fn by punting the
-;; code around it.
-(define (od-mentions-typed-local? env form)
+;; local, or that may call a member its arguments' types pick and names a local that may be
+;; an array, is compiled with the binding: a branch eagerly, and a catch or fn by punting
+;; the code around it.
+(define (od-mentions-typed-local? cctx env form)
   (define (names-where pred locals)
     (fold-right (lambda (l acc) (if (pred l) (cons (od-local-name l) acc) acc)) '() locals))
   (or (od-mentions-any? (names-where od-local-kind-of (od-dedup-env env)) form)
       (and (od-mentions-any? (names-where (lambda (l) (eq? (od-local-tag l) 'array)) env) form)
-           (od-some-symbol? od-picked-member? form))))
+           (or (od-some-symbol? od-picked-member? form)
+               (od-mentions-foreign-macro? (od-cctx-actx cctx) form)))))
 (define (od-mentions-any? names form)
   (and (pair? names)
        (od-some-symbol? (lambda (s) (and (jolt-nil? (hc-sym-ns s)) (member (symbol-t-name s) names) #t))
                         form)))
 ;; Is SYM, as in .append or String/valueOf, a member with an overload that its arguments'
-;; types pick?
+;; types pick? The . and .. forms may name any member.
 (define (od-picked-member? sym)
   (let* ((nm (symbol-t-name sym)) (n (string-length nm))
          (dot? (and (fx>? n 1) (char=? (string-ref nm 0) #\.)))
          (m (if dot? (substring nm 1 n) nm)))
-    (and (or dot? (not (jolt-nil? (hc-sym-ns sym))))
-         (exists (lambda (argc) (method-picked-by-type? m argc)) '(1 2 3)))))
+    (or (string=? nm ".") (string=? nm "..")
+        (and (or dot? (not (jolt-nil? (hc-sym-ns sym))))
+             (exists (lambda (argc) (method-picked-by-type? m argc)) '(1 2 3))))))
 (define (od-some-symbol? pred form)
   (let scan ((f form))
     (cond

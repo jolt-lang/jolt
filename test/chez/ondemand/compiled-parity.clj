@@ -90,6 +90,7 @@
 (defn catch-list [] (let [l (tagged-list)] (try (throw (Exception. "x")) (catch Exception _ (.remove l 0) (vec l)))))
 (println "in code compiled apart" (branch-list 1) (fn-list) (catch-list))
 ;; ...where a local may hold an array, or has no class, by what its init's branches have
+(defmacro put [sb x] `(.append ~sb ~x))
 (defn chars-apart [cs c]
   [(let [x (if c cs (char-array "ok"))] ((fn [] (shown (.append (StringBuilder.) x)))))
    (let [x (if c cs (char-array "ok"))] (try (throw (Exception. "x")) (catch Exception _ (shown (.append (StringBuilder.) x)))))
@@ -99,7 +100,10 @@
    (let [x (if c (char-array "ok") nil)] ((fn [] (shown (.append (StringBuilder.) x)))))
    (let [x (if c nil (char-array "ok"))] ((fn [] (e (.append (StringBuilder.) x)))))
    (let [x (java.util.Arrays/copyOf cs 2)] ((fn [] (shown (.append (StringBuilder.) x)))))
-   (let [x (java.util.Arrays/copyOf ^chars cs 2)] ((fn [] (shown (.append (StringBuilder.) x)))))])
+   (let [x (java.util.Arrays/copyOf ^chars cs 2)] ((fn [] (shown (.append (StringBuilder.) x)))))
+   (let [x (if c cs (char-array "ok"))] ((fn [] (shown (.. (StringBuilder.) (append x))))))
+   (let [x (if c cs (char-array "ok"))] ((fn [] (shown (. (StringBuilder.) append x)))))
+   (let [x (if c cs (char-array "ok"))] ((fn [] (shown (put (StringBuilder.) x)))))])
 (println "arrays in code compiled apart" (chars-apart (char-array "ok") 1))
 (defn chars-locals [cs s]
   [(shown (.append (StringBuilder.) ^chars (same cs)))
