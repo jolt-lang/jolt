@@ -167,21 +167,26 @@
 ;; tests truthiness — but only to copy a hint from an inlined call onto the local
 ;; it was bound to, which is propagation, not interpretation, and is what a :str
 ;; or :kw hint wants anyway.
+(defn- simple-tag-name [t]
+  (cond (form-sym? t) (when-not (form-sym-ns t) (form-sym-name t))
+        (symbol? t) (when-not (namespace t) (name t))
+        (string? t) t
+        :else nil))
 (defn- str-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "String") (= s "java.lang.String"))))
 (defn- kw-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "Keyword") (= s "clojure.lang.Keyword"))))
 ;; :sb is StringBuilder and :sbuf StringBuffer. Both take the direct-emit path,
 ;; but a StringBuffer is synchronized, as on the JDK, so its direct forms are the
 ;; locking primitives (sb-append*! / sb-str* ...) where a StringBuilder's are the
 ;; unsynchronized ones.
 (defn- sb-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "StringBuilder") (= s "java.lang.StringBuilder"))))
 (defn- sbuf-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "StringBuffer") (= s "java.lang.StringBuffer"))))
 (defn hint-of [ctx sym]
   (let [m (form-sym-meta sym)]
@@ -250,7 +255,8 @@
       (if letter
         (str prefix letter)
         (when-let [fqn (tag-class ctx cname)]
-          (str prefix "L" fqn ";"))))))
+          (when-not (= "[" (subs fqn 0 1))
+            (str prefix "L" fqn ";")))))))
 (defn tag-class [ctx tag]
   (let [sym-ns (cond (form-sym? tag) (form-sym-ns tag)
                      (symbol? tag) (namespace tag)
@@ -542,9 +548,8 @@
 (defn- some-unknown? [ts] (some keyword? ts))
 ;; A ^tag: a primitive's name, a class jolt resolves, or :unknown.
 (defn- tag-jtype [ctx tag]
-  (let [s (cond (form-sym? tag) (form-sym-name tag) (symbol? tag) (name tag) (string? tag) tag)]
-    (cond (jvm-prims s) s
-          :else (or (tag-class ctx tag) :unknown))))
+  (let [s (simple-tag-name tag)]
+    (if (jvm-prims s) s (or (tag-class ctx tag) :unknown))))
 ;; Numbers.<m> at these argument types, as getMatchingParams picks it; no
 ;; overload fitting is a reflective call, an Object.
 (defn- numbers-jtype [m ts]
@@ -772,7 +777,7 @@
 ;; A ^long / ^double tag -> :long / :double, else nil. The tag is a string on the
 ;; data reader; tolerate a symbol from macroexpansion too.
 (defn tag->nkind [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (cond (= s "double") :double (= s "long") :long :else nil)))
 
 ;; A primitive numeric hint on a BINDING symbol. Drives the fl*/fx* fast path
@@ -792,7 +797,7 @@
 ;; Here it range-checks (and refuses a char, per RT.longCast(Object)). Recorded in
 ;; test/conformance/known-divergences.edn.
 (defn- tag->pnkind [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (if (= s "int") :long (tag->nkind t))))
 (defn- nhint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->pnkind (get m :tag)))))
@@ -841,7 +846,7 @@
     (let [t (get (form-sym-meta bsym) :tag)
           jt (when (and (some? t) (not (boxed-hinted-local? init env))) (jvm-type ctx init env))]
       (when (contains? jvm-prims jt)
-        (let [k (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))]
+        (let [k (get prim-tag-kinds (simple-tag-name t))]
           (if (and k (= k (get prim-tag-kinds jt))) k :refuse))))))
 
 ;; (long v) / (double v) of a primitive init: the cast's own value when the init
@@ -895,8 +900,7 @@
    "chars" :chars "[C" :chars "shorts" :shorts "[S" :shorts
    "booleans" :booleans "[Z" :booleans})
 (defn- tag->akind [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
-    (when s (get akind-of-tag s))))
+  (when-let [s (simple-tag-name t)] (get akind-of-tag s)))
 (defn ahint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->akind (get m :tag)))))
 
@@ -915,8 +919,7 @@
     "chars" "booleans" "shorts"})
 (defn- dead-hint-of [ctx sym]
   (let [m (form-sym-meta sym)
-        t (when m (get m :tag))
-        s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+        s (when m (simple-tag-name (get m :tag)))]
     (when (and s (contains? inert-prim-tags s)) s)))
 
 ;; Push a numeric return hint (from ^double/^long on a defn's name) onto each arity

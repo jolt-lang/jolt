@@ -44,16 +44,13 @@
 
 ;; AbstractCollection.remove(Object): the first element equal to X, through the
 ;; iterator, so a collection whose iterator refuses has nothing refused for an
-;; element it does not hold. On a List an integer is remove(int), the overload the
-;; Reflector picks for one, which AbstractList refuses.
+;; element it does not hold.
 (define (cd-remove self x)
-  (if (and (number? x) (exact? x) (integer? x) (rd-instance-of? "java.util.List" self))
-      (throw-jvm 'UnsupportedOperationException jolt-nil)
-      (let ((it (cd-call self "iterator")))
-        (let loop ()
-          (cond ((not (cd-truthy? (cd-call it "hasNext"))) #f)
-                ((objects-equals? x (cd-call it "next")) (cd-call it "remove") #t)
-                (else (loop)))))))
+  (let ((it (cd-call self "iterator")))
+    (let loop ()
+      (cond ((not (cd-truthy? (cd-call it "hasNext"))) #f)
+            ((objects-equals? x (cd-call it "next")) (cd-call it "remove") #t)
+            (else (loop))))))
 
 ;; AbstractCollection.removeAll walks the receiver; AbstractSet's, of a larger
 ;; receiver, removes each element C gives (so a Hashtable's key set refuses a nil
