@@ -676,7 +676,11 @@
 ;; registry, or any var interned under the name), without the designator
 ;; conversion — callers that already hold a name string.
 (define (chez-ns-exists? nm)
-  (and (string? nm) (or (and (hashtable-ref ns-registry nm #f) #t) (ns-has-vars? nm) #f)))
+  (and (string? nm)
+       (or (and (hashtable-ref ns-registry nm #f) #t)
+           (ns-has-vars? nm)
+           (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? nm) #t)
+           #f)))
 
 ;; The ONE namespace lookup by name string: the jns for NM, or #f. Image (and
 ;; seed) namespaces are registered lazily -- their vars are in the var table from
@@ -691,7 +695,8 @@
   ;; (see ns-undefer!), and that is not the namespace being there.
   (and (not (ns-deferred? nm))
        (or (hashtable-ref ns-registry nm #f)
-           (and (ns-has-vars? nm) (intern-ns! nm)))))
+           (and (ns-has-vars? nm) (intern-ns! nm))
+           (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? nm) (intern-ns! nm)))))
 
 ;; find-ns, create-ns, in-ns and remove-ns take a Symbol, and a Namespace is none.
 (define (ns-symbol->name d)
@@ -739,6 +744,9 @@
 (define (jolt-ns-name desig)
   (jolt-symbol #f (jns-name (jolt-the-ns desig))))
 
+(define ns-lazy-extra-names-hook (lambda () '()))
+(define (set-ns-lazy-extra-names-hook! f) (set! ns-lazy-extra-names-hook f))
+
 (define (jolt-all-ns)
   (let ((seen (make-hashtable string-hash string=?)))
     (vector-for-each (lambda (k) (unless (ns-deferred? k) (hashtable-set! seen k #t)))
@@ -748,9 +756,10 @@
     ;; A deferred namespace is held back until its overlay interns it (above).
     (vector-for-each (lambda (k) (unless (ns-deferred? k) (hashtable-set! seen k #t)))
                      (ns-index-names))
-    ;; and the namespaces of lazy units: listed without loading their code,
-    ;; which reading one's vars does (rt.ss ns-cells-list)
+    ;; and the namespaces of lazy units and lazy AOT namespaces: listed without
+    ;; loading their code, which reading one's vars does (rt.ss ns-cells-list)
     (for-each (lambda (k) (hashtable-set! seen k #t)) (lazy-ns-units-namespaces))
+    (for-each (lambda (k) (hashtable-set! seen k #t)) (ns-lazy-extra-names-hook))
     (list->cseq (map intern-ns! (vector->list (hashtable-keys seen))))))
 
 ;; ns-publics / ns-map / ns-interns: a {sym -> var-cell} jolt map built by scanning

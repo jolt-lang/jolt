@@ -2494,32 +2494,57 @@
 ;; does not force the namespace, while any runtime deref, resolve, ns-publics,
 ;; explicit require, or :reload loads it transparently via aot-load-or-compile.
 (define aot-lazy-ns-tbl (make-hashtable string-hash string=?))
-(define aot-lazy-ns-hooks-installed? #f)
 (define (aot-lazy-ns-pending? nm)
-  (and (hashtable-ref aot-lazy-ns-tbl nm #f) #t))
+  (and (fx>? (hashtable-size aot-lazy-ns-tbl) 0)
+       (hashtable-ref aot-lazy-ns-tbl nm #f)
+       #t))
 (define (aot-lazy-ns-drop! nm)
-  (when (hashtable-ref aot-lazy-ns-tbl nm #f)
+  (when (and (fx>? (hashtable-size aot-lazy-ns-tbl) 0)
+             (hashtable-ref aot-lazy-ns-tbl nm #f))
     (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-lazy-ns-tbl nm))))
+(define aot-forced-snapshot (make-thread-parameter #f))
 (define (aot-lazy-ns-force! nm)
-  (and (aot-lazy-ns-pending? nm)
-       (begin
-         (aot-lazy-ns-drop! nm)
-         ;; Force outside any enclosing AOT replay's aot-loading-file binding so
-         ;; nested requires run cleanly and errors report against nm's own file.
-         (parameterize ((aot-loading-file #f))
-           (load-namespace* nm #f))
-         #t)))
-(define (aot-lazy-ns-ensure-hooks!)
-  (unless aot-lazy-ns-hooks-installed?
-    (jolt-with-mutex ldr-tbl-mu
-      (unless aot-lazy-ns-hooks-installed?
-        (set! aot-lazy-ns-hooks-installed? #t)
-        (add-var-table-miss-hook! (lambda (ns k) (aot-lazy-ns-force! ns)))
-        (add-lazy-ns-hooks! aot-lazy-ns-pending? aot-lazy-ns-force!)
-        (set-ns-removed-hook! aot-lazy-ns-drop!)))))
+  (let ((entry (and (fx>? (hashtable-size aot-lazy-ns-tbl) 0)
+                    (jolt-with-mutex ldr-tbl-mu
+                      (let ((e (hashtable-ref aot-lazy-ns-tbl nm #f)))
+                        (when e
+                          (hashtable-delete! aot-lazy-ns-tbl nm)
+                          ;; Clear any stale loaded-ns mark left by an earlier (remove-ns nm)
+                          ;; + *loaded-libs* disj so load-namespace* actually loads nm instead
+                          ;; of deduping on loaded-ns + the *loaded-libs* mark added at defer time.
+                          (hashtable-delete! loaded-ns nm))
+                        e)))))
+    (and entry
+         (begin
+           ;; Force outside any enclosing AOT replay's aot-loading-file binding so
+           ;; nested requires run cleanly and errors report against nm's own file.
+           ;; Carry the deferred T0 (file . so) snapshot so edits made after require
+           ;; (e.g. jolt.reload's unload hook) replay the T0 version instead of
+           ;; compiling half-edited T1 source prematurely.
+           (parameterize ((aot-loading-file #f)
+                          (aot-forced-snapshot (cons nm entry)))
+             (load-namespace* nm #f))
+           #t))))
+(define (aot-lazy-ns-names)
+  (if (fx>? (hashtable-size aot-lazy-ns-tbl) 0)
+      (jolt-with-mutex ldr-tbl-mu (vector->list (hashtable-keys aot-lazy-ns-tbl)))
+      '()))
+(add-var-table-miss-hook! (lambda (ns k) (aot-lazy-ns-force! ns)))
+(add-lazy-ns-hooks! aot-lazy-ns-pending? aot-lazy-ns-force!)
+(set-ns-removed-hook! aot-lazy-ns-drop!)
+(set-ns-lazy-extra-names-hook! aot-lazy-ns-names)
 (define (aot-assumed-dep? name)
   (let ((b (aot-loading-assumed)))
     (and b (pair? (unbox b)) (assoc name (unbox b)) #t)))
+(define (aot-deferred-so target)
+  (let* ((file (aot-cacheable-file target))
+         (own (and file (aot-own-key target))))
+    (and file own
+         (let* ((obase (aot-base-for-own target own))
+                (deps (aot-dep-list target own))
+                (res (aot-read-dep-list (aot-res-sidecar obase (aot-res-ctx target))))
+                (so (string-append (aot-base-full target own deps res) ".so")))
+           (and (file-exists? so) (cons file so))))))
 (define (aot-can-defer-target? target)
   (and (jolt-lazy-ns-enabled?)
        (aot-loading-file)
@@ -2530,20 +2555,23 @@
        (not (aot-lazy-ns-pending? target))
        (not (aot-assumed-dep? target))
        ;; Only defer cacheable project/library namespaces that already have a
-       ;; lazy-safe .ct sidecar for their current source hash and are not
-       ;; already loading on this or another thread.
+       ;; lazy-safe .ct sidecar and an existing cached .so for their current
+       ;; source/dep hashes, and are not already loading on this or another thread.
        (not (jolt-with-mutex ldr-load-mu (hashtable-ref ldr-loading target #f)))
-       (aot-cacheable-file target)
-       (aot-ct-lazy-safe? target)))
+       (aot-ct-lazy-safe? target)
+       (aot-deferred-so target)))
 (define (aot-lazy-ns-in-loaded-libs? name)
   (let* ((libs-cell (var-cell-lookup "clojure.core" "*loaded-libs*"))
          (libs-ref (and libs-cell (var-cell-root libs-cell))))
     (or (not libs-ref)
         (not (jolt-ref? libs-ref))
         (jolt-contains? (txn-read libs-ref) (jolt-symbol #f name)))))
-(define (aot-defer-target! target)
-  (aot-lazy-ns-ensure-hooks!)
-  (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-lazy-ns-tbl target #t))
+(define (aot-defer-target! target entry)
+  (jolt-with-mutex ldr-tbl-mu
+    (hashtable-set! aot-lazy-ns-tbl target entry)
+    ;; A deferred namespace is not loaded yet; clear any stale loaded-ns mark
+    ;; (e.g. from remove-ns + *loaded-libs* disj) before adding to *loaded-libs*.
+    (hashtable-delete! loaded-ns target))
   ;; Mark in *loaded-libs* so tools like jolt.reload / tools.namespace see the
   ;; required namespace as loaded; loaded-ns stays unmarked until forced so
   ;; direct non-replay requires still load it.
@@ -2559,10 +2587,11 @@
           (unless (or (ns-dedup-loaded? d)
                       (aot-lazy-ns-pending? d)
                       (jolt-with-mutex ldr-load-mu (hashtable-ref ldr-loading d #f)))
-            (if (aot-can-defer-target? d)
-                (aot-defer-target! d)
-                (parameterize ((aot-loading-file #f))
-                  (load-namespace* d #f)))))
+            (let ((de (aot-can-defer-target? d)))
+              (if de
+                  (aot-defer-target! d de)
+                  (parameterize ((aot-loading-file #f))
+                    (load-namespace* d #f))))))
         (aot-dep-list target own))))
   #t)
 
@@ -2900,6 +2929,21 @@
 ;; the build driver (jb-emit-cli-ns) keeps loading source to emit it.
 (define (aot-load-or-compile name file force?)
   (cond
+    ;; Forced lazy AOT namespace: replay the exact T0 (file . so) snapshot that
+    ;; was deferred, so post-require edits on disk (e.g. jolt.reload unload)
+    ;; never compile half-edited T1 source prematurely.
+    ((let ((snap (aot-forced-snapshot)))
+       (and (not force?) (pair? snap) (string=? (car snap) name)
+            (file-exists? (cddr snap))
+            (cdr snap)))
+     => (lambda (entry)
+          (let ((sfile (car entry)) (so (cdr entry)))
+            (parameterize ((aot-forced-snapshot #f)
+                           (aot-dep-sink #f)
+                           (io-file-read-sink #f))
+              (aot-info (string-append "hit-lazy " name))
+              (ldr-with-compiled-ns-vars sfile
+                (lambda () (aot-load-compiled sfile so)))))))
     ;; install-owned + an embedded fasl baked in: load the compiled code.
     ;; Sinks are #f like a cache hit: the fasl re-runs its own requires and
     ;; reads, which the bytes already describe, so there is nothing to capture.
@@ -4077,7 +4121,7 @@
             (aot-lazy-ns-pending? target) (aot-lazy-ns-in-loaded-libs? target))
        #t)
       ((and (not force-named?) (aot-can-defer-target? target))
-       (aot-defer-target! target))
+       => (lambda (entry) (aot-defer-target! target entry)))
       (else
        (when (aot-lazy-ns-pending? target) (aot-lazy-ns-drop! target))
        (load-namespace* target force-named?)))))

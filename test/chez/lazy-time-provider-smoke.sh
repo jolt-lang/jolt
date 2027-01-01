@@ -125,6 +125,14 @@ out_base="$(JOLT_NO_USER_DEPS=1 "$jolt" -e '
                              "jolt.time.year" "jolt.time.temporal" "jolt.time.instant"])))')"
 check "jolt.time.base aggregator still loads all base namespaces" "true" "$out_base"
 
+# 6b. LocalDate.atStartOfDay(nil) throws NullPointerException (JVM parity)
+out_npe="$(JOLT_NO_USER_DEPS=1 "$jolt" -e '
+  (try
+    (.atStartOfDay (java.time.LocalDate/of 2026 3 15) nil)
+    (println "no-throw")
+    (catch NullPointerException _ (println "npe")))')"
+check "LocalDate.atStartOfDay(nil) throws NullPointerException" "npe" "$out_npe"
+
 # 7. Built binary: LocalDate + .plus works (autoloading lazy jolt.time.temporal),
 #    and a date-free binary calling .get does NOT pull jolt.time.*
 mkdir -p "$tmp/src/tapp"

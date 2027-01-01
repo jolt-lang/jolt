@@ -171,10 +171,9 @@
    "hashCode"       (fn [d] (ld-epoch-day d))
    "atStartOfDay"   (fn ([d] (local-dt (ld-epoch-day d) 0))
                         ([d zone]
-                         (let [ldt (local-dt (ld-epoch-day d) 0)]
-                           (if (and zone (impl/jt? zone))
-                             (.atZone ldt zone)
-                             ldt))))
+                         (when (nil? zone)
+                           (throw (NullPointerException. "zone")))
+                         (.atZone (local-dt (ld-epoch-day d) 0) zone)))
    "atTime"         (fn ([d t] (local-dt (ld-epoch-day d) (lt-nano-of-day t)))
                         ([d h m] (local-dt (ld-epoch-day d) (nod-of-checked h m 0 0)))
                         ([d h m s] (local-dt (ld-epoch-day d) (nod-of-checked h m s 0)))
