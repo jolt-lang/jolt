@@ -4099,45 +4099,43 @@
         (begin (bytevector-u8-set! bv i (jolt-random 256))
                (loop (fx+ i 1))))))
 
-;; `n` bytes from the OS CSPRNG. Small draws come from the calling carrier
-;; thread's 4 KiB CSPRNG buffer (zero locking on the hot path, interrupts
-;; disabled across check/copy/zero/advance so fibers sharing a carrier cannot
-;; preempt mid-draw); large draws go straight to the OS source. Falls back to
-;; the seeded PRNG only if the host offers no entropy source at all, which on
-;; every platform jolt ships is never.
+;; What (READ bv pos) makes of the next N bytes, at most 1024, of the calling carrier
+;; thread's 4 KiB CSPRNG buffer, or #f if the host offers no entropy source. They are
+;; zeroed after it. There is no lock on the hot path: interrupts are disabled across
+;; check, read, zero and advance, so fibers sharing a carrier cannot preempt mid-draw,
+;; and READ is short and does not raise. A refill runs outside, into a fresh bytevector.
+(define (entropy-draw n read)
+  (disable-interrupts)
+  (let ((st (entropy-buf-param)))
+    (if (and st
+             (eqv? (vector-ref st 0) (get-process-id))
+             (fx<=? (fx+ (vector-ref st 2) n) (vector-ref st 3)))
+        (let* ((bv (vector-ref st 1)) (pos (vector-ref st 2)) (v (read bv pos)))
+          (entropy-clear-slice! bv pos n)
+          (vector-set! st 2 (fx+ pos n))
+          (enable-interrupts)
+          v)
+        (begin
+          (enable-interrupts)
+          (let ((fresh (entropy-fill-fresh-buf)))
+            (and fresh
+                 (let ((v (read fresh 0)))
+                   (entropy-clear-slice! fresh 0 n)
+                   (entropy-publish-buf! fresh n)
+                   v)))))))
+
+;; `n` bytes from the OS CSPRNG: a small draw from the carrier's buffer, a large one
+;; straight from the source. Falls back to the seeded PRNG only if the host offers no
+;; entropy source at all, which on every platform jolt ships is never.
 (define (jolt-random-bytes n)
   (let ((bv (make-bytevector n 0)))
-    (cond
-      ((fx=? n 0) bv)
-      ((fx<=? n 1024)
-       (disable-interrupts)
-       (let ((st (entropy-buf-param))
-             (pid (get-process-id)))
-         (if (and st
-                  (eqv? (vector-ref st 0) pid)
-                  (fx<=? (fx+ (vector-ref st 2) n) (vector-ref st 3)))
-             (let ((src-bv (vector-ref st 1))
-                   (pos (vector-ref st 2)))
-               (bytevector-copy! src-bv pos bv 0 n)
-               (entropy-clear-slice! src-bv pos n)
-               (vector-set! st 2 (fx+ pos n))
-               (enable-interrupts)
-               bv)
-             (begin
-               (enable-interrupts)
-               (let ((fresh (entropy-fill-fresh-buf)))
-                 (if fresh
-                     (begin
-                       (bytevector-copy! fresh 0 bv 0 n)
-                       (entropy-clear-slice! fresh 0 n)
-                       (entropy-publish-buf! fresh n)
-                       bv)
-                     (entropy-fallback-fill! bv n)))))))
-      (else
-       (let ((src (jolt-entropy-source)))
-         (if (and (procedure? src) (guard (e (#t #f)) (src bv n)))
-             bv
-             (entropy-fallback-fill! bv n)))))))
+    (or (cond
+          ((fx=? n 0) bv)
+          ((fx<=? n 1024)
+           (entropy-draw n (lambda (from pos) (bytevector-copy! from pos bv 0 n) bv)))
+          (else (let ((src (jolt-entropy-source)))
+                  (and (procedure? src) (guard (e (#t #f)) (src bv n)) bv))))
+        (entropy-fallback-fill! bv n))))
 
 ;; collection constructors + rand: bind the public
 ;; clojure.core names hash-map/hash-set/array-map/set/rand to the existing
@@ -4226,57 +4224,20 @@
 ;; in post-prelude.ss.
 (load "host/chez/natives-misc.ss")
 
-;; Chez fast path for random-uuid: draw 16 bytes directly from the calling
-;; carrier thread's CSPRNG buffer into signed 64-bit (msb, lsb) without
-;; allocating a temporary bytevector or formatting a 36-char string. Interrupts
-;; stay disabled across the buffer read/zero/advance so fibers on the same
-;; carrier cannot preempt mid-draw; refills run outside disable-interrupts into
-;; a fresh local bytevector.
+;; Chez fast path for random-uuid: 16 bytes of the carrier thread's CSPRNG buffer
+;; into signed 64-bit (msb, lsb) where they stand, without a temporary bytevector or
+;; a 36-char string.
 (define (jolt-chez-random-uuid)
-  (disable-interrupts)
-  (let ((st (entropy-buf-param))
-        (tid (get-thread-id))
-        (pid (get-process-id)))
-    (if (and st
-             (eqv? (vector-ref st 0) tid)
-             (eqv? (vector-ref st 1) pid)
-             (fx<=? (fx+ (vector-ref st 3) 16) (vector-ref st 4)))
-        (let ((pos (vector-ref st 3))
-              (bv (vector-ref st 2)))
-          (bytevector-u8-set! bv (fx+ pos 6)
-            (fxior (fxand (bytevector-u8-ref bv (fx+ pos 6)) #x0f) #x40))
-          (bytevector-u8-set! bv (fx+ pos 8)
-            (fxior (fxand (bytevector-u8-ref bv (fx+ pos 8)) #x3f) #x80))
-          (let ((msb (bytevector-s64-ref bv pos (endianness big)))
-                (lsb (bytevector-s64-ref bv (fx+ pos 8) (endianness big))))
-            (bytevector-u64-set! bv pos 0 (endianness little))
-            (bytevector-u64-set! bv (fx+ pos 8) 0 (endianness little))
-            (vector-set! st 3 (fx+ pos 16))
-            (enable-interrupts)
-            (make-juuid msb lsb #f)))
-        (begin
-          (enable-interrupts)
-          (let ((fresh (entropy-fill-fresh-buf)))
-            (if fresh
-                (begin
-                  (bytevector-u8-set! fresh 6
-                    (fxior (fxand (bytevector-u8-ref fresh 6) #x0f) #x40))
-                  (bytevector-u8-set! fresh 8
-                    (fxior (fxand (bytevector-u8-ref fresh 8) #x3f) #x80))
-                  (let ((msb (bytevector-s64-ref fresh 0 (endianness big)))
-                        (lsb (bytevector-s64-ref fresh 8 (endianness big))))
-                    (bytevector-u64-set! fresh 0 0 (endianness little))
-                    (bytevector-u64-set! fresh 8 0 (endianness little))
-                    (entropy-publish-buf! fresh 16)
-                    (make-juuid msb lsb #f)))
-                (let ((bv (entropy-fallback-fill! (make-bytevector 16 0) 16)))
-                  (bytevector-u8-set! bv 6
-                    (fxior (fxand (bytevector-u8-ref bv 6) #x0f) #x40))
-                  (bytevector-u8-set! bv 8
-                    (fxior (fxand (bytevector-u8-ref bv 8) #x3f) #x80))
-                  (make-juuid (bytevector-s64-ref bv 0 (endianness big))
-                              (bytevector-s64-ref bv 8 (endianness big))
-                              #f))))))))
+  (define (uuid-at bv pos)
+    (bytevector-u8-set! bv (fx+ pos 6)
+      (fxior (fxand (bytevector-u8-ref bv (fx+ pos 6)) #x0f) #x40))
+    (bytevector-u8-set! bv (fx+ pos 8)
+      (fxior (fxand (bytevector-u8-ref bv (fx+ pos 8)) #x3f) #x80))
+    (make-juuid (bytevector-s64-ref bv pos (endianness big))
+                (bytevector-s64-ref bv (fx+ pos 8) (endianness big))
+                #f))
+  (or (entropy-draw 16 uuid-at)
+      (uuid-at (entropy-fallback-fill! (make-bytevector 16 0) 16) 0)))
 (set! jolt-random-uuid jolt-chez-random-uuid)
 
 ;; format / printf: the %-directive engine. After natives-misc.ss + converters.ss

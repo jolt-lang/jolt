@@ -844,6 +844,14 @@
   (ok "16. all fiber random-uuid results are valid v4/RFC4122" (eqv? bad-v4 0))
   (ok "16. all fiber jolt-random-bytes results are distinct" (eqv? (hashtable-size dht) rng-total))
   (ok "16. no fiber jolt-random-bytes draw came back zeroed" (eqv? all-zero 0)))
+;; ...and a buffer is used up before the next is asked for. A random-uuid that did not
+;; find the one there asked the OS for 4 KiB every time, which no answer shows.
+(let ((fill entropy-fill-fresh-buf) (fills 0))
+  (set! entropy-fill-fresh-buf (lambda () (set! fills (fx+ fills 1)) (fill)))
+  (do ((i 0 (fx+ i 1))) ((fx=? i 512)) (jolt-random-uuid) (jolt-random-bytes 16))
+  (set! entropy-fill-fresh-buf fill)
+  (ok "16. 1024 draws of 16 bytes take four buffers"
+      (or (fx<=? fills 4) (begin (printf "  ~a buffers\n" fills) #f))))
 
 ;; --- 17. a loop that holds a lock for most of each round still gives way -------
 ;; A preemption that falls due under a lock is tried again some ticks later. At a fixed
