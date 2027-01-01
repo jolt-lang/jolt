@@ -1432,7 +1432,8 @@
 ;; state in an atom pays it per iteration (bench/cst-format derefs a per-node
 ;; atom several times per node). A volatile is the same read one step earlier
 ;; in that chain, and every stateful transducer (partition-by, take, distinct)
-;; derefs its box per input. A `case-lambda` fixed clause allocates nothing and
+;; derefs its box per input. A ref is a field read too, once its transaction has been
+;; asked. A `case-lambda` fixed clause allocates nothing and
 ;; answers each with one record-type test; every other reference type and arity
 ;; reaches the general body above completely unchanged.
 (set! jolt-deref
@@ -1440,6 +1441,7 @@
     ((x) (cond ((jolt-atom? x) (jolt-atom-val x))
                ((jvol? x) (jvol-v x))
                ((jolt-delay? x) (jolt-delay-force x))
+               ((jolt-ref? x) (jolt-ref-deref x))
                (else (%conc-deref-general x))))
     ((x ms val) (%conc-deref-general x ms val))
     ((x . opts) (apply %conc-deref-general x opts))))
