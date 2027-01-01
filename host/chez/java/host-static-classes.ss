@@ -4348,9 +4348,11 @@
                     (lambda ()
                       (unless closed?
                         (set! closed? #t)
-                        (flush-tail!)
-                        (record-method-dispatch dst "close" jolt-nil)))))))
-      (stream-classed! (make-out-stream port) "java.io.OutputStream"))))
+                        (body-then-close flush-tail!
+                                         (lambda () (record-method-dispatch dst "close" jolt-nil)))))))))
+      (make-jstream "out-stream"
+                    (vector port #f #f #f #f dst #f #f #f "java.io.OutputStream")
+                    (new-stream-lock)))))
 ;; .wrap(InputStream) is the JDK 21 DecInputStream, step for step: it reads the
 ;; source a byte at a time and decodes as it goes, so a source that stays open (a
 ;; pipe, a socket) gives the bytes decoded so far without waiting for its end. A
@@ -5884,7 +5886,12 @@
              (b (flsingle (jolt-unbox-double (cadr a)))))
          (unless (and (finite? o) (finite? b) (< o b))
            (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
-         (let ((r (flsingle (+ (flsingle (* (draw) (flsingle (- b o)))) o))))
+         (let* ((d (draw))
+                (diff (flsingle (- b o)))
+                (r (if (< diff +inf.0)
+                       (flsingle (+ (flsingle (* d diff)) o))
+                       (let ((ho (flsingle (* 0.5 o))))
+                         (flsingle (* (flsingle (+ (flsingle (* d (flsingle (- (flsingle (* 0.5 b)) ho)))) ho)) 2.0))))))
            (if (>= r b) (tlr-float-next-down b) r)))))))
 (define (random-next-int-args self a)
   (let ((st (jhost-state self)))
@@ -5925,14 +5932,13 @@
                         (vector-set! st 1 #f)
                         jolt-nil)))
     (cons "nextGaussian"
-          (lambda (self . a)
-            (let ((g (random-next-gaussian-std self)))
-              (if (null? a)
-                  g
-                  (let ((mean (jolt-unbox-double (car a))) (sd (jolt-unbox-double (cadr a))))
-                    (when (< sd 0.0)
-                      (throw-jvm 'IllegalArgumentException "standard deviation must be non-negative"))
-                    (+ mean (* sd g)))))))
+          (case-lambda
+            ((self) (random-next-gaussian-std self))
+            ((self mean sd)
+             (let ((m (jolt-unbox-double mean)) (s (jolt-unbox-double sd)))
+               (when (< s 0.0)
+                 (throw-jvm 'IllegalArgumentException "standard deviation must be non-negative"))
+               (+ m (* s (random-next-gaussian-std self)))))))
     ;; nextBytes draws one nextInt() per FOUR bytes, taking them low-to-high — it
     ;; does not draw 8 bits per byte, which consumed the LCG four times as fast and
     ;; produced a different stream from the JVM's for the same seed. Elements are

@@ -2166,8 +2166,11 @@
     (monitor-enter-masked! m)
     (sa-winders-set! (cons (sa-make-winder jolt-finally-in
                              (lambda ()
-                               (monitor-exit! m)
-                               (imm-monitor-release-ref! obj)))
+                               (jolt-locks-enter!)
+                               (guard (e (#t (jolt-locks-exit!) (raise e)))
+                                 (monitor-exit! m))
+                               (imm-monitor-release-ref! obj)
+                               (jolt-locks-exit!)))
                            (cdr (sa-winders))))
     (jolt-locks-exit!)
     (let ((r (thunk)))
@@ -5229,6 +5232,21 @@
                               (jolt-cv-wake! (vector-ref st 2))
                               #t)))))
                  (loop)))))))
+(define (lbd-desc-remover)
+  (lambda (self v)
+    (let* ((st (jhost-state self)) (q (vector-ref st 3)))
+      (jolt-with-mutex (vector-ref st 1)
+        (let ((rev (reverse (append (car q) (reverse (cdr q))))))
+          (let find ((prev #f) (xs rev))
+            (cond ((null? xs) #f)
+                  ((not (eq? (car xs) v)) (find xs (cdr xs)))
+                  (else
+                   (if prev (set-cdr! prev (cdr xs)) (set! rev (cdr xs)))
+                   (set-car! q (reverse rev))
+                   (set-cdr! q '())
+                   (vector-set! st 4 (fx- (vector-ref st 4) 1))
+                   (jolt-cv-wake! (vector-ref st 2))
+                   #t))))))))
 (register-bq-itr! "jx-lbd-itr" "java.util.concurrent.LinkedBlockingDeque$Itr")
 (register-bq-itr! "jx-lbd-desc-itr" "java.util.concurrent.LinkedBlockingDeque$DescendingItr")
 (for-each (lambda (nm) (register-class-ctor! nm
@@ -5240,8 +5258,15 @@
           '("LinkedBlockingDeque" "java.util.concurrent.LinkedBlockingDeque"))
 (register-host-methods! "lbd"
   (append
-    (filter (lambda (p) (not (string=? (car p) "iterator"))) abq-methods)
+    (filter (lambda (p) (not (or (string=? (car p) "iterator") (string=? (car p) "add")))) abq-methods)
     (list
+    (cons "add" (lambda (self v)
+      (bq-null-check v)
+      (let ((st (jhost-state self)))
+        (jolt-with-mutex (vector-ref st 1)
+          (if (fx<? (vector-ref st 4) (vector-ref st 0))
+              (begin (abq-enq! st v) #t)
+              (throw-jvm (quote IllegalStateException) "Deque full"))))))
     (cons "addFirst" (lambda (self v)
       (bq-null-check v)
       (let ((st (jhost-state self)))
@@ -5350,7 +5375,7 @@
     (cons "iterator" (lambda (self) (make-bq-itr "jx-lbd-itr" self (abq-walk self) (abq-remover))))
     (cons "descendingIterator"
           (lambda (self)
-            (make-bq-itr "jx-lbd-desc-itr" self (reverse (abq-snapshot self)) (abq-remover)))))))
+            (make-bq-itr "jx-lbd-desc-itr" self (reverse (abq-snapshot self)) (lbd-desc-remover)))))))
 ;; --- SynchronousQueue ---------------------------------------------------------
 ;; A queue with no capacity: each insert waits for a remove and each remove for
 ;; an insert, so an element is handed from one thread straight to another.
@@ -5641,39 +5666,54 @@
   '("Exchanger" "java.util.concurrent.Exchanger"))
 (define (exchanger-exchange self x timeout)
   (let* ((st (jhost-state self)) (mu (vector-ref st 0)) (cv (vector-ref st 1))
-         (ms (and timeout (tu-args->ms timeout)))
-         (deadline (and ms (ms->timeout ms))))
-    (let ((fast (jolt-with-mutex mu
+         (ms (and timeout (tu-args->ms timeout))))
+    (jolt-interrupt-poll-check! "Exchanger.exchange")
+    (let ((deadline (and ms (> ms 0) (ms->timeout ms)))
+          (fast (jolt-with-mutex mu
                   (let ((w (vector-ref st 2)))
-                    (if w
-                        (begin
-                          (vector-set! st 2 #f)
-                          (vector-set! w 1 x)
-                          (vector-set! w 2 #t)
-                          (jolt-cv-wake! cv)
-                          (cons 'matched (vector-ref w 0)))
-                        (let ((slot (vector x jolt-nil #f)))
-                          (vector-set! st 2 slot)
-                          (cons 'waiting slot)))))))
-      (if (eq? (car fast) 'matched)
-          (cdr fast)
-          (let ((slot (cdr fast)))
-            (define (cleanup!)
-              (jolt-with-mutex mu
-                (when (eq? (vector-ref st 2) slot) (vector-set! st 2 #f))))
-            (define (wait)
-              (jolt-cv-wait-interruptibly "Exchanger.exchange" mu cv deadline
-                (lambda (timed-out?)
-                  (cond ((vector-ref slot 2) (cons (vector-ref slot 1) #t))
-                        (timed-out?
-                         (when (eq? (vector-ref st 2) slot) (vector-set! st 2 #f))
-                         #f)
-                        (else jolt-cv-again)))))
-            (let ((r (guard (e (#t (cleanup!) (raise e)))
-                       (if timeout (wait) (jolt-managed-wait wait)))))
-              (if r
-                  (car r)
-                  (jolt-throw (jolt-host-throwable "java.util.concurrent.TimeoutException" jolt-nil)))))))))
+                    (cond
+                      (w
+                       (vector-set! st 2 #f)
+                       (vector-set! w 1 x)
+                       (vector-set! w 2 #t)
+                       (jolt-cv-wake! cv)
+                       (cons 'matched (vector-ref w 0)))
+                      ((and ms (<= ms 0))
+                       (cons 'timeout #f))
+                      (else
+                       (let ((slot (vector x jolt-nil #f)))
+                         (vector-set! st 2 slot)
+                         (cons 'waiting slot))))))))
+      (case (car fast)
+        ((matched) (cdr fast))
+        ((timeout) (jolt-throw (jolt-host-throwable "java.util.concurrent.TimeoutException" jolt-nil)))
+        (else
+         (let ((slot (cdr fast)))
+           (define (wait)
+             (jolt-cv-wait-interruptibly "Exchanger.exchange" mu cv deadline
+               (lambda (timed-out?)
+                 (cond ((vector-ref slot 2) (cons (vector-ref slot 1) #t))
+                       (timed-out?
+                        (when (eq? (vector-ref st 2) slot) (vector-set! st 2 #f))
+                        #f)
+                       (else jolt-cv-again)))))
+           (let ((r (guard (e (#t
+                               (let ((matched? (jolt-with-mutex mu
+                                                 (or (vector-ref slot 2)
+                                                     (begin
+                                                       (when (eq? (vector-ref st 2) slot)
+                                                         (vector-set! st 2 #f))
+                                                       #f)))))
+                                 (if matched?
+                                     (begin
+                                       (when (interrupted-exception? e)
+                                         (set-box! (current-interrupt-box) #t))
+                                       (cons (vector-ref slot 1) #t))
+                                     (raise e)))))
+                      (if timeout (wait) (jolt-managed-wait wait)))))
+             (if r
+                 (car r)
+                 (jolt-throw (jolt-host-throwable "java.util.concurrent.TimeoutException" jolt-nil))))))))))
 (register-host-methods! "exchanger"
   (list (cons "exchange"
               (case-lambda

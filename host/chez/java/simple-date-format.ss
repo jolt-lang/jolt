@@ -595,7 +595,11 @@
     ((2) "h:mm:ss a")
     ((3) "h:mm a")))
 (define (df-make pat loc)
-  (if loc (sdf-ctor pat loc) (sdf-ctor pat)))
+  (if loc
+      (begin
+        (when (jolt-nil? loc) (throw-jvm 'NullPointerException jolt-nil))
+        (sdf-ctor pat loc))
+      (sdf-ctor pat)))
 (let ((statics
        (list
          (cons "FULL" 0) (cons "LONG" 1) (cons "MEDIUM" 2) (cons "SHORT" 3) (cons "DEFAULT" 2)
