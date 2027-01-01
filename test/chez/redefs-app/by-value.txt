@@ -1,0 +1,8 @@
+sum 4.0
+text [true 3]
+contents [true false]
+halves 2.0
+sum ClassCastException
+text [false 1]
+contents [false false]
+halves ClassCastException

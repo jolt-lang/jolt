@@ -1,4 +1,4 @@
-;; run-wp.ss — whole-program param-type fixpoint gate (jolt.passes.types/wp-infer!).
+;; run-wp.ss — whole-program param-type fixpoint gate (jolt.passes.types.whole/wp-infer!).
 ;;
 ;; run-infer.ss drives the per-form inference; this drives the inter-procedural
 ;; driver: analyze a multi-def unit, run wp-infer!, and assert that a record type
@@ -13,12 +13,10 @@
 (define run-inference      (var-deref "jolt.passes.types" "run-inference"))
 (define set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
-(define wp-infer!          (var-deref "jolt.passes.types" "wp-infer!"))
+(define wp-infer!          (var-deref "jolt.passes.types.whole" "wp-infer!"))
 (define param-seeds-for    (var-deref "jolt.passes.types" "param-seeds-for"))
 (define reinfer-def        (var-deref "jolt.passes.types" "reinfer-def"))
 (define infer-body         (var-deref "jolt.passes.types" "infer-body"))
-(define set-check-mode!    (var-deref "jolt.passes.types" "set-check-mode!"))
-(define take-diags!        (var-deref "jolt.passes.types" "take-diags!"))
 (define fn-summary-for     (var-deref "jolt.passes.types" "fn-summary-for"))
 (define pr-str             (var-deref "clojure.core" "pr-str"))
 (define U ((var-deref "jolt.passes.types" "new-unit")))
@@ -113,28 +111,11 @@
 (gate-check "wp summary preserves string return" (def-body-ret id-str) (keyword #f "str"))
 (gate-check "wp summary is registered" (jolt-truthy? (fn-summary-for U "user/id")) #t)
 
-(define inc1 (anode "(def inc1 (fn [x] (+ x 1)))"))
-(define bad-inc (anode "(def bad-inc (fn [] (inc1 :k)))"))
-(wp-infer! U (jolt-vector inc1 bad-inc))
-(set-check-mode! U #t #f)
-(run-inference U bad-inc)
-(define bad-diags (take-diags! U))
-(gate-check "wp summary reports definite argument misuse" (jolt-count bad-diags) 1)
-(define bad-diag (jolt-nth bad-diags 0))
-(gate-check "wp rejection uses the user-call operation"
-       (jolt-get bad-diag (keyword #f "op")) (keyword #f "user-call"))
-(gate-check "wp rejection names the qualified function"
-       (gate-sub? (jolt-get bad-diag (keyword #f "msg")) "user/inc1") #t)
-(set-check-mode! U #f #f)
-
 (define catch-inc (anode "(def catch-inc (fn [x] (try (inc x) (catch Exception _ 0))))"))
 (define catch-use (anode "(def catch-use (fn [] (number? (catch-inc \"s\"))))"))
 (wp-infer! U (jolt-vector catch-inc catch-use))
-(set-check-mode! U #t #f)
 (define catch-out (run-inference U catch-use))
-(gate-check "a def that catches its own throw is not reported" (jolt-count (take-diags! U)) 0)
-(set-check-mode! U #f #f)
-(gate-check "its caller's number? is not folded"
+(gate-check "a fn that catches its own throw may answer a number for a string"
        (gate-sub? (pr-str catch-out) ":val false") #f)
 
 (define escaped-id (anode "(def escaped-id (fn [f] (f 1)))"))
@@ -225,5 +206,80 @@
             (gate-sub? (pr-str ((var-deref "jolt.passes.types" "param-num-seeds-for") U "user/use-half"))
                        ":double")
             #t)
+
+;; --- the vars a program can replace (jolt.passes.types.program) -------------------
+;; Once with-redefs or alter-var-root gives f another root, its definition says nothing
+;; about a call of it.
+(define held-vars (var-deref "jolt.passes.types.program" "held-vars"))
+(define mark-held (var-deref "jolt.passes.types.program" "mark-held"))
+(for-each (lambda (n) (declare-var! "user" n)) (list "hf" "use-hf" "hg"))
+(define (held src open?)
+  (pr-str ((var-deref "clojure.core" "sort")
+           (held-vars (jolt-vector (anode src)) (jolt-vector "user/by-name") open?))))
+(for-each
+  (lambda (c) (gate-check (string-append "held in " (car c)) (held (car c) #f) (cadr c)))
+  '(;; the var it names
+    ("(with-redefs [hf inc] #'hg)" "(\"user/hf\")")
+    ("(with-redefs-fn {#'hf inc} (fn [] 1))" "(\"user/hf\")")
+    ("(alter-var-root #'hf (fn [f] #'hg))" "(\"user/hf\")")
+    ("(alter-var-root (def hf 1) inc)" "(\"user/hf\")")
+    ("(#'alter-var-root #'hf inc)" "(\"user/hf\")")
+    ("(.bindRoot #'hf #'hg)" "(\"user/hf\")")
+    ("(intern 'user 'hf #'hg)" "(\"user/hf\")")
+    ("(intern 'user 'hf)" "()")
+    ("(def hg (fn [] [#'hf (def hf 1)]))" "()")
+    ;; one it does not name is any of those taken as values, or reached by name
+    ("(let [v #'hf] (alter-var-root v inc))" "(\"user/by-name\" \"user/hf\")")
+    ("(let [v (def hf 1)] (.alterRoot v inc nil))" "(\"user/by-name\" \"user/hf\")")
+    ("(with-redefs-fn (zipmap [#'hf] [inc]) (fn [] 1))" "(\"user/by-name\" \"user/hf\")")
+    ("(apply alter-var-root #'hf [inc])" "(\"user/by-name\" \"user/hf\")")
+    ("(intern *ns* 'hf #'hf)" "(\"user/by-name\" \"user/hf\")")
+    ("[(intern 'user (symbol \"hf\") 1) #'hf]" "(\"user/by-name\" \"user/hf\")")
+    ("[(clojure.lang.Var/intern (the-ns 'user) 'hf 1) #'hf]" "(\"user/by-name\" \"user/hf\")")
+    ("[(run! intern []) #'hf]" "(\"user/by-name\" \"user/hf\")")
+    ("[#'alter-var-root #'hf]" "(\"user/by-name\" \"user/hf\")")))
+(for-each
+  (lambda (c) (gate-check (string-append "held by unseen code in " (car c)) (held (car c) #t) (cadr c)))
+  '(("[#'hf]" "(\"user/by-name\" \"user/hf\")")
+    ("(def hg (fn [] (def hf 1)))" "(\"user/by-name\" \"user/hf\")")
+    ;; reading a var takes nothing, nor does a def whose value goes nowhere
+    ("[(deref #'hf) (var-get #'hf) (meta #'hf) (alter-meta! #'hf assoc :a 1)]" "(\"user/by-name\")")
+    ("(alter-meta! (def hf 1) assoc :a 1)" "(\"user/by-name\")")
+    ("(do (def hf 1) (when (rand) (def hg 2)))" "(\"user/by-name\")")
+    ("(let [x 1] (def hg (fn [] x)) (def hf (fn [] x)))" "(\"user/by-name\")")
+    ("(try (def hf 1) (catch Exception e (def hf 2)))" "(\"user/by-name\")")))
+(define (held-ret held def-src call-src)
+  (let ((use (string-append "(def use-hf (fn [] " call-src "))"))
+        (mark (lambda (src) (mark-held held (anode src)))))
+    (let ((u (mark use)))
+      (wp-infer! U (jolt-vector (mark def-src) u))
+      (def-body-ret u))))
+(define hf-held (jolt-hash-set "user/hf" "clojure.core/name" "clojure.core/inc"))
+(define none-held (jolt-hash-set))
+(for-each
+  (lambda (c)
+    (gate-check (string-append (car c) " answers what its definition does") (held-ret none-held (cadr c) (car c)) (caddr c))
+    (gate-check (string-append (car c) " answers anything once its var is held")
+                (held-ret hf-held (cadr c) (car c)) (keyword #f "any")))
+  (list (list "(hf 1)" "(def hf (fn [x] (str x)))" (keyword #f "str"))
+        (list "(hf \"s\")" "(def hf (fn [x] x))" (keyword #f "str"))
+        (list "(name :a)" "(def hf 1)" (keyword #f "str"))))
+(gate-check "a native op compiles in place, whoever holds its var"
+            (held-ret hf-held "(def hf 1)" "(inc 1)") (keyword #f "num"))
+(gate-check "intern with computed ns and quoted symbol holds same-named def"
+            (let* ((ns (jolt-vector (anode "(def hf 1)") (anode "(intern *ns* 'hf 2)")))
+                   (h (held-vars ns (jolt-vector) #f)))
+              (jolt-truthy? (jolt-contains? h "user/hf")))
+            #t)
+(gate-check "mark-held marks non-native arities of native ops"
+            (let* ((h (jolt-hash-set "clojure.core/bit-and"))
+                   (n (mark-held h (anode "(bit-and 1 2 3)"))))
+              (jolt-truthy? (jolt-get (jolt-get n (keyword #f "fn")) (keyword #f "held") jolt-nil)))
+            #t)
+(gate-check "mark-held leaves admitted native-op arities unmarked"
+            (let* ((h (jolt-hash-set "clojure.core/bit-and"))
+                   (n (mark-held h (anode "(bit-and 1 2)"))))
+              (jolt-truthy? (jolt-get (jolt-get n (keyword #f "fn")) (keyword #f "held") jolt-nil)))
+            #f)
 
 (gate-summary "wp")

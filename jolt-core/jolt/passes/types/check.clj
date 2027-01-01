@@ -1,93 +1,89 @@
 (ns jolt.passes.types.check
-  "Success-type error domains (RFC 0006): the curated tables of which concrete
-  types each core op provably throws on, the diagnostic emitter, and the user-fn
-  signature registry. Pure over inferred types plus the run's `env` cells — no
-  inference — so the inferencer (jolt.passes.types) and these rules can't perturb
-  each other. The inferencer calls these during its walk; the infer-coupled user
-  call probes (re-inference) stay in the inferencer."
-  (:require [jolt.ir :refer [reduce-ir-children]]
+  "Success-type checking (RFC 0006): a call with an argument that can be none of the
+  kinds its position takes (jolt.passes.types.signatures), or with more or fewer of them
+  than any arity of the fn takes, is certain to throw. The diagnostics such a call gets.
+  Pure over inferred types plus the run's `env` cells, with no inference, so the
+  inferencer (jolt.passes.types), which calls these during its walk, and these rules
+  can't perturb each other."
+  (:require [clojure.string :as str]
             [jolt.analyzer.diagnostics :refer [diagnostic-data]]
-            [jolt.op-registry :as op-registry]
-            [jolt.passes.types.lattice :refer
-             [union-type? umembers struct-type? vec-type? set-type? decl-of]]))
+            [jolt.ir :refer [written-at]]
+            [jolt.passes.outcomes :refer [taken-by]]
+            [jolt.passes.types.kinds :as k]
+            [jolt.passes.types.lattice :refer [kinds-of nilable? strip-nilable decl-of]]
+            [jolt.passes.types.signatures :refer [domain-at callable]]))
 
-;; concrete non-numbers: arithmetic provably throws on these. A union is in the
-;; error domain only when EVERY member is — if any member is an
-;; accepted type the call is accepted (no false positive).
-(defn not-number? [t]
-  (if (union-type? t)
-    (every? not-number? (umembers t))
-    (or (= t :str) (= t :kw) (= t :phm)
-        (struct-type? t) (vec-type? t) (set-type? t))))
-
-;; concrete non-seqable scalars: seq/count/first/nth provably throw on these.
-;; (Strings and collections ARE seqable/countable; :truthy is ambiguous; :nil
-;; and :any are accepted.) A union throws only when every member does.
-(defn- not-seqable? [t]
-  (if (union-type? t)
-    (every? not-seqable? (umembers t))
-    (or (= t :num) (= t :kw))))
-
-;; concrete non-callable values: calling them throws "Cannot call X
-;; as a function". Only :num and :str — keywords/maps/vectors/sets are IFn,
-;; :truthy/:any/:nil are ambiguous (accepted). A union is non-callable only when
-;; every member is.
-(defn not-callable? [t]
-  (if (union-type? t)
-    (every? not-callable? (umembers t))
-    (or (= t :num) (= t :str))))
-
-;; arithmetic / numeric ops: EVERY argument must be a number — the registry's
-;; :num-args? set.
-(def ^:private num-ops op-registry/num-arg-ops)
-;; seq/count/index ops: argument 0 must be seqable/countable.
-(def seq-ops op-registry/seq-ops)
-
+;; --- naming a type for a message -----------------------------------------------
+(def ^:private kind-names
+  {(k/mask :nil) "nil" (k/mask :false) "false" (k/mask :true) "true" k/bools "a boolean"
+   (k/mask :double) "a double" (k/mask :number) "a number" k/numbers "a number"
+   (k/mask :char) "a character" (k/mask :string) "a string" (k/mask :keyword) "a keyword"
+   (k/mask :symbol) "a symbol" (k/mask :vector) "a vector" (k/mask :seq) "a seq"
+   (k/mask :map) "a map" (k/mask :set) "a set" (k/mask :fn) "a function"
+   (k/mask :record) "a record" (k/mask :object) "an object"})
+(defn- listed [conjunction names]
+  (if (next names)
+    (str (str/join ", " (butlast names)) " " conjunction " " (last names))
+    (first names)))
+(defn- lacking
+  "Kinds M by the few it lacks, or nil when those are not so few."
+  [m]
+  (let [has (count (k/parts m)) lacks (mapv kind-names (k/parts (k/without k/all m)))]
+    (case (count lacks)
+      1 (when (< 1 has) (str "not " (first lacks)))
+      2 (when (< 2 has) (str "neither " (listed "nor" lacks)))
+      nil)))
+(defn- kinds-name
+  "Kinds M as a person names them."
+  [m]
+  (cond (= m k/all) "anything"
+        (lacking m) (lacking m)
+        :else (listed "or" (mapv kind-names (k/parts m)))))
+(def ^:private record-kind (k/mask :record))
 (defn type-name
   "Render an inferred type for an error message."
   [t]
-  (cond (union-type? t)
-          (reduce (fn [s m] (if (= s "") (type-name m) (str s " or " (type-name m))))
-                  "" (umembers t))
-        (struct-type? t) "a map"
-        (vec-type? t) "a vector"
-        (set-type? t) "a set"
-        (= t :str) "a string"
-        (= t :kw) "a keyword"
-        (= t :num) "a number"
-        (= t :phm) "a map"
-        :else (str t)))
+  (let [base (strip-nilable t) tag (get base :type)]
+    (if tag
+      (str (if (nilable? t) "nil or " "")
+           (if (k/within? (kinds-of base) record-kind) "a record of type " "an instance of ") tag)
+      (kinds-name (kinds-of t)))))
 
 ;; --- levels -------------------------------------------------------------------
 ;; Every diagnostic carries a :level, which is what the compiler does with it:
 ;;
 ;;   :error  the call can never succeed. Its argument is PROVEN (a literal, a
-;;           value a proven op returned, a local a type test narrowed) to be a
-;;           type the op throws on, so wherever it is reached it throws, and the
-;;           compile fails. No hint, var root or caller assumption feeds an
-;;           :error: the check runs on a fresh unit, where every var and user
-;;           fn is :any.
+;;           value a proven op returned, a local a type test narrowed) to be of
+;;           kinds the op throws on, so wherever it is reached it throws, and the
+;;           compile fails. No hint and nothing a caller is assumed to pass
+;;           feeds an :error. Nor does what a var holds, but for the check of a
+;;           whole program, which has all its definitions
+;;           (jolt.passes.types.defs): a form checked by itself takes each var
+;;           to hold anything.
 ;;   :warn   a likely mistake that can still have a valid runtime reason: the
 ;;           wrong type is only DECLARED (a ^String hint the value may not
 ;;           honour), a NaN operand would let min/max answer without throwing,
-;;           the call sits inside a try that catches what it throws (a
-;;           thrown? assertion, a probe for the exception), or a test the
-;;           inference cannot settle asks about the argument first and may keep
-;;           the call from running (asked-about?).
-;;   :lint   not a mistake at all, only advice (a dead type hint), printed only
-;;           under JOLT_CHECK.
+;;           a protocol the op goes through can be extended to the argument, or
+;;           the call sits inside a try that catches what it throws (a thrown?
+;;           assertion, a probe for the exception).
+;;   :lint   not a mistake at all, only advice (a dead type hint, or a call a macro
+;;           made, see level-at), printed only under JOLT_CHECK.
 ;;
-;; Each rule's error domain is checked against the runtime by `make rettype`:
-;; every call it calls an :error has to throw on representative values.
+;; Each domain is checked against the runtime by `make rettype`: every call it
+;; calls an :error has to throw on representative values.
+
+(defn- fn-name [fnode]
+  (let [n (get fnode :ns) nm (get fnode :name)]
+    (if (or (nil? n) (= "clojure.core" n)) nm (str n "/" nm))))
 
 (defn- arg-desc
-  "The argument as written, for a message: a local's name or a literal, else nil."
+  "The argument as written, for a message: the name of a local or a var, or a literal,
+  else nil. A literal its own kind names (nil, true) is left out."
   [node]
   (case (get node :op)
-    :local (str "`" (get node :name) "`")
+    (:local :var) (str "`" (fn-name node) "`")
     :const (let [v (get node :val)]
-             (when (or (string? v) (keyword? v) (number? v) (nil? v) (boolean? v) (char? v))
-               (pr-str v)))
+             (when (or (string? v) (keyword? v) (number? v) (char? v)) (pr-str v)))
     nil))
 
 (defn- arg-phrase [i node]
@@ -96,123 +92,151 @@
 
 ;; Could this argument be ##NaN? Only a number can, and a literal says which it is.
 (defn- maybe-nan? [node t]
-  (and (not (not-number? t))
+  (and (k/overlap? (kinds-of t) k/numbers)
        (not (and (= :const (get node :op)) (number? (get node :val))
                  (== (get node :val) (get node :val))))))
 
-(defn- emit-diag! [env level m]
-  (swap! (get env :diags) conj (assoc m :level level)))
+;; A proven violation inside a catching try is someone testing for the throw. A macro can
+;; ask at run time what it was handed, and call a fn of its choosing on the rest: one that
+;; logs an exception or a format string makes (if (instance? Throwable x) (format 42)
+;; (format x 42)) of a call that is right when x is a string. So a call a macro made
+;; (:by-macro, analyzer made-from), in an arm of an `if` it made of the same form and that
+;; nothing settles (:chosen-by, jolt.passes.types infer-if), is no mistake of the program.
+(defn- level-at [level env node]
+  (let [made (get node :by-macro)]
+    (cond (and made (= made (get env :chosen-by))) :lint
+          (and (= :error level) (get env :caught?)) :warn
+          :else level)))
+(defn emit-diag!
+  "Conj the diagnostic M, of LEVEL but for where its call NODE stands (level-at), into
+  env's diags cell."
+  [env level node m]
+  (swap! (get env :diags) conj (assoc m :level (level-at level env node) :pos (written-at node))))
 
-;; How an argument is known by: a local's name, or a literal in a vector.
-(defn- arg-key [node]
-  (case (get node :op)
-    :local (get node :name)
-    :const [(get node :val)]
-    nil))
-(defn- read-keys [acc node]
-  (reduce-ir-children read-keys (if-let [k (arg-key node)] (conj acc k) acc) node))
+(defn- nan-beside? [sig i args arg-types]
+  (and (get sig :nan?)
+       (boolean (some (fn [j] (and (not= j i) (maybe-nan? (nth args j) (nth arg-types j))))
+                      (range (count args))))))
 
-;; ASKED and what TEST reads, for an arm of it around a call whose argument NODE, known as
-;; ARG, had the type T before the test, under the types TENV.
-(defn- asked-by-test [asked [test tenv] node t arg]
-  (if (and (or (= :const (get node :op)) (some (fn [k] (= t (get tenv k))) arg))
-           (not (contains? arg (arg-key test))))
-    (read-keys asked test)
-    asked))
-;; ARG and ASKED as the code around the let N knows them: a binding that only renames the
-;; argument adds its other name, and one a test reads is asked about with its init.
-(defn- outside-let [n arg asked]
-  (reduce (fn [[arg asked] [nm init]]
-            [(if (and (contains? arg nm) (arg-key init)) (conj arg (arg-key init)) arg)
-             (if (contains? asked nm) (read-keys asked init) asked)])
-          [arg asked] (rseq (get n :bindings))))
+;; --- domains ------------------------------------------------------------------
+;; What a fn of the program takes for a param is a domain too. It comes from what the body
+;; does with it (jolt.passes.outcomes fact->domain), so it has no :need, but
+;;   :says   the kinds of value it was of once a call has answered
+;;   :by     the call in the body that refuses what is not in :kinds
+;; and one of a protocol method, which is for values of the types that implement it
+;; (jolt.passes.types.defs), has
+;;   :types  [mask tags]: the kinds any value of which does, and the records and deftypes
+;;           whose own do, by tag, the other kinds of :kinds being theirs
+(defn outside?
+  "Does a value of type T have to be one that DOMAIN has not? One of no kind at all belongs
+  to code that never answers."
+  [t {:keys [kinds types]}]
+  (let [ks (kinds-of t)]
+    (cond (zero? ks) false
+          (not (k/overlap? ks kinds)) true
+          (nil? types) false
+          :else (let [[others tags] types tag (get (strip-nilable t) :type)]
+                  (and (some? tag) (not (contains? tags tag)) (not (k/overlap? ks others)))))))
 
-(defn- asked-about?
-  "Does a test around the call ask about NODE, its argument, whose type T was known
-  before the test? (if (instance? C x) (count x) 0) is no mistake for an x known to be a
-  number: the program asks, and the call never runs. A type the test itself gave
-  the argument, as (string? x) gives x, is proven of the arm.
-  env's :tests has what encloses the call, innermost first: [test tenv] of an arm whose
-  test is not settled, and the node of a let, by whose bindings a test may read the
-  argument under another name (an `and` binds each part it tests)."
-  [env node t]
-  (when-let [k (arg-key node)]
-    (loop [around (get env :tests) arg #{k} asked #{}]
-      (cond
-        (some asked arg) true
-        (empty? around) false
-        (vector? (first around))
-        (recur (rest around) arg (asked-by-test asked (first around) node t arg))
-        :else (let [[arg asked] (outside-let (first around) arg asked)]
-                (recur (rest around) arg asked))))))
+(defn- need-of
+  "What DOMAIN asks for, for a message: what the call it comes from asks, where the body
+  adds nothing to that."
+  [{:keys [need says by]}]
+  (let [from (nth by 2 nil)]
+    (cond (some? need) need
+          (and from (= says (get from :says (get from :kinds)))) (need-of from)
+          (lacking says) (str "a value that is " (lacking says))
+          :else (kinds-name says))))
 
-(defn proven-level
-  "The level of a proven violation by argument NODE of type T: an error, unless a catching
-  try around it means someone is testing for the throw, or a test may keep it from running."
-  [env node t]
-  (if (or (get env :caught?) (asked-about? env node t)) :warn :error))
+(defn- reason
+  "Why a value has to be of some kind, by the BY of the fact that says so, in parentheses and
+  seen from a call at POS, or nil. What a BY names is the fn that took it, or the method it
+  was the target of, {:op :host-call}, or a hint: {:op :hint} on a param and {:op :field} on
+  a record's field."
+  [[what at] pos]
+  (let [line (get at :line) file (get at :file)
+        why (case (get what :op)
+              :hint (str "it is hinted ^" (get what :name))
+              :field (str "the field `" (get what :name) "` is ^" (get what :hint))
+              (when line
+                (str (if (and file (not= file (get pos :file))) (str file ":") "line ") line
+                     (case (get what :op)
+                       nil " calls it"
+                       :host-call (str " calls its `." (get what :method) "`")
+                       (str " passes it to `" (fn-name what) "`")))))]
+    (when why (str " (" why ")"))))
 
-(defn- num-arg-diag! [cn args arg-types i pos env]
-  (let [t (nth arg-types i) node (nth args i)
-        dt (decl-of t)]
+;; What a local's type comes from, when that is an earlier call it was handed to, which
+;; can be some way from the one at fault.
+(defn- whence [node at tenv]
+  (when (= :local (get node :op)) (reason (taken-by tenv (get node :name)) (written-at at))))
+
+(defn- finding
+  "What is wrong with argument I of the call C, given the DOMAIN of its position: [level,
+  the type at fault, what to say of the argument], or nil."
+  [{:keys [sig args node]} domain arg-types i tenv]
+  (let [t (nth arg-types i) dt (decl-of t)]
     (cond
-      (not-number? t)
-      (let [nan-out? (and (contains? #{"min" "max"} cn)
-                          (some (fn [j] (and (not= j i) (maybe-nan? (nth args j) (nth arg-types j))))
-                                (range (count args))))]
-        (emit-diag! env (if nan-out? :warn (proven-level env node t))
-                    {:op cn :argpos i :type (type-name t) :pos pos
-                     :msg (str "`" cn "` requires a number, but " (arg-phrase i node)
-                               " is " (type-name t)
-                               (if nan-out?
-                                 ", so this throws unless another argument is NaN"
-                                 ", so this call always throws"))}))
-      (and dt (not-number? dt))
-      (emit-diag! env :warn
-                  {:op cn :argpos i :type (type-name dt) :pos pos
-                   :msg (str "`" cn "` requires a number, but " (arg-phrase i node)
-                             " is hinted as " (type-name dt)
-                             "; if the hint is right this call always throws")})
+      (outside? t domain)
+      (let [is (str " is " (type-name t) (whence (nth args i) node tenv) ", so this ")]
+        (cond
+          (nan-beside? sig i args arg-types)
+          [:warn t (str is "throws unless another argument is NaN")]
+          (get domain :unless)
+          [:warn t (str is "call throws unless " (get domain :unless) " is extended to it")]
+          :else [:error t (str is "call always throws")]))
+      (and dt (outside? dt domain))
+      [:warn dt (str " is hinted as " (type-name dt) "; if the hint is right this call always throws")]
       :else nil)))
 
+(defn- callee-name [fnode] (if-let [nm (fn-name fnode)] (str "`" nm "`") "this function"))
 (defn check-invoke
-  "If node is a core-op call whose argument type is in the op's error domain,
-  conj a leveled diagnostic (see levels above) into env's diags cell. arg-types
-  is the vector of inferred argument types; pos is the call form's source
-  offset, carried into each diagnostic."
-  [cn args arg-types pos env]
-  (cond
-    (and (contains? num-ops cn)
-         (not (and (= 1 (count args)) (contains? op-registry/arg1-identity-ops cn))))
-    (run! (fn [i] (num-arg-diag! cn args arg-types i pos env)) (range (count args)))
-    (and (contains? seq-ops cn) (> (count args) 0))
-    (let [t (nth arg-types 0) dt (decl-of t)
-          need (if (= cn "count") "a countable collection" "a seqable")]
-      (cond
-        (not-seqable? t)
-        (emit-diag! env (proven-level env (nth args 0) t)
-                    {:op cn :argpos 0 :type (type-name t) :pos pos
-                     :msg (str "`" cn "` requires " need ", but " (arg-phrase 0 (nth args 0))
-                               " is " (type-name t) ", so this call always throws")})
-        (and dt (not-seqable? dt))
-        (emit-diag! env :warn
-                    {:op cn :argpos 0 :type (type-name dt) :pos pos
-                     :msg (str "`" cn "` requires " need ", but " (arg-phrase 0 (nth args 0))
-                               " is hinted as " (type-name dt)
-                               "; if the hint is right this call always throws")})
-        :else nil))
-    :else nil))
+  "Conj a leveled diagnostic (see levels above) into env's diags cell for each argument
+  of the call C that its position does not take. C is {:sig :fnode :args :node}: the
+  signature of the fn, or the :takes of one of the program's own, the node naming it, its
+  arguments and the call. ARG-TYPES is the vector of inferred argument types, and TENV
+  what is known of the locals there."
+  [{:keys [sig fnode args node] :as c} arg-types tenv env]
+  (let [n (count args)]
+    (loop [i 0]
+      (when (< i n)
+        (let [domain (domain-at sig i n)
+              [level t is :as found] (when (get domain :kinds) (finding c domain arg-types i tenv))]
+          (when found
+            (emit-diag! env level node
+                        {:op (get fnode :name) :argpos i :type (type-name t)
+                         :msg (str (callee-name fnode) " requires " (need-of domain)
+                                   (reason (get domain :by) (written-at node)) ", but "
+                                   (arg-phrase i (nth args i)) is)})))
+        (recur (inc i))))))
+
+(defn- counts-name
+  "How many arguments a fn of ARITIES takes, for a message. One with :unsaid is there for
+  the compiler's use."
+  [arities]
+  (let [arities (remove :unsaid arities)
+        takes (fn [more? as] (map (fn [a] (count (get a :params))) (filter (fn [a] (= more? (some? (get a :rest)))) as)))
+        least (first (takes true arities))]
+    (listed "or" (concat (map str (sort (remove (fn [n] (and least (>= n least))) (takes false arities))))
+                         (when least [(str "at least " least)])))))
+(defn check-arity
+  "The call C, {:fnode :args :node}, of a fn with ARITIES, none of which takes so many
+  arguments."
+  [{:keys [fnode args node]} arities env]
+  (emit-diag! env :error node
+              {:op (get fnode :name) :type :arity
+               :msg (str "wrong number of args (" (count args) ") passed to " (callee-name fnode)
+                         ", which takes " (counts-name arities) ", so this call always throws")}))
 
 (defn check-callee
-  "Calling a value proven not to be a function."
-  [callee-node callee-t pos env]
-  (when (not-callable? callee-t)
-    (emit-diag! env (proven-level env callee-node callee-t)
-                {:op :call :type (type-name callee-t) :pos pos
+  "The call C of a value proven not to be a function: :error (or :warn when caught)."
+  [{:keys [fnode node]} callee-t tenv env]
+  (when (outside? callee-t callable)
+    (emit-diag! env :error node
+                {:op :call :type (type-name callee-t)
                  :msg (str "cannot call " (type-name callee-t)
-                           (let [d (arg-desc callee-node)] (if d (str " " d) ""))
+                           (let [d (arg-desc fnode)] (if d (str " " d) "")) (whence fnode node tenv)
                            " as a function, so this call always throws")})))
-
 ;; A check's :error diagnostics are a compile error. The first one is the
 ;; message and names the position; the rest are listed under it, so one compile
 ;; reports every call in the form that can never succeed.
@@ -231,18 +255,3 @@
         (throw (ex-info msg (diagnostic-data :analyze/type-error (:pos d)
                                              {:jolt.error/errors
                                               (mapv (fn [e] (select-keys e [:op :argpos :type :msg :pos])) errs)})))))))
-
-(defn register-user-fn!
-  "Record a (def name (fn [params] body)) — single fixed arity, not redefinable —
-  for later user-fn call checking. Redefinable/dynamic and multi/variadic fns are
-  skipped (their body is not a stable requirement)."
-  [node env]
-  (let [init (get node :init)
-        m (get node :meta)
-        redefable (and m (or (get m :redef) (get m :dynamic)))]
-    (when (and (not redefable) (jolt.ir/single-fixed-arity-fn? init))
-      (let [ar (first (get init :arities))]
-        (swap! (get env :user-sigs) assoc
-               (str (get node :ns) "/" (get node :name))
-               {:name (get node :name)
-                :params (get ar :params) :body (get ar :body)})))))

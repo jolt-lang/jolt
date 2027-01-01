@@ -540,7 +540,11 @@
                      (and iface-default-hook (iface-default-hook x method (fx- nargs 1)))
                      (rtag-core-method (jrec-rtag x) method nargs))))
           (jolt-with-mutex jrdesc-ifc-mutex
-            (hashtable-set! t method (cons (cons nargs m) (hashtable-ref t method '()))))
+            (let ((cur (hashtable-ref t method '())))
+              (unless (assv nargs cur)
+                (let ((next (cons (cons nargs m) cur)))
+                  (memory-order-release)
+                  (hashtable-set! t method next)))))
           m))))
 ;; The impl X's type gives METHOD of the protocol PROTO, declared or extended, or #f.
 ;; Kept beside jrec-method's answers, under PROTO, which is no method's name; a
@@ -602,7 +606,11 @@
         (let* ((own (find-method-any-protocol-arity (jrec-rtag x) method nargs))
                (m (or own (and iface-default-hook (iface-default-hook x method (fx- nargs 1))))))
           (jolt-with-mutex jrdesc-ifc-mutex
-            (hashtable-set! t method (cons (cons nargs m) (hashtable-ref t method '()))))
+            (let ((cur (hashtable-ref t method '())))
+              (unless (assv nargs cur)
+                (let ((next (cons (cons nargs m) cur)))
+                  (memory-order-release)
+                  (hashtable-set! t method next)))))
           m))))
 
 ;; A CharSequence is not a collection, but three of RT's entry points name one
@@ -1123,7 +1131,8 @@
 (define (set-jrec-enum-constant-test! f) (set! jrec-enum-constant? f))
 (let ((pred (lambda (x) (and (jrec? x) (not (jrec-enum-constant? x))))))
   (register-pr-str-arm! pred (lambda (x) (jrec-pr x #f)))
-  (register-pr-readable-arm! pred (lambda (x) (jrec-pr x #t))))
+  (register-pr-readable-arm! pred (lambda (x) (jrec-pr x #t)))
+  (register-pr-stream-arm! pred (lambda (p x) (jrec-pr-to! p x (jolt-pr-readable?)))))
 
 ;; only a defrecord is a map (Clojure: a record IS an associative map); a bare
 ;; deftype is not. coll? additionally covers a deftype implementing a collection

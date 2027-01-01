@@ -32,7 +32,7 @@
 ;; new-unit keys no emission reads from an earlier form: counters a build seeds
 ;; per namespace, scratch, and what only inference or the checker reads.
 (define ec-unit-scratch
-  '("gensym-counter" "fresh-counter" "dirty" "body-facts" "escapes" "last-diags" "user-sigs"))
+  '("gensym-counter" "fresh-counter" "dirty" "body-facts" "escapes"))
 ;; keyed by var, so read into that var's row
 (define ec-unit-rows '("fn-summaries" "wp-seeds" "wp-num-seeds"))
 (define ec-unit-names '("direct-link-defined" "direct-link-fns"))
@@ -314,8 +314,9 @@
     (ec-flag! d c)
     (when c (ec-cell! d c))
     (ec-flag! d (hc-seed-ns? ns))
-    (ec-flag! d (var-redefined? ns nm))
+    (ec-flag! d (jolt-truthy? (hc-var-redefined? #f ns nm)))
     (ec-datum! d (hc-protocol-method-var? #f ns nm))
+    (ec-datum! d (hc-type-factory? #f ns nm))
     (ec-datum! d (hc-protocol-call-key #f ns nm 1))
     (for-each (lambda (t) (ec-datum! d (jolt-get (ec-unit-ref s t) fqn jolt-nil))) ec-unit-rows)
     (let ((config (ec-unit-ref s "config")))

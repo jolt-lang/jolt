@@ -962,10 +962,15 @@
       (string-append (substring tag 0 (fx- (string-length tag) (string-length nm) 1)) "/" prefix nm)
       (length args))))
 ;; ->Name of the type whose class is C: it takes the fields and nothing else.
+;; Remembered by tag so host-contract.ss hc-type-factory? tells a type's own
+;; factory from a later (defn ->Name ..) over it.
+(define type-factories-tbl (make-hashtable string-hash string=?))
 (define (deftype-factory c)
-  (let ((tag (jclass-name c)))
-    (type-ctor (hashtable-ref chez-tag-desc tag #f) (hashtable-ref chez-record-prim-tbl tag #f)
-               (lambda (args) (type-factory-arity-error tag "->" args)))))
+  (let* ((tag (jclass-name c))
+         (f (type-ctor (hashtable-ref chez-tag-desc tag #f) (hashtable-ref chez-record-prim-tbl tag #f)
+                       (lambda (args) (type-factory-arity-error tag "->" args)))))
+    (jolt-with-mutex rec-tbl-mu (hashtable-set! type-factories-tbl tag f))
+    f))
 ;; make-deftype-class is what the deftype macro calls: the type's class, which its name
 ;; holds. make-deftype-ctor makes the same type and answers its constructor, which is
 ;; what the macro called when the name held that: a seed minted then, as stage0 may be,
@@ -1854,8 +1859,11 @@
           (when (string=? proto "clojure.core.protocols/InternalReduce") (set! reduce-internal-ext? #t))
           (set! jolt-reduce-ext coll-reduce-ext)))
        ;; after the flags above, which a verdict is made from
-       (set! coll-reduce-verdicts (make-vector reduce-kinds #f))
-       (set! kv-reduce-verdicts (make-vector reduce-kinds #f))))))
+       (let ((cv (make-vector reduce-kinds #f))
+             (kv (make-vector reduce-kinds #f)))
+         (when jolt-mt? (memory-order-release))
+         (set! coll-reduce-verdicts cv)
+         (set! kv-reduce-verdicts kv))))))
 (def-var! "clojure.core" "__core-reduce-impls-done!"
   (lambda () (set! reduce-core-loading? #f) jolt-nil))
 ;; The impl of PROTO's METHOD to weigh for V: the one V's own type or reify gives,

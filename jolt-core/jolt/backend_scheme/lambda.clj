@@ -9,10 +9,11 @@
             [jolt.analyzer.tree :as tree]
             [jolt.ir :as ir :refer [reduce-ir-children]]
             [jolt.backend-scheme.session
-             :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
+             :refer [*array-vecs* *self-recs* *proven-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?* site-entry
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
-                     debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames? var-cache?]]
+                     debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames? unsafe-prefix var-cache? with-shadowed]]
+            [jolt.backend-scheme.calls :refer [flonum-node?]]
             [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* *fn-pool* emit-in-fn-pool hoist-const
                                                hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses captures-read]]
@@ -85,6 +86,7 @@
   (let [op (:op node)]
     (cond
       (or (= op :let) (= op :loop)) (some (fn [b] (= p (nth b 0))) (:bindings node))
+      (= op :let-values) (some (fn [q] (= p q)) (:names node))
       (= op :fn) (or (= p (:name node))
                      (some (fn [a] (or (some (fn [q] (= p q)) (:params a)) (= p (:rest a))))
                            (:arities node)))
@@ -295,6 +297,9 @@
 
 (defn- emit-fn-clauses [emit arities self site frame once-clears self-wrap]
   (binding [*known-procs* (if self (assoc *known-procs* self site) *known-procs*)
+            *array-vecs* (if self (dissoc *array-vecs* self) *array-vecs*)
+            *self-recs* (if self (dissoc *self-recs* self) *self-recs*)
+            *proven-recs* (if self (dissoc *proven-recs* self) *proven-recs*)
             *once-clears* once-clears
             *trace-site* site
             *trace-frame* frame
@@ -309,7 +314,10 @@
             *letrec-binders* #{}
             *fnsrc-def-init?* false
             *in-fn?* true]
-    (mapv (fn [a] (emit-site-clause emit a)) arities)))
+    (mapv (fn [a]
+            (with-shadowed (cond-> (:params a) (:rest a) (conj (:rest a)))
+              #(emit-site-clause emit a)))
+          arities)))
 
 ;; the self-calls' placeholder head, now that the body is known (*self-wrap*)
 (defn- fill-self-wrap [clauses self-wrap]
@@ -640,7 +648,7 @@
       (bind-named-fn node lambda qname fnsrc-nm src-ns (when reg-here? variadic-fixed) me)
       ;; a bare anonymous variadic fn still needs a binding to register through;
       ;; nothing maps its frame, so a fresh label costs no backtrace fidelity.
-      (bind-anon-fn node lambda qname fnsrc-nm src-ns variadic-fixed
+      (bind-anon-fn node lambda qname fnsrc-nm src-ns (when reg-here? variadic-fixed)
                     (when reg-here? (fresh-label "fnvar"))))))
 
 ;; The specializer owner a literal's body emits under (session *psite-owner*).
@@ -747,7 +755,7 @@
   (let [methods (mapv #(update % :arities (fn [as] (mapv reify-arity as))) methods)
         names (vec (sort (into #{} (mapcat :captures) (mapcat :arities methods))))
         index (zipmap names (range))
-        procs (binding [*array-vecs* {} *self-recs* {} *known-procs* {} *defn-self* nil
+        procs (binding [*array-vecs* {} *self-recs* {} *proven-recs* {} *known-procs* {} *defn-self* nil
                         *letrec-binders* #{} *psite-owner* :none *fnsrc-def-init?* false
                         *sentinel-catches* {} *step-variant* nil]
                 (mapv (fn [m]
@@ -780,3 +788,61 @@
                                         (every? #(seq (:params %)) (:arities m))))
                            methods))
           (emit-reify-site emit (emit shape) methods))))))
+
+;; The casts the :coerce arm lowers on a proven double, each with the suffix
+;; of its window constants (converters.ss: jolt-cast-lo-<s> / jolt-cast-hi-<s>).
+;; The unchecked casts share the checked ones' windows: inside the window the
+;; two agree, and outside it the helper does the saturating. The same seven
+;; strings as jolt.passes.numeric's lowered-cast-fns.
+(def ^:private cast-window-suffix
+  {"jolt-long-cast" "long" "jolt-unchecked-long" "long"
+   "jolt-int-cast" "int" "jolt-unchecked-int" "int"
+   "jolt-short-cast" "short" "jolt-byte-cast" "byte" "jolt-char" "char"})
+
+;; What a cast of a value the JVM holds primitive (:prim-arg) calls, where RT's
+;; primitive overload differs from its Object one (converters.ss): the double's and
+;; the float's for the checked integer casts and char, the long's for float. The
+;; unchecked casts have no check to differ on.
+(def ^:private cast-prim-entry
+  {"jolt-byte-cast" "jolt-byte-cast-prim" "jolt-short-cast" "jolt-short-cast-prim"
+   "jolt-int-cast" "jolt-int-cast-prim" "jolt-long-cast" "jolt-long-cast-prim"
+   "jolt-char" "jolt-char-prim" "jolt-float" "jolt-float-prim"})
+(defn- cast-entry [node]
+  (if (:prim-arg node)
+    (get cast-prim-entry (:cast-fn node) (:cast-fn node))
+    (:cast-fn node)))
+
+;; A coercion the inference placed at a typed boundary.
+(defn emit-coerce-node [emit node]
+  (let [e (emit (:expr node))]
+    (cond
+      (and (:fl-arg node) (contains? cast-window-suffix (:cast-fn node)))
+      (let [t (fresh-label "_fa$")
+            s (get cast-window-suffix (:cast-fn node))
+            lane (str "(flonum->fixnum " t ")")]
+        (str "(let ((" t " " e "))"
+             " (if (and (" (unsafe-prefix) "fl>=? " t " jolt-cast-lo-" s ")"
+             " (" (unsafe-prefix) "fl<=? " t " jolt-cast-hi-" s "))"
+             " " (if (= "jolt-char" (:cast-fn node)) (str "(integer->char " lane ")") lane)
+             " (" (cast-entry node) " " t ")))"))
+      ;; (long x) and (unchecked-long x) both hand a fixnum back
+      ;; unchanged, and a fixnum is what a loop counter or a char code
+      ;; point is: test it here so the common case is a type check,
+      ;; not a call. The helper still owns every other operand.
+      (contains? #{"jolt-long-cast" "jolt-unchecked-long"} (:cast-fn node))
+      (let [t (fresh-label "_lc$")]
+        (str "(let ((" t " " e ")) (if (fixnum? " t ") " t " (" (cast-entry node) " " t ")))"))
+      ;; (double x) hands a flonum back unchanged: the same type check first.
+      ;; It is also the cast on each arithmetic use of a ^double let/loop local
+      ;; (jolt.passes.numeric dcast-args), where the value usually is one.
+      (= "jolt-double" (:cast-fn node))
+      (let [t (fresh-label "_dc$")]
+        (str "(let ((" t " " e ")) (if (flonum? " t ") " t " (jolt-double " t ")))"))
+      ;; a float cast whose value an fl op takes (:fl-unbox, numeric
+      ;; pass) hands it the double it widens to, never building the jfloat
+      (and (:fl-unbox node) (contains? #{"jolt-float" "jolt-unchecked-float"} (:cast-fn node)))
+      (str "(" (cast-entry node) "->flonum " e ")")
+      (:cast-fn node) (str "(" (cast-entry node) " " e ")")
+      (= :double (:kind node)) (if (flonum-node? (:expr node)) e (emit-nhint-coerce :double e))
+      (= :long (:kind node)) (emit-nhint-coerce :long e (boolean (:return? node)))
+      :else e)))

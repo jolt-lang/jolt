@@ -1183,6 +1183,77 @@
       (jolt-str-join-comma (jolt-limited-list-strs entry-strs))
       "}")))
 
+(define (jrec-coll-pr-to! p r shape readable?)
+  (cond
+    ((and (memq shape '(jmap jvec jlist jset))
+          (not (jolt-pr-readable?)))
+     (put-string p (jolt-object-repr r readable?)))
+    ((jolt-print-hash?) (put-string p "#"))
+    (else
+     (with-deeper-print
+       (case shape
+         ((jmap)
+          (pr-entries-to!*
+            p
+            (jolt-seq (record-method-dispatch r "entrySet" jolt-nil))
+            #f))
+         ((map) (pr-entries-to!* p (jolt-seq r) #f))
+         ((seq jlist) (pr-elements-to! p (jolt-seq r) "(" ")"))
+         ((vec jvec) (pr-elements-to! p (jolt-seq r) "[" "]"))
+         (else (pr-elements-to! p (jolt-seq r) "#{" "}")))))))
+
+(define (jrec-field-ext-to! p ps start lim)
+  (let loop ((ps ps) (i start))
+    (cond
+      ((null? ps))
+      ((pr-past-limit? lim i)
+       (unless (fx=? i 0) (put-string p ", "))
+       (put-string p "..."))
+      (else
+       (unless (fx=? i 0) (put-string p ", "))
+       (pr-to! p (caar ps))
+       (put-string p " ")
+       (pr-to! p (cdar ps))
+       (loop (cdr ps) (fx+ i 1))))))
+
+(define (jrec-field-pr-to! p r)
+  (put-string p "#")
+  (put-string p (jch-jvm-spelling (jrec-tag r)))
+  (if (jolt-print-hash?)
+      (put-string p "#")
+      (with-deeper-print
+        (let* ((fkeys (jrdesc-fkeys (jrec-desc r)))
+               (n (vector-length fkeys))
+               (lim (jolt-print-length)))
+          (put-string p "{")
+          (let loop ((i 0))
+            (cond
+              ((fx=? i n)
+               (let ((ext (jrec-ext r)))
+                 (unless (jolt-nil? ext)
+                   (jrec-field-ext-to! p (jrec-ext-pairs ext) i lim))))
+              ((pr-past-limit? lim i)
+               (unless (fx=? i 0) (put-string p ", "))
+               (put-string p "..."))
+              (else
+               (unless (fx=? i 0) (put-string p ", "))
+               (pr-to! p (vector-ref fkeys i))
+               (put-string p " ")
+               (pr-to! p (jrec-field-ref r i))
+               (loop (fx+ i 1)))))
+          (put-string p "}")))))
+
+(define (jrec-pr-to! p r readable?)
+  (cond
+    ((jrec-coll-print-shape r) =>
+     (lambda (shape) (jrec-coll-pr-to! p r shape readable?)))
+    ((or (jrec-record? r)
+         (not (hashtable-ref chez-deftype-tag-set (jrec-tag r) #f)))
+     (jrec-field-pr-to! p r))
+    ((rec-coll-method r "deref")
+     (deref-print-to! p r jrec-deref-print-state readable?))
+    (else (put-string p (jolt-object-repr r readable?)))))
+
 (define-record-type jreify
   (fields methods protos delegate (mutable cname) meta layout
     env)
@@ -1641,10 +1712,11 @@
                      (rtag-core-method (jrec-rtag x) method nargs))))
           (jolt-with-mutex
             jrdesc-ifc-mutex
-            (hashtable-set!
-              t
-              method
-              (cons (cons nargs m) (hashtable-ref t method '()))))
+            (let ((cur (hashtable-ref t method '())))
+              (unless (assv nargs cur)
+                (let ((next (cons (cons nargs m) cur)))
+                  (memory-order-release)
+                  (hashtable-set! t method next)))))
           m))))
 
 (define (jrec-proto-method x proto method)
@@ -1707,10 +1779,11 @@
                            (iface-default-hook x method (fx- nargs 1))))))
           (jolt-with-mutex
             jrdesc-ifc-mutex
-            (hashtable-set!
-              t
-              method
-              (cons (cons nargs m) (hashtable-ref t method '()))))
+            (let ((cur (hashtable-ref t method '())))
+              (unless (assv nargs cur)
+                (let ((next (cons (cons nargs m) cur)))
+                  (memory-order-release)
+                  (hashtable-set! t method next)))))
           m))))
 
 (define (own-charseq? x)
@@ -2322,9 +2395,10 @@
 (let ((pred (lambda (x)
               (and (jrec? x) (not (jrec-enum-constant? x))))))
   (register-pr-str-arm! pred (lambda (x) (jrec-pr x #f)))
-  (register-pr-readable-arm!
+  (register-pr-readable-arm! pred (lambda (x) (jrec-pr x #t)))
+  (register-pr-stream-arm!
     pred
-    (lambda (x) (jrec-pr x #t))))
+    (lambda (p x) (jrec-pr-to! p x (jolt-pr-readable?)))))
 
 (register-map-pred-arm! jrec-maplike?)
 
@@ -3158,12 +3232,19 @@
         nm)
       (length args))))
 
+(define type-factories-tbl
+  (make-hashtable string-hash string=?))
+
 (define (deftype-factory c)
-  (let ((tag (jclass-name c)))
-    (type-ctor
-      (hashtable-ref chez-tag-desc tag #f)
-      (hashtable-ref chez-record-prim-tbl tag #f)
-      (lambda (args) (type-factory-arity-error tag "->" args)))))
+  (let* ((tag (jclass-name c))
+         (f (type-ctor
+              (hashtable-ref chez-tag-desc tag #f)
+              (hashtable-ref chez-record-prim-tbl tag #f)
+              (lambda (args) (type-factory-arity-error tag "->" args)))))
+    (jolt-with-mutex
+      rec-tbl-mu
+      (hashtable-set! type-factories-tbl tag f))
+    f))
 
 (define (make-deftype-class . args)
   (jolt-class-for (apply define-deftype! args)))
@@ -4160,8 +4241,11 @@
                   "clojure.core.protocols/InternalReduce")
             (set! reduce-internal-ext? #t))
           (set! jolt-reduce-ext coll-reduce-ext)))
-       (set! coll-reduce-verdicts (make-vector reduce-kinds #f))
-       (set! kv-reduce-verdicts (make-vector reduce-kinds #f))))))
+       (let ((cv (make-vector reduce-kinds #f))
+             (kv (make-vector reduce-kinds #f)))
+         (when jolt-mt? (memory-order-release))
+         (set! coll-reduce-verdicts cv)
+         (set! kv-reduce-verdicts kv))))))
 
 (def-var!
   "clojure.core"
@@ -6841,17 +6925,20 @@
                     shape
                     (reify-shape-layout shape))))
     (unless (vector-ref layout 3)
-      (for-each
-        (lambda (m fn)
+      (jolt-with-mutex
+        reify-shape-mu
+        (unless (vector-ref layout 3)
           (for-each
-            (lambda (p)
-              (protocol-impl-hook p m fn)
-              (note-reduce-impl! #f p fn))
-            (vector-ref layout 1)))
-        (vector-ref layout 4)
-        fns)
-      (memory-order-release)
-      (vector-set! layout 3 #t))
+            (lambda (m fn)
+              (for-each
+                (lambda (p)
+                  (protocol-impl-hook p m fn)
+                  (note-reduce-impl! #f p fn))
+                (vector-ref layout 1)))
+            (vector-ref layout 4)
+            fns)
+          (memory-order-release)
+          (vector-set! layout 3 #t))))
     (make-jreify (cons (vector-ref layout 0) (list->vector fns))
       (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil #f
       #f)))
@@ -6872,19 +6959,22 @@
     clayout))
 
 (define (reify-note-impls! layout)
-  (let ((fns (cdr (vector-ref layout 5)))
-        (protos (vector-ref layout 1)))
-    (let loop ((ns (vector-ref layout 4)) (i 0))
-      (unless (null? ns)
-        (let ((m (car ns)) (fn (vector-ref fns i)))
-          (for-each
-            (lambda (p)
-              (protocol-impl-hook p m fn)
-              (note-reduce-impl! #f p fn))
-            protos))
-        (loop (cdr ns) (fx+ i 1)))))
-  (memory-order-release)
-  (vector-set! layout 3 #t))
+  (jolt-with-mutex
+    reify-shape-mu
+    (unless (vector-ref layout 3)
+      (let ((fns (cdr (vector-ref layout 5)))
+            (protos (vector-ref layout 1)))
+        (let loop ((ns (vector-ref layout 4)) (i 0))
+          (unless (null? ns)
+            (let ((m (car ns)) (fn (vector-ref fns i)))
+              (for-each
+                (lambda (p)
+                  (protocol-impl-hook p m fn)
+                  (note-reduce-impl! #f p fn))
+                protos))
+            (loop (cdr ns) (fx+ i 1)))))
+      (memory-order-release)
+      (vector-set! layout 3 #t))))
 
 (define (make-reified-closed layout env)
   (unless (vector-ref layout 3) (reify-note-impls! layout))
@@ -6969,6 +7059,15 @@
 (register-pr-readable-arm!
   reify-print-shape
   (lambda (x) (jrec-coll-pr x (reify-print-shape x) #t)))
+
+(register-pr-stream-arm!
+  reify-print-shape
+  (lambda (p x)
+    (jrec-coll-pr-to!
+      p
+      x
+      (reify-print-shape x)
+      (jolt-pr-readable?))))
 
 (register-count-arm!
   (lambda (x)
@@ -7160,9 +7259,12 @@
            reify-satisfies-mu
            (let ((t (or (hashtable-ref reify-satisfies-memo protos #f)
                         (let ((t (make-weak-eq-hashtable)))
+                          (memory-order-release)
                           (hashtable-set! reify-satisfies-memo protos t)
-                          t))))
-             (hashtable-set! t pn-str (cons epoch ans))))
+                          t)))
+                 (cell (cons epoch ans)))
+             (memory-order-release)
+             (hashtable-set! t pn-str cell)))
          ans)))))
 
 (define (jolt-satisfies-walk obj pn-str)

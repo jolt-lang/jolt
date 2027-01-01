@@ -665,7 +665,7 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
   (cond ((and (number? v) (exact? v) (integer? v)) (i32 v))
         ((and (flonum? v) (finite? v)) (i32 (exact (truncate v))))
         (else v)))
-(define (call-declared-hash m x) (declared-hash-int (jolt-invoke m x)))
+(define (call-declared-hash m x) (hasheq-may-disagree!) (declared-hash-int (jolt-invoke m x)))
 
 ;; A record no eq arm claims is = only to itself, so it hashes by identity (see
 ;; the Chez file). Here a record is a vector tagged with its registered type id

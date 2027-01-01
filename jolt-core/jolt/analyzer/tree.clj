@@ -224,7 +224,7 @@
 ;; uses _ for both its &form and &env slots, so its param list is (_ _ …)); the
 ;; body binds the LAST occurrence. Chez rejects duplicate formals, so rename every
 ;; earlier duplicate to a fresh name (GEN-NAME, the analyzer's) — it is shadowed and unreferenceable.
-(defn uniquify-params [names gen-name]
+(defn- uniquify-params [names gen-name]
   (let [n (count names)]
     (loop [i 0 out []]
       (if (< i n)
@@ -252,6 +252,10 @@
               (vec (mapcat (fn [b v [_ init]] (if (identical? b v) [b init] [v init b v]))
                            binders vars (partition 2 bvec)))
               (list* (first items) (vec (mapcat (fn [v] [v v]) vars)) (drop 2 items)))))))
+
+(defn uniquify-arity [raw rst gen-name]
+  (let [u (uniquify-params (cond-> raw rst (conj rst)) gen-name)]
+    (if rst (subvec u 0 (dec (count u))) u)))
 
 ;; ---- defmacro arities (analyzer analyze-defmacro, defmacro-expansion) -------
 ;; The JVM's macro calling convention: an expander fn's parameters are

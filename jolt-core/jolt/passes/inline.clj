@@ -8,8 +8,9 @@
                                     thread-bindings hoistable-let?]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.facts :as facts]
-            [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
-            [jolt.passes.transducers :as transducers]))
+            [jolt.passes.fold :refer [boxed-answer scalar-const? kw-callee? get-callee?]]
+            [jolt.passes.transducers :as transducers]
+            [jolt.passes.types.records :refer [factory-shape]]))
 
 ;; ---------------------------------------------------------------------------
 ;; Shared state on the current compilation unit: the fixpoint `dirty` flag the
@@ -584,17 +585,6 @@
                            (conj binds [f a])))))
         [env binds]))))
 
-;; A fn that declares no primitive return answers an Object on the JVM, whatever its
-;; body computes, so (/ (f 1) 0) raises where f answers 1.0. The mark is an untyped
-;; param's (bind-args), and goes on the nodes the body can answer with: a fold may
-;; take the let or the branch around one away.
-(defn- boxed-answer [node]
-  (case (get node :op)
-    :let (update node :body boxed-answer)
-    :do (update node :ret boxed-answer)
-    :if (assoc node :then (boxed-answer (get node :then)) :else (boxed-answer (get node :else)))
-    (assoc node :boxed-param true)))
-
 (defn- splice-parts
   "Splice callee f's stashed body at the :invoke node: [body binds env], the
   alpha-renamed body, the let bindings of the args that cannot be
@@ -710,12 +700,13 @@
   "node is an :invoke whose children are already inlined. If its :fn is a var
   with a stashed, in-budget, arity-matching inline body, return the spliced
   let; else node. In the open world (jolt.host/guarded-inline?) the splice is
-  guarded, and only a stash that carries a token can take one."
+  guarded, and only a stash that carries a token can take one. A var the program
+  holds (:held) is called: a copy would outlive the fn it was taken from."
   [node ctx]
   (let [f (get node :fn)
         ;; the stash first: most call sites have none, and it is one table
         ;; read where the protocol question takes a lock
-        stash (when (and (= :var (get f :op)) (not (get node :no-inline)))
+        stash (when (and (= :var (get f :op)) (not (get f :held)) (not (get node :no-inline)))
                 (let [st (inline-ir ctx (get f :ns) (get f :name))]
                   ;; a protocol method's var holds defprotocol's generic
                   ;; dispatcher, a plain one-arity fn; the back end calls it
@@ -831,7 +822,7 @@
   (let [op (get f :op)]
     (cond
       (kw-callee? f) true
-      (= op :var) (and (= "clojure.core" (get f :ns)) (contains? pure-fns (get f :name)))
+      (= op :var) (contains? pure-fns (ir/core-callee f))
       (= op :host) (contains? pure-fns (get f :name))
       :else false)))
 
@@ -874,7 +865,7 @@
   (let [op (get f :op)]
     (cond
       (kw-callee? f) true
-      (= op :var) (and (= "clojure.core" (get f :ns)) (contains? total-fns (get f :name)))
+      (= op :var) (contains? total-fns (ir/core-callee f))
       (= op :host) (contains? total-fns (get f :name))
       :else false)))
 
@@ -1073,10 +1064,7 @@
   (if (= :invoke (get node :op))
     (let [f (get node :fn)]
       (if (= :var (get f :op))
-        (let [rs (get (rec-shapes) (str (get f :ns) "/" (get f :name)))]
-          (if (and rs (= (count (get rs :fields)) (count (get node :args))))
-            rs
-            nil))
+        (factory-shape (rec-shapes) f (count (get node :args)))
         nil))
     nil))
 

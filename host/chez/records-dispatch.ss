@@ -2239,15 +2239,17 @@
   (let ((layout (if (vector? shape) shape (reify-shape-layout shape))))
     ;; every instance from a site runs the same method code, so the first one
     ;; tells protocol-impl-hook (protocols.ss) and the rest pay one slot read.
-    ;; Unlocked: two threads racing here tell it the same names twice. The flag
-    ;; goes up last: raised first, a racing thread could reduce an instance before
-    ;; its type was noted.
+    ;; Serialized on reify-shape-mu with double-check; the flag goes up last
+    ;; behind a release fence so a racing thread never reduces an instance
+    ;; before its type is noted.
     (unless (vector-ref layout 3)
-      (for-each (lambda (m fn)
-                  (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) (vector-ref layout 1)))
-                (vector-ref layout 4) fns)
-      (memory-order-release)
-      (vector-set! layout 3 #t))
+      (jolt-with-mutex reify-shape-mu
+        (unless (vector-ref layout 3)
+          (for-each (lambda (m fn)
+                      (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) (vector-ref layout 1)))
+                    (vector-ref layout 4) fns)
+          (memory-order-release)
+          (vector-set! layout 3 #t))))
     (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil #f #f)))
 
 ;; Closed-method reify site: methods are compiled once at load time (reading
@@ -2266,16 +2268,18 @@
     clayout))
 
 (define (reify-note-impls! layout)
-  (let ((fns (cdr (vector-ref layout 5)))
-        (protos (vector-ref layout 1)))
-    (let loop ((ns (vector-ref layout 4)) (i 0))
-      (unless (null? ns)
-        (let ((m (car ns)) (fn (vector-ref fns i)))
-          (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) protos))
-        (loop (cdr ns) (fx+ i 1)))))
-  ;; last, as in make-reified-at
-  (memory-order-release)
-  (vector-set! layout 3 #t))
+  (jolt-with-mutex reify-shape-mu
+    (unless (vector-ref layout 3)
+      (let ((fns (cdr (vector-ref layout 5)))
+            (protos (vector-ref layout 1)))
+        (let loop ((ns (vector-ref layout 4)) (i 0))
+          (unless (null? ns)
+            (let ((m (car ns)) (fn (vector-ref fns i)))
+              (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) protos))
+            (loop (cdr ns) (fx+ i 1)))))
+      ;; last, as in make-reified-at
+      (memory-order-release)
+      (vector-set! layout 3 #t))))
 
 (define (make-reified-closed layout env)
   (unless (vector-ref layout 3) (reify-note-impls! layout))
@@ -2356,6 +2360,8 @@
   (and (jreify? x) (coll-print-shape (lambda (iface) (reify-isa? x iface)))))
 (register-pr-str-arm! reify-print-shape (lambda (x) (jrec-coll-pr x (reify-print-shape x) #f)))
 (register-pr-readable-arm! reify-print-shape (lambda (x) (jrec-coll-pr x (reify-print-shape x) #t)))
+(register-pr-stream-arm! reify-print-shape
+  (lambda (p x) (jrec-coll-pr-to! p x (reify-print-shape x) (jolt-pr-readable?))))
 ;; RT.count asks a Counted for its count, and a reify or proxy that is one answers
 ;; for itself, as a deftype does through jolt-count-base. post-prelude.ss's last arm
 ;; counts any other IPersistentCollection by walking its seq.
@@ -2541,9 +2547,12 @@
           (jolt-with-mutex reify-satisfies-mu
             (let ((t (or (hashtable-ref reify-satisfies-memo protos #f)
                          (let ((t (make-weak-eq-hashtable)))
+                           (memory-order-release)
                            (hashtable-set! reify-satisfies-memo protos t)
-                           t))))
-              (hashtable-set! t pn-str (cons epoch ans))))
+                           t)))
+                  (cell (cons epoch ans)))
+              (memory-order-release)
+              (hashtable-set! t pn-str cell)))
           ans)))))
 (define (jolt-satisfies-walk obj pn-str)
     (or

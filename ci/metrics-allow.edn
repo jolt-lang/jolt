@@ -132,4 +132,8 @@
   {:path "test/chez/ondemand/punt-macro-expand-once.clj" :rule :inline-def :count 1
    :why "fixture: a def as a macro's argument, expanded once when the form around it punts"}
   {:path "test/chez/ondemand/recur-hidden-or-invalid.clj" :rule :loop-without-recur :count 1
-   :why "fixture: the loop's recur is behind a macro, which is the case it tests"}]}
+   :why "fixture: the loop's recur is behind a macro, which is the case it tests"}
+  {:path "test/chez/redefs-app/src/app/by_value.clj" :rule :inline-def :count 1
+   :why "fixture: a var named only by the value of a nested def, which a redefinition still has to reach"}
+  {:path "test/chez/redefs-app/src/app/core.clj" :rule :str-accumulation :count 1
+   :why "fixture: the string loop the compiler gives a builder, which must see a replaced str"}]}
