@@ -6356,8 +6356,8 @@
 (define sr-sun-provider (make-security-provider "SUN" "21" "SUN (DSA key/parameter generation; DSA signing; SHA-1, MD5 digests; SecureRandom)"))
 (define sr-mscapi-provider (make-security-provider "SunMSCAPI" "21" "Sun's Microsoft Crypto API provider"))
 (register-jutil-coll! "security-provider" 'map (lambda (self) '()))
-(register-get-arm! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "security-provider")))
-                   (lambda (x k d) d))
+(register-get-arm-last! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "security-provider")))
+                        (lambda (x k d) d))
 (register-host-methods! "securerandom"
   (list
     (cons "getAlgorithm" (lambda (self) (jhost-state self)))
