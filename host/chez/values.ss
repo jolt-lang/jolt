@@ -705,6 +705,11 @@
       (make-symbol-t (intern-symbol-string ns) name meta #f #f)))
 (define (jolt-symbol ns name) (make-symbol-t/pooled ns name jolt-nil))
 (define (jolt-symbol/meta ns name meta) (make-symbol-t/pooled ns name meta))
+;; jolt-symbol of strings cut from a text just now, as the reader makes them: the front
+;; cache knows a string by identity, and has never seen these. NS is #f or a string.
+(define (jolt-symbol/cut ns name)
+  (let ((nc (intern-symbol-cell-slow name)))
+    (make-symbol-t (and ns (symstr-str (intern-symbol-cell-slow ns))) (symstr-str nc) jolt-nil #f nc)))
 ;; A symbol clojure.core/symbol builds at run time from strings (#1713). Its
 ;; strings are NOT pooled. The JVM's Symbol.intern does not .intern() them
 ;; either: only a class file's literals are interned, so (identical? (name

@@ -42,9 +42,11 @@
 (define char-reader-tag "char-reader")
 (define char-writer-tag "char-writer")
 (define reader-adapter-tag "reader-adapter")
+(define string-reader-tag "string-reader")
 (define print-stream-tag "print-stream")
 (define io-stream-tags
-  (list in-stream-tag out-stream-tag char-reader-tag char-writer-tag reader-adapter-tag print-stream-tag))
+  (list in-stream-tag out-stream-tag char-reader-tag char-writer-tag reader-adapter-tag string-reader-tag
+        pushback-reader-tag line-numbering-pushback-reader-tag print-stream-tag))
 (define (io-stream-tag tag) (let ((known (member tag io-stream-tags))) (if known (car known) tag)))
 (define (in-stream? x) (and (jstream? x) (eq? (jhost-tag x) in-stream-tag)))
 (define (out-stream? x) (and (jstream? x) (eq? (jhost-tag x) out-stream-tag)))

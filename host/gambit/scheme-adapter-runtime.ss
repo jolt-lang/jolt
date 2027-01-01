@@ -27,11 +27,12 @@
 ;;            ports exist but the demo scope does not ship a process tier).
 
 ;; ---- parameters: what a new thread starts with -------------------------------
-;; The Chez adapter's three constructors: a value of its own for each thread that a
-;; new one starts at START, a value a new one takes from its creator, and one value
-;; for all threads. A new Gambit thread shares its creator's cells, so the last two
-;; are plain parameters here, and the first is one that sa-call-with-adopted-thread
-;; gives a new thread a cell for.
+;; The Chez adapter's four constructors: a value of its own for each thread that a
+;; new one starts at START, the same for one that is bound often, a value a new one
+;; takes from its creator, and one value for all threads. A new Gambit thread shares
+;; its creator's cells, so the last two are plain parameters here, and the first is
+;; one that sa-call-with-adopted-thread gives a new thread a cell for. The second is
+;; the first: parameterize takes only a parameter here, and no lock.
 (define sa-fresh-parameters (box '()))   ; ((parameter . start) ...), newest first
 (define sa-make-fresh-parameter
   (case-lambda
@@ -40,6 +41,7 @@
      (let ((p (make-parameter v)))
        (set-box! sa-fresh-parameters (cons (cons p start) (unbox sa-fresh-parameters)))
        p))))
+(define (sa-make-fresh-cell v) (sa-make-fresh-parameter v))
 (define-syntax sa-make-inherited-parameter
   (syntax-rules () ((_ v why) (make-parameter v))))
 (define-syntax sa-make-process-parameter

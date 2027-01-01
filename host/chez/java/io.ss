@@ -2977,8 +2977,7 @@
 ;; are string-backed, so take the remaining text in one substring when the shape
 ;; allows and keep the dispatch loop for everything else (a char-reader over a
 ;; Chez port, a library's own reader shim).
-(define (string-reader-jhost? x)
-  (and (jhost? x) (string=? (jhost-tag x) "string-reader")))
+(define (string-reader-jhost? x) (and (jhost? x) (eq? (jhost-tag x) string-reader-tag)))
 
 ;; the code units already pushed back, in the order a read would hand them out
 (define (pbr-pushed-string r)
@@ -3104,9 +3103,7 @@
     (else (drain-reader-by-dispatch r))))
 
 (define (reader-jhost? x)
-  (and (jhost? x)
-       (or (string=? (jhost-tag x) "string-reader")
-           (pushback-reader-tag? (jhost-tag x)))))
+  (or (string-reader-jhost? x) (pushback-reader-jhost? x)))
 
 ;; Refill a host reader so subsequent read/slurp see `s` (the unconsumed tail).
 (define (reader-refill! r s)

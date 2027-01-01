@@ -52,9 +52,16 @@
 ;; is false for it), so it's a valid symbol constituent after the first char:
 ;; inc'/+'/foo' read as single symbols. A LEADING ' still dispatches as quote
 ;; (handled before token reading begins). Omit it from the terminator set.
+;; Asked of every character of a token, so ASCII has a table.
+(define rdr-ascii-terminators
+  (let ((t (make-vector 128 #f)))
+    (do ((n 0 (fx+ n 1))) ((fx=? n 128) t)
+      (let ((c (integer->char n)))
+        (when (or (rdr-ws? c) (memv c '(#\( #\) #\[ #\] #\{ #\} #\" #\; #\@ #\^ #\` #\~ #\\)))
+          (vector-set! t n #t))))))
 (define (rdr-terminator? c)
-  (or (rdr-ws? c)
-      (memv c '(#\( #\) #\[ #\] #\{ #\} #\" #\; #\@ #\^ #\` #\~ #\\))))
+  (let ((n (char->integer c)))
+    (if (fx<? n 128) (vector-ref rdr-ascii-terminators n) (rdr-ws? c))))
 
 ;; @ ` ~ end a token above because they are reader MACRO characters in source.
 ;; EDN has no macros for them at all, and Clojure's EdnReader goes further: they
@@ -88,13 +95,13 @@
 ;; Advance past whitespace, commas, and ;-to-end-of-line comments.
 ;; What the read under way is of: #f for source text, #t for data, or, for data off a
 ;; stream and for clojure.edn, an origin (rdr-make-origin), which carries whatever else
-;; such a read needs: a read loop pays for a thread parameter's binding per form, so one
-;; has to do.
-;; Thread parameters, this and the two below: a plain parameter is one value
-;; shared by every thread, so an edn read on one thread put every other
-;; thread's reader into edn mode for its duration, and a #$ interpolation
-;; dropped the positions off the lists another thread was loading just then.
-(define rdr-data-read (sa-make-fresh-parameter #f))
+;; such a read needs: a read loop pays for the binding per form, so one has to do, and
+;; that one is a cell.
+;; A value per thread, this and the two below: with one value shared by every
+;; thread an edn read on one put every other thread's reader into edn mode for
+;; its duration, and a #$ interpolation dropped the positions off the lists
+;; another thread was loading just then.
+(define rdr-data-read (sa-make-fresh-cell #f))
 ;; EDN strict mode (clojure.edn): auto-resolved keywords are invalid. What is here is how
 ;; a tagged element is made, a procedure of its tag's symbol and the element.
 (define (rdr-edn-mode) (let ((o (rdr-data-read))) (and (vector? o) (vector-ref o 13))))
@@ -749,7 +756,10 @@
          (let-values (((ns name) (rdr-sym-parts tok)))
            (when (and ns (rdr-digit-name? tok) (not (rdr-array-name? tok)))
              (rdr-invalid-token s i tok))
-           (jolt-symbol ns name)))))))
+           (when (and (char=? (string-ref tok 0) #\%) (rdr-anon-discards) (not (rdr-pct-index tok)))
+             (rdr-error-class s i "java.lang.IllegalStateException" (keyword "read" "invalid-syntax")
+                              "arg literal must be %, %& or %integer"))
+           (jolt-symbol/cut ns name)))))))
 ;; Component/N, one digit from 1, is the class of an array to every reader but edn's.
 (define (rdr-array-name? t)
   (let ((n (string-length t)))
@@ -1129,8 +1139,11 @@
        ;; clojure.edn's reader stamps none, off a line-numbering reader too
        (or (not (rdr-data-read)) (and (rdr-numbering) (not (rdr-edn-mode))) (rdr-data-pos))
        #t))
-(define (rdr-call-as-data thunk)
-  (parameterize ((rdr-data-read #t)) (thunk)))
+(define (rdr-call-as-data thunk) (rdr-reading #t thunk))
+;; THUNK with DATA for rdr-data-read: a parameterize, which costs twice this.
+(define (rdr-reading data thunk)
+  (let ((outer (rdr-data-read)))
+    (dynamic-wind (lambda () (rdr-data-read data)) thunk (lambda () (rdr-data-read outer)))))
 ;; Run THUNK, code of the program's that a read calls: a #= form, the reader of a tag,
 ;; the constructor of a record. No read is under way for that code, nor for a thread it
 ;; starts, so what it reads or loads has none of this read's options.
@@ -1148,7 +1161,7 @@
       ;; data that the code of a file being loaded reads: one read with no option
       ((and data? (rdr-source-file))
        (parameterize ((rdr-data-read #f) (rdr-source-file #f)) (thunk)))
-      (data? (parameterize ((rdr-data-read #f)) (thunk)))
+      (data? (rdr-reading #f thunk))
       (else (thunk)))))
 (define (rdr-phase-keys m)
   (if (rdr-data-read) m (jolt-assoc m rdr-kw-ref-phase rdr-kw-read-source)))
@@ -1320,9 +1333,9 @@
                                         (set! rdr-anon-counter (+ rdr-anon-counter 1))
                                         rdr-anon-counter)))
                                  "#")))
-;; % ->1, %& ->'rest, %N ->N, any other %-token ->'bad, a non-% name ->#f. The
-;; reference's ArgReader matches %(?:(&)|([1-9][0-9]*))? and raises on anything
-;; else (CLJ-2813), so %a, %0 and %01 are errors rather than plain symbols.
+;; % ->1, %& ->'rest, %N ->N, any other name ->#f. The reference's ArgReader matches
+;; %(?:(&)|([1-9][0-9]*))? and raises on anything else (CLJ-2813), so in a #() the tokens
+;; %a, %0 and %01 are errors rather than plain symbols (rdr-token->value).
 (define (rdr-pct-index nm)
   (let ((n (string-length nm)))
     (cond ((not (and (fx>? n 0) (char=? (string-ref nm 0) #\%))) #f)
@@ -1332,7 +1345,7 @@
                 (let loop ((k 2))
                   (or (fx=? k n) (and (char-numeric? (string-ref nm k)) (loop (fx+ k 1))))))
            (string->number (substring nm 1 n)))
-          (else 'bad))))
+          (else #f))))
 (define (rdr-anon-set? f) (and (pmap? f) (eq? (jolt-get f rdr-kw-jolt-type) rdr-kw-jolt-set)))
 ;; ArgReader registers a % when it reads one, wherever that is, so the scan
 ;; walks what the reader keeps beside the form as well: the metadata of a
@@ -1348,8 +1361,7 @@
   (cond
     ((symbol-t? f)
      (let ((idx (and (not (symbol-t-ns f)) (rdr-pct-index (symbol-t-name f)))))
-       (cond ((eq? idx 'bad) (set-box! rest-box 'bad))
-             ((eq? idx 'rest) (unless (eq? (unbox rest-box) 'bad) (set-box! rest-box #t)))
+       (cond ((eq? idx 'rest) (set-box! rest-box #t))
              ((and idx (> idx (unbox max-box))) (set-box! max-box idx)))))
     ((or (pvec? f) (cseq? f) (empty-list-t? f))
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (seq->list f)))
@@ -1430,10 +1442,6 @@
     (let ((max-box (box 0)) (rest-box (box #f)))
       (rdr-anon-scan form max-box rest-box)
       (for-each (lambda (d) (rdr-anon-scan d max-box rest-box)) (unbox discards))
-      (when (eq? (unbox rest-box) 'bad)
-        (rdr-stop-at! s j #f)
-        (rdr-raise s i "java.lang.IllegalStateException" (keyword "read" "invalid-syntax")
-                         "arg literal must be %, %& or %integer"))
       (let* ((n (unbox max-box))
              (slots (make-vector n)))
         (let loop ((k 0)) (when (< k n) (vector-set! slots k (rdr-anon-gensym)) (loop (+ k 1))))
@@ -1704,9 +1712,11 @@
   ;; JVM printed it as). The class graph maps that back to the registered name,
   ;; whose namespace holds the factory; a name it does not know (the type's ns
   ;; not loaded yet) is taken as written.
-  (let* ((cls (or (jch-registered-name tok) tok))
-         (value (rdr-record-literal-value cls form)))
-    (let-values (((ns simple) (rdr-class-parts cls)))
+  (let ((cls (or (jch-registered-name tok) tok)))
+    ;; code may come to have the class before it runs; data is refused here, as on the JVM
+    (when (and (rdr-data-read) (not (host-class-known? cls))) (rdr-class-named cls))
+    (let-values (((value) (rdr-record-literal-value cls form))
+                 ((ns simple) (rdr-class-parts cls)))
       (cond
         (value (car value))
         ((rdr-map-form? form)
@@ -2424,78 +2434,82 @@
   (rdr-reader-var-value rdr-default-reader-cell values))
 
 ;; --- the text of an #inst ----------------------------------------------------
-;; What clojure.instant reads: yyyy[-MM[-dd[Thh[:mm[:ss[.f+]]]]]] with Z, ±hh:mm or
-;; nothing after whichever field is the last.
 (define (rdr-2dig s i)
-  (and (< (+ i 1) (string-length s))
-       (rdr-digit? (string-ref s i)) (rdr-digit? (string-ref s (+ i 1)))
-       (+ (* 10 (- (char->integer (string-ref s i)) 48))
-          (- (char->integer (string-ref s (+ i 1))) 48))))
+  (and (fx<? (fx+ i 1) (string-length s))
+       (let ((a (string-ref s i)) (b (string-ref s (fx+ i 1))))
+         (and (rdr-digit? a) (rdr-digit? b) (fx+ (fx* 10 (rdr-digit-value a)) (rdr-digit-value b))))))
+(define (rdr-digit-value c) (fx- (char->integer c) 48))
 (define (rdr-leap? y) (and (= 0 (modulo y 4)) (or (not (= 0 (modulo y 100))) (= 0 (modulo y 400)))))
-;; An offset (Z or ±hh:mm) starts at I. One may follow ANY field, so "2020Z",
-;; "2020-01-01-05:00" and even "2020-05:00" (2020 at -05:00, not May) read; the ':'
-;; is what tells "-05:00" from a "-05" field.
-(define (rdr-inst-offset-at? s i)
-  (let ((len (string-length s)))
-    (and (< i len)
-         (let ((c (string-ref s i)))
-           (or (char=? c #\Z)
-               (and (or (char=? c #\+) (char=? c #\-))
-                    (rdr-2dig s (+ i 1))
-                    (< (+ i 3) len) (char=? (string-ref s (+ i 3)) #\:)))))))
-;; Throws what clojure.instant does for a text of another shape and, once the shape is
-;; right, for a field out of its range.
-(define (rdr-validate-inst! s)
+;; What clojure.instant reads: yyyy[-MM[-dd[Thh[:mm[:ss[.f+]]]]]] with Z, ±hh:mm or
+;; nothing after whichever field is the last, so "2020Z", "2020-01-01-05:00" and even
+;; "2020-05:00" (2020 at -05:00, not May) read. Its value is that of (K year month day
+;; hours minutes seconds milliseconds offset-seconds). Throws what clojure.instant does for
+;; a text of another shape and, once the shape is right, for a field out of its range.
+;; WIDE? also takes the years of a Date that it does not, "12345" and "-0001".
+(define (rdr-inst-fields s wide? k)
   (define len (string-length s))
   (define (fail msg) (jolt-throw (jolt-host-throwable "java.lang.RuntimeException" msg)))
   (define (syntax) (fail (string-append "Unrecognized date/time syntax: " s)))
   (define (verify ok? test) (unless ok? (fail (string-append "failed: " test))))
-  ;; the two digits after SEP at I, or #f when the fields stop before it
+  (define (at? i c) (and (fx<? i len) (char=? (string-ref s i) c)))
+  ;; the two digits after SEP at I, or #f when the fields stop before it, as they do at
+  ;; an offset: the ':' is what tells "-05:00" from a "-05" field
   (define (field i sep)
-    (and (< i len) (not (rdr-inst-offset-at? s i))
-         (or (and (char=? (string-ref s i) sep) (rdr-2dig s (+ i 1))) (syntax))))
-  ;; past the digits at I, of which there has to be one
-  (define (digits-end i)
-    (let loop ((j i))
-      (cond ((and (< j len) (rdr-digit? (string-ref s j))) (loop (+ j 1)))
-            ((= j i) (syntax))
-            (else j))))
-  (unless (and (>= len 4) (rdr-all-digits? s 0 4)) (syntax))
-  (let* ((y (string->number (substring s 0 4)))
-         (mo (field 4 #\-))
-         (d (and mo (field 7 #\-)))
-         (h (and d (field 10 #\T)))
-         (mi (and h (field 13 #\:)))
-         (se (and mi (field 16 #\:)))
-         (i (cond (se (if (and (< 19 len) (char=? (string-ref s 19) #\.)) (digits-end 20) 19))
-                  (mi 16) (h 13) (d 10) (mo 7) (else 4)))
-         (signed? (and (< i len) (memv (string-ref s i) '(#\+ #\-)) #t))
-         (oh (and signed? (rdr-2dig s (+ i 1))))
-         (om (and signed? (rdr-2dig s (+ i 4)))))
-    (unless (or (= i len)
-                (if signed?
-                    (and oh om (char=? (string-ref s (+ i 3)) #\:) (= (+ i 6) len))
-                    (and (char=? (string-ref s i) #\Z) (= (+ i 1) len))))
-      (syntax))
-    (when mo (verify (<= 1 mo 12) "(<= 1 months 12)"))
-    (when d
-      (verify (<= 1 d (vector-ref (if (rdr-leap? y)
-                                      '#(31 29 31 30 31 30 31 31 30 31 30 31)
-                                      '#(31 28 31 30 31 30 31 31 30 31 30 31))
-                                  (- mo 1)))
-              "(<= 1 days (days-in-month months (leap-year? years)))"))
-    (when h (verify (<= h 23) "(<= 0 hours 23)"))
-    (when mi (verify (<= mi 59) "(<= 0 minutes 59)"))
-    (when se (verify (<= se (if (= mi 59) 60 59)) "(<= 0 seconds (if (= minutes 59) 60 59))"))
-    (when oh (verify (<= oh 23) "(<= 0 offset-hours 23)"))
-    (when om (verify (<= om 59) "(<= 0 offset-minutes 59)"))))
+    (and (at? i sep)
+         (let ((n (or (rdr-2dig s (fx+ i 1)) (syntax))))
+           (and (not (and (char=? sep #\-) (at? (fx+ i 3) #\:))) n))))
+  ;; the year is read, up to I
+  (define (from-year y i)
+    (let* ((mo (field i #\-))
+           (d (and mo (field (fx+ i 3) #\-)))
+           (h (and d (field (fx+ i 6) #\T)))
+           (mi (and h (field (fx+ i 9) #\:)))
+           (se (and mi (field (fx+ i 12) #\:)))
+           (i (fx+ i (cond (se 15) (mi 12) (h 9) (d 6) (mo 3) (else 0)))))
+      (if (and se (at? i #\.))
+          (let loop ((j (fx+ i 1)) (ms 0) (unit 100))
+            (cond ((and (fx<? j len) (rdr-digit? (string-ref s j)))
+                   (loop (fx+ j 1) (fx+ ms (fx* unit (rdr-digit-value (string-ref s j)))) (fxquotient unit 10)))
+                  ((fx=? j (fx+ i 1)) (syntax))
+                  (else (from-offset j y mo d h mi se ms))))
+          (from-offset i y mo d h mi se 0))))
+  (define (from-offset i y mo d h mi se ms)
+    (let* ((c (and (fx<? i len) (string-ref s i)))
+           (signed? (and c (or (char=? c #\-) (char=? c #\+))))
+           (oh (and signed? (rdr-2dig s (fx+ i 1))))
+           (om (and oh (at? (fx+ i 3) #\:) (rdr-2dig s (fx+ i 4)))))
+      (unless (or (not c)
+                  (fx=? len (cond (om (fx+ i 6)) ((char=? c #\Z) (fx+ i 1)) (else -1))))
+        (syntax))
+      (when mo (verify (and (fx<=? 1 mo) (fx<=? mo 12)) "(<= 1 months 12)"))
+      (when d
+        (verify (and (fx<=? 1 d)
+                     (or (fx<=? d 28)
+                         (fx<=? d (case mo ((2) (if (rdr-leap? y) 29 28)) ((4 6 9 11) 30) (else 31)))))
+                "(<= 1 days (days-in-month months (leap-year? years)))"))
+      (when h (verify (fx<=? h 23) "(<= 0 hours 23)"))
+      (when mi (verify (fx<=? mi 59) "(<= 0 minutes 59)"))
+      (when se (verify (fx<=? se (if (fx=? mi 59) 60 59)) "(<= 0 seconds (if (= minutes 59) 60 59))"))
+      (when om
+        (verify (fx<=? oh 23) "(<= 0 offset-hours 23)")
+        (verify (fx<=? om 59) "(<= 0 offset-minutes 59)"))
+      (k y (or mo 1) (or d 1) (or h 0) (or mi 0) (or se 0) ms
+         (if om (fx* (if (char=? c #\-) -60 60) (fx+ (fx* 60 oh) om)) 0))))
+  (if wide?
+      (let ((start (if (at? 0 #\-) 1 0)))
+        (let loop ((i start) (y 0))
+          (cond ((and (fx<? i len) (rdr-digit? (string-ref s i)))
+                 (loop (fx+ i 1) (+ (* 10 y) (rdr-digit-value (string-ref s i)))))
+                ((fx<? (fx- i start) 4) (syntax))
+                (else (from-year (if (fx=? start 1) (- y) y) i)))))
+      (let ((c (rdr-2dig s 0)) (y (rdr-2dig s 2)))
+        (if (and c y) (from-year (fx+ (fx* 100 c) y) 4) (syntax)))))
 
 ;; The value of a built-in tag's element, or of an M literal's digits.
 (define (rdr-built-in-value tag x)
   (cond ((eq? tag rdr-kw-bigdec) (jolt-bigdec-from-string x))
         ((eq? tag rdr-kw-uuid) (jolt-uuid-from-string x))
-        (else (when (string? x) (rdr-validate-inst! x))
-              (jolt-inst-from-string x))))
+        (else (jolt-read-inst x))))
 ;; read-string / read data seam: construct the value for a #tag literal. #inst,
 ;; #uuid and #"regex" are built in; any other tag is applied from *data-readers*,
 ;; then *default-data-reader-fn*. An unregistered tag with no default handler stays
@@ -3003,7 +3017,9 @@
 ;; tagged form V ended (TAGS, an eq hashtable), and one that throws stops there.
 (define (rdr-note-tag! s v k)
   (let ((o (rdr-data-read)))
-    (when (and (vector? o) (eq? (vector-ref o 0) s)) (rdr-tag-ends-at! v k))
+    ;; one in a string that is not the origin's, the code of an interpolation, has no place
+    ;; in it, and is noted all the same: rdr-look asks whether there was a tag
+    (when (and (vector? o) (vector-ref o 0)) (rdr-tag-ends-at! v (and (eq? (vector-ref o 0) s) k)))
     v))
 (define (rdr-tag-ends-at! v k)
   (let ((o (rdr-data-read)))
@@ -3164,7 +3180,7 @@
 ;; procedure, and not #f.
 (define (rdr-under o edn thunk)
   (vector-set! o 13 edn)
-  (parameterize ((rdr-data-read o)) (thunk)))
+  (rdr-reading o thunk))
 ;; Run THUNK, a read under the origin (O) answers. A read error that leaves it is first
 ;; given to STAND!, as (stand! o k peek?), for the stream to be left where the read
 ;; stopped (rdr-stop); off a reader that counts lines it goes on as a ReaderException.
@@ -3206,10 +3222,11 @@
 ;; them in the origin says that the form has still to be read for good.
 (define (rdr-put-off)
   (let ((o (rdr-data-read)))
-    (and (vector? o) (vector-ref o 10)
+    (and (vector? o) (fixnum? (vector-ref o 10))
          (let ((n (fx+ (vector-ref o 10) 1)))
            (vector-set! o 10 n)
            (keyword "jolt.reader" (string-append "later" (number->string n)))))))
+(define (rdr-put-off? o) (let ((n (vector-ref o 10))) (and (fixnum? n) (fx>? n 0))))
 ;; What a look has passed at its top level -- blank text, a #_ and its form, a #? with no
 ;; branch for this platform -- the next one need not read again, unless it put something
 ;; off. The # stands at I, and what it began ends at J.
@@ -3221,11 +3238,20 @@
 ;; The first form of O's text, raw as rdr-read-raw has it, rdr-eof when there is none, or
 ;; rdr-again when only a read that runs the program's code can tell. MORE? says the text
 ;; may go on: then the answer is rdr-more when it ends before a form does, or right after
-;; a token.
+;; a token. VALUE? asks for the form's value, which a form with no tag in it has without
+;; the program's code: the origin says so (rdr-looked-value?).
 (define rdr-more (list 'more))
 (define rdr-again (list 'again))
-(define (rdr-look o more? edn eof-error?)
-  (let ((s (vector-ref o 0)) (i (vector-ref o 1)))
+(define (rdr-look o more? edn eof-error? value?)
+  (let ((s (vector-ref o 0)) (i (vector-ref o 1)) (made #f))
+    (define (look)
+      (let-values (((form j) (rdr-read-raw s i o (and eof-error? (not more?)))))
+        (cond ((and more? (fx=? j (string-length s))
+                    (or (rdr-eof? form) (vector-ref o 8)))
+               rdr-more)
+              ((rdr-put-off? o) rdr-again)
+              ((or (not value?) (rdr-eof? form) (vector-ref o 9)) form)
+              (else (let ((v (rdr-form->value form))) (set! made 'made) v)))))
     (vector-set! o 7 #f)
     (vector-set! o 8 #f)
     (vector-set! o 9 #f)
@@ -3234,16 +3260,25 @@
     (let ((form
             (rdr-under o edn
               (lambda ()
-                (jolt-catch-when (e ((and more? (rdr-eof-error? e)) rdr-more)
-                                    ((fx>? (vector-ref o 10) 0) rdr-again))
-                  (let-values (((form j) (rdr-read-raw s i o (and eof-error? (not more?)))))
-                    (cond ((and more? (fx=? j (string-length s))
-                                (or (rdr-eof? form) (vector-ref o 8)))
-                           rdr-more)
-                          ((fx>? (vector-ref o 10) 0) rdr-again)
-                          (else form))))))))
-      (vector-set! o 10 #f)
+                (if more?
+                    (jolt-catch-when (e ((rdr-eof-error? e) rdr-more)
+                                        ((rdr-put-off? o) rdr-again))
+                      (look))
+                    (look))))))
+      (vector-set! o 10 made)
       form)))
+(define (rdr-looked-value? o) (eq? (vector-ref o 10) 'made))
+;; Run LOOK, which looks at the text of the origin (O) answers and -> (values form o), as
+;; rdr-call-standing runs a read. An error after something was put off says nothing about
+;; the text: a read that runs the program's code will tell.
+(define (rdr-call-looking o stand! edn look)
+  (sa-call-with-escape-continuation
+    (lambda (k)
+      (rdr-call-standing o
+        (lambda (o at peek?)
+          (when (rdr-put-off? o) (vector-set! o 10 #f) (k rdr-again o))
+          (stand! o at peek?))
+        edn look))))
 ;; The value of the FORM a look at O found, which is where the program's code runs, once.
 (define (rdr-look-value form o stand! edn eof-error?)
   (define (value o read)
@@ -3260,21 +3295,21 @@
 
 ;; The look for a form off a stream, which is left standing past it: START is rdr-read-off's.
 ;; -> #(form o k stand! unmoved?), FORM as rdr-look has it.
-(define (rdr-look-off start edn eof-error?)
+(define (rdr-look-off start edn eof-error? value?)
   (let-values (((o more! waits? stand! unmoved?) (start)))
     (let*-values (((form o)
                    (if more!
-                       (rdr-arrive o more! waits? stand! edn eof-error?)
-                       (rdr-call-standing (lambda () o) stand! edn
-                         (lambda () (values (rdr-look o #f edn eof-error?) o)))))
+                       (rdr-arrive o more! waits? stand! edn eof-error? value?)
+                       (rdr-call-looking (lambda () o) stand! edn
+                         (lambda () (values (rdr-look o #f edn eof-error? value?) o)))))
                   ((k peek?) (if (rdr-eof? form)
                                  (values (string-length (vector-ref o 0)) #t)
                                  (rdr-stop o))))
       (stand! o k peek?)
       (vector form o k stand! unmoved?))))
 ;; ONE form off a stream, as data. LOCKED runs a thunk with the stream to itself: START,
-;; the look for the form, and what leaves the stream standing past it. The value is made
-;; after that, as the program's code may well wait for another thread that reads.
+;; the look for the form, and what leaves the stream standing past it. A value that runs the
+;; program's code is made after that, as that code may well wait for another thread that reads.
 ;;
 ;; START -> (values o more! waits? stand! unmoved?): the first three are rdr-arrive's, or O
 ;; has all of the text and MORE! is #f. (STAND! o k peek?) leaves the stream at K (rdr-stop),
@@ -3284,11 +3319,11 @@
 ;; value, whether there was one, and the origin and index that rdr-taken answers the text for.
 (define (rdr-read-off locked start edn eof-error? result)
   (unless edn (rdr-check-read-eval))
-  (let* ((found (locked (lambda () (rdr-look-off start edn eof-error?))))
+  (let* ((found (locked (lambda () (rdr-look-off start edn eof-error? #t))))
          (form (vector-ref found 0)) (o (vector-ref found 1)) (k (vector-ref found 2)))
     (cond
       ((rdr-eof? form) (result jolt-nil #f o k))
-      ((rdr-scalar? form) (result form #t o k))
+      ((rdr-looked-value? o) (result form #t o k))
       (else
        (let ((stand! (vector-ref found 3)) (unmoved? (vector-ref found 4)))
          (result (rdr-look-value form o
@@ -3408,12 +3443,12 @@
 ;; it was found under. WAITS? answers whether the next piece would have to be waited for.
 ;; The rest are rdr-look's and rdr-call-standing's; a MORE! that raises leaves the stream
 ;; past all there was.
-(define (rdr-arrive o more! waits? stand! edn eof-error?)
+(define (rdr-arrive o more! waits? stand! edn eof-error? value?)
   (define scan (vector 0 'code #f #f))
   (define fresh? #t)
   (define pieces '())
   (define len 0)
-  (define (look more?) (rdr-look o more? edn eof-error?))
+  (define (look more?) (rdr-look o more? edn eof-error? value?))
   (define (left) (fx- (string-length (vector-ref o 0)) (vector-ref o 1)))
   (define (gathered)
     (unless (null? pieces)
@@ -3448,7 +3483,7 @@
          (memv (string-ref piece (fx- (string-length piece) 1)) '(#\newline #\return))
          (or (fx<? (fx+ (left) len) arriving-small) (fx>=? len (left)))
          (waits?)))
-  (rdr-call-standing gathered stand! edn try))
+  (rdr-call-looking gathered stand! edn try))
 
 ;; Text as a java.io.LineNumberReader hands it over, each \r and \r\n a \n: the
 ;; string itself when it has no \r.
@@ -3895,7 +3930,7 @@
       (txr-skip-blank! t)
       (set! at (txr-origin t))
       (let ((e (jolt-catch-when (e ((rdr-error-data e) e))
-                 (set! found (rdr-look-off start #f #f))
+                 (set! found (rdr-look-off start #f #f #f))
                  #f)))
         (when (jolt-truthy? blank?) (txr-skip-blank! t))
         e)))

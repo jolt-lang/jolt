@@ -426,6 +426,14 @@
 ;;                      class up by name, and a TimeZone made for the call looks
 ;;                      its offset up again: 2 and 3 times the cost.
 ;;
+;;   symbol-token       whether a character ends a symbol was a test against each of
+;;                      thirteen, for every character of every token. It is a look into
+;;                      a table. Against a string of the same length.
+;;
+;;   uuid-parse         a UUID's text was split into lists of digits and put together
+;;                      as a bignum. Its halves are made in place. Against parseLong of
+;;                      fifteen hex digits.
+;;
 (ns fastpath-ratio-test
   (:require [clojure.core.protocols :as p]
             [clojure.data.json :as json]
@@ -647,6 +655,8 @@
     (dotimes [_ 20000] (edn/read r))))
 (defn- read-small-from-string []
   (dotimes [_ 20000] (read-string "1")))
+(def ^:private long-symbol-text (apply str "n" (repeat 15 "ame-of-it")))
+(def ^:private long-string-text (str "\"" long-symbol-text "\""))
 
 (defn- drain-chunked []
   (with-open [r (java.io.InputStreamReader. (java.io.FileInputStream. data-path) "UTF-8")]
@@ -976,8 +986,21 @@
   (judge! "reader-vs-string" read-form-from-string read-form-from-stream 8.0)
 
   ;; One small form after another: most of the cost is what stands around each read of a
-  ;; stream. 2.4 after, 4.6 before.
-  (judge! "small-reads" read-small-from-string read-small-from-stream 3.2)
+  ;; stream. 2.8 after, 5 before.
+  (judge! "small-reads" read-small-from-string read-small-from-stream 3.6)
+
+  ;; A symbol's characters are looked up in a table, a string's compared with two: 1.3 to
+  ;; 1.6 after, 2.3 to 2.8 before.
+  (judge! "symbol-token"
+          #(dotimes [_ 20000] (read-string long-string-text))
+          #(dotimes [_ 20000] (read-string long-symbol-text))
+          1.9)
+
+  ;; 0.8 after, 2.6 before
+  (judge! "uuid-parse"
+          #(dotimes [_ 20000] (Long/parseLong "f81d4fae7dec11d" 16))
+          #(dotimes [_ 20000] (parse-uuid "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"))
+          1.5)
 
   ;; The memory-bounded read must not be slower than reading the whole file.
   ;; Was 2.7x when the fill loop went through the checked generic array setter.

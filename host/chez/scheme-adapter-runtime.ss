@@ -37,6 +37,11 @@
 ;;
 ;; (sa-make-fresh-parameter v) or (sa-make-fresh-parameter v start)
 ;;   a value per thread; a new thread starts at START, which is V unless given.
+;; (sa-make-fresh-cell v)
+;;   the same with no START, for one that is bound many times a second. Chez takes a
+;;   lock of the whole process to write a thread parameter, which costs fifty times
+;;   what reading it does. This one writes its parameter once a thread, with a box
+;;   of the thread's own, and the box from then on.
 ;; (sa-make-inherited-parameter v "why")
 ;;   a value per thread; a new thread starts at its creator's. WHY says what
 ;;   needs that.
@@ -57,6 +62,11 @@
          (let ((old (unbox sa-fresh-parameters)))
            (unless (box-cas! sa-fresh-parameters old (cons (cons p start) old)) (retry))))
        p))))
+(define (sa-make-fresh-cell v)
+  (let ((own (sa-make-fresh-parameter #f)))
+    (case-lambda
+      (() (let ((b (own))) (if b (unbox b) v)))
+      ((x) (let ((b (own))) (if b (set-box! b x) (own (box x))))))))
 (define-syntax sa-make-inherited-parameter
   (lambda (x)
     (syntax-case x ()

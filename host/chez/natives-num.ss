@@ -155,6 +155,30 @@
                   (let ((d (java-digit-value (string-ref s i) radix)))
                     (if d (loop (fx+ i 1) (+ (* acc radix) d)) (quote shape)))))))))
 
+;; Long.parseLong(CharSequence, begin, end, radix)'s loop, and Integer's: the integer S has
+;; from B to E, or the message of the NumberFormatException, which names the index from B of
+;; the sign or digit that fails or goes past MN..MX.
+(define (java-int-parse-range s b e radix mn mx)
+  (define (fail i)
+    (string-append "Error at index " (number->string (- i b)) " in: \"" (substring s b e) "\""))
+  (if (= b e)
+      ""
+      (let* ((c0 (string-ref s b))
+             (neg? (char=? c0 #\-))
+             (signed? (or neg? (char=? c0 #\+)))
+             (limit (if neg? mn (- mx))))
+        (cond
+          ((and (char<? c0 #\0) (not signed?)) (fail b))
+          ((and signed? (= (+ b 1) e)) (fail (+ b 1)))
+          (else
+           ;; as a negative number, which has the wider range
+           (let loop ((i (if signed? (+ b 1) b)) (r 0))
+             (if (= i e)
+                 (if neg? r (- r))
+                 (let* ((d (java-digit-value (string-ref s i) radix))
+                        (r (and d (- (* r radix) d))))
+                   (if (and r (>= r limit)) (loop (+ i 1) r) (fail i))))))))))
+
 ;; parse-long, parse-double and parse-boolean of what is no string: the message names
 ;; its class and not its text, which for a seq may have no end.
 (define (jolt-parse-refuse x)
