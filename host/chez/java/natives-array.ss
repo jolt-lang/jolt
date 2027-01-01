@@ -1972,10 +1972,10 @@
         (find (lambda (m) (fx=? (length want) (reflect-method-arity m))) counted)
         ;; Parameter counts are a FLOOR, not a signature: most registered statics
         ;; are (lambda args …) and report 0, so an exact-count miss is far more
-        ;; often jolt not knowing the arity than the method not existing. A name
-        ;; that IS registered therefore answers with its member rather than
-        ;; raising — the caller gets the method it asked for, with the parameter
-        ;; types jolt has for everything (Object). Only an unknown NAME raises.
+        ;; often jolt not knowing the arity than the method not existing. Such a
+        ;; name therefore answers with its member rather than raising — the caller
+        ;; gets the method it asked for, with the parameter types jolt has for
+        ;; everything (Object).
         (and (pair? counted) (car counted))
         (throw-no-such-method cls name want))))
 (define (class-find-ctor cls params)
@@ -2097,11 +2097,14 @@
                           ((names fns) (hashtable-entries pi)))
                (vector-for-each
                 (lambda (n f)
-                  (unless (or (string=? n extend-mark) (string=? n inline-mark))
-                    (let ((ms (filter (lambda (m) (string=? (car m) (class-munge-name n))) declared)))
-                      (if (null? ms)
-                          (add! nm n f #f #f)
-                          (for-each (lambda (m) (add! nm (car m) f #f (cdr m))) ms)))))
+                  (let ((m (class-munge-name n)))
+                    (unless (or (string=? n extend-mark) (string=? n inline-mark)
+                                ;; written munged, and filed in the protocol's spelling too
+                                (and (not (string=? m n)) (hashtable-contains? pi m)))
+                      (let ((ms (filter (lambda (d) (string=? (car d) m)) declared)))
+                        (if (null? ms)
+                            (add! nm n f #f #f)
+                            (for-each (lambda (d) (add! nm m f #f (cdr d))) ms))))))
                 names fns))))
          protos impls)))
     ;; the methods an interface of the program's declares, a definterface's or a protocol's:
