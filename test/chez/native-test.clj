@@ -1232,6 +1232,10 @@
 ;; not whichever unsupported argument it was passed
 (check-reject "unknown function, unsupported argument" '[^long a]
               '((println "hi")) #"not allowed in a native region: println")
+;; a program that makes regions runs with *ns* at user, so its own helper's name
+;; means nothing there: say where the name was looked up
+(check-reject "a name nothing defines says where it was looked up" '[^long a]
+              '((no-such-helper a)) #"no-such-helper, which names nothing in native-test")
 (check-reject "unknown function, function argument" '[^doubles xs]
               '((map inc xs)) #"not allowed in a native region: map")
 ;; a literal carries no line of its own: report the enclosing form's
@@ -1851,18 +1855,74 @@
 ;; the body the running machine can run.
 
 ;; A region naming a C function this process does not have fails to link. The
-;; JIT checks its imports before linking, so the failure leaves its context
-;; (and the code of every region compiled in it) in use, not abandoned.
-(def mir-contexts
-  (try (scm/eval-string "(foreign-procedure \"jolt_mir_contexts\" () integer-64)")
+;; JIT checks its imports before linking, so the failure frees its context
+;; rather than abandoning it.
+(def mir-abandoned
+  (try (scm/eval-string "(foreign-procedure \"jolt_mir_abandoned\" () integer-64)")
        (catch Throwable _ (constantly :none))))
-(let [before (mir-contexts)
+(let [before (mir-abandoned)
       bad (scm/call "jolt-mir-compile-source"
                     "long jn_nope_zz(long); long jn_link_t(long x) { return jn_nope_zz(x); }")
       ok (scm/call "jolt-mir-compile-source" "long jn_link_ok(long x) { return x + 1; }")]
-  (check-eq "a region that fails to link names the symbol and keeps the JIT's context"
-            [(boolean (re-find #"undefined symbol jn_nope_zz" (str bad))) (string? ok) (and (pos-int? before) (= before (mir-contexts)))]
+  (check-eq "a region that fails to link names the symbol and frees the JIT's context"
+            [(boolean (re-find #"undefined symbol jn_nope_zz" (str bad))) (string? ok) (= 0 before (mir-abandoned))]
             [true false true]))
+
+;; Where the JIT puts regions (jolt_mir.c jolt_mir_keep_code): each one right behind
+;; the last one kept, so that calls to many of them don't evict each other from the
+;; instruction cache, and 16 bytes further into a cache line, so that their branches
+;; don't share a branch predictor's entries; but on pages of its own in the x86-64 macOS
+;; build, since Rosetta can fault on a write to a page another thread is running. A
+;; failed compile takes no room.
+(defn- mir-entry
+  "The address of NAME in SRC once the JIT has compiled it, or nil."
+  [name src]
+  (let [m (scm/call "jolt-mir-compile-source" src)]
+    (when-not (string? m) (scm/call "jolt-mir-lookup" m name))))
+(def mir-bad-sources
+  ["long jn_bad(long x) { return x + ; }"
+   "long jn_nope_zz(long); long jn_bad(long x) { return jn_nope_zz(x); }"])
+(let [page (try (scm/eval-string "((foreign-procedure \"getpagesize\" () int))") (catch Throwable _ 4096))
+      own-pages? (= ["Mac OS X" "x86_64"] (mapv #(System/getProperty %) ["os.name" "os.arch"]))
+      compile-one #(mir-entry "jn_at" "long jn_at(long x) { return x * 3; }")
+      measure (fn []
+                (let [a (compile-one) b (compile-one)
+                      failed (mapv #(mir-entry "jn_bad" %) mir-bad-sources)
+                      at [a b (compile-one) (compile-one)]
+                      apart (mapv - (rest at) at)]
+                  {:near (every? (if own-pages? #(< page % (* 2 page)) #(< 0 % 1024)) apart)
+                   :spread (apply distinct? (map #(rem % 64) at))
+                   :failed failed
+                   :failures-take-no-room (apply = apart)}))
+      want {:near true :spread true :failed [nil nil] :failures-take-no-room true}
+      got (measure)]
+  ;; The code goes into one block of address space after another, and the first one may
+  ;; have come to its end in the middle of this; the second has room.
+  (check-eq "regions the JIT makes lie close together, at different places in a cache line"
+            (if (= want got) got (measure)) want))
+;; Threads run a region while others are made, and fail to be, on this one.
+(let [sum-c (fn [k] (str "long jn_sum(long n) { long s = " k "; for (long i = 0; i < n; i++)"
+                         " switch (i & 3) { case 0: s += i; break; case 1: s ^= 3; break;"
+                         " case 2: s = s * 5 + 1; break; default: s -= 7; } return s; }"))
+      region (fn [k] ((jit-compile "jn_sum" (sum-c k)) "jn_sum" "(integer-64)" "integer-64" false))
+      running (region 0)
+      want (running 1000)
+      done (atom false)
+      threads (mapv (fn [_] (future (loop [n 0 wrong 0]
+                                      (if @done [n wrong]
+                                        (recur (inc n) (if (= want (running 1000)) wrong (inc wrong)))))))
+                    (range 4))
+      made (mapv (fn [k]
+                   (when (zero? (rem k 3)) (mir-entry "jn_bad" (nth mir-bad-sources (rem k 2))))
+                   (let [f (region k)] [k f (f 0)]))
+                 (range 1 60))
+      _ (reset! done true)
+      ran (mapv deref threads)]
+  (check-eq "threads running a region while others are compiled get its answers"
+            [(every? pos? (map first ran)) (map second ran)] [true [0 0 0 0]])
+  (check-eq "...and what was compiled meanwhile still answers its own"
+            (remove (fn [[k f at-first]] (= k at-first (f 0))) made) [])
+  (check-eq "...the running one too" (running 1000) want))
 
 (def feats (jolt.native/cpu-features))
 (defnative which-cpu [] (on "defined(__AVX2__)" 2) (on "defined(__SSE2__)" 1) (on :default 0))

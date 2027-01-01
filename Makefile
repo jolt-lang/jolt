@@ -193,7 +193,7 @@ CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaud
   inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure collecthurry buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke chezpatches attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
-  certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild gpu gpubuild
+  certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild nativejitbuild nativecrossbuild gpu gpubuild
 TEST-GATES := submodules selfhost ci
 
 # The bootstrap seed (host/chez/seed/) is generated, not tracked (#2110). A
@@ -1442,6 +1442,18 @@ nativeemitgate: mirlib
 # run, same output, every region linked in the binary and JIT'd under run.
 nativebuild: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/native-build-smoke.sh
+
+# A binary that compiles regions itself: jolt build --jit, and a build with no C
+# compiler; what a region made at run time leaves in memory; and that a binary
+# built without either has no JIT and does not carry the compiler for one.
+nativejitbuild: testbin
+	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/native-jit-build-smoke.sh
+
+# Native regions and MIR in what jolt build --target makes, an executable and a
+# library: they are compiled by the target's C compiler. The target here is this
+# machine under another name; cross-smoke.yml runs it for a real one.
+nativecrossbuild: testbin
+	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/native-cross-smoke.sh
 
 # GPU kernels (stdlib/jolt/gpu): what must not compile, valid SPIR-V (where
 # spirv-val is installed), and, on a machine with Metal or a Vulkan 1.2 driver,
