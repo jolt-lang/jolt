@@ -186,6 +186,8 @@
     ;; Namespace VALUE (intern-ns! of the cell's ns string), like the JVM, so
     ;; (class (:ns (meta #'x))) is clojure.lang.Namespace; :name is the symbol.
      ((var-cell? x)
+      (when (eq? (var-cell-dyn-bound? x) 'lazy)
+        (jolt-force-lazy-cell! x))
       (let* ((user (var-cell-meta x))
              (base (jolt-assoc (if user user (jolt-hash-map))
                                jolt-kw-var-ns (intern-ns! (var-cell-ns x))

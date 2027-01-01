@@ -236,14 +236,14 @@
 ;; The FRAME holding the innermost binding of CELL, or #f — for the one caller
 ;; that needs the owner as well as the pair (jolt-set-var!).
 (define (dyn-find-binding-frame cell)
-  (and (var-cell-dyn-bound? cell)
+  (and (eq? (var-cell-dyn-bound? cell) #t)
        (let loop ((frames (dyn-binding-stack)))
          (and (pair? frames)
               (if (assq cell (dyn-frame-alist (car frames))) (car frames) (loop (cdr frames)))))))
 
 ;; the innermost (cell . value) pair binding CELL, or #f
 (define (dyn-find-binding cell)
-  (and (var-cell-dyn-bound? cell) (dyn-walk-frames cell)))
+  (and (eq? (var-cell-dyn-bound? cell) #t) (dyn-walk-frames cell)))
 
 ;; a unique sentinel: distinguishes "no thread binding" from a binding whose
 ;; value happens to be jolt-nil.
@@ -251,7 +251,7 @@
 ;; No empty-stack check of its own: the walk answers that in one pair?, and the
 ;; gate has already turned away every var that is not dynamic.
 (define (dyn-binding-value cell)
-  (if (var-cell-dyn-bound? cell)
+  (if (eq? (var-cell-dyn-bound? cell) #t)
       (let ((p (dyn-walk-frames cell)))
         (if p
              (let ((val (cdr p)))
@@ -285,6 +285,8 @@
                    ;; the ability to bind, and take it away again, neither of
                    ;; which moves the JVM's flag.
                    (begin
+                     (when (eq? (var-cell-dyn-bound? cell) 'lazy)
+                       (jolt-force-lazy-cell! cell))
                      (when (not (var-cell-dynamic? cell))
                        ;; Var.pushThreadBindings raises IllegalStateException, not
                        ;; an ExceptionInfo — so ex-data on it is nil, and only a
@@ -301,6 +303,8 @@
 ;; binds *read-delim* around every collection it reads. Same refusal of a
 ;; non-dynamic var, same frame.
 (define (jolt-push-binding1! cell v)
+  (when (eq? (var-cell-dyn-bound? cell) 'lazy)
+    (jolt-force-lazy-cell! cell))
   (when (not (var-cell-dynamic? cell))
     (throw-jvm (quote IllegalStateException)
                (string-append "Can't dynamically bind non-dynamic var: "
@@ -521,6 +525,8 @@
 ;; rules it out (70 -> 95 ns on the probe), and nothing here needs it: a lost update
 ;; is a write racing a write, and var-cell-root-set! is a whole-value field write.
 (define (jolt-alter-var-root v f . args)
+  (when (eq? (var-cell-dyn-bound? v) 'lazy)
+    (jolt-force-lazy-cell! v))
   (jolt-with-monitor v
     (lambda ()
       (let* ((old (var-cell-root v))
@@ -576,6 +582,8 @@
 (set! var-deref
   (lambda (ns name)
     (let ((cell (jolt-var ns name)))
+      (when (eq? (var-cell-dyn-bound? cell) 'lazy)
+        (jolt-force-lazy-cell! cell))
       (let ((bv (dyn-binding-value cell)))
         (cond ((not (eq? bv dyn-no-binding)) bv)
               ((eq? cell star-ns-cell) (intern-ns! (chez-current-ns)))
@@ -590,11 +598,16 @@
 ;; case — a var nobody ever bound, which is not *ns* — is one flag test and the
 ;; root, with the gate (dyn-binding-value's) and the *ns* test inline instead of
 ;; behind two more calls: 7 -> ~1 ns on a call through the var (#1713).
+;; A lazy var-cell starts with dyn-bound? = 'lazy (truthy), so it enters
+;; var-cell-deref-bound with zero added cost on non-lazy cells, loads its
+;; namespace once, clears 'lazy -> #f, and takes the 1 ns fast path thereafter.
 (define (var-cell-deref cell)
   (if (or (var-cell-dyn-bound? cell) (eq? cell star-ns-cell))
       (var-cell-deref-bound cell)
       (var-cell-root cell)))
 (define (var-cell-deref-bound cell)
+  (when (eq? (var-cell-dyn-bound? cell) 'lazy)
+    (jolt-force-lazy-cell! cell))
   (let ((bv (dyn-binding-value cell)))
     (cond ((not (eq? bv dyn-no-binding)) bv)
           ((eq? cell star-ns-cell) (intern-ns! (chez-current-ns)))
@@ -606,10 +619,13 @@
 (set! jolt-var-get
   (lambda (v)
     (if (var-cell? v)
-        (let ((bv (dyn-binding-value v)))
-          (cond ((not (eq? bv dyn-no-binding)) bv)
-                ((eq? v star-ns-cell) (intern-ns! (chez-current-ns)))
-                (else (%dyn-var-get v))))
+        (begin
+          (when (eq? (var-cell-dyn-bound? v) 'lazy)
+            (jolt-force-lazy-cell! v))
+          (let ((bv (dyn-binding-value v)))
+            (cond ((not (eq? bv dyn-no-binding)) bv)
+                  ((eq? v star-ns-cell) (intern-ns! (chez-current-ns)))
+                  (else (%dyn-var-get v)))))
         (%dyn-var-get v))))
 
 ;; bound? (vars.ss): Var.isBound is hasRoot() OR a thread binding — a var with no
@@ -619,6 +635,8 @@
 (define %dyn-var-bound-one? jolt-var-bound-one?)
 (set! jolt-var-bound-one?
   (lambda (v)
+    (when (and (var-cell? v) (eq? (var-cell-dyn-bound? v) 'lazy))
+      (jolt-force-lazy-cell! v))
     (or (%dyn-var-bound-one? v)
         (and (var-cell? v) (dyn-find-binding v) #t))))
 

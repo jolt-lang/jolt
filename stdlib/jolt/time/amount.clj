@@ -3,8 +3,7 @@
   operations that apply an amount to a temporal (addTo/subtractFrom, get, getUnits)
   are added with the generic temporal machinery."
   (:require [jolt.time.impl :as impl :refer [civil-from-days]]
-            [jolt.time.util :as u]
-            [jolt.time.local :as l]))
+            [jolt.time.util :as u]))
 
 (defn- statics! [names members]
   (doseq [n names] (__register-class-statics! n members)))
@@ -32,8 +31,10 @@
 ;; nanos of a temporal on its own timeline (a time's is its nano of day), by type.
 ;; instant/zoned/offset register their own via register-nanos! (they load later).
 (defonce nanos-fns
-  (atom {:jolt.time/local-date-time (fn [t] (+ (* (l/ldt-epoch-day t) u/nanos-per-day) (l/ldt-nod t)))
-         :jolt.time/local-time      l/lt-nano-of-day}))
+  (atom {:jolt.time/local-date-time (fn [t] (+ (* (impl/field t :epoch-day) u/nanos-per-day)
+                                               (impl/field t :nod)))
+         :jolt.time/local-time      (fn [t] (impl/field t :nod))
+         :jolt.time/instant         (fn [t] (impl/field t :nanos))}))
 (defn register-nanos! [type-kw f] (swap! nanos-fns assoc type-kw f))
 (defn nanos-fn "What reads the nanos of a value of TYPE-KW, or nil." [type-kw] (get @nanos-fns type-kw))
 (defn temporal-nanos [t]
@@ -60,7 +61,7 @@
                   (when-not (zero? nanos) (str "." (dur-frac-digits frac))) "S"))))))
 
 (defn- unit-nanos "The length of a unit no longer than a day: the rest are estimates." [unit]
-  (let [nm (l/unit-name unit) nanos (u/chrono-unit-nanos nm)]
+  (let [nm (impl/unit-name unit) nanos (u/chrono-unit-nanos nm)]
     (when-not (and nanos (<= nanos u/nanos-per-day))
       (throw (jolt.host/throwable "java.time.temporal.UnsupportedTemporalTypeException"
                                   "Unit must not have an estimated duration")))
@@ -216,8 +217,8 @@
            (when-not (zero? d) (str d "D"))))))
 
 (defn per-between [a b]
-  (let [[y1 m1 d1] (civil-from-days (l/ld-epoch-day a))
-        [y2 m2 d2] (civil-from-days (l/ld-epoch-day b))
+  (let [[y1 m1 d1] (civil-from-days (impl/field a :epoch-day))
+        [y2 m2 d2] (civil-from-days (impl/field b :epoch-day))
         months (- (+ (* y2 12) m2) (+ (* y1 12) m1))
         days (- d2 d1)
         ;; days on the other side of zero borrow a month: counted from A's day in the

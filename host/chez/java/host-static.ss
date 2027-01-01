@@ -2200,14 +2200,32 @@
 ;; that library, not here.
 (define core-class-providers
   (list
-   (vector "jolt.time.base" #f
+   (vector "jolt.time.enums" #f
            (class-spellings
-            '("java.time.Instant" "java.time.LocalDate" "java.time.LocalTime"
-              "java.time.LocalDateTime" "java.time.Duration" "java.time.Period"
-              "java.time.Year" "java.time.YearMonth" "java.time.MonthDay"
-              "java.time.Month" "java.time.DayOfWeek"
+            '("java.time.Month" "java.time.DayOfWeek"
               "java.time.temporal.ChronoUnit" "java.time.temporal.ChronoField"
-              "java.time.temporal.ValueRange" "java.time.temporal.TemporalAdjusters"
+              "java.time.temporal.ValueRange"))
+           (box #f))
+   (vector "jolt.time.local" #f
+           (class-spellings
+            '("java.time.LocalDate" "java.time.LocalTime"
+              "java.time.LocalDateTime"))
+           (box #f))
+   (vector "jolt.time.amount" #f
+           (class-spellings
+            '("java.time.Duration" "java.time.Period"))
+           (box #f))
+   (vector "jolt.time.year" #f
+           (class-spellings
+            '("java.time.Year" "java.time.YearMonth" "java.time.MonthDay"))
+           (box #f))
+   (vector "jolt.time.instant" #f
+           (class-spellings
+            '("java.time.Instant"))
+           (box #f))
+   (vector "jolt.time.temporal" #f
+           (class-spellings
+            '("java.time.temporal.TemporalAdjusters"
               "java.time.temporal.IsoFields" "java.time.temporal.JulianFields"))
            (box #f))
    (vector "jolt.socket" #f
@@ -2227,9 +2245,9 @@
 ;; provider though the program names no class of it, so the build's scan goes by
 ;; the method's name (lib-member-install-nss), as for a library's member claim.
 (define core-provider-methods
-  '(("toInstant" . "jolt.time.base") ("toLocalDate" . "jolt.time.base")
-    ("toChronoUnit" . "jolt.time.base")
-    ("startInstant" . "jolt.time.base") ("totalCpuDuration" . "jolt.time.base")))
+  '(("toInstant" . "jolt.time.instant") ("toLocalDate" . "jolt.time.local")
+    ("toChronoUnit" . "jolt.time.enums")
+    ("startInstant" . "jolt.time.instant") ("totalCpuDuration" . "jolt.time.amount")))
 
 ;; ---- claim index: which claims have not had their chance yet ----------------
 ;; One entry per SPELLING for the claims of providers that have not been
@@ -2493,6 +2511,46 @@
                 (let-values (((cls mem) (member-claim-split m)))
                   (map (lambda (c) (string-append c "#" mem)) (class-spellings (list cls)))))
               members)))
+
+;; Core member claims: methods and statics that jolt.time.temporal and
+;; jolt.time.instant add onto classes defined by sibling jolt.time.* namespaces.
+;; Registering them here lets referencing Month/LocalDate/Instant stay
+;; lightweight while transparently autoloading jolt.time.temporal (or instant)
+;; on first call to a generic temporal method or static.
+(let ((claim!
+       (lambda (ns members)
+         (let ((p (lib-provider-by-install-ns ns)))
+           (when p
+             (for-each (lambda (k)
+                         (unless (hashtable-ref lib-member-claims-tbl k #f)
+                           (hashtable-set! lib-member-claims-tbl k p)))
+                       (member-claim-spellings members))))))
+      (cross (lambda (classes methods)
+               (apply append
+                      (map (lambda (c)
+                             (map (lambda (m) (string-append c "#" m)) methods))
+                           classes)))))
+  (claim! "jolt.time.temporal"
+          (append
+           (cross '("java.time.LocalDate" "java.time.LocalTime" "java.time.LocalDateTime"
+                    "java.time.Year" "java.time.YearMonth" "java.time.Instant")
+                  '("plus" "minus" "until" "with" "get" "getLong" "isSupported" "range" "adjustInto"))
+           (cross '("java.time.MonthDay" "java.time.Month" "java.time.DayOfWeek")
+                  '("get" "getLong" "isSupported" "range" "adjustInto"))
+           '("java.time.Year#from" "java.time.YearMonth#from" "java.time.MonthDay#from"
+             "java.time.Month#from" "java.time.DayOfWeek#from")
+           (cross '("java.time.temporal.ChronoUnit")
+                  '("between" "addTo" "isSupportedBy" "getDuration"))
+           (cross '("java.time.temporal.ChronoField")
+                  '("getFrom" "isSupportedBy" "rangeRefinedBy" "adjustInto"))
+           (cross '("java.time.Duration")
+                  '("between" "addTo" "subtractFrom" "getUnits" "get"))
+           (cross '("java.time.Period")
+                  '("addTo" "subtractFrom" "getUnits" "get"))))
+  (claim! "jolt.time.instant"
+          '("java.time.LocalDateTime#toInstant"
+            "java.util.Date#from"
+            "java.sql.Timestamp#from")))
 (define (lib-member-provider tags member)
   (and (fx>? (hashtable-size lib-member-claims-tbl) 0)
        (jolt-with-mutex lib-claims-mu
@@ -2510,11 +2568,17 @@
 ;; A provider that raised while loading is reported as that, on every later miss
 ;; too, as a failed class provider is (unknown-class-message): an ordinary miss
 ;; message would send the caller looking at their own code.
+;; Is a provider install namespace available either on the source roots or as a
+;; lazy compiled unit baked into a built binary?
+(define (lib-provider-loadable? ns)
+  (or (find-ns-file ns) (ns-lazy-unit-known? ns)))
+(set-lazy-ns-unit-load-wrapper! lib-with-install-ns-mark)
+
 (define (lib-member-autoload! tags member)
   (let ((p (lib-member-provider tags member)))
     (and p
          (not (eq? p (lib-loading-provider)))
-         (find-ns-file (vector-ref p 0))
+         (lib-provider-loadable? (vector-ref p 0))
          (begin
            ;; the claimer loads it; anyone else waits for that load, and may
            ;; wake to find it failed, so the latch is read after the wait
@@ -2554,10 +2618,19 @@
           (if (fx=? i (vector-length ks))
               acc
               (let-values (((c m) (member-claim-split (vector-ref ks i))))
-                (let ((ns (vector-ref (vector-ref vs i) 0)))
+                (let ((p (vector-ref vs i))
+                      (ns (vector-ref (vector-ref vs i) 0)))
                   (loop (fx+ i 1)
+                        ;; Core member claims (e.g. LocalDate#get, Instant#plus)
+                        ;; match only explicit static Class/member calls here;
+                        ;; untyped .get/.plus calls must not pull jolt.time.temporal
+                        ;; into date-free binaries (build.ss pulls temporal once
+                        ;; any jolt.time.* core provider enters the closure).
                         (if (and (string=? m name)
-                                 (or (not class) (string=? c class) (string=? c (short-class-name class)))
+                                 (or (and (not class) (not (lib-core-provider? p)))
+                                     (and class
+                                          (or (string=? c class)
+                                              (string=? c (short-class-name class)))))
                                  (not (member ns acc)))
                             (cons ns acc)
                             acc)))))))))
@@ -2620,7 +2693,7 @@
        ;;
        ;; Either half is a reason for the caller to look again, so the answer is
        ;; their OR: a class can become resolvable through a replay alone.
-       (let* ((loaded (and (find-ns-file (vector-ref p 0))
+       (let* ((loaded (and (lib-provider-loadable? (vector-ref p 0))
                            (begin (guard (c (#t (lib-replay-deferred! p) (raise c)))
                                     (lib-run-install! p))
                                   #t)))
@@ -2684,7 +2757,7 @@
            ;; an install namespace off the source roots has no load to wait
            ;; for, but its claim settled all the same and the held
            ;; registrations are replayed
-           (when (find-ns-file (vector-ref p 0))
+           (when (lib-provider-loadable? (vector-ref p 0))
              (lib-run-install! p))
            ;; registrations held against the claim, which the claimer may not
            ;; have replayed yet, or may be replaying now

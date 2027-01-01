@@ -628,6 +628,11 @@
         ((string=? method-name "toSymbol")
          (jolt-symbol (var-cell-ns obj) (var-cell-name obj)))
         ((string=? method-name "toString") (string-append "#'" (var-cell-ns obj) "/" (var-cell-name obj)))
+        ;; Everything below reads the var's root, bound state, or metadata, so a
+        ;; lazy var-cell must force its namespace unit first.
+        ((begin (when (eq? (var-cell-dyn-bound? obj) 'lazy)
+                  (jolt-force-lazy-cell! obj))
+                #f) #f)
         ;; getRawRoot is the ROOT value, past any thread binding — how
         ;; fully-satisfies' requiring-resolve reads the global
         ;; clojure.core/*loaded-libs* rather than whatever a load has bound

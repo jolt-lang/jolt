@@ -1628,8 +1628,10 @@ ls_p="(require 'ld) (println (ld/v))"
 ls_run "$ls_p" >/dev/null; ls_run "$ls_p" >/dev/null
 echo '(ns la) (defn gen [] 2)' | ls_src la.clj
 ls_1="$(ls_run "$ls_p")"; ls_2="$(ls_run "$ls_p")"
+# With lazy AOT loading on by default (#2590), ls_2 hits lc and ld and defers
+# the macro-only deps la and lb (zero misses on ls_2).
 ls_check "(ls-a) an edit to a fn a macro calls reaches the macro's users, and only them" \
-  "$(ls_out "$ls_1") $(ls_out "$ls_2") / $(ls_hits "$ls_1") / $(ls_hits "$ls_2")" "2 2 / lb ld / la lb lc ld"
+  "$(ls_out "$ls_1") $(ls_out "$ls_2") / $(ls_hits "$ls_1") / $(ls_hits "$ls_2")" "2 2 / lb ld / lc ld"
 
 # (ls-b) ...called by the namespace's own macro, by a ^:const init, and by a
 # macro that reads what another required namespace registered
@@ -1719,7 +1721,7 @@ ls_1="$(ls_out "$(ls_run "$ls_m $ls_p")") $(ls_out "$(ls_run "$ls_p")")"
 ls_2="$(ls_out "$(ls_run "$ls_m $ls_p")") $(ls_out "$(ls_run "$ls_g $ls_p")")"
 ls_3="$(ls_run "$ls_p")"
 ls_check "(ls-h) a macro or a fn it calls redefined at the REPL" \
-  "$ls_1 $ls_2 $(ls_out "$ls_3") / $(ls_hits "$ls_3")" "7 1 7 8 1 / la lb lc ld"
+  "$ls_1 $ls_2 $(ls_out "$ls_3") / $(ls_hits "$ls_3")" "7 1 7 8 1 / lc ld"
 # ...while a reload from source, a namespace removed and required again, and a
 # root changed under a namespace that only calls it leave the cache in use
 ls_4="$(ls_run "(require 'lb) (require 'lb :reload) $ls_p")"
@@ -1729,7 +1731,7 @@ ls_run "(require 'le)" >/dev/null
 ls_6="$(ls_run "(require 'la) (alter-var-root #'la/gen (constantly (fn [] 8))) (require 'le) (println (le/v))")"
 ls_check "(ls-h2) reloads, removals and open-world root changes keep hitting" \
   "$(ls_out "$ls_4") $(ls_hits "$ls_4") / $(ls_out "$ls_5") $(ls_hits "$ls_5") / $(ls_out "$ls_6") $(ls_hits "$ls_6")" \
-  "1 la lb lc ld / 1 la lb lb lc ld / 8 la le"
+  "1 la lb lc ld / 1 la lb lc ld / 8 la le"
 
 # (ls-i) temp files: a day-old one was abandoned and goes with the next publish;
 # a recent one may still be being written, whichever pid it names

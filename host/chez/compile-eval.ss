@@ -154,17 +154,28 @@
 
 ;; "file:line:col" for a form position, bare "file" for a file-only one (above), or
 ;; #f for anything else.
+;; Normalize a source position — either a pmap or the lightweight
+;; #(file line col) vector aot-enter-unit! stores to avoid allocating a Clojure
+;; persistent map per top-level form during AOT replay — into a pmap.
+(define (jolt-source-position->pmap p)
+  (cond ((pmap? p) p)
+        ((and (vector? p) (fx=? (vector-length p) 3))
+         (jolt-hash-map hc-kw-file (vector-ref p 0)
+                        hc-kw-line (vector-ref p 1)
+                        hc-kw-column (vector-ref p 2)))
+        (else #f)))
 (define (jolt-source-position-string p)
-  (and (pmap? p)
-       (let ((line (jolt-get p hc-kw-line jolt-nil))
-             (col  (jolt-get p hc-kw-column jolt-nil))
-             (file (jolt-get p hc-kw-file jolt-nil)))
-         (if (jolt-nil? line)
-             (and (string? file) (jolt-display-path file))
-             (string-append
-               (if (jolt-nil? file) "" (string-append (jolt-display-path file) ":"))
-               (number->string line) ":"
-               (if (jolt-nil? col) "?" (number->string col)))))))
+  (let ((p (jolt-source-position->pmap p)))
+    (and (pmap? p)
+         (let ((line (jolt-get p hc-kw-line jolt-nil))
+               (col  (jolt-get p hc-kw-column jolt-nil))
+               (file (jolt-get p hc-kw-file jolt-nil)))
+           (if (jolt-nil? line)
+               (and (string? file) (jolt-display-path file))
+               (string-append
+                 (if (jolt-nil? file) "" (string-append (jolt-display-path file) ":"))
+                 (number->string line) ":"
+                 (if (jolt-nil? col) "?" (number->string col))))))))
 (define (jolt-current-source-string)
   (jolt-source-position-string (jolt-current-source)))
 ;; The position of the top-level form this thread entered last, as a {:line
@@ -172,7 +183,7 @@
 ;; failure, to say which form of the eval'd text failed (the "(REPL:3)" of
 ;; clojure.main's err->msg) when no frame of the user's own names a line.
 (def-var! "jolt.host" "current-source-position"
-  (lambda () (or (jolt-current-source) jolt-nil)))
+  (lambda () (or (jolt-source-position->pmap (jolt-current-source)) jolt-nil)))
 
 ;; --- where a throwable happened -----------------------------------------
 ;; jolt-current-source answers what is evaluating NOW. A throw that crosses a
@@ -193,7 +204,7 @@
     ;; wraps: the report asks for that throw's (jolt-load-wrap-origin)
     (unless (or (and cur (eq? (car cur) raw))
                 (not (eq? (jolt-load-wrap-origin raw) raw)))
-      (jolt-throw-source (cons raw (jolt-current-source))))))
+      (jolt-throw-source (cons raw (jolt-source-position->pmap (jolt-current-source)))))))
 ;; The position `raw` was thrown at, as a pmap, or #f.
 (define (jolt-throw-source-position raw)
   (let ((cur (jolt-throw-source)))
@@ -329,11 +340,21 @@
 ;; binary is unaffected: its prologues are baked at build time, so this runtime
 ;; switch cannot add them. Returns the arguments left to dispatch.
 (define (jolt-trace-init! args)
-  (let ((args (if (and (pair? args) (equal? (car args) "--no-trace"))
-                  (begin (jolt-trace-set-off!) (cdr args))
-                  args)))
-    (jolt-enable-trace!)
-    args))
+  (let loop ((args args))
+    (cond
+      ((and (pair? args) (equal? (car args) "--no-trace"))
+       (jolt-trace-set-off!)
+       (loop (cdr args)))
+      ((and (pair? args) (equal? (car args) "--lazy-ns"))
+       (jolt-lazy-ns-set-on!)
+       (loop (cdr args)))
+      ((and (pair? args) (or (equal? (car args) "--no-lazy-ns")
+                             (equal? (car args) "--eager-ns")))
+       (jolt-lazy-ns-set-off!)
+       (loop (cdr args)))
+      (else
+       (jolt-enable-trace!)
+       args))))
 ;; Read the emitter's flag at eval time. It can change between forms.
 (define jolt-ce-trace-frames?-fn (var-deref "jolt.backend-scheme" "trace-frames?"))
 (define (jolt-ce-trace-frames?)

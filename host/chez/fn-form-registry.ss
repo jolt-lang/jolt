@@ -78,17 +78,89 @@
 ;; move and see neither, and an ephemeron table probes an address-hashed one
 ;; inside, which another thread's insert may be resizing. The answer has to be
 ;; right, not just safe: (class f) memoizes a miss.
+;; Lazy load-time queue for strong registrations (image-register-fn-form!,
+;; image-register-fn-pos!, image-register-fn-class!, image-fn-form-maker!).
+;; AOT replay calls these for every anonymous fn literal across hundreds of
+;; namespaces, while the tables are only read by (class f), stack traces on
+;; unnamed literals, state-image dumps, and the runtime specializer. Capturing
+;; the resolve epoch and compile flags at load time and deferring all string
+;; hashing until first query eliminates thousands of hashtable probes per start
+;; while preserving exact reuse/epoch/flags semantics.
+(define fn-reg-pending '())
+(define (fn-reg-flush!/locked)
+  (when (pair? fn-reg-pending)
+    (let ((ops (reverse fn-reg-pending)))
+      (set! fn-reg-pending '())
+      (for-each
+        (lambda (op)
+          (case (vector-ref op 0)
+            ((form)
+             (let* ((name (vector-ref op 1))
+                    (form (vector-ref op 2))
+                    (ns0 (vector-ref op 3))
+                    (ns (if (string? ns0) (jolt-shared-string ns0) ns0))
+                    (free-names (vector-ref op 4))
+                    (lv (vector-ref op 5))
+                    (mk (vector-ref op 6))
+                    (cls (vector-ref op 7))
+                    (epoch (vector-ref op 8))
+                    (flags (vector-ref op 9))
+                    (reg (vector form ns free-names
+                                 (if (or (not lv) (jolt-nil? lv)) free-names lv)
+                                 mk #f cls)))
+               (hashtable-set! fn-form-epoch-tbl reg epoch)
+               (let ((cell (hashtable-cell fn-form-tbl name #f)))
+                 (when (or (cdr cell)
+                           (and (fx>? (hashtable-size fn-class-only-tbl) 0)
+                                (hashtable-contains? fn-class-only-tbl name))
+                           (and (fx>? (hashtable-size fn-form-tbl/w) 0)
+                                (hashtable-contains? fn-form-tbl/w name))
+                           (and (fx>? (hashtable-size fn-class-only-tbl/w) 0)
+                                (hashtable-contains? fn-class-only-tbl/w name)))
+                   (hashtable-set! fn-name-reused name #t)
+                   (fn-forms-strong! name))
+                 (if flags
+                     (hashtable-set! fn-flags-tbl name flags)
+                     (when (fx>? (hashtable-size fn-flags-tbl) 0)
+                       (hashtable-delete! fn-flags-tbl name)))
+                 (set-cdr! cell reg))))
+            ((pos)
+             (hashtable-set! fn-pos-tbl (vector-ref op 1) (cons (vector-ref op 2) (vector-ref op 3))))
+            ((class)
+             (let ((name (vector-ref op 1)) (cls (vector-ref op 2)))
+               (fn-name-note! name)
+               (hashtable-set! fn-class-only-tbl name cls)))
+            ((maker)
+             (let ((reg (or (hashtable-ref fn-form-tbl (vector-ref op 1) #f)
+                            (and (fx>? (hashtable-size fn-form-tbl/w) 0)
+                                 (hashtable-ref fn-form-tbl/w (vector-ref op 1) #f)))))
+               (when (and reg (fx>? (vector-length reg) 4))
+                 (vector-set! reg 4 (vector-ref op 2)))))))
+        ops))))
+(define (fn-reg-flush!)
+  (when (pair? fn-reg-pending)
+    (jolt-with-mutex fn-form-tbl-mu
+      (fn-reg-flush!/locked))))
+
+;; #t once any transient (eval'd) literal has ever been registered into a /w
+;; table. On normal AOT loads without runtime eval, this stays #f so lookups
+;; never acquire fn-form-tbl-mu on a miss; once #t, a miss re-checks both tables
+;; under the mutex so a lookup can never straddle fn-forms-strong!'s move.
+(define fn-weak-ever-used? #f)
 (define (fn-reg-ref strong weak name)
+  (fn-reg-flush!)
   (or (hashtable-ref strong name #f)
-      (jolt-with-mutex fn-form-tbl-mu
-        (or (hashtable-ref strong name #f)
-            (hashtable-ref weak name #f)))))
+      (and fn-weak-ever-used?
+           (jolt-with-mutex fn-form-tbl-mu
+             (fn-reg-flush!/locked)
+             (or (hashtable-ref strong name #f)
+                 (hashtable-ref weak name #f))))))
 (define (fn-form-ref name) (fn-reg-ref fn-form-tbl fn-form-tbl/w name))
 (define (fn-form-known? name)
   (or (hashtable-contains? fn-form-tbl name)
-      (hashtable-contains? fn-form-tbl/w name)
-      (hashtable-contains? fn-class-only-tbl name)
-      (hashtable-contains? fn-class-only-tbl/w name)))
+      (and (fx>? (hashtable-size fn-form-tbl/w) 0) (hashtable-contains? fn-form-tbl/w name))
+      (and (fx>? (hashtable-size fn-class-only-tbl) 0) (hashtable-contains? fn-class-only-tbl name))
+      (and (fx>? (hashtable-size fn-class-only-tbl/w) 0) (hashtable-contains? fn-class-only-tbl/w name))))
 ;; Under fn-form-tbl-mu. A name registered again is a reuse (fn-name-reused),
 ;; and its registration moves to the strong tables: the earlier code may carry
 ;; another copy of the name than the later one does, and one key cannot keep
@@ -132,20 +204,28 @@
 ;; CLASS is the optional seventh: the JVM class the literal compiles into, as
 ;; the analyzer names it (ns$f$fn__N), which (class f) and the trace report for
 ;; the closures the site makes (slot 6; fn-literal-class).
+(define (fn-current-nondefault-flags)
+  (let ((cs (fn-flag-cells!)))
+    (and cs
+         (let ((um (jolt-truthy? (var-cell-deref (car cs))))
+               (as (jolt-truthy? (var-cell-deref (cdr cs)))))
+           (and (or um (not as)) (cons um as))))))
+
 (define (image-register-fn-form! name form ns free-names . rest)
   (let* ((lv (if (null? rest) #f (car rest)))
          (mk (if (or (null? rest) (null? (cdr rest))) #f (cadr rest)))
          (cls (if (or (null? rest) (null? (cdr rest)) (null? (cddr rest))) #f (caddr rest))))
-    (jolt-with-mutex fn-form-tbl-mu
-      ;; ns: one string per namespace, not one per literal (rt.ss
-      ;; jolt-shared-string)
-      (let ((reg (vector form (if (string? ns) (jolt-shared-string ns) ns) free-names
-                         (if (or (not lv) (jolt-nil? lv)) free-names lv)
-                         mk
-                         #f
-                         cls)))
-        (hashtable-set! fn-form-epoch-tbl reg (jolt-resolve-epoch-in (vector-ref reg 1)))
-        (if (fn-forms-transient?)
+    (if (fn-forms-transient?)
+        (jolt-with-mutex fn-form-tbl-mu
+          (fn-reg-flush!/locked)
+          ;; ns: one string per namespace, not one per literal (rt.ss
+          ;; jolt-shared-string)
+          (let ((reg (vector form (if (string? ns) (jolt-shared-string ns) ns) free-names
+                             (if (or (not lv) (jolt-nil? lv)) free-names lv)
+                             mk
+                             #f
+                             cls)))
+            (hashtable-set! fn-form-epoch-tbl reg (jolt-resolve-epoch-in (vector-ref reg 1)))
             ;; an eval'd literal: a name seen before is a reuse and goes strong,
             ;; a new one into the transient twin under its code's name string
             (if (fn-form-known? name)
@@ -153,20 +233,17 @@
                        (fn-forms-strong! name)
                        (fn-flags-note! name)
                        (hashtable-set! fn-form-tbl name reg))
-                (begin (fn-flags-note! name)
-                       (hashtable-set! fn-form-tbl/w (fn-transient-key name) reg)))
-            ;; one probe of fn-form-tbl for fn-name-note!'s question and the
-            ;; write: this runs once per literal of every namespace loaded. A new
-            ;; name's cell holds #f until the set-cdr!, which an unlocked lookup
-            ;; takes as unregistered, as it did before the insert.
-            (let ((cell (hashtable-cell fn-form-tbl name #f)))
-              (when (or (cdr cell) (hashtable-contains? fn-class-only-tbl name)
-                        (hashtable-contains? fn-form-tbl/w name)
-                        (hashtable-contains? fn-class-only-tbl/w name))
-                (hashtable-set! fn-name-reused name #t)
-                (fn-forms-strong! name))
-              (fn-flags-note! name)
-              (set-cdr! cell reg))))))
+                (begin (set! fn-weak-ever-used? #t)
+                       (fn-flags-note! name)
+                       (hashtable-set! fn-form-tbl/w (fn-transient-key name) reg)))))
+        ;; Strong load-time registration: capture epoch and non-default flags
+        ;; now, defer all string hashing until first lookup.
+        (let ((epoch (jolt-resolve-epoch-in ns))
+              (flags (fn-current-nondefault-flags)))
+          (jolt-with-mutex fn-form-tbl-mu
+            (set! fn-reg-pending
+                  (cons (vector 'form name form ns free-names lv mk cls epoch flags)
+                        fn-reg-pending))))))
   jolt-nil)
 ;; registration vector -> jolt-resolve-epoch-in its ns (rt.ss) when it was registered: a
 ;; recompile from the source is the load's own compile only while that epoch
@@ -185,8 +262,13 @@
 (define fn-pos-tbl/w (fn-weak-table))
 (define (image-register-fn-pos! name file table)
   (jolt-with-mutex fn-form-tbl-mu
-    (let-values (((t k) (fn-reg-target name fn-pos-tbl fn-pos-tbl/w)))
-      (hashtable-set! t k (cons file table))))
+    (if (fn-forms-transient?)
+        (begin
+          (fn-reg-flush!/locked)
+          (let-values (((t k) (fn-reg-target name fn-pos-tbl fn-pos-tbl/w)))
+            (when (eq? t fn-pos-tbl/w) (set! fn-weak-ever-used? #t))
+            (hashtable-set! t k (cons file table))))
+        (set! fn-reg-pending (cons (vector 'pos name file table) fn-reg-pending))))
   jolt-nil)
 (define (fn-pos-parse s)
   (let ((p (open-input-string s)))
@@ -220,9 +302,14 @@
 (define fn-class-only-tbl/w (fn-weak-table))
 (define (image-register-fn-class! name cls)
   (jolt-with-mutex fn-form-tbl-mu
-    (fn-name-note! name)
-    (let-values (((t k) (fn-reg-target name fn-class-only-tbl fn-class-only-tbl/w)))
-      (hashtable-set! t k cls)))
+    (if (fn-forms-transient?)
+        (begin
+          (fn-reg-flush!/locked)
+          (fn-name-note! name)
+          (let-values (((t k) (fn-reg-target name fn-class-only-tbl fn-class-only-tbl/w)))
+            (when (eq? t fn-class-only-tbl/w) (set! fn-weak-ever-used? #t))
+            (hashtable-set! t k cls)))
+        (set! fn-reg-pending (cons (vector 'class name cls) fn-reg-pending))))
   jolt-nil)
 
 ;; Names registered more than once. A literal inside a def takes the same name
@@ -239,6 +326,7 @@
     (hashtable-set! fn-name-reused name #t)
     (fn-forms-strong! name)))
 (define (fn-name-reused? name)
+  (fn-reg-flush!)
   (jolt-with-mutex fn-form-tbl-mu (hashtable-contains? fn-name-reused name)))
 
 ;; The compile flags in force where a literal was compiled, which a recompile of
@@ -321,9 +409,13 @@
 ;; built where the registration is.
 (define (image-fn-form-maker! name mk)
   (jolt-with-mutex fn-form-tbl-mu
-    (let ((reg (fn-form-ref name)))
-      (when (and reg (fx>? (vector-length reg) 4))
-        (vector-set! reg 4 mk))))
+    (if (and (not (fn-forms-transient?)) (pair? fn-reg-pending))
+        (set! fn-reg-pending (cons (vector 'maker name mk) fn-reg-pending))
+        (let ((reg (or (hashtable-ref fn-form-tbl name #f)
+                       (and (fx>? (hashtable-size fn-form-tbl/w) 0)
+                            (hashtable-ref fn-form-tbl/w name #f)))))
+          (when (and reg (fx>? (vector-length reg) 4))
+            (vector-set! reg 4 mk)))))
   jolt-nil)
 
 (define (image-fn-form-maker reg) (and (fx>? (vector-length reg) 4) (vector-ref reg 4)))

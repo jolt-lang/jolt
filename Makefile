@@ -185,7 +185,7 @@ install: build
 # answers "is this working tree gated?" — which is not something to remember.
 
 CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait exitteardown watchsmoke fifofallback completionssmoke depscpcache depsunit \
-  smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke emitcachesmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
+  smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke emitcachesmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits lazybuildsmoke lazyaotsmoke lazytimeprovidersmoke zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer typeconstraint inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash stringloops opfacts instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext termopen dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
@@ -1242,6 +1242,17 @@ stdlibfasl: testbin
 # use through a require, qualified call or namespace inspection.
 lazyunits: testbin
 	@sh host/chez/lazy-units-smoke.sh
+
+# Regression gates for #2590: lazy built units, lazy AOT cache loading, and
+# per-class java.time core provider loading.
+lazybuildsmoke: testbin
+	@sh test/chez/lazy-build-smoke.sh
+
+lazyaotsmoke: testbin
+	@sh test/chez/lazy-aot-smoke.sh
+
+lazytimeprovidersmoke: testbin
+	@sh test/chez/lazy-time-provider-smoke.sh
 
 # SCI conformance: load borkdude/sci's source through jolt (floor-gated).
 sci:

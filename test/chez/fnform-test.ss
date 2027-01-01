@@ -172,9 +172,9 @@
       (cond ((> (+ i nsub) ns) #f)
             ((string=? (substring s i (+ i nsub)) sub) #t)
             (else (loop (+ i 1)))))))
-;; the raw table slot, untouched by any lookup
+;; the raw table slot, untouched by any parse lookup
 (define (raw-form name)
-  (let ((e (hashtable-ref fn-form-tbl name #f))) (and e (vector-ref e 0))))
+  (let ((e (fn-form-ref name))) (and e (vector-ref e 0))))
 
 (let ((e (emit-src "app" "(def lazy1 {:f (fn [x] (* x 2))})")))
   (ok "a registration is emitted as source text"
@@ -428,8 +428,10 @@
 (with-mutex race-mu (let wait () (unless race-done? (condition-wait race-cv race-mu) (wait))))
 (ok "a literal registered again is never seen unregistered" (= race-misses 0))
 (ok "...and ends in the strong table"
-    (and (hashtable-ref fn-form-tbl (vector-ref race-names 0) #f)
-         (not (hashtable-contains? fn-form-tbl/w (vector-ref race-names 0)))))
+    (begin
+      (fn-reg-flush!)
+      (and (hashtable-ref fn-form-tbl (vector-ref race-names 0) #f)
+           (not (hashtable-contains? fn-form-tbl/w (vector-ref race-names 0))))))
 
 (printf "\nfnform gate: ~a/~a passed\n" (- total fails) total)
 (exit (if (> fails 0) 1 0))

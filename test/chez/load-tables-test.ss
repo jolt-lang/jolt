@@ -143,8 +143,8 @@
 (image-register-fn-form! "jfn$lt.share/f$0" #f (fresh "lt.share") '())
 (image-register-fn-form! "jfn$lt.share/g$0" #f (fresh "lt.share") '())
 (ok "fn-form: one string per namespace"
-    (eq? (vector-ref (hashtable-ref fn-form-tbl "jfn$lt.share/f$0" #f) 1)
-         (vector-ref (hashtable-ref fn-form-tbl "jfn$lt.share/g$0" #f) 1)))
+    (eq? (vector-ref (fn-form-ref "jfn$lt.share/f$0") 1)
+         (vector-ref (fn-form-ref "jfn$lt.share/g$0") 1)))
 (define kw-file (keyword #f "file"))
 (def-var-with-meta! "lt.share" "v1" 1 (jolt-hash-map kw-file (fresh "lt/share.clj")))
 (def-var-with-meta! "lt.share" "v2" 2 (jolt-hash-map kw-file (fresh "lt/share.clj") (keyword #f "line") 7))
@@ -168,6 +168,63 @@
     (= 7 (parameterize ((rdr-source-file #f)) (var-def-ordinal "lt.a" "y"))))
 (ok "ordinal: an unknown file reads 0"
     (= 0 (parameterize ((rdr-source-file "/lt/c.clj")) (var-def-ordinal "lt.a" "x"))))
+
+;; --- Phase 1 (#2590): lazy callsite/site-base flush, eval-marker ring, ns-cells-index ---
+(parameterize ((jolt-unit-line-base 100))
+  (jolt-register-site-base! "lt.sb/f"))
+(ok "site-base: lazy flush resolves pair"
+    (equal? (jolt-site-resolve-pair (cons "lt.sb/f" (+ jolt-line-rel-flag 10)))
+            (cons "lt.sb/f" 110)))
+(jolt-register-callsite! "lt.flush/a" 7 "lt.flush/b" #f)
+(ok "callsite: fn-callees flushes pending entries"
+    (equal? (jolt-callsite-fn-callees "lt.flush/a") '("lt.flush/b")))
+
+;; eval-marker ring wrap-around (> jolt-eval-source-max entries)
+(let ((n (+ jolt-eval-source-max 17)))
+  (do ((i 0 (+ i 1))) ((= i n))
+    (jolt-restore-eval-markers! (string-append "jolt-eval-src-ring-" (number->string i))
+                                1
+                                (vector (cons 0 (+ 10 i)))))
+  (ok "eval-marker ring: newest entry survives wrap-around"
+      (equal? (jolt-eval-source-line (string-append "jolt-eval-src-ring-" (number->string (- n 1))) 5)
+              (+ 10 (- n 1))))
+  (ok "eval-marker ring: evicted oldest entry is dropped"
+      (not (jolt-eval-source-entry "jolt-eval-src-ring-0" 5))))
+
+;; two-level ns-cells-index & rebuild-ns-cells-index!
+(def-var! "lt.idx" "alpha" 111)
+(let ((c1 (jolt-var "lt.idx" "alpha")))
+  (ok "ns-cells-index: jolt-var and var-cell-lookup return identical cell"
+      (and (eq? c1 (var-cell-lookup "lt.idx" "alpha"))
+           (= (var-cell-deref c1) 111)))
+  (rebuild-ns-cells-index!)
+  (ok "ns-cells-index: survives rebuild-ns-cells-index!"
+      (and (eq? c1 (jolt-var "lt.idx" "alpha"))
+           (eq? c1 (var-cell-lookup "lt.idx" "alpha")))))
+
+;; lazy var-cell foundation (#2590): non-forcing jolt-var, forcing on deref/lookup/bound?/alter-var-root
+(let ((forced-count 0)
+      (pending? #t))
+  (add-lazy-ns-hooks!
+    (lambda (ns) (and pending? (string=? ns "lt.lazy")))
+    (lambda (ns)
+      (when (and pending? (string=? ns "lt.lazy"))
+        (set! pending? #f)
+        (set! forced-count (+ forced-count 1))
+        (def-var! "lt.lazy" "x" 77)
+        (def-var! "lt.lazy" "y" 88))))
+  (let ((cx (jolt-var "lt.lazy" "x"))
+        (cy (jolt-var "lt.lazy" "y")))
+    (ok "lazy var: jolt-var does not force pending lazy ns" (= forced-count 0))
+    (ok "lazy var: cell starts marked 'lazy" (eq? (var-cell-dyn-bound? cx) 'lazy))
+    (ok "lazy var: var-cell-deref forces once and returns value"
+        (and (= (var-cell-deref cx) 77) (= forced-count 1)))
+    (ok "lazy var: steady-state clears 'lazy marker" (not (eq? (var-cell-dyn-bound? cx) 'lazy)))
+    (ok "lazy var: cell identity preserved across force"
+        (and (eq? cx (var-cell-lookup "lt.lazy" "x"))
+             (eq? cy (var-cell-lookup "lt.lazy" "y"))
+             (= (var-cell-deref cy) 88)
+             (= forced-count 1)))))
 
 (printf "load-tables: ~a checks, ~a failures\n" total fails)
 (when (> fails 0) (exit 1))

@@ -991,16 +991,28 @@
                           #xFFFFFFFF))))))
 ;; The same hash over BYTES. A file a compile read is whatever the program said it
 ;; was — a .sql migration, an .edn config, a PNG — so it cannot be decoded as text
-;; first; the third would raise.
+;; first; the third would raise. Uses the C jolt_fnv1a_bytes helper when linked
+;; into the binary (jolt_exe.h), falling back to the identical Scheme loop under
+;; a plain Chez / Gambit host.
+(define aot-bytes-hash-c 'unset)
+(define (aot-bytes-hash-fn)
+  (when (eq? aot-bytes-hash-c 'unset)
+    (set! aot-bytes-hash-c
+      (guard (e (#t #f))
+        (jolt-foreign-proc-safe "jolt_fnv1a_bytes" '(u8* size_t) 'unsigned-32))))
+  aot-bytes-hash-c)
 (define (aot-bytes-hash bv)
-  (let ((n (bytevector-length bv)))
-    (let loop ((i 0) (h 2166136261))
-      (if (fx=? i n)
-          h
-          (loop (fx+ i 1)
-                (fxlogand (fx* (fxlogxor h (bytevector-u8-ref bv i))
-                               16777619)
-                          #xFFFFFFFF))))))
+  (let ((n (bytevector-length bv))
+        (cfn (aot-bytes-hash-fn)))
+    (if cfn
+        (cfn bv n)
+        (let loop ((i 0) (h 2166136261))
+          (if (fx=? i n)
+              h
+              (loop (fx+ i 1)
+                    (fxlogand (fx* (fxlogxor h (bytevector-u8-ref bv i))
+                                   16777619)
+                              #xFFFFFFFF)))))))
 (define (aot-source-fingerprint)
   (let loop ((dirs aot-runtime-source-dirs) (h 17) (n 0))
     (if (null? dirs)
@@ -1351,20 +1363,36 @@
           (write! out))
         (close-port out))
       (rename-replace! tmp path))))
-(define (aot-write-ct! base relevant? surface)
+(define (aot-write-ct! base relevant? surface lazy-safe?)
   (aot-write-sidecar! (aot-ct-sidecar base)
-    (lambda (out) (put-string out (if relevant? "1\n" (string-append "0 " surface "\n"))))))
+    (lambda (out)
+      (put-string out (if relevant? "1\n" (string-append "0 " surface "\n")))
+      (when lazy-safe? (put-string out "lazy\n")))))
 ;; The compile-time state of a namespace, keyed by its CURRENT source hash:
 ;;   a string — inert: its artifact says it defines nothing a consumer's compile
 ;;              bakes in beyond its var names; the string is their digest
 ;;   relevant — it defines (or may define) macros/records/protocols/forwarded vars
 ;;   unknown  — no artifact for this exact source (just edited, never compiled)
+;; Also memoizes whether the .ct sidecar's second line marks the namespace
+;; lazy-safe (pure definitions only, safe to defer on AOT cache replay under
+;; --lazy-ns / JOLT_LAZY_NS=1).
 (define aot-ct-state-memo (make-hashtable string-hash string=?))
+(define aot-ct-lazy-memo (make-hashtable string-hash string=?))
+(define (aot-ct-has-lazy-line? s)
+  (let ((n (string-length s)))
+    (let loop ((i 0))
+      (cond ((fx>=? i n) #f)
+            ((char=? #\newline (string-ref s i))
+             (let ((j (fx+ i 1)))
+               (and (fx<=? (fx+ j 4) n)
+                    (string=? (substring s j (fx+ j 4)) "lazy"))))
+            (else (loop (fx+ i 1)))))))
 (define (aot-ct-state name)
   (let ((cached (hashtable-ref aot-ct-state-memo (aot-memo-key name) 'miss)))
     (if (not (eq? cached 'miss))
         cached
         (let* ((own (aot-own-key name))
+               (lazy? #f)
                (v (if (not own)
                       'unknown
                       (let ((p (aot-ct-sidecar (aot-base-for-own name own))))
@@ -1373,14 +1401,20 @@
                         (if (not (file-exists? p))
                             'unknown
                             (let ((s (guard (e (else "")) (read-file-string p))))
+                              (set! lazy? (aot-ct-has-lazy-line? s))
                               (cond
                                 ((and (fx>? (string-length s) 0)
                                       (char=? #\1 (string-ref s 0)))
                                  'relevant)
                                 ((aot-ct-inert-surface s))
                                 (else 'unknown))))))))
-          (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-ct-state-memo (aot-memo-key name) v))
+          (jolt-with-mutex ldr-tbl-mu
+            (hashtable-set! aot-ct-state-memo (aot-memo-key name) v)
+            (hashtable-set! aot-ct-lazy-memo (aot-memo-key name) lazy?))
           v))))
+(define (aot-ct-lazy-safe? name)
+  (aot-ct-state name)
+  (hashtable-ref aot-ct-lazy-memo (aot-memo-key name) #f))
 ;; "0 <surface>" → the surface string; anything else (an older "0" with no
 ;; digest included) → #f.
 (define (aot-ct-inert-surface s)
@@ -1726,20 +1760,33 @@
           (aot-release-entry-record! path stamp lh)
           lh))))
 
-;; --- release jars, keyed by stat ----------------------------------------------
-;; A Maven release artifact is never republished under the same path, so what
-;; its entries hash to is fixed once read. jolt.deps names those roots
-;; (add-immutable-roots!), and for an entry of one the (length . hash) is kept on
-;; disk per jar and modification time — a warm start then stats the jar and
-;; reads none of it, where it otherwise inflated and hashed every source of the
-;; closure only to learn that nothing changed. A jar rewritten in place (a
-;; repaired download) has a new mtime and a new store. Everything else — a
-;; SNAPSHOT, a :local/root jar, a directory — keeps full content hashing.
+;; --- immutable roots (release jars + pinned git checkouts), keyed by stat -----
+;; A Maven release artifact or a content-addressed :git/sha checkout is never
+;; republished under the same path, so what its entries hash to is fixed once
+;; read. jolt.deps names those roots (add-immutable-roots!).
+;;   - For a jar entry, (length . hash) is kept per (jar, jar-mtime).
+;;   - For a file under an immutable directory root (e.g. ~/.gitlibs/.../<sha>/src),
+;;     (file-mtime . (length . hash)) is kept per root so a warm start stats the
+;;     file without opening or hashing it, while any manual edit still moves mtime
+;;     and invalidates the entry immediately.
+;; Everything else — a SNAPSHOT, a :local/root, project sources — keeps full
+;; content hashing.
 (define ldr-immutable-roots (make-hashtable string-hash string=?))
+(define ldr-immutable-dir-roots '())
 (def-var! "jolt.host" "add-immutable-roots!"
   (lambda (roots)
     (jolt-with-mutex ldr-tbl-mu
-      (for-each (lambda (r) (when (string? r) (hashtable-set! ldr-immutable-roots r #t)))
+      (for-each (lambda (r)
+                  (when (string? r)
+                    (hashtable-set! ldr-immutable-roots r #t)
+                    ;; Directories (not .jar/.zip files) also enter the prefix
+                    ;; list for path-under-root matching.
+                    (let ((n (string-length r)))
+                      (unless (or (and (fx>=? n 4)
+                                       (or (string=? (substring r (fx- n 4) n) ".jar")
+                                           (string=? (substring r (fx- n 4) n) ".zip")))
+                                  (member r ldr-immutable-dir-roots))
+                        (set! ldr-immutable-dir-roots (cons r ldr-immutable-dir-roots))))))
                 (seq->list roots)))
     jolt-nil))
 ;; FILE's jar and entry when FILE is an entry of a release jar, else #f.
@@ -1749,11 +1796,30 @@
          (let ((jar (file-url->path (car parts))))
            (and (hashtable-ref ldr-immutable-roots jar #f)
                 (cons jar (uri-decode-lenient (cdr parts))))))))
+;; (root . rel-path) when FILE is a file under an immutable directory root, else #f.
+(define (aot-immutable-dir-entry file)
+  (and (string? file)
+       (pair? ldr-immutable-dir-roots)
+       (not (jar-path-split file))
+       (let ((flen (string-length file)))
+         (let loop ((rs ldr-immutable-dir-roots))
+           (if (null? rs)
+               #f
+               (let* ((r (car rs)) (rlen (string-length r)))
+                 (if (and (fx>? flen (fx+ rlen 1))
+                          (char=? (string-ref file rlen) #\/)
+                          (string=? (substring file 0 rlen) r))
+                     (cons r (substring file (fx+ rlen 1) flen))
+                     (loop (cdr rs)))))))))
 ;; jar -> #(stamp table), the table entry -> (length . hash)
 (define aot-release-stores (make-hashtable string-hash string=?))
+;; immutable dir root -> table(rel -> #(stamp len hash))
+(define aot-dir-stores (make-hashtable string-hash string=?))
 (define (aot-release-store-path jar stamp)
   (string-append (aot-cache-subdir) "/jars/" (aot-cache-sanitize jar)
                  "-" (number->string stamp 16) ".keys"))
+(define (aot-dir-store-path root)
+  (string-append (aot-cache-subdir) "/jars/" (aot-cache-sanitize root) ".dirkeys"))
 ;; One line per entry: length and hash in hex, then the entry name, which is last
 ;; because it may hold spaces. A line that doesn't parse is skipped; its entry is
 ;; just read again.
@@ -1770,6 +1836,22 @@
                             (cons len hash)))))
       (aot-read-dep-list path))
     tbl))
+;; Dir-root store format: "<stamp-hex> <len-hex> <hash-hex> <rel-path>"
+(define (aot-dir-store-read path)
+  (let ((tbl (make-hashtable string-hash string=?)))
+    (for-each
+      (lambda (line)
+        (let* ((sp1 (aot-index-of line #\space 0))
+               (sp2 (and sp1 (aot-index-of line #\space (fx+ sp1 1))))
+               (sp3 (and sp2 (aot-index-of line #\space (fx+ sp2 1))))
+               (st  (and sp3 (string->number (substring line 0 sp1) 16)))
+               (len (and sp3 (string->number (substring line (fx+ sp1 1) sp2) 16)))
+               (hash (and sp3 (string->number (substring line (fx+ sp2 1) sp3) 16))))
+          (when (and st len hash)
+            (hashtable-set! tbl (substring line (fx+ sp3 1) (string-length line))
+                            (vector st len hash)))))
+      (aot-read-dep-list path))
+    tbl))
 (define (aot-index-of s c from)
   (let loop ((i from))
     (cond ((fx>=? i (string-length s)) #f)
@@ -1783,35 +1865,71 @@
           (jolt-with-mutex ldr-tbl-mu
             (hashtable-set! aot-release-stores jar (vector stamp tbl)))
           tbl))))
+(define (aot-dir-store root)
+  (or (hashtable-ref aot-dir-stores root #f)
+      (let ((tbl (aot-dir-store-read (aot-dir-store-path root))))
+        (jolt-with-mutex ldr-tbl-mu
+          (or (hashtable-ref aot-dir-stores root #f)
+              (begin (hashtable-set! aot-dir-stores root tbl) tbl))))))
 (define (aot-release-entry-lookup file stamp)
   (and (fixnum? stamp)
-       (let ((je (aot-release-entry file)))
-         (and je (hashtable-ref (aot-release-store (car je) stamp) (cdr je) #f)))))
-;; Remember an entry read from a release jar, and rewrite the jar's store (temp +
-;; rename, so a concurrent reader sees the old store or the new one). Best
-;; effort: a store that can't be written only means reading the entry again.
+       (cond
+         ((aot-release-entry file)
+          => (lambda (je) (hashtable-ref (aot-release-store (car je) stamp) (cdr je) #f)))
+         ((aot-immutable-dir-entry file)
+          => (lambda (de)
+               (let ((e (hashtable-ref (aot-dir-store (car de)) (cdr de) #f)))
+                 (and e (eqv? (vector-ref e 0) stamp)
+                      (cons (vector-ref e 1) (vector-ref e 2))))))
+         (else #f))))
+;; Remember an entry read from a release jar or immutable dir root, and rewrite
+;; its store (temp + rename, so a concurrent reader sees the old store or the new
+;; one). Best effort: a store that can't be written only means reading the entry
+;; again.
 (define (aot-release-entry-record! file stamp lh)
   (when (fixnum? stamp)
-    (let ((je (aot-release-entry file)))
-      (when je
-        (let ((tbl (aot-release-store (car je) stamp))
-              (path (aot-release-store-path (car je) stamp)))
-          (jolt-with-mutex ldr-tbl-mu
-            (hashtable-set! tbl (cdr je) lh)
-            (guard (e (else #f))
-              (aot-mkdir-p (path-parent path))
-              (aot-sweep-parts! (path-parent path))
-              (let* ((tmp (aot-temp-name path))
-                     (out (open-output-file tmp 'replace)))
-                (let-values (((ks vs) (hashtable-entries tbl)))
-                  (vector-for-each
-                    (lambda (k v)
-                      (put-string out (number->string (car v) 16)) (put-string out " ")
-                      (put-string out (number->string (cdr v) 16)) (put-string out " ")
-                      (put-string out k) (put-string out "\n"))
-                    ks vs))
-                (close-port out)
-                (rename-replace! tmp path)))))))))
+    (cond
+      ((aot-release-entry file)
+       => (lambda (je)
+            (let ((tbl (aot-release-store (car je) stamp))
+                  (path (aot-release-store-path (car je) stamp)))
+              (jolt-with-mutex ldr-tbl-mu
+                (hashtable-set! tbl (cdr je) lh)
+                (guard (e (else #f))
+                  (aot-mkdir-p (path-parent path))
+                  (aot-sweep-parts! (path-parent path))
+                  (let* ((tmp (aot-temp-name path))
+                         (out (open-output-file tmp 'replace)))
+                    (let-values (((ks vs) (hashtable-entries tbl)))
+                      (vector-for-each
+                        (lambda (k v)
+                          (put-string out (number->string (car v) 16)) (put-string out " ")
+                          (put-string out (number->string (cdr v) 16)) (put-string out " ")
+                          (put-string out k) (put-string out "\n"))
+                        ks vs))
+                    (close-port out)
+                    (rename-replace! tmp path)))))))
+      ((aot-immutable-dir-entry file)
+       => (lambda (de)
+            (let ((tbl (aot-dir-store (car de)))
+                  (path (aot-dir-store-path (car de))))
+              (jolt-with-mutex ldr-tbl-mu
+                (hashtable-set! tbl (cdr de) (vector stamp (car lh) (cdr lh)))
+                (guard (e (else #f))
+                  (aot-mkdir-p (path-parent path))
+                  (aot-sweep-parts! (path-parent path))
+                  (let* ((tmp (aot-temp-name path))
+                         (out (open-output-file tmp 'replace)))
+                    (let-values (((ks vs) (hashtable-entries tbl)))
+                      (vector-for-each
+                        (lambda (k v)
+                          (put-string out (number->string (vector-ref v 0) 16)) (put-string out " ")
+                          (put-string out (number->string (vector-ref v 1) 16)) (put-string out " ")
+                          (put-string out (number->string (vector-ref v 2) 16)) (put-string out " ")
+                          (put-string out k) (put-string out "\n"))
+                        ks vs))
+                    (close-port out)
+                    (rename-replace! tmp path))))))))))
 ;; The PATH is folded alongside its content, so gaining or losing an entry moves
 ;; the digest even when the contents happen to coincide. Sorted, like the deps, so
 ;; the result doesn't depend on the order the reads happened to be recorded in.
@@ -1919,6 +2037,7 @@
   (hashtable-clear! aot-dep-list-memo)
   (hashtable-clear! aot-res-digest-memo)
   (hashtable-clear! aot-ct-state-memo)
+  (hashtable-clear! aot-ct-lazy-memo)
   (hashtable-clear! aot-assumed-memo)
   (unless (eq? aot-readers-digest-memo 'computing)
     (set! aot-readers-digest-memo 'unset)))
@@ -2061,15 +2180,20 @@
 ;; the files this compile read, then the data readers. A namespace with no
 ;; recorded deps or reads (or none cacheable) folds to the digest of the empty
 ;; list, so the suffix is constant for the whole leaf case rather than absent.
+;; When DEPS is the namespace's own memoized dep list (the hit path), reuse
+;; aot-dep-digest (memoized per process) instead of re-sorting and re-walking.
 (define (aot-base-full name own deps res)
-  (let ((assumed (aot-assumed-inert name own)))
+  (let* ((dep-hash
+           (if (eq? deps (hashtable-ref aot-dep-list-memo (aot-memo-key name) #f))
+               (aot-dep-digest name own #f)
+               (let ((assumed (aot-assumed-inert name own)))
+                 (fold-left (lambda (h dep) (aot-hash-mix h (aot-dep-contribution dep assumed))) 17
+                            (sort string<? deps)))))
+         (res-hash (if (null? res) 17 (aot-res-fold res))))
     (string-append (aot-base-for-own name own) "-"
                    (number->string
                      (aot-hash-mix
-                       (aot-hash-mix
-                         (fold-left (lambda (h dep) (aot-hash-mix h (aot-dep-contribution dep assumed))) 17
-                                    (sort string<? deps))
-                         (aot-res-fold res))
+                       (aot-hash-mix dep-hash res-hash)
                        (aot-readers-digest))
                      16))))
 ;; Tee the per-form emitted Scheme (compile-eval.ss jolt-aot-capture) while running
@@ -2094,6 +2218,11 @@
 ;; and run those very bytes before analyzing the next form, so that macros,
 ;; bindings and effects are visible in source order. The one-argument call
 ;; records a warning already printed by the analyzer for replay on hits.
+;; Cached .so chunks drop procedure-source-information (bulky Scheme sexprs;
+;; patch 0015 keeps line-offset inspector info for stack traces) and enable
+;; fasl compression, cutting cache footprint and fasl load allocation.
+(define aot-compile-settings
+  '((source-info . #f) (compressed . #t) (inline-passes . 1)))
 (define (aot-compile-namespace file src)
   (ldr-need-compiler! file)
   (let-values (((out bytes) (open-bytevector-output-port)))
@@ -2102,20 +2231,24 @@
     ;; needs the form's own value, and a linked definition must stay top level.
     (define leave
       (let-values (((p get) (open-bytevector-output-port)))
-        (compile-to-port '((jolt-current-source #f)) p)
+        (sa-call-with-compile-settings aot-compile-settings
+          (lambda () (compile-to-port '((jolt-current-source #f)) p)))
         (get)))
     (define capture
       (case-lambda
-        ((msg) (compile-to-port (list (list 'ns-err-println msg)) out))
+        ((msg) (sa-call-with-compile-settings aot-compile-settings
+                 (lambda () (compile-to-port (list (list 'ns-err-println msg)) out))))
         ((scm base site)
          (let* ((trace? (jolt-ce-trace-frames?))
                 (name (and trace? (jolt-eval-content-name scm)))
                 (form (jolt-ce-scm-datum scm trace? name))
                 (pos (jolt-current-source))
-                (col (and (pmap? pos) (jolt-get pos hc-kw-column #f)))
+                (col (cond ((pmap? pos) (jolt-get pos hc-kw-column #f))
+                           ((and (vector? pos) (fx=? (vector-length pos) 3)) (vector-ref pos 2))
+                           (else #f)))
                 (forms (list (list 'aot-enter-unit! base (or col 1) site) form)))
            (let-values (((p get) (open-bytevector-output-port)))
-             (sa-call-with-compile-settings ce-load-compile-settings
+             (sa-call-with-compile-settings aot-compile-settings
                (lambda ()
                  (compile-to-port
                    (if name
@@ -2279,6 +2412,135 @@
     (if open
         (aot-info (string-append "deferred " name " until " open " settles"))
         (publish!))))
+;; Does Clojure source text SRC contain only pure definitions (no defmethod,
+;; extend-protocol, extend-type, alter-var-root, set!, top-level I/O/mutators),
+;; making it safe to defer on AOT cache replay under --lazy-ns / JOLT_LAZY_NS=1?
+(define aot-lazy-pure-heads
+  '("ns" "in-ns" "def" "defn" "defn-" "defmacro" "definline" "defonce"
+    "declare" "defprotocol" "defmulti" "definterface"
+    "defstruct" "defcfn" "defnative" "defextern" "comment"
+    "require" "use" "import" "refer" "refer-clojure"))
+(define aot-lazy-impure-inits
+  '("alter-var-root" "swap!" "reset!" "vreset!" "vswap!" "set!"
+    "add-watch" "remove-watch" "add-tap" "remove-tap" "send" "send-off" "dosync"
+    "println" "prn" "print" "printf" "spit" "sh"
+    "__register-class-statics!" "__register-class-methods!" "__register-class-ctor!"
+    "extend-class!" "extend-protocol" "extend-type" "extend" "defmethod"
+    "prefer-method" "derive" "underive" "install!" "register-class-provider!"))
+(define (aot-str-prefix? s pre)
+  (let ((n (string-length s)) (m (string-length pre)))
+    (and (fx>=? n m) (string=? (substring s 0 m) pre))))
+(define (aot-str-suffix? s suf)
+  (let ((n (string-length s)) (m (string-length suf)))
+    (and (fx>=? n m) (string=? (substring s (fx- n m) n) suf))))
+(define (aot-init-impure? expr)
+  (cond
+    ((cseq? expr)
+     (let ((items (seq->list expr)))
+       (if (null? items)
+           #f
+           (let ((h (and (symbol-t? (car items)) (symbol-t-name (car items)))))
+             (cond
+               ((and h (or (string=? h "fn") (string=? h "fn*") (string=? h "quote")
+                           (string=? h "delay") (string=? h "comment")))
+                #f)
+               ((and h (or (member h aot-lazy-impure-inits)
+                           (aot-str-prefix? h "register-")
+                           (aot-str-suffix? h "!")))
+                #t)
+               (else (exists aot-init-impure? (cdr items))))))))
+    ((or (pvec? expr) (pset? expr)) (exists aot-init-impure? (seq->list expr)))
+    ((pmap? expr)
+     (let ((bad #f))
+       (pmap-fold expr (lambda (k v a)
+                         (when (or (aot-init-impure? k) (aot-init-impure? v)) (set! bad #t))
+                         a)
+                  #f)
+       bad))
+    (else #f)))
+(define (aot-source-lazy-safe? src)
+  (guard (e (#t #f))
+    (define (pure-form? f)
+      (cond
+        ((not (cseq? f)) #t)
+        (else
+         (let ((items (seq->list f)))
+           (if (null? items)
+               #t
+               (let ((h (and (symbol-t? (car items)) (symbol-t-name (car items)))))
+                 (cond
+                   ((not h) #f)
+                   ((string=? h "do") (for-all pure-form? (cdr items)))
+                   ((or (string=? h "def") (string=? h "defonce"))
+                    (let ((rest (cdr items)))
+                      (cond ((<= (length rest) 1) #t)
+                            ((= (length rest) 2) (not (aot-init-impure? (cadr rest))))
+                            (else (not (aot-init-impure? (caddr rest)))))))
+                   ((member h aot-lazy-pure-heads) #t)
+                   (else #f))))))))
+    (parameterize ((rdr-scan-mode #t) (rdr-suppress-pos #t))
+      (let ((end (string-length src)))
+        (let loop ((i 0))
+          (if (fx>=? i end)
+              #t
+              (let-values (((form j) (rdr-read-top src i end)))
+                (cond ((or (rdr-eof? form) (fx<=? j i)) #t)
+                      ((not (pure-form? form)) #f)
+                      (else (loop j))))))))))
+
+;; --- lazy AOT namespace deferral (--lazy-ns / JOLT_LAZY_NS=1, #2590) ---------
+;; Namespaces deferred during AOT cache replay: ns -> #t. Registered into
+;; rt.ss's lazy-ns hooks and var-table-miss-hook so creating a var-cache cell
+;; does not force the namespace, while any runtime deref, resolve, ns-publics,
+;; explicit require, or :reload loads it transparently via aot-load-or-compile.
+(define aot-lazy-ns-tbl (make-hashtable string-hash string=?))
+(define aot-lazy-ns-hooks-installed? #f)
+(define (aot-lazy-ns-pending? nm)
+  (and (hashtable-ref aot-lazy-ns-tbl nm #f) #t))
+(define (aot-lazy-ns-drop! nm)
+  (when (hashtable-ref aot-lazy-ns-tbl nm #f)
+    (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-lazy-ns-tbl nm))))
+(define (aot-lazy-ns-force! nm)
+  (and (aot-lazy-ns-pending? nm)
+       (begin
+         (aot-lazy-ns-drop! nm)
+         ;; Force outside any enclosing AOT replay's aot-loading-file binding so
+         ;; nested requires run cleanly and errors report against nm's own file.
+         (parameterize ((aot-loading-file #f))
+           (load-namespace* nm #f))
+         #t)))
+(define (aot-lazy-ns-ensure-hooks!)
+  (unless aot-lazy-ns-hooks-installed?
+    (jolt-with-mutex ldr-tbl-mu
+      (unless aot-lazy-ns-hooks-installed?
+        (set! aot-lazy-ns-hooks-installed? #t)
+        (add-var-table-miss-hook! (lambda (ns k) (aot-lazy-ns-force! ns)))
+        (add-lazy-ns-hooks! aot-lazy-ns-pending? aot-lazy-ns-force!)
+        (set-ns-removed-hook! aot-lazy-ns-drop!)))))
+(define (aot-assumed-dep? name)
+  (let ((b (aot-loading-assumed)))
+    (and b (pair? (unbox b)) (assoc name (unbox b)) #t)))
+(define (aot-can-defer-target? target)
+  (and (jolt-lazy-ns-enabled?)
+       (aot-loading-file)
+       (aot-cache-enabled?)
+       (not (ldr-source-only?))
+       (not (ldr-reload-all?))
+       (not (ns-dedup-loaded? target))
+       (not (aot-lazy-ns-pending? target))
+       (not (aot-assumed-dep? target))
+       ;; Only defer cacheable project/library namespaces that already have a
+       ;; lazy-safe .ct sidecar for their current source hash and are not
+       ;; already loading on this or another thread.
+       (not (jolt-with-mutex ldr-load-mu (hashtable-ref ldr-loading target #f)))
+       (aot-cacheable-file target)
+       (aot-ct-lazy-safe? target)))
+(define (aot-defer-target! target)
+  (aot-lazy-ns-ensure-hooks!)
+  (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-lazy-ns-tbl target #t))
+  (aot-info (string-append "defer-lazy " target))
+  #t)
+
 (define (aot-compile-and-cache name file src own)
   (let ((sink (aot-new-dep-sink))
         ;; the files this compile reads, collected the same way and for the same
@@ -2302,7 +2564,8 @@
                    (not (vector-ref sink 4))
                    (aot-live-matches? name deps (or (vector-ref sink 3) (not (aot-narrow?)))))
               (begin
-                (aot-write-sidecars! name own (aot-base-for-own name own) deps res (vector-ref sink 3))
+                (aot-write-sidecars! name own (aot-base-for-own name own) deps res (vector-ref sink 3)
+                                     (aot-source-lazy-safe? src))
                 (aot-publish-when-readers-settle!
                   name (lambda ()
                          ;; A data reader can settle outside the binding.
@@ -2318,7 +2581,7 @@
       (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-open-compiles name)))))
 ;; Everything a later run reads back BEFORE it can compute the full key: the
 ;; sidecars are named by the own hash (and the .res by read context too).
-(define (aot-write-sidecars! name own obase deps res ran-user-code?)
+(define (aot-write-sidecars! name own obase deps res ran-user-code? lazy-safe?)
   ;; the dep list this namespace assumed inert when its key was computed (or when
   ;; its previous artifact was written), which the .cti below records
   (let* ((was (aot-assumed-inert name own))
@@ -2335,7 +2598,7 @@
     ;; constant, so a later run whose dep flags are missing again can make the
     ;; same assumption, to be checked on a hit (aot-check-assumed!).
     (when (aot-narrow?)
-      (aot-write-ct! obase (aot-ct-relevant? name) (aot-ns-surface name))
+      (aot-write-ct! obase (aot-ct-relevant? name) (aot-ns-surface name) lazy-safe?)
       (aot-write-cti! obase
                       (if ran-user-code?
                           'full
@@ -2356,6 +2619,7 @@
       (hashtable-delete! aot-dep-list-memo (aot-memo-key name))
       (hashtable-delete! aot-res-digest-memo (aot-memo-key name))
       (hashtable-delete! aot-ct-state-memo (aot-memo-key name))
+      (hashtable-delete! aot-ct-lazy-memo (aot-memo-key name))
       (hashtable-delete! aot-assumed-memo (aot-memo-key name))
       (unless (eq? aot-readers-digest-memo 'computing)
         (set! aot-readers-digest-memo 'unset)))))
@@ -2436,21 +2700,24 @@
 ;; that stamps them, and a build's pass 1 loading from the cache would otherwise
 ;; hand the emit walk an unstamped program — the #451 forward-reference
 ;; divergence. First writer wins, as for a source load.
+;; Only a build's emit/wp walks ever read var-def-ordinals (host-contract.ss
+;; jolt-form-ordinal), so plain `jolt run` skips replaying thousands of stamps.
 (define (aot-replay-def-ordinals! stamps)
-  (let ((file (aot-loading-file)))
-    (when file
-      (let ((macros (make-hashtable equal-hash equal?)))   ; (ns . name) -> ordinals
-        (for-each
-          (lambda (s)
-            (if (pair? (cdddr s))          ; a defmacro's (rt.ss var-macro-note!)
-                (hashtable-update! macros (cons (car s) (cadr s))
-                                   (lambda (os) (cons (caddr s) os)) '())
-                (var-def-ordinal-stamp1! file (car s) (cadr s) (caddr s))))
-          stamps)
-        (let-values (((ks oss) (hashtable-entries macros)))
-          (vector-for-each
-            (lambda (k os) (var-macro-replay! file (car k) (cdr k) (reverse os)))
-            ks oss))))))
+  (when (or (ldr-build-aot-cache?) (jolt-check-in-build))
+    (let ((file (aot-loading-file)))
+      (when file
+        (let ((macros (make-hashtable equal-hash equal?)))   ; (ns . name) -> ordinals
+          (for-each
+            (lambda (s)
+              (if (pair? (cdddr s))          ; a defmacro's (rt.ss var-macro-note!)
+                  (hashtable-update! macros (cons (car s) (cadr s))
+                                     (lambda (os) (cons (caddr s) os)) '())
+                  (var-def-ordinal-stamp1! file (car s) (cadr s) (caddr s))))
+            stamps)
+          (let-values (((ks oss) (hashtable-entries macros)))
+            (vector-for-each
+              (lambda (k os) (var-macro-replay! file (car k) (cdr k) (reverse os)))
+              ks oss)))))))
 
 ;; Take back the defs a cached load made (rt.ss jolt-def-capture): every var the
 ;; load defined that was not defined before it goes back to undefined, as a
@@ -2467,26 +2734,26 @@
 ;; Nothing reads a root to resolve a name, so keeping it hides nothing from the
 ;; recompile, and its def replaces the root in the same cell.
 (define (aot-undo-captured-defs! defs)
-  (let-values (((ks was) (hashtable-entries (vector-ref defs 1))))
+  (let-values (((cs was) (hashtable-entries (vector-ref defs 1))))
     (vector-for-each
-      (lambda (k was-defined?)
+      (lambda (c was-defined?)
         (unless was-defined?
-          (let ((c (jolt-with-mutex var-table-mu (hashtable-ref var-table k #f))))
-            (when c
-              (var-cell-defined?-set! c #f)
-              (var-cell-macro?-set! c #f)
-              (var-cell-dynamic?-set! c #f)))))
-      ks was)))
+          (var-cell-defined?-set! c #f)
+          (var-cell-macro?-set! c #f)
+          (var-cell-dynamic?-set! c #f)))
+      cs was)))
 ;; On a hit a user exception is a failed initialization. Retrying the source
 ;; would repeat every earlier effect. Keep the same def sites and source
 ;; positions as a load from source, without wrapping fasl read failures.
+;; Stores a lightweight 3-slot vector instead of a Clojure pmap per form;
+;; compile-eval.ss jolt-source-position->pmap materializes the map on throw.
 (define (aot-enter-unit! base col site)
   (jolt-unit-line-base-set! base)
-  (when (aot-loading-file)
-    (aot-check-assumed!)
-    (jolt-eval-site-in site)
-    (jolt-current-source
-      (jolt-hash-map hc-kw-file (aot-loading-file) hc-kw-line (or base 1) hc-kw-column col))))
+  (let ((f (aot-loading-file)))
+    (when f
+      (aot-check-assumed!)
+      (jolt-eval-site-in site)
+      (jolt-current-source (vector f (or base 1) col)))))
 
 ;; Check the length on the same open file we load, even if another process
 ;; replaces the path. A short file never runs, leaving the completion marker
@@ -2503,6 +2770,12 @@
           (aot-replay-forms file in)))
       (lambda () (close-port in)))))
 
+(define (aot-source-pos->pmap p)
+  (if (and (vector? p) (fx=? (vector-length p) 3))
+      (jolt-hash-map hc-kw-file (vector-ref p 0)
+                     hc-kw-line (vector-ref p 1)
+                     hc-kw-column (vector-ref p 2))
+      p))
 (define (aot-replay-forms file in)
   (parameterize ((aot-loading-file file) (jolt-current-source #f))
     ;; A primitive can raise a native condition, just as the fasl reader
@@ -2511,7 +2784,7 @@
       (lambda (raw) (and (jolt-current-source) (ce-wraps? raw)))
       (lambda () (parameterize ((jolt-eval-site-armed #f)) (load-compiled-from-port in)))
       (lambda (raw)
-        (let ((pos (jolt-current-source)))
+        (let ((pos (aot-source-pos->pmap (jolt-current-source))))
           (if (pmap? pos)
               (begin
                 (jolt-note-throw-source! raw)
@@ -2524,7 +2797,7 @@
   (parameterize ((jolt-load-wrap (vector #t))) (thunk)))
 (define (aot-safe-load-or-recompile name file source base assumed-now)
   (let ((so (string-append base ".so"))
-        (defs (vector name (make-hashtable string-hash string=?))))
+        (defs (vector name (make-eq-hashtable))))
     (define (recover! why)
       (aot-info (string-append why " cache for " name ", recompiling"))
       (delete-file so #f)           ; best-effort; ignore if already gone
@@ -2701,6 +2974,7 @@
   (ns-undefer! name)
   (jolt-with-mutex ldr-tbl-mu (hashtable-set! loaded-ns name #t))
   (ldr-libs-update! (lambda (s) (pset-conj s (jolt-symbol #f name)))))
+(set-lazy-ns-unit-on-loaded! ldr-mark-loaded!)
 
 ;; Undo ldr-mark-loaded! — a failed load rolls its mark back so a retry loads.
 (define (ldr-unmark-loaded! name)
@@ -3456,6 +3730,9 @@
   ;; in yet: bring it in before any loader lock is taken, as the require's alias
   ;; and the vars named through it resolve straight from the var table
   (ns-lazy-unit-hook name)
+  ;; Any explicit load/reload of a deferred lazy AOT namespace clears its
+  ;; pending deferral before claiming the load.
+  (aot-lazy-ns-drop! name)
   ;; steps 1-6 above: 'loaded and 'recursive are both "complete normally, do
   ;; nothing"; only 'claimed means this thread owns the load and must run it.
   (when (eq? 'claimed (ldr-begin-load! name force?))
@@ -3769,7 +4046,9 @@
 (set-ns-load-target!
   (lambda (target force-named?)
     (aot-record-dep! target)
-    (load-namespace* target force-named?)))
+    (if (and (not force-named?) (aot-can-defer-target? target))
+        (aot-defer-target! target)
+        (load-namespace* target force-named?))))
 
 ;; :verbose writes what load-lib would have done as the forms that do it, to
 ;; *out* and flushed, in clojure.core's own words: a load is

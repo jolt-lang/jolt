@@ -746,10 +746,17 @@
 ;; (jolt.passes.types.records record-type-from-entry) and the (:k (->T …)) fold
 ;; and the let-struct elimination skip it (jolt.passes.inline). Built fresh; chez-record-shapes-map
 ;; below serves it from the generation cache.
+;; When non-#f, a hashtable of namespace names (ns -> #t) whose record shapes
+;; are excluded from chez-record-shapes-map so eager build units construct lazy
+;; records through host-new-site (triggering their lazy provider) instead of
+;; emitting make-jrecN with a raw (hashtable-ref chez-tag-desc ...) (#2590).
+(define chez-record-shapes-exclude-ns (make-parameter #f))
+
 (define (chez-record-shapes-map-build)
   (let ((by-name (make-hashtable string-hash string=?))
         (kw-fields (keyword #f "fields")) (kw-tags (keyword #f "tags")) (kw-type (keyword #f "type"))
         (kw-record (keyword #f "record"))
+        (excl (chez-record-shapes-exclude-ns))
         (out (jolt-hash-map)))
     ;; index the full type tag "ns.Name" AND the simple record name -> ctor-key
     ;; for nested-field-tag resolution (qualified entries are unambiguous; the
@@ -765,16 +772,17 @@
         ks vs)
       (vector-for-each
         (lambda (k v)
-          (let* ((fields (vector-ref v 0)) (tags (vector-ref v 1)) (type-tag (vector-ref v 2))
-                 (owner-ns (chez-ctor-key-ns k))
-                 (rtags (map (lambda (t) (chez-resolve-field-tag t by-name owner-ns)) tags)))
-            (set! out (jolt-assoc out k
-                                  (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields)
-                                                          kw-tags   (apply jolt-vector rtags)
-                                                          kw-type   type-tag)))
-                                    (if (hashtable-ref chez-record-type-tbl type-tag #f)
-                                        (jolt-assoc m kw-record #t)
-                                        m))))))
+          (let ((owner-ns (chez-ctor-key-ns k)))
+            (unless (and excl (hashtable-ref excl owner-ns #f))
+              (let* ((fields (vector-ref v 0)) (tags (vector-ref v 1)) (type-tag (vector-ref v 2))
+                     (rtags (map (lambda (t) (chez-resolve-field-tag t by-name owner-ns)) tags)))
+                (set! out (jolt-assoc out k
+                                      (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields)
+                                                              kw-tags   (apply jolt-vector rtags)
+                                                              kw-type   type-tag)))
+                                        (if (hashtable-ref chez-record-type-tbl type-tag #f)
+                                            (jolt-assoc m kw-record #t)
+                                            m))))))))
         ks vs))
     out))
 
@@ -812,15 +820,17 @@
 ;; next call rebuilds against the newer registries instead of installing a
 ;; pre-registration snapshot. See the cache block above.
 (define (chez-record-shapes-map)
-  (let ((gen chez-infer-registry-gen))
-    (let ((memo chez-record-shapes-memo))
-      (if (and memo (fx=? (car memo) gen))
-          (cdr memo)
-          (let ((m (chez-record-shapes-map-build)))
-            (jolt-with-mutex chez-infer-map-mu
-              (when (fx=? chez-infer-registry-gen gen)
-                (set! chez-record-shapes-memo (cons gen m))))
-            m)))))
+  (if (chez-record-shapes-exclude-ns)
+      (chez-record-shapes-map-build)
+      (let ((gen chez-infer-registry-gen))
+        (let ((memo chez-record-shapes-memo))
+          (if (and memo (fx=? (car memo) gen))
+              (cdr memo)
+              (let ((m (chez-record-shapes-map-build)))
+                (jolt-with-mutex chez-infer-map-mu
+                  (when (fx=? chez-infer-registry-gen gen)
+                    (set! chez-record-shapes-memo (cons gen m))))
+                m))))))
 
 (define (chez-protocol-methods-map)
   (let ((gen chez-infer-registry-gen))

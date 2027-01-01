@@ -176,9 +176,13 @@
 (define (chez-register-refer! cns name target . more)
   (let* ((src (if (pair? more) (car more) name))
          (quiet? (and (pair? more) (pair? (cdr more)) (cadr more)))
-         (new-cell (var-cell-lookup target src))
+         ;; Do not force a pending lazy namespace just to register a build-time
+         ;; or pre-analysis :refer mapping; the target loads on first actual use.
+         (target-lazy? (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? target)))
+         (new-cell (if (and quiet? target-lazy?) #f (var-cell-lookup target src)))
          (prior (refer-prior-cell cns name chez-core-refer-cell)))
-    (when (refer-replacement-ok? cns name (refer-prior-cell cns name ns-core-mapped-cell) new-cell quiet?)
+    (when (or (and quiet? target-lazy?)
+              (refer-replacement-ok? cns name (refer-prior-cell cns name ns-core-mapped-cell) new-cell quiet?))
       (jolt-with-mutex ns-map-mu
         (hashtable-set! (ns-sub-table/locked ns-refer-table cns) name (cons target src)))
       (when (and prior (not (eq? prior new-cell))) (jolt-ns-resolve-bump! cns)))))
@@ -421,13 +425,17 @@
                                ":only/:refer value must be a sequential collection of symbols"))
                    ;; :refer [a b] or :refer (a b) — both forms list names to bring in.
                    ((or (pvec? v) (cseq? v) (empty-list-t? v))
-                    (for-each (lambda (nm)
-                                (unless (member nm excl)
-                                  ;; not in the speculative pre-analysis scan: the
-                                  ;; target may not be loaded yet there
-                                  (when check-alias? (refer-name-check! target nm))
-                                  (chez-register-refer! cns (local nm) target nm (not check-alias?))))
-                              (libspec-names v))))))))
+                    (let ((lazy-pending? (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? target))))
+                      (for-each (lambda (nm)
+                                  (unless (member nm excl)
+                                    ;; not in the speculative pre-analysis scan, nor
+                                    ;; when target was deferred as a pending lazy AOT ns
+                                    ;; (whose refers were already validated at compile time)
+                                    (when (and check-alias? (not lazy-pending?))
+                                      (refer-name-check! target nm))
+                                    (chez-register-refer! cns (local nm) target nm
+                                                          (or (not check-alias?) lazy-pending?))))
+                                (libspec-names v)))))))))
           opts)))))
 
 ;; --- require / use ----------------------------------------------------------
@@ -551,19 +559,35 @@
 ;; a source boot, an app build, Gambit -- registers none, and a var-table miss
 ;; pays one test of a #f hook.
 ;;
-;; A unit: #(name state namespaces ns). STATE is pending, loading or loaded.
+;; A unit: #(name state namespaces ns deps). STATE is pending, loading or loaded.
 ;; NS is the namespace current where the unit was registered, which its forms
 ;; ran in when they were part of the boot (a defmulti interns into it).
+;; DEPS is a list of namespace names whose own lazy units must load before U's
+;; fasl executes (empty for seed units, populated for app lazy units).
 (define lazy-ns-unit-mu (make-mutex))
 (define lazy-ns-unit-by-ns (make-hashtable string-hash string=?))
 (define lazy-ns-units '())
 (define (lazy-ns-unit-namespaces u) (vector-ref u 2))
-(define (register-lazy-ns-unit! name namespaces)
-  (let ((u (vector name 'pending namespaces (chez-current-ns))))
+(define (lazy-ns-unit-deps u) (if (fx>? (vector-length u) 4) (vector-ref u 4) '()))
+;; Optional hooks installed by host-static.ss (lib-with-install-ns-mark) and
+;; loader.ss (ldr-mark-loaded!) once they load.
+(define lazy-ns-unit-load-wrapper (lambda (ns thunk) (thunk)))
+(define (set-lazy-ns-unit-load-wrapper! f) (set! lazy-ns-unit-load-wrapper f))
+(define lazy-ns-unit-on-loaded! (lambda (ns) #f))
+(define (set-lazy-ns-unit-on-loaded! f) (set! lazy-ns-unit-on-loaded! f))
+(define (ns-lazy-unit-pending? nm)
+  (let ((u (hashtable-ref lazy-ns-unit-by-ns nm #f)))
+    (and u (not (lazy-ns-unit-loaded? u)) (eq? (vector-ref u 1) 'pending))))
+(define (ns-lazy-unit-known? nm)
+  (and (hashtable-ref lazy-ns-unit-by-ns nm #f) #t))
+(define (register-lazy-ns-unit! name namespaces . more)
+  (let* ((deps (if (pair? more) (car more) '()))
+         (u (vector name 'pending namespaces (chez-current-ns) deps)))
     (set! lazy-ns-units (cons u lazy-ns-units))
     (for-each (lambda (nm) (hashtable-set! lazy-ns-unit-by-ns nm u)) namespaces)
     (when (null? (cdr lazy-ns-units))
-      (add-var-table-miss-hook! (lambda (ns k) (ns-lazy-unit-hook ns))))))
+      (add-var-table-miss-hook! (lambda (ns k) (ns-lazy-unit-hook ns)))
+      (add-lazy-ns-hooks! ns-lazy-unit-pending? ns-lazy-unit-hook))))
 (define (lazy-ns-units-namespaces)
   (apply append (map lazy-ns-unit-namespaces lazy-ns-units)))
 ;; #f only for a registered unit whose code is not in yet.
@@ -590,13 +614,16 @@
                         (display n (current-error-port))
                         (newline (current-error-port)))
                       (frames))))))
-    (let ((saved (chez-current-ns)))
+    (let ((saved (chez-current-ns))
+          (primary (and (pair? (lazy-ns-unit-namespaces u)) (car (lazy-ns-unit-namespaces u)))))
       (dynamic-wind
         (lambda () (set-chez-ns! (vector-ref u 3)))
         ;; compiled code: its literals register strongly (fn-form-registry.ss)
         (lambda ()
-          (jolt-with-fn-forms-transient #f
-            (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv)))))
+          (let ((run (lambda ()
+                       (jolt-with-fn-forms-transient #f
+                         (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv)))))))
+            (if primary (lazy-ns-unit-load-wrapper primary run) (run))))
         (lambda () (set-chez-ns! saved))))))
 ;; Load U's code if it is not in. Another thread's load holds the mutex until it
 ;; is done, so taking it waits for that load; this thread's own (a trigger from
@@ -616,12 +643,16 @@
           (dynamic-wind
             (lambda () #f)
             (lambda ()
+              ;; Load declared dependency lazy units first so top-level code in
+              ;; this unit sees all required namespaces initialized in order.
+              (for-each ns-lazy-unit-hook (lazy-ns-unit-deps u))
               ;; no collection mid-load (sa-call-deferring-collections): the
               ;; load is a 12-27MB burst made while the program is paused
               ;; wherever it asked, and collections inside it age the
               ;; program's live objects, not the load's
               (sa-call-deferring-collections (* 64 1024 1024)
                 (lambda () (lazy-ns-unit-load-code! u)))
+              (for-each lazy-ns-unit-on-loaded! (lazy-ns-unit-namespaces u))
               (set! ok #t))
             (lambda ()
               (if ok
@@ -1027,6 +1058,11 @@
 
 ;; remove-ns: drop the namespace from the registry AND its vars, so find-ns
 ;; (which also derives existence from the var-table) returns nil afterward.
+;; Hook notified when remove-ns drops a namespace (loader.ss clears any pending
+;; lazy AOT registration for it).
+(define ns-removed-hook (lambda (nm) #f))
+(define (set-ns-removed-hook! f) (set! ns-removed-hook f))
+
 (define (jolt-remove-ns desig)
   (when (jolt-nil? desig)
     (throw-jvm (quote NullPointerException)
@@ -1046,6 +1082,8 @@
       (hashtable-delete! ns-has-vars-set nm)  ; keep the O(1) index honest, else a
                                               ; later require of nm would no-op
       (hashtable-delete! ns-cells-index nm)   ; and the ns->cells bucket with it
+      (when (string=? nm "clojure.core") (set! core-cells-bucket #f))
+      (ns-removed-hook nm)
       (vector-for-each
         (lambda (k) (let ((c (hashtable-ref var-table k #f)))
                       (when (and c (string=? (var-cell-ns c) nm))

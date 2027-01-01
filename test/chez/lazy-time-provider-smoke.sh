@@ -1,0 +1,160 @@
+#!/bin/sh
+# Regression tests for Phase 4 (#2590): per-class java.time core provider
+# autoloading and lazy jolt.time.temporal / jolt.time.instant member claims.
+
+set -e
+
+root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$root"
+
+jolt="${JOLT_BIN:-target/release/jolt}"
+if [ ! -x "$jolt" ]; then
+  echo "FAIL: $jolt not built — run 'make testbin' first" >&2
+  exit 1
+fi
+
+pass=0
+fails=0
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+check() {
+  name="$1"; want="$2"; got="$3"
+  if [ "$got" = "$want" ]; then
+    echo "PASS: $name"; pass=$((pass+1))
+  else
+    echo "FAIL: $name"
+    echo "  want: $want"
+    echo "  got:  $got"
+    fails=$((fails+1))
+  fi
+}
+
+# 1. Month/JANUARY loads only jolt.time.enums (not local/amount/year/temporal/instant)
+out_enum="$(JOLT_NO_USER_DEPS=1 "$jolt" -e '
+  (let [m java.time.Month/JANUARY
+        loaded (set (map name (loaded-libs)))]
+    (println (pr-str [(str m)
+                      (contains? loaded "jolt.time.enums")
+                      (contains? loaded "jolt.time.local")
+                      (contains? loaded "jolt.time.amount")
+                      (contains? loaded "jolt.time.year")
+                      (contains? loaded "jolt.time.temporal")
+                      (contains? loaded "jolt.time.instant")])))')"
+check "Month/JANUARY loads only jolt.time.enums" \
+  '["JANUARY" true false false false false false]' "$out_enum"
+
+# 2. LocalDate/of loads local without temporal/instant/amount/year; .plus autoloads temporal
+out_local="$(JOLT_NO_USER_DEPS=1 "$jolt" -e '
+  (let [d (java.time.LocalDate/of 2026 3 15)
+        before (set (map name (loaded-libs)))
+        d2 (.plus d 10 java.time.temporal.ChronoUnit/DAYS)
+        after (set (map name (loaded-libs)))]
+    (println (pr-str [(str d) (str d2)
+                      (contains? before "jolt.time.local")
+                      (contains? before "jolt.time.temporal")
+                      (contains? before "jolt.time.instant")
+                      (contains? after "jolt.time.temporal")
+                      (contains? after "jolt.time.instant")])))')"
+check "LocalDate/of skips temporal/instant until .plus autoloads temporal" \
+  '["2026-03-15" "2026-03-25" true false false true false]' "$out_local"
+
+# 3. Instant/ofEpochSecond loads ONLY instant (no local/enums/temporal/amount/year); .plus autoloads temporal
+out_inst="$(JOLT_NO_USER_DEPS=1 "$jolt" -e '
+  (let [i (java.time.Instant/ofEpochSecond 1000)
+        before (set (map name (loaded-libs)))
+        i2 (.plus i 5 java.time.temporal.ChronoUnit/SECONDS)
+        after (set (map name (loaded-libs)))]
+    (println (pr-str [(str i) (str i2)
+                      (contains? before "jolt.time.instant")
+                      (contains? before "jolt.time.local")
+                      (contains? before "jolt.time.enums")
+                      (contains? before "jolt.time.temporal")
+                      (contains? before "jolt.time.amount")
+                      (contains? before "jolt.time.year")
+                      (contains? after "jolt.time.temporal")])))')"
+check "Instant/ofEpochSecond skips local/enums/temporal/amount/year until .plus autoloads temporal" \
+  '["1970-01-01T00:16:40Z" "1970-01-01T00:16:45Z" true false false false false false true]' "$out_inst"
+
+# 3b. Duration/ofSeconds loads ONLY amount (no local/enums/temporal/instant/year)
+out_dur="$(JOLT_NO_USER_DEPS=1 "$jolt" -e '
+  (let [d (java.time.Duration/ofSeconds 90)
+        loaded (set (map name (loaded-libs)))]
+    (println (pr-str [(str d)
+                      (contains? loaded "jolt.time.amount")
+                      (contains? loaded "jolt.time.local")
+                      (contains? loaded "jolt.time.enums")
+                      (contains? loaded "jolt.time.temporal")
+                      (contains? loaded "jolt.time.instant")
+                      (contains? loaded "jolt.time.year")])))')"
+check "Duration/ofSeconds skips local/enums/temporal/instant/year" \
+  '["PT1M30S" true false false false false false]' "$out_dur"
+
+# 4. Reverse order: temporal loads BEFORE instant, then Instant.plus still works
+out_rev="$(JOLT_NO_USER_DEPS=1 "$jolt" -e '
+  (let [_ (java.time.temporal.TemporalAdjusters/firstDayOfMonth)
+        before (set (map name (loaded-libs)))
+        i (java.time.Instant/ofEpochSecond 1000)
+        i2 (.plus i 5 java.time.temporal.ChronoUnit/SECONDS)]
+    (println (pr-str [(contains? before "jolt.time.temporal")
+                      (contains? before "jolt.time.instant")
+                      (str i2)])))')"
+check "temporal before instant wires instant temporal hooks immediately" \
+  '[true false "1970-01-01T00:16:45Z"]' "$out_rev"
+
+# 5. Cross-namespace member claims: Month/from, Duration/between, LocalDateTime.toInstant, Date/from
+out_claims="$(JOLT_NO_USER_DEPS=1 "$jolt" -e '
+  (let [d (java.time.LocalDate/of 2026 5 1)
+        m (java.time.Month/from d)
+        y (java.time.Year/from d)
+        t1 (java.time.LocalTime/of 10 0 0)
+        t2 (java.time.LocalTime/of 10 1 30)
+        dur (java.time.Duration/between t1 t2)
+        ldt (java.time.LocalDateTime/of 2026 5 1 0 0 0)
+        inst (.toInstant ldt)
+        jdate (java.util.Date/from inst)]
+    (println (pr-str [(str m) (str y) (.getSeconds dur) (str inst) (= (.getTime jdate) (.toEpochMilli inst))])))')"
+check "cross-namespace member claims autoload cleanly" \
+  '["MAY" "2026" 90 "2026-05-01T00:00:00Z" true]' "$out_claims"
+
+# 6. Aggregator (require 'jolt.time.base) still loads all base types
+out_base="$(JOLT_NO_USER_DEPS=1 "$jolt" -e '
+  (require (quote jolt.time.base))
+  (let [loaded (set (map name (loaded-libs)))]
+    (println (every? loaded ["jolt.time.enums" "jolt.time.local" "jolt.time.amount"
+                             "jolt.time.year" "jolt.time.temporal" "jolt.time.instant"])))')"
+check "jolt.time.base aggregator still loads all base namespaces" "true" "$out_base"
+
+# 7. Built binary: LocalDate + .plus works (autoloading lazy jolt.time.temporal),
+#    and a date-free binary calling .get does NOT pull jolt.time.*
+mkdir -p "$tmp/src/tapp"
+cat > "$tmp/deps.edn" <<'EDN'
+{:paths ["src"]}
+EDN
+cat > "$tmp/src/tapp/date.clj" <<'CLJ'
+(ns tapp.date)
+(defn -main [& args]
+  (let [d (java.time.LocalDate/of 2026 3 15)]
+    (if (= (first args) "--plus")
+      (println (str (.plus d 10 java.time.temporal.ChronoUnit/DAYS)))
+      (println (str d)))))
+CLJ
+cat > "$tmp/src/tapp/nodate.clj" <<'CLJ'
+(ns tapp.nodate)
+(defn -main [& _]
+  (let [m (java.util.HashMap.)]
+    (.put m "k" "ok")
+    (println (.get m "k"))))
+CLJ
+
+(cd "$tmp" && JOLT_NO_USER_DEPS=1 "$root/$jolt" build -m tapp.date -o "$tmp/bin-date" >/dev/null)
+check "built binary: LocalDate/of works" "2026-03-15" "$("$tmp/bin-date")"
+check "built binary: LocalDate.plus autoloads lazy jolt.time.temporal" "2026-03-25" "$("$tmp/bin-date" --plus)"
+date_plain_loads="$(JOLT_DEBUG_LAZY_UNITS=1 "$tmp/bin-date" 2>&1 >/dev/null | grep -c 'jolt.time.temporal' || true)"
+check "built binary: plain LocalDate does not load jolt.time.temporal" "0" "$date_plain_loads"
+
+(cd "$tmp" && JOLT_NO_USER_DEPS=1 "$root/$jolt" build -m tapp.nodate -o "$tmp/bin-nodate" >/dev/null)
+check "built binary: date-free .get works" "ok" "$("$tmp/bin-nodate")"
+
+echo "lazy-time-provider-smoke: $pass passed, $fails failed"
+[ "$fails" -eq 0 ]

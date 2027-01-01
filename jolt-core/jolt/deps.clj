@@ -665,12 +665,19 @@
                      (comp (map first) (filter #(contains? libmap %)) (remove #{lib}))
                      (try (ext/coord-deps lib coord) (catch :default _ nil)))])))
 
-(defn- release-root
-  "LIB's root when its selected coordinate is a Maven release (not a SNAPSHOT)."
-  [libmap {:keys [lib root]}]
-  (let [v (:mvn/version (get libmap lib))]
-    (when (and (string? v) (not (str/ends-with? v "-SNAPSHOT")))
-      root)))
+(defn- release-roots
+  "LIB's immutable source roots when its selected coordinate is a Maven release
+  (not a SNAPSHOT) or a content-addressed :git/sha checkout. A released jar or
+  pinned git SHA directory is never republished under the same path, so the
+  loader may key its entries by stat instead of reading and hashing every file
+  on every start, and `jolt watch` skips polling it."
+  [libmap {:keys [lib root] :as info}]
+  (let [coord (get libmap lib)
+        v (:mvn/version coord)]
+    (cond
+      (and (string? v) (not (str/ends-with? v "-SNAPSHOT"))) [root]
+      (and (string? (:git/sha coord)) (not (:local/root coord))) (info-roots info)
+      :else nil)))
 
 (defn- resolution
   "resolve-deps' answer, collected from the selected libraries' INFOS (in the
@@ -680,11 +687,11 @@
   (merge
    (library/declarations infos decl-infos)
    {:roots (vec (mapcat info-roots infos))
-    ;; The roots that are Maven RELEASE artifacts: a released version is
-    ;; never republished under the same path, so the loader may key its
-    ;; entries by the jar's stat instead of reading them on every start. A
-    ;; SNAPSHOT is republished in place and is left out.
-    :immutable-roots (vec (keep #(release-root libmap %) infos))
+    ;; The roots that are immutable dependency artifacts (Maven release jars and
+    ;; content-addressed :git/sha checkouts): the loader may key their entries by
+    ;; stat instead of reading them on every start. A SNAPSHOT or :local/root is
+    ;; left out.
+    :immutable-roots (vec (mapcat #(release-roots libmap %) infos))
     :libs libmap
     :trace (:trace expansion)
     ;; The edges -Sgraph renders. Their labels come from :libs above, which
