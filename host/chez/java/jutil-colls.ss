@@ -139,9 +139,9 @@
 ;; =, hash and str each walk ONE arm for every java.util host value — the arm
 ;; walk is paid by every value no fast path claims (a uuid's hash, an atom's =).
 (define jutil-colls-tbl (make-hashtable string-hash string=?))
-;; OWN is #f, or (equals . hash) for a class that does not compare by its contents: an
-;; IdentityHashMap, its views and its entries compare by reference
-;; (register-jutil-own-equality!, jutil-coll-views.ss). WALK is #f, or what answers the
+;; OWN is #f, or (equals . hash) for a class that does not compare as its kind does: an
+;; IdentityHashMap, its views and its entries compare by reference (jutil-coll-views.ss),
+;; a CheckedQueue as its queue (jutil-checked.ss). WALK is #f, or what answers the
 ;; elements (seq x) hands out as a walk (walk-on, below), for a class that need not
 ;; read them all to begin (register-jutil-walk!).
 (define (register-jutil-coll! tag kind elems)
@@ -195,9 +195,10 @@
 ;; a shim the JVM compares by contents (everything but a bare Collection)
 (define (jutil-equiv-coll? x)
   (let ((k (jutil-coll-kind x))) (and k (not (eq? k 'coll)))))
-;; what the = and hash arms claim: a content-compared shim or an entry
+;; what the = and hash arms claim: a content-compared shim, an entry, or a bare
+;; Collection with an equality of its own
 (define (jutil-equiv-value? x)
-  (let ((k (jutil-any-kind x))) (and k (not (eq? k 'coll)))))
+  (let ((k (jutil-any-kind x))) (and k (or (not (eq? k 'coll)) (jutil-own-equality x)) #t)))
 ;; Iterable on the JVM: seq, seqable?, reduce walk it. post-prelude's seqable?
 ;; consults this.
 (define (jhost-seqable-shim? x) (and (jutil-coll-kind x) #t))
@@ -221,8 +222,9 @@
 (define (jutil-equals? a b)
   (let ((kind (jutil-any-kind a)))
     (cond ((or (eq? kind 'entry) (eq? (jutil-any-kind b) 'entry)) (jutil-entry-equals? a b))
-          ((memq kind '(#f coll)) (persistent-equiv-shim? a b))
+          ((eq? kind #f) (persistent-equiv-shim? a b))
           ((jutil-persistent? b) (persistent-equiv-shim? b a))
+          ((eq? kind 'coll) (and (jutil-own-equality a) (jutil-java-equals? a b)))
           (else (jutil-java-equals? a b)))))
 (define (jutil-persistent? x)
   (and (not (jhost? x)) (or (jolt-coll? x) (jolt-sequential? x) (jolt-lazyseq? x) (jolt-queue? x))))
@@ -234,7 +236,8 @@
     (define (same?)
       (and (= (jolt-count p) (jolt-count x))
            (if (eq? kind 'map) (rd-same-entries? p x jolt=2) (rd-same-members? p x))))
-    (cond ((case kind ((map) (pmap? p)) ((set entries) (pset? p)) (else #f)) (same?))
+    (cond ((eq? kind 'coll) #f)
+          ((case kind ((map) (pmap? p)) ((set entries) (pset? p)) (else #f)) (same?))
           ((case kind ((map) (htable-sorted-map? p)) ((set entries) (htable-sorted-set? p)) (else #f))
            (sc-cce-false same?))
           (else (persistent-equiv-contents? p (lambda () (jutil-coll->persistent x)))))))

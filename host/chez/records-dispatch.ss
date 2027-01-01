@@ -1364,13 +1364,16 @@
     ("compute" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("merge" 3)))
 ;; Collection.toArray(T[]) and toArray(IntFunction), and the Map defaults an
 ;; immutable map inherits, need the array and java.util shims, which only the
-;; Chez host loads (coll-defaults.ss sets them), as List.listIterator does.
-;; Unset, toArray ignores its argument and the others fall through, as before.
+;; Chez host loads (coll-defaults.ss sets them), as List.listIterator and a seq's
+;; subList do. Unset, toArray ignores its argument, that subList is a vector's and
+;; the others fall through.
 (define rd-to-array-into-hook #f)
 (define rd-map-default-hook #f)
 (define rd-list-iterator-hook #f)
-(define (set-rd-coll-hooks! to-array map-default list-iterator)
+(define rd-sub-list-hook #f)
+(define (set-rd-coll-hooks! to-array map-default list-iterator sub-list)
   (set! rd-list-iterator-hook list-iterator)
+  (set! rd-sub-list-hook sub-list)
   (set! rd-to-array-into-hook to-array)
   (set! rd-map-default-hook map-default))
 (def-var! "jolt.host" "map-for-each" jolt-map-for-each)
@@ -1559,7 +1562,9 @@
     ;; List.subList: a vector's is RT.subvec, a seq's a window onto a copy
     ((dot-is? name n "subList" 2)
      (and (dot-coll-builtin! obj name args dck-list)
-          (list (dot-coll-core "subvec" (if (pvec? obj) obj (dot-coll-core "vec" obj)) (car args) (cadr args)))))
+          (list (if (and rd-sub-list-hook (not (pvec? obj)))
+                    (rd-sub-list-hook obj (jolt-lazyseq? obj) (car args) (cadr args))
+                    (dot-coll-core "subvec" (if (pvec? obj) obj (dot-coll-core "vec" obj)) (car args) (cadr args))))))
     ((dot-is? name n "toArray" 0 1)
      (and (dot-coll-builtin! obj name args dck-coll)
           (list (if (or (null? args) (not rd-to-array-into-hook))
