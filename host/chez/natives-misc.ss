@@ -290,6 +290,7 @@
 ;; records-dispatch.ss jolt-dot-equals (no deftype can stand in for one).
 (define (objects-equals? a b)
   (cond ((eq? a b) #t)
+        ((fixnum? a) #f)                ; an equal one is the same object
         ((jolt-nil? a) #f)
         ((number? a) (java-number-equals? a b))
         ((string? a) (and (string? b) (string=? a b)))

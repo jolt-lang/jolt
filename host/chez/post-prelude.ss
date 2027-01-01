@@ -503,7 +503,8 @@
             ;; CharSequence.length, not an O(1) collection count), and a lazy seq
             ;; cannot be — its length is unknown until it is realized.
             ((or (string? x) (jolt-lazyseq? x) (jolt-nil? x) (number? x)
-                 (keyword-t? x) (symbol-t? x) (boolean? x) (char? x) (procedure? x))
+                 (keyword-t? x) (symbol-t? x) (boolean? x) (char? x) (procedure? x)
+                 (jolt-host-object? x)) ; nor is an object of a Java class
              #f)
             ((or (jreify? x) (and (jrec? x) (not (jrec-record? x))))
              (or (jrec-iface-pred? x "clojure.lang.Counted") (reify-iface-pred? x "clojure.lang.Counted")))
