@@ -287,6 +287,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A stack trace has a frame for a fn made outside any def, and the line of a
   constructor call. A top-level `(fn [] (throw (Exception. "x")))` had no frame, and
   one inside a `defn` had line -1.
+- A stack trace has a frame for a fn bound with `def`, as in `(def f (fn [] ...))`,
+  in a run and a `--dev` build too, and an `nth` out of range is reported at its own
+  line instead of its fn's first.
 - A deftype that declares `toString`, `hashCode` or `equals` only with other
   arguments than `java.lang.Object`'s keeps Object's own. `str`, `hash` and `=` threw
   ArityException.
