@@ -2412,10 +2412,12 @@
 ;; asks "is this a pushback reader" must ask HERE rather than compare the tag
 ;; literally — a second tag that only some sites recognize is how a reader
 ;; silently stops being closeable, slurpable or re-wrappable on one path while
-;; still working on another.
+;; still working on another. A reader's tag is one of these strings itself
+;; (stream-lock.ss io-stream-tag): a read asks several times a form.
+(define pushback-reader-tag "pushback-reader")
+(define line-numbering-pushback-reader-tag "line-numbering-pushback-reader")
 (define (pushback-reader-tag? t)
-  (or (string=? t "pushback-reader")
-      (string=? t "line-numbering-pushback-reader")))
+  (or (eq? t pushback-reader-tag) (eq? t line-numbering-pushback-reader-tag)))
 
 ;; The jhost text sinks: values that take text through their own .write method —
 ;; a StringWriter, the process port-writers, a PrintWriter, a PipedWriter, a

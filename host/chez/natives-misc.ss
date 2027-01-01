@@ -49,11 +49,9 @@
 ;; Pack four 16-bit unsigned chunks (most-significant first) into a signed 64-bit
 ;; exact integer in [-2^63, 2^63 - 1]. Portable across 30-bit and 61-bit fixnums.
 (define (uuid-pack-s64 w0 w1 w2 w3)
-  (let ((hi (if (fx>=? w0 #x8000) (fx- w0 #x10000) w0)))
-    (bitwise-ior (bitwise-arithmetic-shift-left hi 48)
-                 (bitwise-arithmetic-shift-left w1 32)
-                 (bitwise-arithmetic-shift-left w2 16)
-                 w3)))
+  (let ((hi (+ (* (if (fx>=? w0 #x8000) (fx- w0 #x10000) w0) #x10000) w1))
+        (lo (+ (* w2 #x10000) w3)))
+    (+ (* hi #x100000000) lo)))
 
 ;; v4 from 16 bytes of OS entropy (jolt-random-bytes), NOT from the seeded PRNG:
 ;; v4 UUIDs get used as session ids and reset tokens, where a guessable value is a
@@ -77,14 +75,6 @@
                 (fxior (fxarithmetic-shift-left (bytevector-u8-ref b 14) 8) (bytevector-u8-ref b 15)))))
     (make-juuid msb lsb #f)))
 
-(define (hex-char? c) (or (and (char>=? c #\0) (char<=? c #\9))
-                          (and (char>=? c #\a) (char<=? c #\f))
-                          (and (char>=? c #\A) (char<=? c #\F))))
-(define (uuid-hexv c)
-  (cond ((and (char>=? c #\0) (char<=? c #\9)) (fx- (char->integer c) 48))
-        ((and (char>=? c #\a) (char<=? c #\f)) (fx- (char->integer c) 87))
-        (else (fx- (char->integer c) 55))))
-
 ;; ASCII 0..127 -> hex nibble 0..15, with bit 4 (#x10) set for uppercase A..F; -1 otherwise.
 (define uuid-hex-lut
   (let ((v (make-vector 128 -1)))
@@ -99,25 +89,27 @@
         (loop (fx+ i 1))))
     v))
 
-(define (uuid-hex-at s i)
-  (let ((cp (char->integer (string-ref s i))))
-    (if (fx<? cp 128) (vector-ref uuid-hex-lut cp) -1)))
+;; Unchecked, like the reads of S's digits below: S is a string and I an index of it.
+(define-syntax uuid-hex-at
+  (syntax-rules ()
+    ((_ lut s i) (let ((cp (char->integer (sa-ustring-ref s i))))
+                   (if (sa-ufx<? cp 128) (sa-uvector-ref lut cp) -1)))))
 
-;; Parse 4 hex chars at p..p+3 in one pass; returns -1 on any non-hex char,
-;; else a fixnum with bits 0..15 = 16-bit value and bit 16 = uppercase seen.
+;; Parse 4 hex chars at p..p+3, which the string S has, in one pass; returns -1 on any
+;; non-hex char, else a fixnum with bits 0..15 = 16-bit value and bit 16 = uppercase seen.
 (define (uuid-hex4-tagged s p)
-  (let* ((d0 (uuid-hex-at s p))
-         (d1 (uuid-hex-at s (fx+ p 1)))
-         (d2 (uuid-hex-at s (fx+ p 2)))
-         (d3 (uuid-hex-at s (fx+ p 3)))
-         (fl (fxior d0 d1 d2 d3)))
-    (if (fx<? fl 0)
+  (let* ((lut uuid-hex-lut)
+         (d0 (uuid-hex-at lut s p))
+         (d1 (uuid-hex-at lut s (sa-ufx+ p 1)))
+         (d2 (uuid-hex-at lut s (sa-ufx+ p 2)))
+         (d3 (uuid-hex-at lut s (sa-ufx+ p 3)))
+         (fl (sa-ufxior (sa-ufxior d0 d1) (sa-ufxior d2 d3))))
+    (if (sa-ufx<? fl 0)
         -1
-        (fxior (if (fx=? (fxand fl 16) 0) 0 #x10000)
-               (fxarithmetic-shift-left (fxand d0 15) 12)
-               (fxarithmetic-shift-left (fxand d1 15) 8)
-               (fxarithmetic-shift-left (fxand d2 15) 4)
-               (fxand d3 15)))))
+        (sa-ufxior (sa-ufxsll (sa-ufxand fl 16) 12)
+                   (sa-ufxior
+                     (sa-ufxior (sa-ufxsll (sa-ufxand d0 15) 12) (sa-ufxsll (sa-ufxand d1 15) 8))
+                     (sa-ufxior (sa-ufxsll (sa-ufxand d2 15) 4) (sa-ufxand d3 15)))))))
 
 ;; Validate canonical 8-4-4-4-12 shape and build juuid in one pass, or #f.
 ;; Already-lowercase inputs reuse s as the cached string slot (zero extra string
@@ -150,7 +142,7 @@
 ;; non-string.
 (define (jolt-parse-uuid s)
   (if (string? s)
-      (let ((u (uuid-parse s))) (if (string? u) jolt-nil u))
+      (uuid-parse s (lambda (class msg) jolt-nil))
       (jolt-cast-throw s "java.lang.String" (jolt-null-invoke "String.length()" "name"))))
 
 ;; uuid? / random-uuid / parse-uuid are OVERLAY fns (they read :jolt/type), so
@@ -169,45 +161,39 @@
 ;; a uuid is Comparable — compare / sort / sorted colls agree with .compareTo.
 ;; java.util.UUID's own parse and 2-long construction (UUID/fromString, (UUID.
 ;; msb lsb)), here so both hosts register the statics over one definition.
-(define (uuid-split-dashes s)
-  (let ((len (string-length s)))
-    (let loop ((i 0) (start 0) (acc '()))
-      (cond ((fx=? i len) (reverse (cons (substring s start len) acc)))
-            ((char=? (string-ref s i) #\-)
-             (loop (fx+ i 1) (fx+ i 1) (cons (substring s start i) acc)))
-            (else (loop (fx+ i 1) start acc))))))
-;; UUID.fromString's grammar past the canonical shape: at most 36 characters, five
-;; groups of hex digits, each a non-negative long masked to its width. The uuid,
-;; or the message of the JDK's IllegalArgumentException.
-(define (uuid-parse s)
-  (define (part-u p)                    ; a group's value, or #f
-    (let ((n (string-length p)))
-      (and (fx<=? 1 n 36)
-           (let loop ((i 0) (acc 0))
-             (if (fx=? i n)
-                 (and (<= acc #x7FFFFFFFFFFFFFFF) acc)
-                 (let ((c (string-ref p i)))
-                   (and (hex-char? c)
-                        (loop (fx+ i 1) (+ (* acc 16) (uuid-hexv c))))))))))
-  (or (uuid-try-parse-canonical s)
-      (if (fx>? (string-length s) 36)
-          "UUID string too large"
-          (let ((ps (map part-u (uuid-split-dashes s))))
-            (if (and (= (length ps) 5) (for-all values ps))
-                (apply (lambda (p0 p1 p2 p3 p4)
-                         (uuid-from-halves
-                          (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p0 #xFFFFFFFF) 32)
-                                       (bitwise-arithmetic-shift-left (bitwise-and p1 #xFFFF) 16)
-                                       (bitwise-and p2 #xFFFF))
-                          (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p3 #xFFFF) 48)
-                                       (bitwise-and p4 #xFFFFFFFFFFFF))))
-                       ps)
-                (string-append "Invalid UUID string: " s))))))
+;;
+;; UUID.fromString of the string S, or what FAIL makes of the class and message of the
+;; exception it throws.
+(define (uuid-parse s fail)
+  (cond ((uuid-try-parse-canonical s))
+        ((fx>? (string-length s) 36) (fail 'IllegalArgumentException "UUID string too large"))
+        (else (uuid-parse-groups s fail))))
+;; Any other text is five groups that Long.parseLong reads, sign and all, each masked to
+;; its width.
+(define (uuid-parse-groups s fail)
+  (define dashes
+    (let loop ((i (fx- (string-length s) 1)) (acc '()))
+      (if (fx<? i 0) acc (loop (fx- i 1) (if (char=? (string-ref s i) #\-) (cons i acc) acc)))))
+  (define (uuid-of p0 p1 p2 p3 p4)
+    (uuid-from-halves
+      (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p0 #xFFFFFFFF) 32)
+                   (bitwise-arithmetic-shift-left (bitwise-and p1 #xFFFF) 16)
+                   (bitwise-and p2 #xFFFF))
+      (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p3 #xFFFF) 48)
+                   (bitwise-and p4 #xFFFFFFFFFFFF))))
+  (if (fx=? (length dashes) 4)
+      (let loop ((b 0) (ends (append dashes (list (string-length s)))) (groups '()))
+        (if (null? ends)
+            (apply uuid-of (reverse groups))
+            (let ((v (java-int-parse-range s b (car ends) 16 ->int-long-min ->int-long-max)))
+              (if (string? v)
+                  (fail 'NumberFormatException v)
+                  (loop (fx+ (car ends) 1) (cdr ends) (cons v groups))))))
+      (fail 'IllegalArgumentException (string-append "Invalid UUID string: " s))))
 (define (uuid-from-string-jvm s0)
   (when (jolt-nil? s0)
     (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"name\" is null"))
-  (let ((u (uuid-parse (jolt-str-render-one s0))))
-    (if (string? u) (throw-jvm (quote IllegalArgumentException) u) u)))
+  (uuid-parse (jolt-str-render-one s0) throw-jvm))
 (define (uuid-norm-s64 n)
   (if (fixnum? n)
       n

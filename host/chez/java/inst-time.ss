@@ -65,65 +65,16 @@
 ;; This host has #inst values, so a macro's #inst argument is one
 ;; (host-contract.ss hc-literal-form->value). Gambit answers #f.
 (define jolt-host-inst? #t)
-(define (jolt-inst-from-string ts0)
-  ;; a leading '-' marks a negative (proleptic) year; the rest of the field may be
-  ;; more than 4 digits (java.time prints -999999999-…). Read the year up to the
-  ;; first '-' that separates it from the month.
-  (define neg-year (and (> (string-length ts0) 0) (char=? (string-ref ts0 0) #\-)))
-  (define ts (if neg-year (substring ts0 1 (string-length ts0)) ts0))
-  (define len (string-length ts))
-  (define (fail) (throw-jvm (quote RuntimeException) (string-append "Unrecognized #inst timestamp: " ts0)))
-  (define (colon-at? j) (and (< j len) (char=? (string-ref ts j) #\:)))
-  (define (read-year)
-    ;; >=4 digits up to a non-digit; java.time uses min-4 but allows more.
-    (let loop ((j 0) (acc 0) (n 0))
-      (if (and (< j len) (digit? (string-ref ts j)))
-          (loop (+ j 1) (+ (* acc 10) (- (char->integer (string-ref ts j)) 48)) (+ n 1))
-          (if (>= n 4) (cons acc j) #f))))
-  (let* ((yr (or (read-year) (fail)))
-         (year (if neg-year (- (car yr)) (car yr)))
-         (i (cdr yr)) (month 1) (day 1) (hh 0) (mm 0) (ss 0) (frac-ms 0) (off-s 0))
-    ;; -MM, then -dd. A '-' with two digits and a ':' after them is a -hh:mm
-    ;; offset, not a field: clojure.instant's regex backtracks to read
-    ;; "2020-05:00" as 2020 at -05:00, and no field is ever followed by ':'.
-    (when (and (< i len) (char=? (string-ref ts i) #\-) (digits-at ts (+ i 1) 2)
-               (not (colon-at? (+ i 3))))
-      (set! month (digits-at ts (+ i 1) 2)) (set! i (+ i 3)))
-    (when (and (< i len) (char=? (string-ref ts i) #\-) (digits-at ts (+ i 1) 2)
-               (not (colon-at? (+ i 3))))
-      (set! day (digits-at ts (+ i 1) 2)) (set! i (+ i 3)))
-    ;; Thh
-    (when (and (< i len) (char=? (string-ref ts i) #\T)
-               (digits-at ts (+ i 1) 2))
-      (set! hh (digits-at ts (+ i 1) 2)) (set! i (+ i 3))
-      ;; :mm
-      (when (and (< i len) (char=? (string-ref ts i) #\:) (digits-at ts (+ i 1) 2))
-        (set! mm (digits-at ts (+ i 1) 2)) (set! i (+ i 3))
-        ;; :ss
-        (when (and (< i len) (char=? (string-ref ts i) #\:) (digits-at ts (+ i 1) 2))
-          (set! ss (digits-at ts (+ i 1) 2)) (set! i (+ i 3))
-          ;; .fff (truncate beyond 3)
-          (when (and (< i len) (char=? (string-ref ts i) #\.))
-            (let loop ((j (+ i 1)) (k 0) (acc 0))
-              (if (and (< j len) (digit? (string-ref ts j)))
-                  (loop (+ j 1) (+ k 1) (if (< k 3) (+ (* acc 10) (- (char->integer (string-ref ts j)) 48)) acc))
-                  (begin
-                    (set! frac-ms (* acc (expt 10 (max 0 (- 3 k)))))
-                    (set! i j))))))))
-    ;; offset Z | ±hh:mm
-    (when (< i len)
-      (let ((c (string-ref ts i)))
-        (cond
-          ((char=? c #\Z) (set! i (+ i 1)))
-          ((or (char=? c #\+) (char=? c #\-))
-           (let ((oh (digits-at ts (+ i 1) 2)) (om (digits-at ts (+ i 4) 2)))
-             (unless (and oh om (char=? (string-ref ts (+ i 3)) #\:)) (fail))
-             (set! off-s (* (if (char=? c #\-) -1 1) (+ (* oh 3600) (* om 60))))
-             (set! i (+ i 6))))
-          (else (fail)))))
-    (unless (= i len) (fail))
-    (let ((base-s (+ (* (days-from-civil year month day) 86400) (* hh 3600) (* mm 60) ss)))
-      (make-jinst (- (+ (* base-s 1000) frac-ms) (* off-s 1000))))))
+(define (inst-at y mo d hh mm ss ms off-s)
+  (make-jinst (+ (* 1000 (- (+ (* 86400 (days-from-civil y mo d)) (* 3600 hh) (* 60 mm) ss) off-s)) ms)))
+;; A constant of the program's: its year is any that a Date has.
+(define (jolt-inst-from-string s) (rdr-inst-fields s #t inst-at))
+;; #inst, and the entry of default-data-readers: clojure.instant/read-instant-date.
+(define (jolt-read-inst s)
+  (if (string? s)
+      (rdr-inst-fields s #f inst-at)
+      (jolt-cast-throw s "java.lang.CharSequence"
+                       (jolt-null-invoke "java.lang.CharSequence.length()" "this.text"))))
 
 ;; --- canonical print form: yyyy-MM-ddThh:mm:ss.fff-00:00 (UTC) ---------------
 (define (pad2 n) (if (< n 10) (string-append "0" (number->string n)) (number->string n)))
@@ -1817,13 +1768,7 @@
 ;; Clojure's built-in data readers, so a library that merges default-data-readers
 ;; or binds *data-readers* (e.g. aero's reader opts) resolves #inst / #uuid.
 ;; Keyed by symbol, like Clojure. *data-readers* is the bindable user table.
-;; inst is the reader's own #inst path, validation first: the JVM's entry is
-;; clojure.instant/read-instant-date, which refuses 2020-02-30 where
-;; jolt-inst-from-string alone rolls it into March.
-(define (jolt-inst-data-reader s)
-  (when (string? s) (rdr-validate-inst! s))
-  (jolt-inst-from-string s))
 (def-var! "clojure.core" "default-data-readers"
-  (jolt-hash-map (jolt-symbol #f "inst") jolt-inst-data-reader
+  (jolt-hash-map (jolt-symbol #f "inst") jolt-read-inst
                  (jolt-symbol #f "uuid") jolt-uuid-from-string))
 (def-dynvar! "clojure.core" "*data-readers*" empty-pmap)

@@ -222,7 +222,7 @@
         (rdr-error-here* class kind msg))))
 (define (hc-inst-source x)
   (let ((s (jolt-get x hc-kw-form)))
-    (when (string? s) (hc-read-literal x (lambda () (rdr-validate-inst! s))))
+    (when (string? s) (hc-read-literal x (lambda () (rdr-inst-fields s #f list))))
     s))
 (define (hc-uuid-source x)
   (let ((s (jolt-get x hc-kw-form)))

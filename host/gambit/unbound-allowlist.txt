@@ -52,7 +52,7 @@ jbigdec->string
 jbigdec-scale
 jbigdec-unscaled
 jolt-bigdec-from-string
-jolt-inst-from-string
+jolt-read-inst
 chez-line-seq
 host-reader-read
 #
