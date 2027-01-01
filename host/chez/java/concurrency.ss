@@ -5995,6 +5995,9 @@
 ;; lock is what orders the read after the write on a weakly-ordered machine.
 (define (cf-result c)
   (let ((st (jhost-state c))) (cf-locked st (vector-ref st 0))))
+;; Whether C has none yet, which needs no lock: a result this thread has not seen is one
+;; that came a moment later.
+(define (cf-unsettled? c) (cf-pending? (vector-ref (jhost-state c) 0)))
 
 ;; Class tests on a stored throwable, by the class graph like a catch clause.
 (define (cf-exc-isa? x simple)
@@ -6094,9 +6097,9 @@
 ;; refuses the task (a shut-down pool) fails D with the rejection, as the JVM's claim()
 ;; does.
 (define (cf-fire! d exec work)
-  (define (work-if-pending) (and (cf-pending? (cf-result d)) (work)))
+  (define (work-if-pending) (and (cf-unsettled? d) (work)))
   (cond ((not exec) (work-if-pending))
-        ((not (cf-pending? (cf-result d))) #f)
+        ((not (cf-unsettled? d)) #f)
         (else
          (let ((r (jolt-call-program (lambda () (cf-execute! exec (lambda () (cf-run (work-if-pending))))))))
            (if (car r) #f (cf-put! d (cf-encode-throwable (jolt-unwrap-throw (cdr r))) #f))))))
@@ -6183,23 +6186,22 @@
 ;; the function runs. The claim box makes the second call a no-op.
 (define (cf-both a other exec f kind)
   (cf-require! f)
-  (let* ((b (cf-as-cf other)) (d (make-cf)) (claimed (box #f))
-         (fire (lambda (_)
-                 (let ((r (cf-result a)) (s (cf-result b)))
-                   (cond ((or (cf-pending? r) (cf-pending? s) (not (sa-box-cas! claimed #f #t))) #f)
-                         ((cf-alt? r) (cf-put! d (cf-encode-relay r) #f))
-                         ((cf-alt? s) (cf-put! d (cf-encode-relay s) #f))
-                         (else
-                          (cf-fire! d exec
-                            (lambda ()
-                              (cf-put-answer! d
-                                (lambda ()
-                                  (case kind
-                                    ((apply) (cf-fn-call f "apply" r s))
-                                    ((accept) (cf-fn-call f "accept" r s) jolt-nil)
-                                    (else (cf-fn-call f "run") jolt-nil))))))))))))
-    (cf-when-done! a fire)
-    (cf-when-done! b fire)
+  (let ((b (cf-as-cf other)) (d (make-cf)) (claimed (box #f)))
+    (define (fire r s)
+      (cond ((or (cf-pending? r) (cf-pending? s) (not (sa-box-cas! claimed #f #t))) #f)
+            ((cf-alt? r) (cf-put! d (cf-encode-relay r) #f))
+            ((cf-alt? s) (cf-put! d (cf-encode-relay s) #f))
+            (else
+             (cf-fire! d exec
+               (lambda ()
+                 (cf-put-answer! d
+                   (lambda ()
+                     (case kind
+                       ((apply) (cf-fn-call f "apply" r s))
+                       ((accept) (cf-fn-call f "accept" r s) jolt-nil)
+                       (else (cf-fn-call f "run") jolt-nil)))))))))
+    (cf-when-done! a (lambda (r) (fire r (cf-result b))))
+    (cf-when-done! b (lambda (s) (fire (cf-result a) s)))
     d))
 
 ;; applyToEither / acceptEither / runAfterEither: whichever side settles first,

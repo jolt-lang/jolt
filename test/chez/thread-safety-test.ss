@@ -813,7 +813,7 @@
 ;; off the lists another thread was loading at that moment. The holder thread
 ;; sits inside its parameterize while this thread reads.
 (define (ts13-as-edn thunk)
-  (rdr-under (rdr-make-origin #f 0 #f #f #f #f) #t #f
+  (rdr-under (rdr-make-origin #f 0 #f #f #f #f) (lambda (tag form) form)
     (lambda () (parameterize ((rdr-suppress-pos #t) (rdr-scan-mode #t)) (thunk)))))
 (define ts13-mu (make-mutex))
 (define ts13-cv (make-condition))

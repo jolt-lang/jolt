@@ -178,6 +178,9 @@
   (if-let [l (and (trace-frames?) (node-line node))]
     (str "#|" (marker-head l) (or (inline-chain-suffix node) "") "|# " s)
     s))
+;; Is S, emitted code, an expression that runs, and not a name or a constant? One starts
+;; with a parenthesis, or with the marker with-site writes before it.
+(defn expression-text? [s] (or (str/starts-with? s "(") (str/starts-with? s "#|")))
 
 ;; Source-map registration for a fn def: one hashtable insert at definition time,
 ;; no per-call cost, so a backtrace can name a frame ns/name (file:line) instead of

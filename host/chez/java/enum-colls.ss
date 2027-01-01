@@ -17,6 +17,7 @@
 
 ;; ---- the element universe ---------------------------------------------------------
 (define (ecoll-class-info cls)
+  (jutil-need-arg cls)
   (or (enum-class-info cls)
       (throw-jvm 'ClassCastException
                  (string-append "class " (if (jclass? cls) (jclass-jvm-name cls) (jolt-final-str cls))

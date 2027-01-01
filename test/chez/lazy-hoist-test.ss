@@ -55,7 +55,10 @@
     jxc-to-array
     ;; jutil-coll-views.ss: a one-row method list whose closure makes the view
     ;; when called
-    jx-reversed-by))
+    jx-reversed-by
+    ;; jutil-colls.ss, loaded before any lazy file: a list of method rows, with a
+    ;; closure in front of those that take a function
+    jutil-fn-rows))
 
 (define (lazy-paths)
   (call-with-input-file "host/chez/rt.ss"

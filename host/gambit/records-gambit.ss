@@ -5864,9 +5864,12 @@
 
 (define rd-list-iterator-hook #f)
 
+(define rd-sub-list-hook #f)
+
 (define (set-rd-coll-hooks! to-array map-default
-         list-iterator)
+         list-iterator sub-list)
   (set! rd-list-iterator-hook list-iterator)
+  (set! rd-sub-list-hook sub-list)
   (set! rd-to-array-into-hook to-array)
   (set! rd-map-default-hook map-default))
 
@@ -6066,11 +6069,17 @@
     ((dot-is? name n "subList" 2)
      (and (dot-coll-builtin! obj name args dck-list)
           (list
-            (dot-coll-core
-              "subvec"
-              (if (pvec? obj) obj (dot-coll-core "vec" obj))
-              (car args)
-              (cadr args)))))
+            (if (and rd-sub-list-hook (not (pvec? obj)))
+                (rd-sub-list-hook
+                  obj
+                  (jolt-lazyseq? obj)
+                  (car args)
+                  (cadr args))
+                (dot-coll-core
+                  "subvec"
+                  (if (pvec? obj) obj (dot-coll-core "vec" obj))
+                  (car args)
+                  (cadr args))))))
     ((dot-is? name n "toArray" 0 1)
      (and (dot-coll-builtin! obj name args dck-coll)
           (list

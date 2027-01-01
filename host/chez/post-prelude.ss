@@ -437,7 +437,7 @@
           (cond ((jrec? x) (jrec-iface-pred? x iface))
                 ((jreify? x) (reify-iface-pred? x iface))
                 (else (native? x)))))))
-  (list (list "list?" "clojure.lang.IPersistentList" (lambda (x) (and (jh-list? x) #t)))
+  (list (list "list?" "clojure.lang.IPersistentList" (lambda (x) (and (or (jh-list? x) (jolt-queue? x)) #t)))
         (list "sorted?" "clojure.lang.Sorted" (lambda (x) (and (htable-sorted? x) #t)))
         (list "reversible?" "clojure.lang.Reversible" (lambda (x) (or (pvec? x) (and (htable-sorted? x) #t))))
         (list "indexed?" "clojure.lang.Indexed"

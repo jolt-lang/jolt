@@ -422,7 +422,9 @@
     "(define fs (list (sa-fiber-spawn (lambda () (read-thunk 0)))\n"
     "                 (sa-fiber-spawn (lambda () (read-thunk 1)))))\n"
     "(define (all-state? st) (lambda () (andmap (lambda (f) (eq? (jolt-fiber-state f) st)) fs)))\n"
-    "(define parked2 (wait-until (all-state? 'parked) 8.0))\n"
+    ;; The limits are long ones: the first park compiles the poller, and that took more
+    ;; than 8 s on a machine with a load of 200.
+    "(define parked2 (wait-until (all-state? 'parked) 60.0))\n"
     ;; A third body on a pool both of whose carriers are hosting a pipe read. It
     ;; samples the readers from ITS OWN carrier, at the instant it runs, and carries
     ;; the verdict out in its result. Sampling them from THIS thread after waiting
@@ -445,13 +447,13 @@
     ;; the other free, so what sib proves is that it ran before any reader was
     ;; done.
     "(define sib (sa-fiber-spawn (lambda () (map jolt-fiber-state fs))))\n"
-    "(define sib-ran (and (wait-until (lambda () (eq? (jolt-fiber-state sib) 'done)) 15.0)\n"
+    "(define sib-ran (and (wait-until (lambda () (eq? (jolt-fiber-state sib) 'done)) 60.0)\n"
     "                     (let ((r (jolt-fiber-result sib))) (and (list? r) (not (memq 'done r))))))\n"
     "(define post (poller-loaded?))\n"
     ;; only now let the readers finish: closing our end of each stdin is the EOF
     ;; their `cat` is waiting for.
     "(ev \"(doseq [p np2s] (.close (:in p)))\")\n"
-    "(define done2 (wait-until (all-state? 'done) 15.0))\n"
+    "(define done2 (wait-until (all-state? 'done) 60.0))\n"
     "(define r2 (map jolt-fiber-result fs))\n"
     "(if (and (not pre) (string? r1) (string=? r1 \"npo\") (>= el1 300.0) (not mid) closed-midway\n"
     "         parked2 sib-ran post done2 (equal? r2 (list \"npf\" \"npf\")))\n"
