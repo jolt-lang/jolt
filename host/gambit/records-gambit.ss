@@ -523,6 +523,9 @@
 (define chez-record-shapes-tbl
   (make-hashtable string-hash string=?))
 
+(define chez-redefined-type-tbl
+  (make-hashtable string-hash string=?))
+
 (define chez-protocol-methods-tbl
   (make-hashtable string-hash string=?))
 
@@ -762,15 +765,16 @@
                  (rtags (map (lambda (t)
                                (chez-resolve-field-tag t owner-ns))
                              tags)))
-            (set! out
-              (jolt-assoc
-                out
-                k
-                (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields) kw-tags
-                           (apply jolt-vector rtags) kw-type type-tag)))
-                  (if (hashtable-ref chez-record-type-tbl type-tag #f)
-                      (jolt-assoc m kw-record #t)
-                      m))))))
+            (unless (hashtable-ref chez-redefined-type-tbl type-tag #f)
+              (set! out
+                (jolt-assoc
+                  out
+                  k
+                  (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields) kw-tags
+                             (apply jolt-vector rtags) kw-type type-tag)))
+                    (if (hashtable-ref chez-record-type-tbl type-tag #f)
+                        (jolt-assoc m kw-record #t)
+                        m)))))))
         ks
         vs))
     out))
@@ -2525,7 +2529,7 @@
 (define (retire-type-desc! tag old-desc)
   (retire-class-token! tag old-desc)
   (jolt-resolve-epoch-bump!)
-  (jolt-with-mutex rec-tbl-mu
+  (jolt-with-mutex rec-tbl-mu (hashtable-set! chez-redefined-type-tbl tag #t)
     (let ((rtag (retire-desc! old-desc))
           (ti (hashtable-ref type-registry tag #f))
           (mi (hashtable-ref type-method-index tag #f)))
