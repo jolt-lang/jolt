@@ -613,14 +613,16 @@
 ;; generic bigdec-aware op. min/max return the ORIGINAL operand and `=` is
 ;; exactness-aware (0 != 0.0), so int/bigdec-literal/:long contagion is
 ;; blocked for those — every operand must be pure :double (a :long widened
-;; to flonum would also change exactness there). fl< and friends compare
+;; to flonum would also change exactness there). + and * of one operand return it
+;; too, a Float as a Float. fl< and friends compare
 ;; numerically, so coercing stays sound.
 (defn- dbl-operands? [nm cls argnodes]
   (and (some flonum-class? cls)
        (every? (fn [[c nd]] (or (= c :double) (= c :long) (= c :float) (= c :wild) (= c :wild-big)
                                 (and (= c :bigdec) (bigdec-lit? nd))))
                (map vector cls argnodes))
-       (or (not (contains? #{"min" "max" "="} nm))
+       (or (not (or (contains? #{"min" "max" "="} nm)
+                    (and (= 1 (count cls)) (contains? #{"+" "*"} nm))))
            (every? (fn [c] (= c :double)) cls))))
 
 ;; coerce integer-literal and bigdec-literal operands to a flonum const, and
@@ -815,6 +817,17 @@
       (assoc node :args (mapv (dcast-arg (get fnode :name) (count args) tenv) args))
       node)))
 
+(defn- min-max-operands
+  "The analyzed operands of a call of NM. Every overload of Numbers.max and min takes a
+  primitive float as the double it widens to, and that is the number it answers. A
+  Float in a box is answered as it is."
+  [nm ars]
+  (if (and (contains? #{"min" "max"} nm) (> (count ars) 1))
+    (mapv (fn [[k nd :as r]]
+            (if (and (= k :float) (not (boxed-operand? nd))) [:double (assoc nd :fl-unbox true)] r))
+          ars)
+    ars))
+
 (defn- an-invoke
   "Annotate an :invoke with its numeric kind. An arithmetic core op specializes to
   the Chez fl*/fx* op only when every operand is the same kind (:double or :long),
@@ -827,7 +840,7 @@
         nm (when (and (= :var (get fnode :op)) (= "clojure.core" (get fnode :ns)))
              (get fnode :name))
         fnode' (nth (an fnode tenv) 1)
-        ars (mapv (fn [a] (an a tenv)) (get node :args))
+        ars (min-max-operands nm (mapv (fn [a] (an a tenv)) (get node :args)))
         argnodes (mapv (fn [r] (nth r 1)) ars)
         node1 (assoc node :fn fnode' :args argnodes)
         n (count ars)]
