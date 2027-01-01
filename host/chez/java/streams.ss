@@ -22,7 +22,10 @@
 (define stream-tags '(("stream" . ref) ("int-stream" . int) ("long-stream" . long)
                       ("double-stream" . double)))
 (define-jhost-tag-pred (stream? t) (and (assoc t stream-tags) #t))
-(define (stream-kind s) (cdr (assoc (jhost-tag s) stream-tags)))
+;; a stream made here has the very string of its row for a tag
+(define (stream-kind s)
+  (let ((t (jhost-tag s)))
+    (cdr (or (assq t stream-tags) (assoc t stream-tags)))))
 (define (kind-tag k) (car (find (lambda (p) (eq? (cdr p) k)) stream-tags)))
 ;; state: #(seq consumed? close-handlers source origin ops): close-handlers is the
 ;; head stream's list, newest first, and the head itself in a stream derived from
@@ -204,8 +207,13 @@
 ;; element, so nothing a program put in the pipeline runs.
 (define (stream-count s)
   (stream-need-unused s)
-  (let ((shape (stream-shape s)))
-    (cond ((spl-sized-flags? (car shape)) (stream-take! s) (cdr shape))
+  (let* ((ops (stream-ops s)) (c (stream-source s))
+         (size (cond ((exists spl-unsizes? ops) #f)
+                     ;; a java collection's own stream: there is nothing to run
+                     ((and c (null? ops) (jutil-coll-kind c)) (jutil-size c))
+                     (else (let ((shape (stream-shape s)))
+                             (and (spl-sized-flags? (car shape)) (cdr shape)))))))
+    (cond (size (stream-take! s) size)
           (else (stream-fold s 0 (lambda (n _) (+ n 1)))))))
 
 ;; The functional-interface method names per kind, for the ops whose argument
@@ -255,9 +263,12 @@
 (define (total-average t n) (fl/ (inexact (total-value t)) (fixnum->flonum n)))
 
 (define (stream-sum s)
-  (let* ((k (stream-kind s)) (t (make-total k)))
-    (stream-fold s jolt-nil (lambda (_ x) (total-add! t x) jolt-nil))
-    (if (eq? k 'int) (jvm-wrap (total-value t) 32) (total-value t))))
+  (case (stream-kind s)
+    ((double) (let ((t (make-total 'double)))
+                (stream-fold s jolt-nil (lambda (_ x) (total-add! t x) jolt-nil))
+                (total-value t)))
+    ((int) (let ((n (stream-fold s 0 +))) (if (unc-int-fx? n) n (jvm-wrap n 32))))
+    (else (jolt-wrap64 (stream-fold s 0 +)))))
 (define (stream-average s)
   (let* ((t (make-total (stream-kind s)))
          (n (stream-fold s 0 (lambda (n x) (total-add! t x) (fx+ n 1)))))
@@ -743,7 +754,8 @@
         (if (null? (method-rest-args->list rest))
             (let ((st (make-stream 'ref (if (jutil-modcount obj)
                                             (if (stream-list-source? obj) (stream-live-list obj) (stream-live-coll obj))
-                                            (if (or (al-family? obj) (hs-hashset? obj) (jutil-collection? obj))
+                                            (if (or (al-family? obj) (hs-hashset? obj)
+                                                    (and (jutil-collection? obj) (not (jx-copies? obj))))
                                             ;; a mutable source is snapshotted, as the JDK's
                                             ;; late-binding spliterator is by the time it runs
                                             (list->cseq (seq->list (jolt-seq obj)))

@@ -213,9 +213,9 @@
     ;; a map entry is a vector with no empty one (MapEntry.empty() is null)
     (map-entry? coll) nil
     (vector? coll) (with-meta [] (meta coll))
-    ;; only a list's .empty() keeps meta; a seq, lazy seq or range answers a bare
-    ;; () (ASeq/LazySeq.empty is PersistentList.EMPTY)
-    (list? coll) (with-meta () (meta coll))
+    ;; only a list's .empty() keeps meta; a seq, lazy seq or range answers a bare ()
+    ;; (ASeq/LazySeq.empty is PersistentList.EMPTY). A queue, list? as well, has an arm
+    (jolt.host/list? coll) (with-meta () (meta coll))
     (coll? coll) (or (jolt.host/empty-coll-arm coll) ())
     :else nil))
 

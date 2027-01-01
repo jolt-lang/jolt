@@ -3179,8 +3179,28 @@
 ;; the dot form applied a field's value as a zero-arg procedure.
 (def-var! "jolt.host" "static-member"
   (lambda (class member)
-    (let ((v (host-static-ref class member)))
+    (let ((v (static-member-value class member)))
       (if (procedure? v) (v) v))))
+;; host-static-ref, cached eq? on the member's literal: a site passes the same two strings
+;; each time, and to look a class up by its full name hashes two spellings of it. An entry
+;; is #(epoch class value), good while no static has been registered since.
+(define static-member-cache (make-weak-eq-hashtable))
+(define static-member-cache-mu (make-mutex))
+(define (static-member-value class member)
+  (let ((e (hashtable-ref static-member-cache member #f)))
+    (if (and e (eq? (vector-ref e 1) class) (fx=? (vector-ref e 0) (host-static-epoch)))
+        (vector-ref e 2)
+        ;; the epoch is read before the lookup, as a site's is (host-static-ref-site-miss)
+        (let ((epoch (host-static-epoch)))
+          (memory-order-acquire)
+          (let-values (((kind v) (host-static-resolve class member)))
+            (cond ((eq? kind 'val)
+                   (let ((e (vector epoch class v)))
+                     (memory-order-release)
+                     (jolt-with-mutex static-member-cache-mu (hashtable-set! static-member-cache member e))
+                     v))
+                  ;; a static that can be set, or one that is not there yet
+                  (else (host-static-ref class member))))))))
 
 ;; What constructs CLASS, as #(epoch ctor mask) with the argument counts it takes (#f for
 ;; a program's own type, whose fields say), or #f. Cached eq? on the name object:

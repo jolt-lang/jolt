@@ -395,6 +395,16 @@
 ;;                      same op on doubles: 1.6, 1.3 and 2.1 after, 5.8, 3.0 and 6.9
 ;;                      before.
 ;;
+;;   stream-count       count described the whole pipeline to learn whether its size is
+;;                      known, and made a spliterator, which lists the collection, to
+;;                      describe a source. Against anyMatch over the same three elements:
+;;                      2.0 after, 5.9 before.
+;;
+;;   static-no-args     whether (Collectors/joining) reads a field or calls a method is
+;;                      decided as it runs, and each time looked the class up by two
+;;                      spellings of its name. Against the call with one argument, whose
+;;                      procedure its site keeps: 1.5 after, 18 before.
+;;
 ;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
 ;;                      class name and walked the class graph on every call,
 ;;                      ~4x a String hit. The site reads a primitive array's kind
@@ -866,6 +876,17 @@
             (equal s (into #{} [3 2 1]))
             (equal (java.util.HashSet. ^java.util.Collection s) (java.util.HashSet. ^java.util.Collection s))
             16.0)))
+
+(defn- judge-java-calls! []
+  (judge! "static-no-args"
+          #(dotimes [_ 200000] (java.util.stream.Collectors/joining ","))
+          #(dotimes [_ 200000] (java.util.stream.Collectors/joining))
+          6.0)
+  (let [l (java.util.ArrayList. [1 2 3])]
+    (judge! "stream-count"
+            #(dotimes [_ 40000] (.anyMatch (.stream l) even?))
+            #(dotimes [_ 40000] (.count (.filter (.stream l) even?)))
+            4.0)))
 
 ;; In a fn of its own: try-deep's reading depends on how much stack -main's frame
 ;; takes above it (1.74 -> 2.95 on x86 CI with these rows written there).
@@ -1506,6 +1527,7 @@
   (judge-library-steps!)
   (judge-number-steps!)
   (judge-java-equality!)
+  (judge-java-calls!)
 
   (judge! "aget-untyped"
           #(dotimes [_ 2000] (gate-scan-hinted gate-scan-bytes))

@@ -436,7 +436,8 @@
 (register-jutil-walk! "arraydeque" dq-walk)
 (jch-register-supers! "java.util.ArrayDeque" '("java.util.AbstractCollection" "java.util.Deque" "java.lang.Cloneable" "java.io.Serializable"))
 (define-jhost-tag-pred (array-deque? t) (string=? t "arraydeque"))
-(register-seq-arm! array-deque? (lambda (x) (jutil-ff-seq x (dq-walk x))))
+(register-seq-arm! array-deque?
+  (lambda (x) (jutil-ff-seq/mc x (if (fx<=? (dq-size x) walk-run) (dq-elems x) (dq-walk x)) #f)))
 (register-count-arm! array-deque? dq-size)
 (let ((ctor (lambda args
               (cond ((null? args) (make-array-deque 17))

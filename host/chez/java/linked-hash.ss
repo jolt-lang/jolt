@@ -89,9 +89,13 @@
 (define (lh-nodes c rev?)
   (let loop ((n (if rev? (lh-head c) (lh-tail c))) (acc '()))
     (if n (loop (if rev? (n-next n) (n-prev n)) (cons n acc)) acc)))
-;; what OF answers of each, as a walk (jutil-colls.ss walk-on)
+;; what OF answers of each, as a walk (jutil-colls.ss walk-on). A run or less is listed
+;; at once.
 (define (lh-nodes-walk c rev? of)
-  (if rev? (walk-nodes of n-prev (lh-tail c)) (walk-nodes of n-next (lh-head c))))
+  (cond ((fx<=? (hashtable-size (lh-tbl c)) walk-run)
+         (let ((ns (lh-nodes c rev?))) (if (eq? of jutil-identity) ns (map-flat of ns))))
+        (rev? (walk-nodes of n-prev (lh-tail c)))
+        (else (walk-nodes of n-next (lh-head c)))))
 
 ;; a NEW key at the tail (or the head), then the eviction question
 (define (lh-insert! c owner k v first?)

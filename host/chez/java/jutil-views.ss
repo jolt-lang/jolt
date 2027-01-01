@@ -466,6 +466,7 @@
 ;; except the ones the JDK's classes leave as no-ops when there is nothing to
 ;; change (an empty list's clear, removeIf, replaceAll and sort, and a
 ;; one-element list's sort). State #(n x).
+(define (jx-copies? x) (and (jhost? x) (string=? (jhost-tag x) "jx-copies-list")))
 (define (jx-copies-n l) (vector-ref (jhost-state l) 0))
 (define (jx-copies-x l) (vector-ref (jhost-state l) 1))
 (define (jx-copies-elems l) (make-list (jx-copies-n l) (jx-copies-x l)))
