@@ -39,8 +39,8 @@
 ;; and each realization pulls up to 32 through next() — hasNext before the
 ;; count, as the JDK loop reads them — then asks hasNext again for the rest. So
 ;; a fail-fast iterator throws when the seq is walked after a change, not when
-;; it is made. A jhost iterator's two methods are looked up once per seq; any
-;; other goes through the dispatcher. A SeqIterator walks an immutable seq, so
+;; it is made. Its two methods are looked up once per seq, where they are its own;
+;; any other goes through the dispatcher. A SeqIterator walks an immutable seq, so
 ;; it hands that seq over as it stands: the same elements, no copy.
 ;;
 ;; A host iterator whose hasNext / next run no code of the caller's can fill a
@@ -53,7 +53,10 @@
 (define (register-iterator-seq-fill! tags fill next)
   (for-each (lambda (t) (set! iterator-seq-fills (cons (list t fill next) iterator-seq-fills))) tags))
 (define (iterator-seq-method it name)
-  (or (and (jhost? it) (host-method-ref (jhost-tag it) name))
+  (or (cond ((jhost? it) (host-method-ref (jhost-tag it) name))
+            ((fx=? (caar method-dispatch-arms) arm-priority-user-override) #f)
+            ((jreify? it) (let ((m (reify-method-ref it name))) (and (proc-accepts? m 1) m)))
+            (else (and (jrec? it) (jrec-method-arity it name 1))))
       (lambda (self) (record-method-dispatch self name (jolt-vector)))))
 ;; A chunk's cells, each already linked to the next as list->cseq's are: the
 ;; elements are in hand, so a walk has nothing to compute until the chunk ends,

@@ -4456,7 +4456,16 @@
     tags))
 
 (define (iterator-seq-method it name)
-  (or (and (jhost? it) (host-method-ref (jhost-tag it) name))
+  (or (cond
+        ((jhost? it) (host-method-ref (jhost-tag it) name))
+        ((fx=?
+           (caar method-dispatch-arms)
+           arm-priority-user-override)
+         #f)
+        ((jreify? it)
+         (let ((m (reify-method-ref it name)))
+           (and (proc-accepts? m 1) m)))
+        (else (and (jrec? it) (jrec-method-arity it name 1))))
       (lambda (self)
         (record-method-dispatch self name (jolt-vector)))))
 
