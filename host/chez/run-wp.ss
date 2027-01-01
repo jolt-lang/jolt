@@ -17,8 +17,6 @@
 (define param-seeds-for    (var-deref "jolt.passes.types" "param-seeds-for"))
 (define reinfer-def        (var-deref "jolt.passes.types" "reinfer-def"))
 (define infer-body         (var-deref "jolt.passes.types" "infer-body"))
-(define set-check-mode!    (var-deref "jolt.passes.types" "set-check-mode!"))
-(define take-diags!        (var-deref "jolt.passes.types" "take-diags!"))
 (define fn-summary-for     (var-deref "jolt.passes.types" "fn-summary-for"))
 (define pr-str             (var-deref "clojure.core" "pr-str"))
 (define U ((var-deref "jolt.passes.types" "new-unit")))
@@ -113,28 +111,11 @@
 (gate-check "wp summary preserves string return" (def-body-ret id-str) (keyword #f "str"))
 (gate-check "wp summary is registered" (jolt-truthy? (fn-summary-for U "user/id")) #t)
 
-(define inc1 (anode "(def inc1 (fn [x] (+ x 1)))"))
-(define bad-inc (anode "(def bad-inc (fn [] (inc1 :k)))"))
-(wp-infer! U (jolt-vector inc1 bad-inc))
-(set-check-mode! U #t #f)
-(run-inference U bad-inc)
-(define bad-diags (take-diags! U))
-(gate-check "wp summary reports definite argument misuse" (jolt-count bad-diags) 1)
-(define bad-diag (jolt-nth bad-diags 0))
-(gate-check "wp rejection uses the user-call operation"
-       (jolt-get bad-diag (keyword #f "op")) (keyword #f "user-call"))
-(gate-check "wp rejection names the qualified function"
-       (gate-sub? (jolt-get bad-diag (keyword #f "msg")) "user/inc1") #t)
-(set-check-mode! U #f #f)
-
 (define catch-inc (anode "(def catch-inc (fn [x] (try (inc x) (catch Exception _ 0))))"))
 (define catch-use (anode "(def catch-use (fn [] (number? (catch-inc \"s\"))))"))
 (wp-infer! U (jolt-vector catch-inc catch-use))
-(set-check-mode! U #t #f)
 (define catch-out (run-inference U catch-use))
-(gate-check "a def that catches its own throw is not reported" (jolt-count (take-diags! U)) 0)
-(set-check-mode! U #f #f)
-(gate-check "its caller's number? is not folded"
+(gate-check "a fn that catches its own throw may answer a number for a string"
        (gate-sub? (pr-str catch-out) ":val false") #f)
 
 (define escaped-id (anode "(def escaped-id (fn [f] (f 1)))"))

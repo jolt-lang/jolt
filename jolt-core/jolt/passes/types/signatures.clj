@@ -398,12 +398,12 @@
       (when (<= n (get d :upto n)) d))))
 
 (defn takes-at
-  "The kinds of value argument I of a call of N arguments to the fn SIG describes has to be
-  of for the call to answer, or nil when it may be anything: a domain a program can widen,
-  or one a NaN beside the argument suspends, settles nothing."
+  "The domain that argument I of a call of N arguments to the fn SIG describes has to be in
+  for the call to answer, or nil when it may be anything: a domain a program can widen, or
+  one a NaN beside the argument suspends, settles nothing."
   [sig i n]
   (when-not (get sig :nan?)
-    (let [d (domain-at sig i n)] (when-not (get d :unless) (get d :kinds)))))
+    (let [d (domain-at sig i n)] (when-not (get d :unless) d))))
 
 (defn answer
   "The type of a call of the fn SIG describes, by its arguments' types ATS."

@@ -105,9 +105,10 @@
               (if (and (or (= :var op) (= :def op)) (held? n)) (assoc n :held true) n)))]
     (walk node)))
 
-;; the keys more than one def gives a value, wherever the def sits: which
-;; definition a call reaches depends on when it runs, so no one body types them.
-(defn- wp-redefined [nodes]
+(defn redefined
+  "The keys that more than one def in NODES gives a value, wherever the def sits: which
+  definition a call reaches depends on when it runs, so no one body types them."
+  [nodes]
   (letfn [(walk [acc n]
             (let [k (when (and (= :def (get n :op)) (get n :init)) (var-key n))
                   acc (cond (nil? k) acc
@@ -118,13 +119,13 @@
 
 (defn- untyped-reason
   "Why NODE, a def of a fn, gets no param types from its callers, or nil when it
-  does: a body is typed as one fn under one name."
-  [node redefined]
+  does: a body is typed as one fn under one name. AGAIN is what redefined answers."
+  [node again]
   (let [f (get node :init) arities (get f :arities) a (first arities) own (get f :name)]
     (cond
       (next arities) "it has several arities"
       (get a :rest) "it is variadic"
-      (contains? redefined (var-key node)) "it is defined more than once"
+      (contains? again (var-key node)) "it is defined more than once"
       (and own (or (some #{own} (get a :params)) (contains? (bound-in (get a :body)) own)))
       "it binds a local of its own name"
       :else nil)))
@@ -133,9 +134,9 @@
   "[[node reason] ...] for each def of a fn in NODES, in order; reason says why its
   params are not typed, nil when they are."
   [nodes]
-  (let [redefined (wp-redefined nodes)]
+  (let [again (redefined nodes)]
     (keep (fn [d] (when (and (= :def (get d :op)) (= :fn (get (get d :init) :op)))
-                    [d (untyped-reason d redefined)]))
+                    [d (untyped-reason d again)]))
           nodes)))
 
 ;; A call a runtime direct-linked form makes to a fn an earlier direct-linked def

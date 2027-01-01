@@ -1280,6 +1280,9 @@
 (define jolt-wp-converged?         (var-deref "jolt.passes.types.whole" "wp-converged?"))
 (define jolt-wp-held-vars          (var-deref "jolt.passes.types.program" "held-vars"))
 (define jolt-wp-mark-held          (var-deref "jolt.passes.types.program" "mark-held"))
+(define jolt-wp-program-unit       (var-deref "jolt.passes.types.defs" "program-unit"))
+(define jolt-wp-check-in-program   (var-deref "jolt.passes.types.defs" "check-in-program"))
+(define jolt-wp-new-unit           (var-deref "jolt.passes.types" "new-unit"))
 (define jolt-wp-set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define jolt-wp-set-proto-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
 (define jolt-wp-host-record-shapes (var-deref "jolt.host" "record-shapes"))
@@ -1383,6 +1386,17 @@
                 (hashtable-set! marked node m)
                 m))))))
 
+;; What checks a form of the program whose forms are NODES, in load order, by all its
+;; definitions (jolt.passes.types.defs). CLOSED? when no other code can give one of its
+;; vars another value. #f when the checker fails: it must not fail a build.
+(define (bld-program-check nodes closed?)
+  (guard (_ (#t #f))
+    (let ((program (ei-timed "check: program"
+                     (lambda () (jolt-wp-program-unit (jolt-wp-host-record-shapes #f) (jolt-wp-host-proto-methods #f)
+                                                      (apply jolt-vector nodes)))))
+          (unit (jolt-wp-new-unit)))
+      (lambda (node) (jolt-wp-check-in-program program unit node closed?)))))
+
 ;; SELECT, given every analyzed node, answers (values NODES ESCAPES): the ones to
 ;; type the program from, all of them or what a tree-shaken binary keeps, and the
 ;; defs called where the fixpoint cannot see it, whose params stay untyped. NODES
@@ -1470,6 +1484,8 @@
                   ((selected escapes) (if skipped? (values #f '()) (select all)))
                   ((mark) (bld-held-marker all escapes (not selected))))
        (set! ns-nodes (map (lambda (p) (cons (car p) (map (lambda (n) (and n (mark n))) (cdr p)))) ns-nodes))
+       (unless (or skipped? jolt-check-off? (getenv "JOLT_NO_WP_INFER"))
+         (jolt-check-program (bld-program-check (map mark all) (and selected hc-direct-link? #t))))
        (when selected
         (when (getenv "JOLT_WP_TRACE")
           (display (string-append "[wp] typing from " (number->string (length selected))
@@ -3615,7 +3631,8 @@
             ;; A #tag data-reader literal must compile in the binary the same as
             ;; it loads interpreted: both walks apply the reader rewrite to each
             ;; form (no-op unless the app registered data readers).
-            (parameterize ((ei-emit-form-hook
+            (parameterize ((jolt-check-program #f) ; bld-wp-infer! sets it
+                           (ei-emit-form-hook
                             (lambda (form) (if (ldr-data-readers?) (ldr-apply-readers form) form))))
             (dynamic-wind
               (lambda ()

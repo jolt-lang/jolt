@@ -364,10 +364,23 @@
           :let [answer (instance-of? v)]
           :when (not (k/overlap? (k/mask (kind-of v)) (if answer yes no)))]
       [:instance? nm [v] answer])))
+(defn dispatch-problems
+  "The values that have a method of a protocol extended to the class named NM alone, and are
+  of a kind none of its instances is by [YES NO]. The check of a program's calls says of such
+  a value that it has none (jolt.passes.types.impls receivers)."
+  [nm [yes _]]
+  (let [proto (gensym "Asked") method (gensym "asked")
+        asked (eval (list 'do (list 'defprotocol proto (list method '[x]))
+                          (list 'extend-type (symbol nm) proto (list method '[_] true))
+                          method))]
+    (for [v instance-values
+          :when (and (contains? (call asked [v]) :ok) (not (k/overlap? (k/mask (kind-of v)) yes)))]
+      [:dispatch nm [v] true])))
 (defn all-class-problems []
-  (concat (mapcat (fn [[nm row]] (class-problems nm row)) (sort-by key k/classes))
+  (concat (mapcat (fn [[nm row]] (concat (class-problems nm row) (dispatch-problems nm row))) (sort-by key k/classes))
           ;; no class has nil for an instance
-          (mapcat (fn [nm] (class-problems nm [(k/without k/all k/nil-kind) k/all]))
+          (mapcat (fn [nm] (let [row [(k/without k/all k/nil-kind) k/all]]
+                             (concat (class-problems nm row) (dispatch-problems nm row))))
                   ["java.lang.Object" "java.lang.Comparable" "clojure.lang.IObj" "clojure.lang.Counted"])))
 
 ;; --- calls typed :double from what the JVM would call ------------------------

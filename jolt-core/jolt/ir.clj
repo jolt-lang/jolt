@@ -153,6 +153,12 @@
 ;; set has one home.
 (defn closed-world-opt-out? [m] (boolean (or (get m :dynamic) (get m :redef))))
 
+(defn written-at
+  "Where the call NODE is written: its own position, or for one a macro made, that of the
+  form it is made from. nil when neither has one."
+  [node]
+  (or (get node :pos) (let [made (get node :by-macro)] (when (map? made) made))))
+
 (defn core-callee
   "The name of the clojure.core fn that F, the callee of a call, names, or nil: nil too
   when the program holds the var (:held), and so may have given it another fn by then."

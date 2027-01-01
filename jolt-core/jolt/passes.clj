@@ -6,10 +6,11 @@
     jolt.passes.inline  — inline + flatten-lets + scalar-replace (direct-link only).
     jolt.passes.types   — type inference + success-type checking (RFC 0006).
     jolt.passes.types.whole — the whole-program driver over that inference.
+    jolt.passes.types.defs  — what a program's definitions say of its calls.
 
   run-passes (below) is the single entry the back end applies to every analyzed
-  form. The host reaches the checker (check-form, take-diags!, …) and the driver
-  (wp-infer!, …) in those two directly, by var name.
+  form. The host reaches the checker (check-form, check-in-program, …) and the
+  driver (wp-infer!, …) in those three directly, by var name.
 
   Portable Clojure: kernel-tier fns + seed primitives only."
   (:require [jolt.host :refer [inline-enabled? guarded-inline? inference-enabled? record-shapes protocol-methods

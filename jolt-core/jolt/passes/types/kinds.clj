@@ -167,3 +167,9 @@
                                "java.lang.Throwable" "java.lang.Exception" "clojure.lang.ExceptionInfo"
                                "java.lang.Class" "java.util.UUID" "java.util.Date" "java.util.regex.Pattern"
                                "java.io.File"]]]))
+(defn class-named
+  "The class of `classes` that NM names, in full or as a program that imports nothing may
+  name it, or nil."
+  [nm]
+  (some (fn [package] (let [full (str package nm)] (when (contains? classes full) full)))
+        ["" "java.lang." "java.math." "java.util.concurrent."]))

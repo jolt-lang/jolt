@@ -7,7 +7,7 @@
   (:require [jolt.ir :refer [map-ir-children]]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer [kinds-of nilable? restrict type-depth]]
-            [jolt.passes.outcomes :refer [class-test spread typed-by]]
+            [jolt.passes.outcomes :refer [class-test spread typed-by reason]]
             [jolt.passes.types.constraint :refer [bounded var-type?]]
             [jolt.passes.types.records :refer [class-ctor-key record-type-from-entry]]))
 
@@ -80,7 +80,7 @@
                        (let [cur (get te nm :any) t (narrowed cur fact shapes)]
                          (cond (nil? t) (reduced nil)
                                (= t cur) te
-                               :else (typed-by (assoc te nm t) nm (get fact :by)))))
+                               :else (typed-by (assoc te nm t) nm (reason fact)))))
                      tenv (spread tenv facts))))
 
 ;; --- declared ^Record params ------------------------------------------------

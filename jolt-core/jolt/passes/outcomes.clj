@@ -8,32 +8,59 @@
   after (inc x) x is a number, and what runs next is typed knowing it (jolt.passes.types).
 
   FACTS are {local fact}, and nil for an outcome that never comes. A fact is the kinds
-  of value (jolt.passes.types.kinds) the local can be of there, {:kinds mask}, with
-  :class the full name of the class it is an instance of when k/classes has no row for
-  it, as when the program defines it, and :by [fnode pos] when a call at POS says so by
-  taking it, FNODE naming the fn, or nil for a call of the local itself."
-  (:require [jolt.ir :refer [letrec?]]
+  of value (jolt.passes.types.kinds) the local can be of there, {:kinds mask}, and maybe
+    :class  the full name of the class it is an instance of, when k/classes has no row for
+            it, as when the program defines it
+    :by     the call that says so by taking it, [what pos domain]: WHAT names the fn, or
+            is nil for a call of the local itself, and DOMAIN is what it takes
+            (jolt.passes.types.signatures). [] when that took more than one
+    :thrown the kinds of value that went to a throw the program writes instead (let-by)"
+  (:require [jolt.ir :refer [letrec? written-at]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.signatures :refer [core-fn signature takes-at]]))
 
+;; What holds once a fn has answered comes from its tests too, and from the throws it makes
+;; of its own accord: after
+;;
+;;   (defn check! [ok? msg] (when-not ok? (throw (ex-info msg {}))))
+;;
+;; has answered, ok? was true. That is no reason to call (check! false "no") a mistake: a
+;; program may well want the throw. Only a call that does not take a value refuses it, so a
+;; fact keeps what went to such a throw apart.
+(defn- let-by
+  "The kinds of value that no call refuses on the way to where FACT holds."
+  [fact]
+  (bit-or (get fact :kinds) (get fact :thrown 0)))
+(defn- a-fact [kinds thrown class by]
+  (cond-> {:kinds kinds}
+    (pos? thrown) (assoc :thrown thrown)
+    class (assoc :class class)
+    by (assoc :by by)))
+(defn- either-by [a b] (cond (nil? a) b (or (nil? b) (= a b)) a :else []))
+
 (defn- meet
-  "What facts F and G say together, or nil when no value is of both: why it is so is
-  what the narrower says."
+  "What facts F and, after it, G say together, or nil when no value is of both. The call to
+  name for it is the one that refuses the most, the first when they refuse the same."
   [f g]
-  (let [ks (bit-and (get f :kinds) (get g :kinds))
-        [near far] (if (= ks (get f :kinds)) [f g] [g f])
-        class (or (get near :class) (get far :class))]
+  (let [fk (get f :kinds) gk (get g :kinds) ks (bit-and fk gk)
+        ;; only what F lets on gets to G
+        thrown (bit-or (get f :thrown 0) (bit-and fk (get g :thrown 0)))
+        all (bit-or ks thrown) fb (get f :by) gb (get g :by)]
     (when-not (zero? ks)
-      (cond-> (assoc near :kinds ks) class (assoc :class class)))))
+      (a-fact ks thrown
+              (if (= ks gk) (or (get g :class) (get f :class)) (or (get f :class) (get g :class)))
+              (cond (= all (let-by f)) fb
+                    (= all (let-by g)) (or gb fb)
+                    :else (either-by fb gb))))))
 (defn both
   "What holds where A and B both do, or nil when they cannot."
   [a b]
   (cond
     (or (nil? a) (nil? b)) nil
     (empty? a) b
-    :else (reduce-kv (fn [m nm f]
-                       (let [g (get m nm) fact (if g (meet f g) f)]
+    :else (reduce-kv (fn [m nm g]
+                       (let [f (get m nm) fact (if f (meet f g) g)]
                          (if fact (assoc m nm fact) (reduced nil))))
                      a b)))
 (defn either
@@ -46,10 +73,35 @@
                        (let [g (get b nm) ks (if g (bit-or (get f :kinds) (get g :kinds)) k/all)]
                          (if (= ks k/all)
                            m
-                           (assoc m nm (reduce (fn [fact k] (let [v (get f k)]
-                                                              (if (and v (= v (get g k))) (assoc fact k v) fact)))
-                                               {:kinds ks} [:class :by])))))
+                           (assoc m nm (a-fact ks (bit-or (get f :thrown 0) (get g :thrown 0))
+                                               (when (= (get f :class) (get g :class)) (get f :class))
+                                               (either-by (get f :by) (get g :by)))))))
                      {} a)))
+
+(defn- beside-throw
+  "What the outcome ON of a test and then FACTS say, beside a throw after the outcome OFF.
+  What OFF lets by goes to the throw: anything, of a local the test asked about, where OFF
+  does not say."
+  [on facts off]
+  (when-let [said (both on facts)]
+    (reduce-kv (fn [m nm f]
+                 (let [here (get on nm) there (get off nm)
+                       ks (cond there (get there :kinds)
+                                (and here (nil? (get here :by))) k/all
+                                :else 0)]
+                   (if (zero? ks) m (assoc m nm (assoc f :thrown (bit-or ks (get f :thrown 0)))))))
+               said said)))
+(defn chosen
+  "What holds once an `if` has answered, or its test did and an arm goes on for ever: what
+  the arm that ran says, and the outcome that chose it. ON-TRUE and ON-FALSE are what each
+  outcome says, and THN and ELS what the arms do, nil for one that never runs and :throws
+  for one that throws. That one goes no further, so says nothing here: after
+  (when-not (string? x) (throw e)) x is a string."
+  [on-true on-false thn els]
+  (cond (and (map? thn) (map? els)) (either (both on-true thn) (both on-false els))
+        (map? thn) (if els (beside-throw on-true thn on-false) (both on-true thn))
+        (map? els) (if thn (beside-throw on-false els on-true) (both on-false els))
+        :else nil))
 
 ;; --- what one local says of another ---------------------------------------------------
 ;; A test often asks about a temp. case, condp, cond-> and when-let bind one to what
@@ -60,7 +112,7 @@
 ;;   :tests  {local [facts facts]}  its value is a test's, and says this when it is true
 ;;                                  and this when it is false
 ;;   :fns    {local name}           it holds the core fn NAME, one condp tests with
-;;   :by     {local [fnode pos]}    its type comes from the call that took it (a fact's :by)
+;;   :by     {local by}             its type comes from the call that took it (a fact's :by)
 ;;   :names  the names all of that mentions
 ;;   :native?  only a native op says anything (native-only)
 ;;
@@ -154,15 +206,35 @@
       (reduce-kv (fn [fs a r] (if-let [f (get facts r)] (assoc fs a f) fs)) facts same))))
 
 ;; --- what a call says by answering --------------------------------------------------------
-(defn- must-be [known x ks by]
-  {(root known (get x :name)) (if by {:kinds ks :by by} {:kinds ks})})
-(defn- taken [known sig args by]
+(defn fact->domain
+  "The domain (jolt.passes.types.signatures) of a param of which FACT holds once its fn has
+  answered: {:kinds what no call in the fn refuses, nil for anything}, and
+    :by      the call in there that refuses the rest, a fact's
+    :says    the kinds of value it was of
+    :thrown  a fact's"
+  [fact]
+  (let [by (get fact :by) says (get fact :kinds) ks (if by (let-by fact) k/all)]
+    {:kinds (when-not (= ks k/all) ks) :by by :says says
+     :thrown (if by (get fact :thrown 0) (k/without k/all says))}))
+(defn domain->fact
+  "The fact of a value that the fn WHAT names takes, in a call at POS, only when it is in
+  DOMAIN."
+  [what pos domain]
+  (a-fact (get domain :says (get domain :kinds)) (get domain :thrown 0) nil [what pos domain]))
+(defn reason
+  "The :by of FACT, when what that call takes is all there is to what FACT says."
+  [fact]
+  (let [by (get fact :by) domain (nth by 2 nil)]
+    (when (and domain (= (get fact :kinds) (get domain :says (get domain :kinds)))) by)))
+(defn- taken [known sig args what pos]
   (let [n (count args)]
     (loop [i 0 facts {}]
       (if (or (= i n) (nil? facts))
         facts
-        (let [x (nth args i) ks (when (= :local (get x :op)) (takes-at sig i n))]
-          (recur (inc i) (if ks (both facts (must-be known x ks by)) facts)))))))
+        (let [x (nth args i) domain (when (= :local (get x :op)) (takes-at sig i n))]
+          (recur (inc i) (if domain
+                           (both facts {(root known (get x :name)) (domain->fact what pos domain)})
+                           facts)))))))
 (defn answered
   "What the call C, {:fnode :args :node}, of a fn that SIG says the :takes of
   (jolt.passes.types.signatures), says of its arguments by answering, or nil when it
@@ -170,13 +242,13 @@
   [env c sig]
   (let [{:keys [fnode args node]} c known (get env :known)]
     (if (or (not (:sig c)) (believed? known fnode (count args)))
-      (taken known sig args [fnode (get node :pos)])
+      (taken known sig args fnode (written-at node))
       {})))
 (defn is-of
-  "What it says that the value of the node X is of a kind in KS, when X is a local. BY
-  is the fact's."
-  [env x ks by]
-  (if (= :local (get x :op)) (must-be (get env :known) x ks by) {}))
+  "What the call at POS of what WHAT names says of the node X, when X is a local, by taking
+  it only when it is in DOMAIN."
+  [env x what pos domain]
+  (if (= :local (get x :op)) {(root (get env :known) (get x :name)) (domain->fact what pos domain)} {}))
 
 ;; --- what a test says -------------------------------------------------------------------
 (def ^:private nothing [{} {}])
@@ -222,15 +294,12 @@
     nothing))
 
 (defn- class-name
-  "The full name of the class the node C is, or nil when it is computed. A host class is
-  a var of clojure.core, named in full or as a program that imports nothing may name it."
+  "The full name of the class the node C is, or nil when it is computed or k/classes has
+  no row for it. A host class is a var of clojure.core."
   [c]
   (let [nm (get c :name)]
     (case (get c :op)
-      :var (if (= "clojure.core" (get c :ns))
-             (some (fn [package] (let [full (str package nm)] (when (contains? k/classes full) full)))
-                   ["" "java.lang." "java.math." "java.util.concurrent."])
-             (str (get c :ns) "." nm))
+      :var (if (= "clojure.core" (get c :ns)) (k/class-named nm) (str (get c :ns) "." nm))
       :invoke (when (= "jolt-class-for" (get (get c :fn) :name)) (get (nth (get c :args) 0) :val))
       nil)))
 (def ^:private not-nil (k/without k/all k/nil-kind))
@@ -289,8 +358,8 @@
                (= :const (get f :op)) (lookup (nth args 0) f known)
                :else (unary nm (nth args 0) known))
         sig (signature f)
-        took (if sig (taken known sig args [f (get node :pos)]) {})]
-    (if (and took (empty? took)) says (mapv (fn [facts] (both facts took)) says))))
+        by (if sig (taken known sig args f (written-at node)) {})]
+    (if (and by (empty? by)) says (mapv (fn [facts] (both facts by)) says))))
 (defn- call [node known]
   (let [f (get node :fn) args (get node :args)]
     (if (believed? known f (count args)) (call-says f args node known) nothing)))

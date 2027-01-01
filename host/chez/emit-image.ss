@@ -767,6 +767,7 @@
         (cons "jolt.passes.types.summary" "jolt-core/jolt/passes/types/summary.clj")
         (cons "jolt.passes.types" "jolt-core/jolt/passes/types.clj")
         (cons "jolt.passes.types.whole" "jolt-core/jolt/passes/types/whole.clj")
+        (cons "jolt.passes.types.defs" "jolt-core/jolt/passes/types/defs.clj")
         (cons "jolt.passes.returns" "jolt-core/jolt/passes/returns.clj")
         (cons "jolt.passes" "jolt-core/jolt/passes.clj")
         (cons "jolt.backend-scheme.names" "jolt-core/jolt/backend_scheme/names.clj")

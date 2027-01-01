@@ -481,7 +481,12 @@
 ;;           walk, which sees every app form on every build; at the REPL, in
 ;;           jolt run and in -e they would only be noise, so there they print
 ;;           only when JOLT_CHECK is set
-;;   :lint   advice (a dead type hint) — printed only when JOLT_CHECK is set
+;;   :lint   advice (a dead type hint, a doubtful call a macro made) — printed
+;;           only when JOLT_CHECK is set
+;;
+;; A form checked by itself is held to what it alone proves. `jolt build` has the
+;; whole program, so its emit walk also holds each call of one of the program's
+;; own fns against the definition (jolt-check-program).
 ;;
 ;; JOLT_CHECK=0 (or off/false/no) skips the check entirely: an escape hatch, not
 ;; a mode anyone needs. A failure INSIDE the checker is swallowed — a checker
@@ -495,16 +500,14 @@
 (define jolt-check-raise-fn #f)
 (define jolt-check-unit #f)
 (define (jolt-check-form node)
-  ;; jolt.passes.types is in the image's front half (build.ss
-  ;; bld-image-front-keep): every form evaluated is checked
   (unless jolt-check-form-fn
     (set! jolt-check-form-fn (var-deref "jolt.passes.types" "check-form"))
     (set! jolt-check-raise-fn (var-deref "jolt.passes.types" "raise-check-errors!"))
     (set! jolt-check-unit ((var-deref "jolt.passes.types" "new-unit"))))
-  ;; non-strict, on a unit of its own: only the core error domains, over what
-  ;; the form itself proves — no var value, return type or caller from anywhere
-  ;; else, which a redefinition could make wrong.
-  (jolt-check-form-fn jolt-check-unit node #f))
+  ;; on a unit of its own: only what the form itself proves of its calls of core
+  ;; fns — no var value, return type or caller from anywhere else, which a
+  ;; redefinition could make wrong.
+  (jolt-check-form-fn jolt-check-unit node))
 
 ;; "file:line:col" / "line:col" for a diagnostic's :pos map, the top-level form's
 ;; position as a fallback, or #f when neither is known.
@@ -529,6 +532,10 @@
 ;; supplies is not compiled at all, so warnings there would come and go); the
 ;; emit walk (ei-emit-ns-records) checks every app form and prints them, once each.
 (define jolt-check-in-build (make-parameter #f))
+;; What a build checks its forms by once it has them all (bld-program-check): a
+;; procedure from a form's node to its diagnostics. #f where there is no more to go
+;; by than the form.
+(define jolt-check-program (make-parameter #f))
 (define jolt-check-printed (make-hashtable string-hash string=?))
 
 (define (jolt-print-diags! diags warn?)
@@ -548,9 +555,9 @@
                 (display line port)
                 (newline port)))))
         (loop (seq-step s))))))
-(define (jolt-check-run! node warn?)
+(define (jolt-check-run! check node warn?)
   (unless jolt-check-off?
-    (let ((diags (guard (_ (#t #f)) (jolt-check-form node))))
+    (let ((diags (guard (_ (#t #f)) (check node))))
       (when (and diags (not (jolt-nil? (jolt-seq diags))))
         (jolt-print-diags! diags warn?)
         ;; outside the guard: the verdict is the one thing allowed to fail a compile
@@ -558,10 +565,11 @@
 ;; the runtime compile path: warnings only under JOLT_CHECK, and never in a
 ;; build's load phase (the emit walk reports those)
 (define (jolt-check-node! node)
-  (jolt-check-run! node (and jolt-check-lint? (not (jolt-check-in-build)))))
+  (jolt-check-run! jolt-check-form node (and jolt-check-lint? (not (jolt-check-in-build)))))
 ;; a build's emit walk: every app form, warnings always
 (define (jolt-check-build-node! node)
-  (when (jolt-check-in-build) (jolt-check-run! node #t)))
+  (when (jolt-check-in-build)
+    (jolt-check-run! (or (jolt-check-program) jolt-check-form) node #t)))
 
 ;; Already-read FORM -> Scheme source string (analyze -> emit on Chez).
 ;; `ns` is the compile namespace unqualified symbols resolve against. No require

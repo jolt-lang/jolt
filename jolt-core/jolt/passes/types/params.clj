@@ -26,11 +26,16 @@
   (letfn [(walk [acc n] (reduce-ir-children walk (into acc (node-binds n)) n))]
     (disj (walk #{} node) nil)))
 
-;; The index of the arity a call with N args reaches, or nil.
-(defn- arity-index [arities n]
-  (let [index (fn [p] (first (keep-indexed (fn [i a] (when (p a) i)) arities)))]
-    (or (index (fn [a] (and (nil? (get a :rest)) (= n (count (get a :params))))))
-        (index (fn [a] (and (get a :rest) (<= (count (get a :params)) n)))))))
+(defn reached-arity
+  "The index in ARITIES of the one that a call with N args reaches, or nil."
+  [arities n]
+  (loop [i 0 variadic nil]
+    (if (= i (count arities))
+      variadic
+      (let [a (nth arities i) least (count (get a :params))]
+        (cond (get a :rest) (recur (inc i) (if (<= least n) i variadic))
+              (= n least) i
+              :else (recur (inc i) variadic))))))
 
 ;; The param indexes of arity TO that ARGS, passed from a body of arity FROM, can
 ;; give another value: all but the param itself, bound by nothing else in that body.
@@ -59,7 +64,7 @@
                  (cond
                    (own? n) (mapv (fn [s a] (into s (range (count (get a :params))))) acc arities)
                    (and (= op :invoke) (own? (get n :fn)))
-                   (reduce below (hand acc from (arity-index arities (count args)) args) args)
+                   (reduce below (hand acc from (reached-arity arities (count args)) args) args)
                    (and level? (= op :recur)) (reduce below (hand acc from from args) args)
                    :else (reduce-ir-children below acc n))))]
     (reduce-kv (fn [acc i a] (walk i true acc (get a :body)))
@@ -72,14 +77,18 @@
 ;; param -> type for an arity: the type seeded at its index, unless the body
 ;; REBOUND it or its hint says otherwise; else the record type a :phint proves
 ;; (defrecord/extend-type's `this`, which then reads its fields with no runtime tag
-;; guard); else :any.
-(defn param-types [a seeds rebound shapes]
+;; guard); else :any. A walk whose node is compiled leaves what a primitive hint says to
+;; the numeric pass, and one that only reports (HINTED?) has it here.
+(defn param-types [a seeds rebound shapes hinted?]
   (let [phints (into {} (get a :phints)) nhints (into {} (get a :nhints))]
     (reduce-kv (fn [m i p]
-                 (let [s (when-not (contains? rebound i) (get seeds i))
+                 (let [rebound? (contains? rebound i)
+                       s (when-not rebound? (get seeds i))
+                       hinted (get hint-seed (get nhints p))
                        ck (get phints p) ent (get shapes ck)]
-                   (assoc m p (cond (and s (or (nil? (get nhints p)) (= s (get hint-seed (get nhints p))))) s
+                   (assoc m p (cond (and s (or (nil? (get nhints p)) (= s hinted))) s
                                     ent (record-type-from-entry ent ck type-depth shapes)
+                                    (and hinted? hinted (not rebound?)) hinted
                                     :else :any))))
                {} (get a :params))))
 

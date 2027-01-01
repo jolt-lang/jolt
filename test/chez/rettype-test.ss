@@ -76,6 +76,8 @@
     (< 0 (ev "(count (class-problems \"java.lang.String\" [(k/mask :symbol) k/all]))")))
 (ok "...and one a value of the kind need not be of"
     (< 0 (ev "(count (class-problems \"java.lang.Long\" [k/all (k/without k/all (k/mask :number))]))")))
+(ok "...and one whose protocol methods others have"
+    (< 0 (ev "(count (dispatch-problems \"java.lang.Number\" [(k/mask :string) k/all]))")))
 (ok "...and one a user's type may be of"
     (< 0 (ev "(count (class-problems \"clojure.lang.Named\" (get k/predicates \"ident?\")))")))
 (ok "the NaN escape the checker warns on is real ((min ##NaN \"s\") returns)"

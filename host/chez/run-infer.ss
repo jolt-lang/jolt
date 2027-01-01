@@ -25,10 +25,7 @@
 (define collected-escapes  (var-deref "jolt.passes.types" "collected-escapes"))
 (define set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-vtypes!        (var-deref "jolt.passes.types" "set-vtypes!"))
-(define set-check-mode!    (var-deref "jolt.passes.types" "set-check-mode!"))
 (define run-inference      (var-deref "jolt.passes.types" "run-inference"))
-(define take-diags!        (var-deref "jolt.passes.types" "take-diags!"))
-(define reinfer-def        (var-deref "jolt.passes.types" "reinfer-def"))
 (define pr-str             (var-deref "clojure.core" "pr-str"))
 ;; one compilation-unit context threaded through the pass API (was module-global state).
 (define U ((var-deref "jolt.passes.types" "new-unit")))
@@ -37,43 +34,43 @@
 (define (anode src) (analyze (make-analyze-ctx "user") (jolt-ce-read src)))
 (define kw (lambda (n) (keyword #f n)))
 ;; number of success-type diagnostics check-form produces for src.
-(define (diags src strict?) (jolt-count (check-form U (anode src) strict?)))
+(define (diags src) (jolt-count (check-form U (anode src))))
 ;; argument count of the :invoke node run-inference hands back — a pattern helper
 ;; that rebuilds :args must reproduce every argument it was given.
 (define (inferred-argc src)
   (jolt-count (jolt-get (run-inference U (anode src)) (keyword #f "args"))))
 
-;; --- core error-domain checking (strict not required) -----------------------
-(gate-check "num-op on keyword"        (diags "(+ 1 :k)" #f) 1)
-(gate-check "num-op all numbers"       (diags "(+ 1 2)" #f) 0)
-(gate-check "count on number"          (diags "(count 5)" #f) 1)
-(gate-check "count on vector"          (diags "(count [1 2])" #f) 0)
-(gate-check "lenient (:k 5)"           (diags "(:k 5)" #f) 0)
-(gate-check "call a number"            (diags "(5 1)" #f) 1)
-(gate-check "nested count return type" (diags "(+ 1 (count :k))" #f) 1)
+;; --- core error-domain checking ---------------------------------------------
+(gate-check "num-op on keyword"        (diags "(+ 1 :k)") 1)
+(gate-check "num-op all numbers"       (diags "(+ 1 2)") 0)
+(gate-check "count on number"          (diags "(count 5)") 1)
+(gate-check "count on vector"          (diags "(count [1 2])") 0)
+(gate-check "lenient (:k 5)"           (diags "(:k 5)") 0)
+(gate-check "call a number"            (diags "(5 1)") 1)
+(gate-check "nested count return type" (diags "(+ 1 (count :k))") 1)
 
 ;; --- conditional core return types flow through lexical bindings --------------
 (gate-check "keyword result flows through let"
-       (diags "(let [x (keyword \"one\")] (+ 1 x))" #f) 1)
+       (diags "(let [x (keyword \"one\")] (+ 1 x))") 1)
 (gate-check "keyword result flows through nested let"
-       (diags "(let [x (keyword \"one\")] (let [y x] (+ 1 y)))" #f) 1)
+       (diags "(let [x (keyword \"one\")] (let [y x] (+ 1 y)))") 1)
 (gate-check "keyword input result flows through let"
-       (diags "(let [x (keyword :already)] (+ 1 x))" #f) 1)
+       (diags "(let [x (keyword :already)] (+ 1 x))") 1)
 (gate-check "two-arg keyword result flows through let"
-       (diags "(let [x (keyword nil \"one\")] (+ 1 x))" #f) 1)
+       (diags "(let [x (keyword nil \"one\")] (+ 1 x))") 1)
 (gate-check "one-arg keyword nil stays nil"
-       (diags "(let [x (keyword nil)] (+ 1 x))" #f) 1)
+       (diags "(let [x (keyword nil)] (+ 1 x))") 1)
 (gate-check "keyword or number remains ambiguous"
-       (diags "(fn [c] (let [x (if c (keyword \"one\") 1)] (+ 1 x)))" #f) 0)
+       (diags "(fn [c] (let [x (if c (keyword \"one\") 1)] (+ 1 x)))") 0)
 
 ;; --- walk arms thread the type env ------------------------------------------
-(gate-check "let binds kw"             (diags "(let [x :k] (+ x 1))" #f) 1)
-(gate-check "let binds ok"             (diags "(let [x 1] (+ x 1))" #f) 0)
-(gate-check "if then branch error"     (diags "(if true (+ 1 :k) 2)" #f) 1)
-(gate-check "do statement error"       (diags "(do (+ 1 :k) 2)" #f) 1)
-(gate-check "mapv seeds element type"  (diags "(mapv (fn [x] (+ x 1)) [:a :b])" #f) 1)
-(gate-check "mapv ok element type"     (diags "(mapv (fn [x] (+ x 1)) [1 2])" #f) 0)
-(gate-check "reduce seeds element"     (diags "(reduce (fn [acc x] (+ acc x)) 0 [:a])" #f) 1)
+(gate-check "let binds kw"             (diags "(let [x :k] (+ x 1))") 1)
+(gate-check "let binds ok"             (diags "(let [x 1] (+ x 1))") 0)
+(gate-check "if then branch error"     (diags "(if true (+ 1 :k) 2)") 1)
+(gate-check "do statement error"       (diags "(do (+ 1 :k) 2)") 1)
+(gate-check "mapv seeds element type"  (diags "(mapv (fn [x] (+ x 1)) [:a :b])") 1)
+(gate-check "mapv ok element type"     (diags "(mapv (fn [x] (+ x 1)) [1 2])") 0)
+(gate-check "reduce seeds element"     (diags "(reduce (fn [acc x] (+ acc x)) 0 [:a])") 1)
 
 ;; --- the HOF/lookup pattern helpers preserve every argument ------------------
 ;; Each helper rebuilds :args from the operands it inferred. map/mapv/mapcat take
@@ -94,14 +91,9 @@
 (gate-check "get keeps default"        (inferred-argc "(get {:k 1} :k 0)") 3)
 (gate-check "over-arity get intact"    (inferred-argc "(get {:k 1} :k 0 :extra)") 4)
 
-;; --- strict user-function domains (checking-box / diag-memo / user-sig) ------
-(gate-check "user wrong arg type"      (diags "(do (defn f [x] (+ x 1)) (f :k))" #t) 1)
-(gate-check "user wrong arity"         (diags "(do (defn g [x] x) (g 1 2))" #t) 1)
-(gate-check "user call ok"             (diags "(do (defn h [x] (+ x 1)) (h 3))" #t) 0)
-(gate-check "user domains off w/o strict" (diags "(do (defn f [x] (+ x 1)) (f :k))" #f) 0)
-;; recursive user fn terminates (cycle guard) and still flags the bad arg
-(gate-check "user recursive terminates"
-       (diags "(do (defn rf [x] (+ x (rf x))) (rf :k))" #t) 1)
+;; A form checked by itself goes by nothing that a var of the program holds: what a
+;; program's definitions say of its calls is `make callcheck`'s.
+(gate-check "a var's fn is not looked into" (diags "(do (defn f [x] (+ x 1)) (f :k) (f 1 2))") 0)
 
 ;; --- infer-body collects calls + escapes ------------------------------------
 (reset-escapes! U)
@@ -144,14 +136,14 @@
 ;; --- the record-shapes registry feeds call-result types --------------------
 ;; without shapes a (->P …) call result is :any (accepted); with the registry it
 ;; types as a struct, so an arithmetic op over it is provably not-a-number.
-(gate-check "ctor result :any w/o shapes" (diags "(+ (->P 1) 1)" #f) 0)
+(gate-check "ctor result :any w/o shapes" (diags "(+ (->P 1) 1)") 0)
 (set-record-shapes! U
   (jolt-hash-map "user/->P"
                  (jolt-hash-map (keyword #f "fields") (jolt-vector (keyword #f "x"))
                                 (keyword #f "tags")   (jolt-vector jolt-nil)
                                 (keyword #f "type")   "user.P"
                                 (keyword #f "record") #t)))
-(gate-check "ctor result struct w/ shapes" (diags "(+ (->P 1) 1)" #f) 1)
+(gate-check "ctor result struct w/ shapes" (diags "(+ (->P 1) 1)") 1)
 ;; A local holding a record is marked :struct, by which a lookup and an edit chain
 ;; (jolt.passes.edit-chains) skip the test that it is a map. One holding a deftype
 ;; instance is not: its own methods answer assoc and get.
@@ -167,32 +159,6 @@
   (gate-check "a record local is a struct" (marked? "->P") #t)
   (gate-check "...and a deftype local is none" (marked? "->T") #f))
 (set-record-shapes! U (jolt-hash-map))
-
-;; --- reinfer-def honors check-mode -----------------------------------------
-;; When check-mode is on and a def is reinferred with WP seeds, the diagnostics
-;; must be reported (they were silently lost before the fix).
-(set-check-mode! U #t #f)
-(let* ((node (anode "(defn f [x] (+ x :k))"))
-       (ptmap (jolt-hash-map "x" (keyword #f "any"))))
-  (reinfer-def U node ptmap)
-  (gate-check "reinfer-def check-mode reports diags" (jolt-count (take-diags! U)) 1)
-  (gate-check "reinfer-def diags drained after take" (jolt-count (take-diags! U)) 0))
-(set-check-mode! U #f #f)
-(let* ((node (anode "(defn f [x] (+ x :k))"))
-       (ptmap (jolt-hash-map "x" (keyword #f "any"))))
-  (reinfer-def U node ptmap)
-  (gate-check "reinfer-def no diags when check-mode off" (jolt-count (take-diags! U)) 0))
-
-;; --- the opt-path checker: run-inference emits, take-diags! drains -----------
-;; (set-check-mode! on strict?) arms checking during the next run-inference; the
-;; diagnostics are stashed for take-diags! to drain once.
-(set-check-mode! U #t #f)
-(run-inference U (anode "(+ 1 :k)"))
-(gate-check "take-diags drains run-inference" (jolt-count (take-diags! U)) 1)
-(gate-check "take-diags re-drained empty"     (jolt-count (take-diags! U)) 0)
-(set-check-mode! U #f #f)
-(run-inference U (anode "(+ 1 :k)"))
-(gate-check "no diags when check-mode off"    (jolt-count (take-diags! U)) 0)
 
 ;; --- pred-on folds a predicate the operand's type settles --------------------
 ;; A nil const initializer types as :nil: nil? must fold true, some? and every type
@@ -218,31 +184,33 @@
                                 (keyword #f "type")   "user.P"
                                 (keyword #f "record") #t)))
 (gate-check "record local still num-op diag (unshadowed)"
-       (diags "(let [p (->P 1.0 2.0)] (+ p 1))" #f) 1)
+       (diags "(let [p (->P 1.0 2.0)] (+ p 1))") 1)
 ;; (the loop's p is a number: a leaked outer record type would be the diag. A
 ;; vector init is no longer a clean control -- the loop var is typed now, and
 ;; (+ [3 4] 1) is a genuine diag.)
 (gate-check "loop var shadows record local (no diag)"
-       (diags "(let [p (->P 1.0 2.0)] (loop [p 3] (+ p 1)))" #f) 0)
-(gate-check "fn self-name shadows record local (no diag)"
-       (diags "(let [f (->P 1.0 2.0)] ((fn f [] (+ f 1))))" #f) 0)
+       (diags "(let [p (->P 1.0 2.0)] (loop [p 3] (+ p 1)))") 0)
+(gate-check "a fn's own name shadows a record local"
+       (gate-sub? (jolt-get (jolt-nth (check-form U (anode "(let [f (->P 1.0 2.0)] ((fn f [] (+ f 1))))")) 0) (kw "msg"))
+                  "argument 1 (`f`) is a function")
+       #t)
 ;; A loop var is the JOIN of its init and every recur that targets the loop: a
 ;; record every recur passes stays that record (so (+ p 1) is the record diag),
 ;; and one recur passing something else widens it (no diag).
 (gate-check "loop var that stays a record is typed (diag)"
-       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur (->P 2.0 3.0) (inc i)) (+ p 1)))" #f) 1)
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur (->P 2.0 3.0) (inc i)) (+ p 1)))") 1)
 (gate-check "loop var a recur widens to a number is not (no diag)"
-       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur i (inc i)) (+ p 1)))" #f) 0)
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur i (inc i)) (+ p 1)))") 0)
 (gate-check "...and one that is a record or a vector is no number either way (diag)"
-       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur [i] (inc i)) (+ p 1)))" #f) 1)
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur [i] (inc i)) (+ p 1)))") 1)
 (gate-check "a recur in a nested loop does not feed the outer one"
-       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (do (loop [p [1] j 0] (if (< j 1) (recur [2] (inc j)) p)) (recur (->P 2.0 3.0) (inc i))) (+ p 1)))" #f) 1)
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (do (loop [p [1] j 0] (if (< j 1) (recur [2] (inc j)) p)) (recur (->P 2.0 3.0) (inc i))) (+ p 1)))") 1)
 (gate-check "a recur in a nested fn does not feed the outer loop"
-       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (do ((fn [p] (if p (recur nil) p)) 1) (recur (->P 2.0 3.0) (inc i))) (+ p 1)))" #f) 1)
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (do ((fn [p] (if p (recur nil) p)) 1) (recur (->P 2.0 3.0) (inc i))) (+ p 1)))") 1)
 ;; Loop inits bind in order, as let's do: q's init reads the loop's p, not an
 ;; outer p. Inferring every init in the outer env typed it from the wrong local.
 (gate-check "a loop init sees the earlier loop binding"
-       (diags "(let [p 1] (loop [p (->P 1.0 2.0) q (+ p 1)] q))" #f) 1)
+       (diags "(let [p 1] (loop [p (->P 1.0 2.0) q (+ p 1)] q))") 1)
 ;; --- case-based narrowing (jolt-3h7.1): a type test types the local it tests
 ;; in the guarded branch, and every conjunct of an and-chain does.
 (define (ret-of s)
@@ -251,16 +219,15 @@
 (gate-check "local identity returns a number at a number call" (ret-of "(let [id (fn [x] x)] (id 1))") (kw "num"))
 (gate-check "local identity returns a string at a string call" (ret-of "(let [id (fn [x] x)] (id \"s\"))") (kw "str"))
 (gate-check "local identity is polymorphic across calls"
-       (diags "(let [id (fn [x] x)] (do (id 1) (id \"s\") (id :k)))" #f) 0)
+       (diags "(let [id (fn [x] x)] (do (id 1) (id \"s\") (id :k)))") 0)
 (gate-check "local numeric fn rejects a keyword argument"
-       (diags "(let [f (fn [x] (+ x 1))] (f :k))" #f) 1)
-(let ((ds (check-form U (anode "(let [f (fn [x] (+ x 1))] (f :k))") #f)))
-  (gate-check "local rejection keeps the local-call operation"
-         (jolt-get (jolt-nth ds 0) (kw "op")) (kw "local-call"))
-  (gate-check "local rejection keeps local-function wording"
-         (gate-sub? (jolt-get (jolt-nth ds 0) (kw "msg")) "local function") #t))
+       (diags "(let [f (fn [x] (+ x 1))] (f :k))") 1)
+(let ((ds (check-form U (anode "(let [f (fn [x] (+ x 1))] (f :k))"))))
+  (gate-check "...naming the local" (jolt-get (jolt-nth ds 0) (kw "op")) "f")
+  (gate-check "...and what it does with the argument" (jolt-get (jolt-nth ds 0) (kw "msg"))
+         "`f` requires a number (line 1 passes it to `+`), but argument 1 (:k) is a keyword, so this call always throws"))
 (gate-check "local numeric fn accepts an unknown argument"
-       (diags "(fn [x] (let [f (fn [y] (+ y 1))] (f x)))" #f) 0)
+       (diags "(fn [x] (let [f (fn [y] (+ y 1))] (f x)))") 0)
 (gate-check "unresolved number predicate does not fold"
        (same-type? "(let [f (fn [x] (if (number? x) x :bad))] (f 1))" "(if x 1 :bad)") #t)
 (gate-check "unresolved string predicate does not fold"
@@ -272,23 +239,23 @@
 (gate-check "unresolved some predicate does not fold"
        (same-type? "(let [f (fn [x] (if (some? x) 0 :nil-branch))] (f nil))" "(if x :k 0)") #t)
 (gate-check "conditional numeric path accepts a valid constant branch"
-       (diags "(let [f (fn [x c] (if c 0 (+ x 1)))] (f \"s\" true))" #f) 0)
+       (diags "(let [f (fn [x c] (if c 0 (+ x 1)))] (f \"s\" true))") 0)
 (gate-check "type guarded numeric path accepts a valid call"
-       (diags "(let [f (fn [x] (if (string? x) 0 (+ x 1)))] (f \"s\"))" #f) 0)
+       (diags "(let [f (fn [x] (if (string? x) 0 (+ x 1)))] (f \"s\"))") 0)
 (gate-check "negative predicate narrows a union"
        (ret-of "(let [x (if c 1 \"s\")] (if (string? x) 0 x))") (kw "num"))
 (gate-check "negative predicate exposes a definite error"
-       (diags "(fn [c] (let [x (if c 1 (if d \"s\" :k))] (if (number? x) 0 (+ x 1))))" #f) 1)
+       (diags "(fn [c] (let [x (if c 1 (if d \"s\" :k))] (if (number? x) 0 (+ x 1))))") 1)
 (gate-check "not narrows by the inverse predicate"
        (ret-of "(let [x (if c 1 \"s\")] (if (not (string? x)) x 0))") (kw "num"))
 (gate-check "not dead branch does not report an error"
-       (diags "(let [x \"s\"] (if (not (string? x)) (+ x 1) 0))" #f) 0)
+       (diags "(let [x \"s\"] (if (not (string? x)) (+ x 1) 0))") 0)
 (gate-check "false or subtracts both alternatives"
        (ret-of "(let [x (if c :k (if d \"s\" 1))] (if (or (string? x) (keyword? x)) 0 x))") (kw "num"))
 (gate-check "true and keeps positive narrowing"
        (ret-of "(let [x (if c 1 \"s\")] (if (and (number? x) (pos? x)) x 0))") (kw "num"))
 (gate-check "false and stays ambiguous"
-       (diags "(fn [c] (let [x (if c 1 \"s\")] (if (and (number? x) (pos? x)) 0 (+ x 1))))" #f) 0)
+       (diags "(fn [c] (let [x (if c 1 \"s\")] (if (and (number? x) (pos? x)) 0 (+ x 1))))") 0)
 (gate-check "keyword nil returns nil type" (ret-of "(keyword nil)") (kw "nil"))
 (gate-check "string? narrows the then-branch" (ret-of "(if (string? x) x \"\")") (kw "str"))
 (gate-check "keyword? narrows the then-branch" (ret-of "(if (keyword? x) x :k)") (kw "kw"))
@@ -304,13 +271,13 @@
 (gate-check "(min x) has x's type" (ret-of "(min x)") (kw "any"))
 (gate-check "(+ x 1) is still a number" (ret-of "(+ x 1)") (kw "num"))
 (gate-check "(+ s) over a proven string keeps :str" (ret-of "(let [s (str x)] (+ s))") (kw "str"))
-(gate-check "a 1-arg min of a string is no checker error" (diags "(min \"s\")" #t) 0)
-(gate-check "a 2-arg min of a string still is" (diags "(min \"s\" 1)" #t) 1)
+(gate-check "a 1-arg min of a string is no checker error" (diags "(min \"s\")") 0)
+(gate-check "a 2-arg min of a string still is" (diags "(min \"s\" 1)") 1)
 
 ;; --- diagnostic levels: :error only for a call that can never succeed ----------
 ;; "e/w/l" counts of :error / :warn / :lint diagnostics check-form gives src.
 (define (lv src)
-  (let ((ds (check-form U (anode src) #f)))
+  (let ((ds (check-form U (anode src))))
     (let loop ((i 0) (e 0) (w 0) (l 0))
       (if (= i (jolt-count ds))
           (format "~a/~a/~a" e w l)
@@ -368,40 +335,40 @@
 ;; A requirement is only what every run of the body hands a numeric op: not one
 ;; a catch handles, a branch guards or a closure defers.
 (gate-check "a local fn that catches its own throw is not reported"
-       (diags "(let [f (fn [x] (try (inc x) (catch Exception _ 0)))] (f \"s\"))" #f) 0)
+       (diags "(let [f (fn [x] (try (inc x) (catch Exception _ 0)))] (f \"s\"))") 0)
 (gate-check "a local fn whose op is guarded is not reported"
-       (diags "(let [f (fn [x] (if (number? x) (inc x) 0))] (f \"s\"))" #f) 0)
+       (diags "(let [f (fn [x] (if (number? x) (inc x) 0))] (f \"s\"))") 0)
 (gate-check "a local fn whose op is in a closure is not reported"
-       (diags "(let [f (fn [x] (fn [] (inc x)))] (f \"s\"))" #f) 0)
+       (diags "(let [f (fn [x] (fn [] (inc x)))] (f \"s\"))") 0)
 (gate-check "a local fn that always rejects its argument is reported"
-       (diags "(let [f (fn [x] (inc x))] (f \"s\"))" #f) 1)
+       (diags "(let [f (fn [x] (inc x))] (f \"s\"))") 1)
 
 ;; ...nor what a closure handed to a HOF does, run once per element, nor what
 ;; follows a throw, nor an op on a param the body has rebound.
 (gate-check "a local fn whose op a lazy map defers is not reported"
-       (diags "(let [f (fn [x] (map (fn [_] (inc x)) [1]))] (f \"s\"))" #f) 0)
+       (diags "(let [f (fn [x] (map (fn [_] (inc x)) [1]))] (f \"s\"))") 0)
 (gate-check "a local fn whose op a reduce over nothing skips is not reported"
-       (diags "(let [f (fn [x] (reduce (fn [a _] (+ a x)) 0 []))] (f \"s\"))" #f) 0)
+       (diags "(let [f (fn [x] (reduce (fn [a _] (+ a x)) 0 []))] (f \"s\"))") 0)
 (gate-check "a local fn that throws first is not reported"
-       (diags "(let [f (fn [x] (do (throw (ex-info \"no\" {})) (inc x)))] (f \"s\"))" #f) 0)
+       (diags "(let [f (fn [x] (do (throw (ex-info \"no\" {})) (inc x)))] (f \"s\"))") 0)
 (gate-check "a local fn that goes on for ever first is not reported"
-       (diags "(let [f (fn [x c] (if c (loop [] (recur)) (inc x)))] (f \"s\" true))" #f) 0)
+       (diags "(let [f (fn [x c] (if c (loop [] (recur)) (inc x)))] (f \"s\" true))") 0)
 (gate-check "...nor one that takes the argument in one branch only"
-       (diags "(let [f (fn [x c] (if c (inc x) (str x)))] (f \"s\" true))" #f) 0)
+       (diags "(let [f (fn [x c] (if c (inc x) (str x)))] (f \"s\" true))") 0)
 (gate-check "one that takes it in every branch is"
-       (diags "(let [f (fn [x c] (if c (inc x) (dec x)))] (f \"s\" true))" #f) 1)
+       (diags "(let [f (fn [x c] (if c (inc x) (dec x)))] (f \"s\" true))") 1)
 (gate-check "...or in every branch that does not throw"
-       (diags "(let [f (fn [x c] (if c (inc x) (throw (ex-info \"no\" {}))))] (f \"s\" true))" #f) 1)
+       (diags "(let [f (fn [x c] (if c (inc x) (throw (ex-info \"no\" {}))))] (f \"s\" true))") 1)
 (gate-check "...or on the first round of a recur"
-       (diags "(let [f (fn [n acc] (if (zero? n) acc (recur (dec n) (* acc n))))] (f \"s\" 1))" #f) 1)
+       (diags "(let [f (fn [n acc] (if (zero? n) acc (recur (dec n) (* acc n))))] (f \"s\" 1))") 1)
 (gate-check "...or by way of another local fn"
-       (diags "(let [g (fn [y] (inc y)) f (fn [x] (g x))] (f \"s\"))" #f) 1)
+       (diags "(let [g (fn [y] (inc y)) f (fn [x] (g x))] (f \"s\"))") 1)
 (gate-check "...or as what a caught error rethrown leaves"
-       (diags "(let [f (fn [x] (try (inc x) (catch Exception e (throw e))))] (f \"s\"))" #f) 1)
+       (diags "(let [f (fn [x] (try (inc x) (catch Exception e (throw e))))] (f \"s\"))") 1)
 (gate-check "of two params of one name the body sees the last"
-       (diags "(let [f (fn [x x] (inc x))] (f \"s\" 1))" #f) 0)
+       (diags "(let [f (fn [x x] (inc x))] (f \"s\" 1))") 0)
 (gate-check "a closure's own name is not the outer fn it shadows"
-       (diags "(let [g (fn [x] (+ x 1))] (g 0) (mapv (fn g [x] (if (string? x) 1 (g \"a\"))) [1]))" #f) 0)
+       (diags "(let [g (fn [x] (+ x 1))] (g 0) (mapv (fn g [x] (if (string? x) 1 (g \"a\"))) [1]))") 0)
 
 ;; A closure's param takes its element or accumulator type only while the body
 ;; leaves it alone.
@@ -486,7 +453,7 @@
             (lv "(fn [x] (ck-log x (str (inc \"a\"))))") "2/0/0")
 (gate-check "...and so is a collection of a doseq"
             (lv "(fn [xs] (doseq [x xs y 5] (println x y)))") "2/0/0")
-(define (msg-of src) (jolt-get (jolt-nth (check-form U (anode src) #f) 0) (kw "msg")))
+(define (msg-of src) (jolt-get (jolt-nth (check-form U (anode src)) 0) (kw "msg")))
 (gate-check "the message says what the fn requires and what it was handed"
   (msg-of "(subs 5 1)")
   "`subs` requires a string, but argument 1 (5) is a number, so this call always throws")
