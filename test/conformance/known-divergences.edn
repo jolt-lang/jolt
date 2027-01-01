@@ -2037,7 +2037,7 @@
    :check {:expr "(contains? (set (map #(.getName %) (.getMethods String))) \"substring\")"
            :jvm "true"
            :jolt "false"}
-   :note "A class whose methods jolt models as a cond rather than a table under-reports; a member that IS registered reports its JVM class (java.lang.reflect.Method/Field/Constructor) and prints like one. getMethod raises NoSuchMethodException only for a name no registry has."}
+   :note "A class whose methods jolt models as a cond rather than a table under-reports; a member that IS registered reports its JVM class (java.lang.reflect.Method/Field/Constructor) and prints like one. Of such a method only the name and the fewest parameters are known: its classes are all Object, and getMethod raises NoSuchMethodException only for a name no registry has. A method that a definterface or a protocol of the program declares has the classes it has there, and getMethod goes by them."}
   ;; A fn's class is a name worked out from the fn, not a class anything is filed under,
   ;; so the name alone leads back to nothing.
   {:category :reflection-member-model

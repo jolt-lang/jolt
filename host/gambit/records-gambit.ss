@@ -3698,14 +3698,17 @@
                 acc)))
           (reverse acc)))))
 
-(define iface-method-classes
+(define program-iface-rows
   (make-hashtable string-hash string=?))
 
 (define (declare-iface-methods! iface row classes)
   (jolt-with-mutex
     rec-tbl-mu
     (hashtable-set! iface-abstract-methods iface row)
-    (hashtable-set! iface-method-classes iface classes)))
+    (hashtable-set!
+      program-iface-rows
+      iface
+      (cons row classes))))
 
 (define (iface-abstract-method? iface name argc)
   (row-has?
@@ -3743,7 +3746,9 @@
                 (protocol-sigs key))))
     (and sig (cons (sig-name sig) (sig-counts sig)))))
 
-(define (object-classes n) (make-list n "java.lang.Object"))
+(define object-class-name "java.lang.Object")
+
+(define (object-classes n) (make-list n object-class-name))
 
 (define (program-iface-methods iface)
   (cond
@@ -3756,20 +3761,17 @@
                   (map (lambda (n) (cons nm (object-classes (fx+ n 1))))
                        (sig-counts sig))))
               (protocol-sigs key)))))
-    ((hashtable-ref jch-program-ifaces iface #f)
-     (let ((methods (row-methods
-                      (hashtable-ref iface-abstract-methods iface " ")))
-           (classes (hashtable-ref
-                      iface-method-classes
-                      iface
-                      jolt-nil)))
-       (if (jolt-nil? classes)
-           (map (lambda (m)
-                  (cons (car m) (object-classes (fx+ (cdr m) 1))))
-                methods)
-           (map (lambda (m cs) (cons (car m) (row-split cs ",")))
-                methods
-                (row-split classes " ")))))
+    ((hashtable-ref program-iface-rows iface #f) =>
+     (lambda (declared)
+       (let ((methods (row-methods (car declared)))
+             (classes (cdr declared)))
+         (if (jolt-nil? classes)
+             (map (lambda (m)
+                    (cons (car m) (object-classes (fx+ (cdr m) 1))))
+                  methods)
+             (map (lambda (m cs) (cons (car m) (row-split cs ",")))
+                  methods
+                  (row-split classes " "))))))
     (else '())))
 
 (define (protocol-abstract-method? key name argc)

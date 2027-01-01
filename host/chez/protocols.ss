@@ -1447,13 +1447,14 @@
             (loop (fx+ end 1)
                   (cons (cons (substring row i slash) (string->number (substring row (fx+ slash 1) end))) acc)))
           (reverse acc)))))
-;; definterface's row in that table. CLASSES are those of its methods' results and
-;; parameters in the row's order, "result,param,param result ...", or nil: all Object.
-(define iface-method-classes (make-hashtable string-hash string=?))
+;; definterface's row in that table, and with the CLASSES of its methods in one of its own:
+;; those of their results and parameters in the row's order, "result,param,param result ...",
+;; or nil when all are Object.
+(define program-iface-rows (make-hashtable string-hash string=?))
 (define (declare-iface-methods! iface row classes)
   (jolt-with-mutex rec-tbl-mu
     (hashtable-set! iface-abstract-methods iface row)
-    (hashtable-set! iface-method-classes iface classes)))
+    (hashtable-set! program-iface-rows iface (cons row classes))))
 ;; Does the interface IFACE leave NAME abstract at ARGC arguments (java/iface-methods.ss)?
 (define (iface-abstract-method? iface name argc)
   (row-has? (hashtable-ref iface-abstract-methods iface #f) name argc))
@@ -1476,7 +1477,8 @@
   (let* ((m (class-munge-name name))
          (sig (find (lambda (sig) (string=? m (class-munge-name (sig-name sig)))) (protocol-sigs key))))
     (and sig (cons (sig-name sig) (sig-counts sig)))))
-(define (object-classes n) (make-list n "java.lang.Object"))
+(define object-class-name "java.lang.Object")
+(define (object-classes n) (make-list n object-class-name))
 ;; Every method of an interface the program made as its class has them, (name result
 ;; param ...) with the classes by name; none for any other class.
 (define (program-iface-methods iface)
@@ -1486,12 +1488,12 @@
                                    (let ((nm (class-munge-name (sig-name sig))))
                                      (map (lambda (n) (cons nm (object-classes (fx+ n 1)))) (sig-counts sig))))
                                  (protocol-sigs key)))))
-        ((hashtable-ref jch-program-ifaces iface #f)
-         (let ((methods (row-methods (hashtable-ref iface-abstract-methods iface " ")))
-               (classes (hashtable-ref iface-method-classes iface jolt-nil)))
-           (if (jolt-nil? classes)
-               (map (lambda (m) (cons (car m) (object-classes (fx+ (cdr m) 1)))) methods)
-               (map (lambda (m cs) (cons (car m) (row-split cs ","))) methods (row-split classes " ")))))
+        ((hashtable-ref program-iface-rows iface #f)
+         => (lambda (declared)
+              (let ((methods (row-methods (car declared))) (classes (cdr declared)))
+                (if (jolt-nil? classes)
+                    (map (lambda (m) (cons (car m) (object-classes (fx+ (cdr m) 1)))) methods)
+                    (map (lambda (m cs) (cons (car m) (row-split cs ","))) methods (row-split classes " "))))))
         (else '())))
 ;; Every method of a protocol is abstract.
 (define (protocol-abstract-method? key name argc)

@@ -2008,12 +2008,19 @@
 ;; The names of the classes an interface of the program's declares for its method, (result
 ;; param ...), or #f: jolt's registries carry no signature for any other.
 (define (reflect-method-declared self) (vector-ref (jhost-state self) 4))
-;; The same of any method: one that declares none takes Objects, as many as its proc does,
-;; and answers one.
+(define (reflect-method-arity self)
+  (let ((classes (reflect-method-declared self)))
+    (if classes
+        (fx- (length classes) 1)
+        (reflect-method-param-count (reflect-method-fn self) (reflect-method-static? self)))))
+;; The names of any method's classes: one that declares none takes Objects, as many as its
+;; proc does, and answers one.
 (define (reflect-method-classes self)
-  (or (reflect-method-declared self)
-      (object-classes (fx+ 1 (reflect-method-param-count (reflect-method-fn self) (reflect-method-static? self))))))
-(define (reflect-method-arity self) (fx- (length (reflect-method-classes self)) 1))
+  (or (reflect-method-declared self) (object-classes (fx+ (reflect-method-arity self) 1))))
+;; The classes of these names. Most are Object, which is looked up once.
+(define (reflect-named-classes names)
+  (let ((object (jolt-class-for object-class-name)))
+    (map (lambda (n) (if (eq? n object-class-name) object (jolt-class-for n))) names)))
 ;; public, plus static for a class-statics entry (the bit clojure.reflect renders as :static
 ;; and every "is this a static method" filter reads) and abstract for an interface's.
 (define (reflect-method-modifiers self)
@@ -2025,9 +2032,12 @@
         (cons "getParameterCount" (lambda (self) (->num (reflect-method-arity self))))
         (cons "getParameterTypes"
               (lambda (self)
-                (make-jolt-array (list->vector (map jolt-class-for (cdr (reflect-method-classes self))))
+                (make-jolt-array (list->vector (reflect-named-classes (cdr (reflect-method-classes self))))
                                  "java.lang.Class")))
-        (cons "getReturnType" (lambda (self) (jolt-class-for (car (reflect-method-classes self)))))
+        (cons "getReturnType"
+              (lambda (self)
+                (let ((classes (reflect-method-declared self)))
+                  (jolt-class-for (if classes (car classes) object-class-name)))))
         ;; no throws clause is known
         (cons "getExceptionTypes" (lambda (self) (make-jolt-array (vector) "java.lang.Class")))
         (cons "getModifiers" (lambda (self) (->num (reflect-method-modifiers self))))
@@ -2049,7 +2059,7 @@
         (cons "canAccess" (lambda (self target) #t))
         (cons "toString"
               (lambda (self)
-                (let ((types (map (lambda (c) (jclass-type-name (jolt-class-for c))) (reflect-method-classes self))))
+                (let ((types (map jclass-type-name (reflect-named-classes (reflect-method-classes self)))))
                   (jreflect-member-str (reflect-method-modifiers self) (car types)
                                        (reflect-method-cls self) (reflect-method-name self)
                                        (jreflect-param-str (cdr types))))))))
