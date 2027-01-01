@@ -640,4 +640,8 @@
         (make-jhost "cd-vec-listitr" (vector obj (if (pair? args) (jnum->exact (car args)) 0) -1 #f)))
       (let ((it (apply cd-call (make-arraylist (seq->list (jolt-seq obj))) "listIterator" args)))
         (if (eq? kind 'lazy) it (make-jhost "jx-unmod-listiter" (vector it))))))
-(set-rd-coll-hooks! cd-to-array-into cd-map-default cd-coll-list-iterator)
+;; List.subList of a list or seq, on the same two copies. LAZY? is it a LazySeq?
+(define (cd-coll-sub-list obj lazy? from to)
+  (let ((part (cd-call (make-arraylist (seq->list (jolt-seq obj))) "subList" from to)))
+    (if lazy? part (jx-wrap-unmod 'ralist part))))
+(set-rd-coll-hooks! cd-to-array-into cd-map-default cd-coll-list-iterator cd-coll-sub-list)
