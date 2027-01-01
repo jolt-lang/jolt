@@ -17,57 +17,49 @@
   Definitions are ordered so only `analyze` (mutually recursive) is forward
   declared — the bootstrap compiles forward refs through var cells, but keeping
   them to one keeps the compiled namespace simple."
-  (:require [jolt.ir :refer [const local var-ref the-var host-ref if-node do-node invoke
-                             coerce-node
-                             def-node let-node fn-node vector-node map-node set-node
-                             quote-node throw-node host-static host-new]]
+  (:require [jolt.ir :refer [const local var-ref the-var host-ref if-node do-node invoke coerce-node
+                             def-node let-node fn-node vector-node map-node set-node quote-node throw-node
+                             host-static host-new]]
             [jolt.analyzer.load-eval :as le]
-            [jolt.host :refer [form-sym? form-sym-name form-sym-ns form-list?
-                               form-vec? form-map? form-set?
-                               form-literal? form-keyword? form-elements form-vec-items
-                               form-map-pairs form-set-items form-special? compile-ns
-                               form-regex? form-regex-source
-                               form-inst? form-inst-source form-uuid? form-uuid-source
-                               form-bigdec? form-bigdec-source
-                               form-bigdec-value? form-bigdec-value-source
-                               form-float-value? form-float-value-double
-                               form-inst-value? form-inst-value-source
-                               form-uuid-value? form-uuid-value-source
-                               form-ns-value? form-ns-value-name
-                               form-var-value? form-var-value-ns form-var-value-name
-                               form-class-value? form-class-value-name
-                               form-tagged? form-tag-name
-                               unchecked-math? allow-unresolved-vars?
-                               form-macro? form-expand-1 resolve-global
-                               form-sym-meta form-coll-meta form-replayed-const host-intern! form-syntax-quote-lower
-                               form-syntax-quote-expand
-                               deftype-ctor-class form-position form-line
-                               resolve-class-hint host-class-name?
-                               embed-plan ctx-for-ns]]
-            [jolt.analyzer.diagnostics :refer [*positioned-form-box* *expansion-box*
-                                               *macro-run-box* analysis-error
-                                               resolve-error as-analysis-diagnostic
+            [jolt.host :refer [form-sym? form-sym-name form-sym-ns form-list? form-vec? form-map? form-set?
+                               form-literal? form-keyword? form-elements form-vec-items form-map-pairs
+                               form-set-items form-special? compile-ns form-regex? form-regex-source
+                               form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec?
+                               form-bigdec-source form-bigdec-value? form-bigdec-value-source
+                               form-float-value? form-float-value-double form-inst-value?
+                               form-inst-value-source form-uuid-value? form-uuid-value-source
+                               form-ns-value? form-ns-value-name form-var-value? form-var-value-ns
+                               form-var-value-name form-class-value? form-class-value-name form-tagged?
+                               form-tag-name unchecked-math? allow-unresolved-vars? form-macro?
+                               form-expand-1 resolve-global form-sym-meta form-coll-meta
+                               form-replayed-const host-intern! form-syntax-quote-lower
+                               form-syntax-quote-expand deftype-ctor-class form-position form-line
+                               resolve-class-hint host-class-name? embed-plan ctx-for-ns]]
+            [jolt.analyzer.diagnostics :refer [*positioned-form-box* *expansion-box* *macro-run-box*
+                                               analysis-error resolve-error as-analysis-diagnostic
                                                current-form-position made-from made-call deny-private
                                                deny-macro-value check-def-form]]
             [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
-                                         init-proves-hint add-hint tag->nkind ahint-of
-                                         sym-tag-class tag-class node-jclass jvm-type init-jclass add-jclass
-                                         binding-jlocal binding-pcast loop-boolean-prims set-field-node add-jlocal loop-body note-recur! *jmemo* jmemo
-                                         host-call-arg-casts host-call-entry field-read-member static-invoke host-call-target-class stamp-prim-ret
-                                         with-ret-nhint drop-shadowed
-                                         fi-tag-class fi-adapt-form
-                                         parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
-                                         host-call-node
-                                         binding-unbox-kind prim-init-cast-kind prim-cast-node]]
-            [jolt.analyzer.tree :refer [check-recur-tails! check-recur-tails-since! recur-mark count-recur! fn-free-names check-fn-arities uniquify-params
-                                        macro-trail-attr macro-fn-arities]]
+                                         init-proves-hint add-hint tag->nkind ahint-of sym-tag-class
+                                         tag-class attach-let-types init-jclass add-jclass binding-jlocal
+                                         binding-pcast loop-boolean-prims set-field-node add-jlocal
+                                         loop-body note-recur! *jmemo* jmemo host-call-arg-casts
+                                         host-call-entry field-read-member static-invoke
+                                         host-call-target-class stamp-prim-ret with-ret-nhint
+                                         drop-shadowed fi-tag-class fi-adapt-form parse-params
+                                         strip-arglist-meta arglist-ret-nkind arglist-type-method?
+                                         arglist-meta host-call-node binding-unbox-kind
+                                         prim-init-cast-kind prim-cast-node]]
+            [jolt.analyzer.tree :refer [check-recur-tails! check-recur-tails-since! recur-mark count-recur!
+                                        fn-free-names check-fn-arities uniquify-arity macro-trail-attr
+                                        macro-fn-arities]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
             [jolt.analyzer.native :refer [native-form? analyze-native-region]]
             [jolt.analyzer.interop :refer [catch-dispatch-form field-head? method-head? ctor-head?
-                                           array-class-dims array-class-name
-                                           method-value-form static-class-ns
-                                           unchecked-arith unchecked-form num-cast invoke-rewrite inline-expansion]]))
+                                           array-class-dims array-class-name method-value-form
+                                           static-class-ns unchecked-arith unchecked-form num-cast
+                                           invoke-rewrite inline-expansion]]))
 
 (declare analyze)
 ;; the quote arm reaches it well before its definition (it needs analyze itself)
@@ -374,10 +366,7 @@
         ;; rest param shares the one Scheme formal list ((lambda (a b . r))), so
         ;; a positional duplicating it ([_ x & _]) must rename too, and hints on
         ;; an earlier shadowed slot ([^double _ _]) must stay on that slot.
-        pp (parse-params ctx (vec (form-vec-items pvec))
-                         (fn [raw rst]
-                           (let [u (uniquify-params (cond-> raw rst (conj rst)) gen-name)]
-                             (if rst (subvec u 0 (dec (count u))) u))))
+        pp (parse-params ctx (vec (form-vec-items pvec)) #(uniquify-arity %1 %2 gen-name))
         ;; The reference's limit (Compiler FnMethod.parse, MAX_POSITIONAL_ARITY):
         ;; more than 20 REQUIRED params is a compile error, a rest param aside.
         ;; A defmacro's &form/&env count, as they do there; a type's method does
@@ -414,27 +403,15 @@
         ;; tail-position check starts.
         seen (recur-mark)
         body-node (analyze-body ctx body (dissoc env* :body-cx) (or (:body-cx env*) :return))
-        _ (check-recur-tails-since! seen body-node)
-        arity {:params fixed
-               :body body-node}
-        ;; carry record param hints (name -> ctor-key) for the inference to seed
-        ;; the param type; only when present so a hintless arity stays a struct.
-        arity (if (seq (:phints pp)) (assoc arity :phints (:phints pp)) arity)
-        ;; a ^Record hint the program wrote: a declaration, guarded by the
-        ;; optimizing passes rather than trusted (jolt.passes.types)
-        arity (if (seq (:uphints pp)) (assoc arity :uphints (:uphints pp)) arity)
-        ;; numeric param hints (name -> :long/:double) for jolt.passes.numeric.
-        arity (if (seq (:nhints pp)) (assoc arity :nhints (:nhints pp)) arity)
-        ;; array param hints (name -> :doubles/:longs/:ints/:bytes/:objects) for
-        ;; jolt.passes.numeric: aget/aset over them lower to the unboxed flvector
-        ;; path (:doubles) or the boxed-vector one (the rest).
-        arity (if (seq (:ahints pp)) (assoc arity :ahints (:ahints pp)) arity)
-        ;; inert primitive hints (name -> tag), for the JOLT_CHECK lint alone.
-        ;; Nothing in codegen reads them — that is the point of reporting them.
-        arity (if (seq (:dhints pp)) (assoc arity :dead-hints (:dhints pp)) arity)]
-    ;; :rest only when variadic — an absent :rest reads back nil, same as before,
-    ;; but keeps a fixed arity a nil-free struct rather than a phm.
-    (if rst (assoc arity :rest rst) arity)))
+        _ (check-recur-tails-since! seen body-node)]
+    ;; carry hints only when present so a hintless arity stays a nil-free struct.
+    (cond-> {:params fixed :body body-node}
+      (seq (:phints pp)) (assoc :phints (:phints pp))
+      (seq (:uphints pp)) (assoc :uphints (:uphints pp))
+      (seq (:nhints pp)) (assoc :nhints (:nhints pp))
+      (seq (:ahints pp)) (assoc :ahints (:ahints pp))
+      (seq (:dhints pp)) (assoc :dead-hints (:dhints pp))
+      rst (assoc :rest rst))))
 
 ;; analyze-arity over the stripped params, with the arglist's own return hint
 ;; attached. An explicit :ret-nhint already on the arity wins.
@@ -882,13 +859,8 @@
         bvec (binding-vector items)
         [pairs env*] (analyze-bindings ctx bvec env)
         env* (if (marked? items :jolt/case) (assoc env* :case-value? true) env*)
-        body (analyze-body ctx (drop 2 items) env* (or (:here env) :expression))
-        jc (node-jclass ctx body env*)
-        jt (jvm-type ctx body env*)
-        node (cond-> (let-node pairs body)
-               jc (assoc :let-jclass jc)
-               (string? jt) (assoc :let-jtype jt))]
-    node))
+        body (analyze-body ctx (drop 2 items) env* (or (:here env) :expression))]
+    (attach-let-types ctx (let-node pairs body) body env*)))
 
 (defn- analyze-loop* [ctx form items env]
   (let [;; ^:jolt/up-context: the loop stands for the form it sits in (doseq's

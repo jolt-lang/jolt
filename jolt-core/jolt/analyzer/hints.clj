@@ -309,6 +309,14 @@
   (when cls
     (let [r (method-return-class cls method static? (mapv #(arg-jclass ctx % env) args))]
       (when (and (string? r) (not (jvm-prims r))) r))))
+;; Attach a let*'s body class and JVM type so callers outside its scope see them.
+(defn attach-let-types [ctx node body env]
+  (let [jc (node-jclass ctx body env)
+        jt (jvm-type ctx body env)]
+    (cond-> node
+      jc (assoc :let-jclass jc)
+      (string? jt) (assoc :let-jtype jt))))
+
 ;; The parameter classes a resolved call (receiver class cls) casts its
 ;; arguments to, or nil when the call is not resolved to one method — the
 ;; runtime's signature table picks the method as the JVM compiler does, and
@@ -438,7 +446,7 @@
              (if (<= (count (:pairs node)) 8)
                "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
              "clojure.lang.IPersistentMap"))))
-(defn node-jclass [ctx node env]
+(defn- node-jclass [ctx node env]
   (or (:jtag-class node)
       (case (:op node)
         :local (get (:jclasses env) (:name node))
@@ -676,7 +684,7 @@
   (if (jvm-boolean-prim? node env)
     "boolean"
     (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
-(defn jvm-type [ctx node env]
+(defn- jvm-type [ctx node env]
   (cond
     (:jtag-class node) (:jtag-class node)
     (:jtag node) :unknown

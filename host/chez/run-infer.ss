@@ -781,7 +781,7 @@
     "(fn [x] (if (= x (float 1.0)) (inc x) 0))"))
 (gate-check "instance? with a computed class expression does not fold away side effects"
        (gate-sub? (pr-str (run-inference U (anode "(fn [a] (instance? (do (swap! a inc) String) nil))"))) "swap!") #t)
-(gate-check "unify binds a type var to :any before matching a concrete sibling"
+(gate-check "local fn joining :any and concrete arg answers :any"
        (ret-of "(let [pick (fn [a b] (if (pos? (rand)) a b))] (pick x \"s\"))") (kw "any"))
 
 (gate-summary "infer")

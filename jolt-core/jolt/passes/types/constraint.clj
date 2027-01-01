@@ -111,6 +111,17 @@
       (let [ret (unify state (:ret left) (:ret right))]
         (if (= :none ret) :none (assoc left :arrow params :ret ret))))))
 
+(defn- unify-vecs [state left right]
+  (let [ks (bit-and (kinds-of left) (kinds-of right))]
+    (if (zero? ks)
+      :none
+      (let [el (unify state (velem left) (velem right))]
+        (if (= :none el) :none (mk-items el ks))))))
+
+(defn- unify-sets [state left right]
+  (let [el (unify state (selem left) (selem right))]
+    (if (= :none el) :none (mk-set el))))
+
 (defn unify
   "The type of a value that is of both types LEFT and RIGHT, binding the type
   variables in them, or :none when no value is."
@@ -119,22 +130,15 @@
         right (resolve-type state right)]
     (cond
       (= left right) left
+      (or (= :none left) (= :none right)) :none
+      (or (= :any left) (= :any right)) :any
       ;; no value is of an empty type, so it fits any other (an empty vector's element)
       (bottom? left) right
       (bottom? right) left
-      (or (= :none left) (= :none right)) :none
       (var-type? left) (bind-var state left right)
       (var-type? right) (bind-var state right left)
-      (or (= :any left) (= :any right)) :any
-      (and (vec-type? left) (vec-type? right))
-      (let [ks (bit-and (kinds-of left) (kinds-of right))]
-        (if (zero? ks)
-          :none
-          (let [el (unify state (velem left) (velem right))]
-            (if (= :none el) :none (mk-items el ks)))))
-      (and (set-type? left) (set-type? right))
-      (let [el (unify state (selem left) (selem right))]
-        (if (= :none el) :none (mk-set el)))
+      (and (vec-type? left) (vec-type? right)) (unify-vecs state left right)
+      (and (set-type? left) (set-type? right)) (unify-sets state left right)
       (and (arrow-type? left) (arrow-type? right)
            (= (count (:arrow left)) (count (:arrow right))))
       (unify-arrows state left right)

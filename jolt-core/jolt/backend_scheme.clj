@@ -52,8 +52,7 @@
                      *fnsrc-regs* fnsrc-flush]]
             [jolt.backend-scheme.ffi :as ffi :refer [emit-ffi-node]]
             [jolt.backend-scheme.interop :refer [host-call-emit cast-call]]
-            [jolt.backend-scheme.lambda
-             :refer [emit-closed-reify emit-fn emit-nhint-coerce]]
+            [jolt.backend-scheme.lambda :refer [emit-closed-reify emit-fn emit-nhint-coerce]]
             [jolt.backend-scheme.fused :refer [emit-fused-invoke]]
             [jolt.backend-scheme.specialize :as spec :refer [psite-ticked]]
             [jolt.backend-scheme.sentinel :as sentinel]
@@ -145,10 +144,9 @@
 (defn reset-clone-prepass! [unit]
   (reset! (:clone-impl-keys unit) #{}) (reset! (:clone-sites unit) nil)
   (types/reset-clone-double-ret! unit))
-(declare register-impl-invoke)
 (defn contagion-prepass! [unit nodes ns]
   (letfn [(walk [n]
-            (when-some [[type-name proto method fc] (register-impl-invoke n)]
+            (when-some [[type-name proto method fc] (impls/register-impl-invoke? n)]
               (let [ars (:arities fc)]
                 (when (= 1 (count ars))
                   (let [res (types/contagion-specialize-arity unit (first ars) type-name)]
@@ -770,8 +768,7 @@
       ;; held in a var) isn't a Scheme procedure, so it falls through to jolt-invoke
       ;; below (which still uses the direct binding as the invoke target). A defn's
       ;; call to itself is direct while the binding still holds the fn.
-      (and (not (:held fnode))
-           (direct-linkable? (:ns fnode) (:name fnode))
+      (and (not (:held fnode)) (direct-linkable? (:ns fnode) (:name fnode))
            (direct-link-fn? (:ns fnode) (:name fnode))
            (direct-link-callable? (:ns fnode) (:name fnode) (count args)))
       (let [binding-nm (dl-name (:ns fnode) (:name fnode))]
@@ -1178,12 +1175,6 @@
      :else false)))
 
 
-;; A (register-inline-method type-name proto method fn) / register-method call whose
-;; fn arg is a single-arity impl literal. Returns [type-name proto method fn-node] or
-;; nil — the seed of a contagion-specialized clone.
-(defn- register-impl-invoke [node]
-  (impls/register-impl-invoke? node))
-
 ;; Emit a contagion-specialized clone of an impl alongside its registration, when the
 ;; impl body has a :num field beside a proven :double operand. Re-specializes on the
 ;; emit (run-passes'd) IR — eligibility is deterministic, so it agrees with whatever
@@ -1192,25 +1183,21 @@
 ;; so the clone and impl land under the same tag the devirt site's :devirt-type names.
 (defn- emit-impl-clone [node]
   (when-some [u @jolt.op-registry/current-unit-box]
-   (when-some [[type-name proto method fc] (register-impl-invoke node)]
+   (when-some [[type-name proto method fc] (impls/register-impl-invoke? node)]
     (let [ars (:arities fc)]
       (when (= 1 (count ars))
         (let [res (types/contagion-specialize-arity u (first ars) type-name)]
           (when (nth res 1)
-            (let [spar (nth res 0)
-                  sym (fresh-label "_jcf$")
+            (let [spar (nth res 0) sym (fresh-label "_jcf$")
                   clone (emit (numeric/annotate {:op :fn :arities [spar]}))]
               (str "(define " sym " " clone ") (register-clone* "
-                   (chez-str-lit type-name) " " (chez-str-lit proto) " "
-                   (chez-str-lit method) " " sym ")")))))))))
+                   (chez-str-lit type-name) " " (chez-str-lit proto) " " (chez-str-lit method) " " sym ")")))))))))
 
 ;; Wrap emit-invoke so an eligible impl registration also emits its contagion clone as
 ;; a sibling. The non-eligible path is byte-identical to before (no clone emitted).
 (defn- emit-invoke-maybe-clone [node]
   (let [base (with-site node (emit-invoke node))]
-    (if-some [c (emit-impl-clone node)]
-      (str "(begin " c " " base ")")
-      base)))
+    (if-some [c (emit-impl-clone node)] (str "(begin " c " " base ")") base)))
 
 ;; A def: the var, its init, and the linked or cached forms it takes.
 (defn- emit-def-node [node]
