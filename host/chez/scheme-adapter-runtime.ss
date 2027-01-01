@@ -2909,6 +2909,10 @@
 (define-syntax sa-ufxsll (syntax-rules () ((_ a b) (#3%fxsll a b))))
 (define-syntax sa-uvector-ref (syntax-rules () ((_ v i) (#3%vector-ref v i))))
 (define-syntax sa-uvector-set! (syntax-rules () ((_ v i x) (#3%vector-set! v i x))))
+;; (sa-uvector-cas! v i old new) -> #t if element I was OLD and is NEW now. Weak: on arm64
+;; it may refuse for nothing. Not a CONTRACT.txt name: only the object monitor uses it
+;; (locks.ss, java/concurrency.ss), and Gambit has its own.
+(define-syntax sa-uvector-cas! (syntax-rules () ((_ v i old new) (#3%vector-cas! v i old new))))
 (define-syntax sa-ustring-ref (syntax-rules () ((_ s i) (#3%string-ref s i))))
 (define-syntax sa-ustring-set! (syntax-rules () ((_ s i c) (#3%string-set! s i c))))
 (define-syntax sa-uflvector-ref (syntax-rules () ((_ v i) (#3%flvector-ref v i))))

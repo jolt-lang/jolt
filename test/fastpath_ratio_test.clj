@@ -434,6 +434,13 @@
 ;;                      as a bignum. Its halves are made in place. Against parseLong of
 ;;                      fifteen hex digits.
 ;;
+;;   shared-read        a stream has a lock once a second thread has started. A read or
+;;   shared-line        a write that stays within the buffer takes it for that moment
+;;   shared-write       alone (stream-lock.ss stream-call), not under an unwind of its
+;;                      own, which cost four times what the call does. Against a call
+;;                      that takes no lock, markSupported: 1.8, 4.5 and 3.3 after, 10, 12
+;;                      and 13 before.
+;;
 (ns fastpath-ratio-test
   (:require [clojure.core.protocols :as p]
             [clojure.data.json :as json]
@@ -897,6 +904,26 @@
             #(dotimes [_ 40000] (.anyMatch (.stream l) even?))
             #(dotimes [_ 40000] (.count (.filter (.stream l) even?)))
             4.0)))
+
+;; Last of all: the second thread stays started for the rest of the process.
+(defn- judge-shared-streams! []
+  (when (some judged? ["shared-read" "shared-line" "shared-write"])
+    @(future nil))
+  (let [free (java.io.StringReader. "x")
+        text (apply str (repeat 100000 "x"))
+        lines (apply str (repeat 20000 "ab\n"))]
+    (judge! "shared-read"
+            #(dotimes [_ 100000] (.markSupported free))
+            #(let [r (java.io.StringReader. text)] (dotimes [_ 100000] (.read r)))
+            4.5)
+    (judge! "shared-line"
+            #(dotimes [_ 20000] (.markSupported free))
+            #(let [r (java.io.BufferedReader. (java.io.StringReader. lines))] (dotimes [_ 20000] (.readLine r)))
+            7.5)
+    (judge! "shared-write"
+            #(dotimes [_ 100000] (.markSupported free))
+            #(let [w (java.io.BufferedWriter. (java.io.StringWriter.))] (dotimes [_ 100000] (.write w "x")))
+            6.5)))
 
 ;; In a fn of its own: try-deep's reading depends on how much stack -main's frame
 ;; takes above it (1.74 -> 2.95 on x86 CI with these rows written there).
@@ -1613,6 +1640,7 @@
           #(dotimes [_ 200000] (instance? java.io.Serializable gate-inst-bytes))
           ;; ~1.3 after, ~4 before
           2.5)
+  (judge-shared-streams!)
 
   (.delete (java.io.File. src-path))
   (.delete (java.io.File. data-path))

@@ -272,6 +272,35 @@
        (unless got (jolt-locks-exit!))
        got))))
 (define (jolt-unlock! mu) (mutex-release mu) (jolt-locks-exit!))
+;; --- a monitor for a moment ---------------------------------------------------
+;; (monitor-quick m e): E with nobody else under the monitor M, or #f when somebody is.
+;; A monitor is otherwise entered by its owner's identity, under a wind that lets go of it
+;; whatever becomes of the body (java/concurrency.ss), and that costs more than a byte read
+;; from a buffer does. Here the owner word holds #t, which is nobody, and there is no
+;; wind: the lock count holds off the preemption, the interrupt, the kill and the limit
+;; error, each of which an event check in E could deliver. So E must be short, and may not
+;; raise, wait, enter a monitor or reach the program's code. park-lock-check.ss reads the
+;; procedures a stream call runs here (java/stream-lock.ss) and fails on one that could.
+;;
+;; A contender finds the word taken, marks it and waits, as for any owner. Then the
+;; compare-and-swap that frees the word fails, and monitor-quick-exit! wakes it.
+(define-syntax monitor-quick
+  (syntax-rules ()
+    ((_ m0 e)
+     (let ((m m0))
+       (set-virtual-register! 7 (sa-ufx+ (virtual-register 7) 1))
+       (if (sa-uvector-cas! m (monitor-word-slot) #f #t)
+           (let ((r (begin (memory-order-acquire) e)))
+             (memory-order-release)
+             (if (sa-uvector-cas! m (monitor-word-slot) #t #f)
+                 (set-virtual-register! 7 (sa-ufx- (virtual-register 7) 1))
+                 (monitor-quick-exit! m))
+             r)
+           (begin (set-virtual-register! 7 (sa-ufx- (virtual-register 7) 1)) #f))))))
+;; Where a monitor has its owner word, and the owner's count. Syntax, so that Chez
+;; open-codes the access.
+(define-syntax monitor-word-slot (syntax-rules () ((_) 1)))
+(define-syntax monitor-count-slot (syntax-rules () ((_) 2)))
 
 ;; --- the invariant, checked where it can be broken ---------------------------
 ;; (jolt-locks-assert-none! who) — raise unless this carrier holds no counted

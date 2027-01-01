@@ -143,9 +143,19 @@
                (n (if (fx<? r 0) (if (fx=? k 0) -1 k) (fx+ k r))))
           (when (and (not direct?) (fx>? n 0)) (ja-bv->bytes! bv 0 buf off n))
           n))))
-;; What stream-lock.ss asks: has the port a byte of its own, and what is there to read
-;; while another call has the stream, which only the source under the port can say.
-(define (in-stream-holds-byte? self) (fx>? (port-buffered (in-stream-port self)) 0))
+;; read() from what the port holds, else #f (stream-lock.ss stream-held). A byte there is
+;; the next one of every kind of in-stream but one: a DataInputStream over a stream that it
+;; asks for each byte (slot 7).
+(define (in-stream-held-byte self)
+  (let* ((st (held-state self)) (p (held-ref st 0))
+         (port (if (eq? p 'stdin) jolt-stdin-port-memo p)))
+    (and port
+         (fx>? (binary-port-input-count port) 0)
+         (not (and (fx>? (vector-length st) 7) (held-ref st 7)))
+         (get-u8 port))))
+(register-held-method! "in-stream" "read" in-stream-held-byte)
+;; What there is to read while another call has the stream, which only the source under
+;; the port can say.
 (define (in-stream-available-late self)
   (->num (cond ((piped-pipe self) => pipe-available)
                ((port-fionread (in-stream-port self)))
@@ -616,14 +626,17 @@
                             ;; the class closes; the port stays open and empty, so
                             ;; every later read reaches fill and its IOException
                             => (lambda (ops)
-                                 ((vector-ref ops 2))
-                                 (set-port-input-size! (in-stream-port self) 0)))
+                                 (let ((port (in-stream-port self)))
+                                   (unless (port-closed? port) (set-port-input-size! port 0)))
+                                 ((vector-ref ops 2))))
                            (p (pipe-close-read! p)
                               (set-port-input-size! (in-stream-port self) 0))
                            (sq (sq 'close)
                                (set-port-input-size! (in-stream-port self) 0))
                            ((byte-array-port? (in-stream-port self)) (void))
-                           (else (close-port (in-stream-port self)))))
+                           (else (let ((port (in-stream-port self)))
+                                   (unless (port-closed? port) (set-port-input-size! port 0))
+                                   (close-port port)))))
                    jolt-nil))
    (cons "connect" (lambda (self other) (pipe-connect-method self other)))
    ;; readNBytes(len) reads UP TO len bytes and answers what it got — unlike
@@ -790,10 +803,18 @@
         (let ((at (port-output-index port)))
           (bytevector-copy! bv off (port-output-buffer port) at len)
           (set-port-output-index! port (fx+ at len))))))
-;; Is there room for the byte X in a buffer of the stream's own (stream-lock.ss)?
-(define (out-stream-holds-room? self x)
-  (let ((size (out-stream-buffer-size self)))
-    (and size (number? x) (fx<? (port-output-index (out-stream-port self)) size))))
+;; write(int) into the buffer of a BufferedOutputStream, else #f (stream-lock.ss
+;; stream-held). The byte that fills a port sends it on, so that one is left to the write.
+(define (out-stream-held-write self x)
+  (let ((st (held-state self)))
+    (and (fixnum? x)
+         (fx>? (vector-length st) 7)
+         (held-ref st 7)
+         (not (held-ref st 6))           ; a DataOutputStream counts what it writes
+         (let ((port (held-ref st 0)))
+           (and (fx>? (binary-port-output-count port) 1)
+                (begin (put-u8 port (fxand x #xff)) jolt-nil))))))
+(register-held-method! "out-stream" "write" out-stream-held-write)
 (define (out-stream-put-through! self x off len)
   (flush-output-port (out-stream-live-port self))
   (record-method-dispatch (data-out-inner self "write(byte[], int, int)") "write"
@@ -1128,9 +1149,16 @@
 ;; state #(port pending-lf? scratch mark replay): pending-lf? is the \n owed by
 ;; a \r that ended the last line — see char-reader-get-char.
 (define (char-reader-port self) (vector-ref (jhost-state self) 0))
-;; Can a read be answered from the port's buffer (stream-lock.ss)? The first character
-;; there may be a line feed to pass over.
-(define (char-reader-holds-char? self) (fx>? (port-buffered (char-reader-port self)) 1))
+;; read() from what the port holds, else #f (stream-lock.ss stream-held). One with a line
+;; feed to pass over, a mark or a replay is left to the read.
+(define (char-reader-held-char self)
+  (let* ((st (held-state self)) (port (held-ref st 0)))
+    (and (fx>? (textual-port-input-count port) 0)
+         (not (held-ref st 1))
+         (not (held-ref st 3))
+         (null? (held-ref st 4))
+         (char->integer (get-char port)))))
+(register-held-method! "char-reader" "read" char-reader-held-char)
 (define (char-reader-pending-lf? self) (vector-ref (jhost-state self) 1))
 (define (char-reader-pending-lf! self v) (vector-set! (jhost-state self) 1 v))
 ;; Slot 2 is the block-read scratch string (see char-reader-read-block!), grown
@@ -1236,6 +1264,7 @@
                   (set-port-input-index! port (fx+ stop 1))
                   (char-reader-pending-lf! self (char=? (string-ref buf stop) #\return))
                   (substring buf start stop)))))))
+(register-held-method! "char-reader" "readLine" char-reader-held-line)
 ;; The next line without its terminator, or #f at end of input. A
 ;; line that ends at eof is still a line; only an immediate eof is the end.
 (define (char-reader-line self)
@@ -1509,8 +1538,6 @@
 (define (ra-open! self)
   (or (vector-ref (jhost-state self) 2) (throw-jvm 'java.io.IOException "Stream closed")))
 (define (ra-avail st) (- (vector-ref st 4) (vector-ref st 3)))
-;; stream-lock.ss's question, as char-reader-holds-char? answers it
-(define (reader-adapter-holds-char? self) (> (ra-avail (jhost-state self)) 1))
 ;; cb is a char[]; its backing is a Scheme string, which the scans and copies
 ;; below use directly
 (define (ra-str st) (jolt-array-vec (vector-ref st 2)))
@@ -1554,12 +1581,19 @@
         (vector-set! st 3 dst)))))
 ;; read(): one character code, -1 at end of input. The common case -- open, a
 ;; character buffered, no \n owed -- is one string-ref.
-(define (ra-read-char self)
-  (let* ((st (jhost-state self)) (cb (vector-ref st 2)) (i (vector-ref st 3)))
-    (if (and cb (fx<? i (vector-ref st 4)) (not (vector-ref st 1)))
-        (begin (vector-set! st 3 (fx+ i 1))
-               (char->integer (string-ref (jolt-array-vec cb) i)))
-        (ra-read-char-slow self))))
+(define (ra-read-char self) (or (ra-held-char self) (ra-read-char-slow self)))
+;; The common case alone, else #f (stream-lock.ss stream-held). The wrapped reader, which
+;; has seen the array, may have put in it what a string cannot hold.
+(define (ra-held-char self)
+  (let* ((st (held-state self)) (cb (held-ref st 2)) (i (held-ref st 3)))
+    (and cb
+         (fx<? i (held-ref st 4))
+         (not (held-ref st 1))
+         (let ((s (jolt-array-vec cb)))
+           (and (string? s)
+                (begin (held-set! st 3 (fx+ i 1))
+                       (char->integer (string-ref s i))))))))
+(register-held-method! "reader-adapter" "read" ra-held-char)
 (define (ra-read-char-slow self)
   (ra-open! self)
   (let ((st (jhost-state self)))
@@ -1613,19 +1647,22 @@
 ;; readLine: \n, \r and \r\n end a line; a \r leaves skip-lf? set so the \n of
 ;; the pair is not the next line. The line, or #f at end of input.
 (define (ra-read-line self) (or (ra-held-line self) (ra-read-line-across self)))
-;; …when the buffer has all of it, its terminator too, else #f
+;; …when the buffer has all of it, its terminator too, and it is no longer than is looked
+;; for under a held lock, else #f (stream-lock.ss stream-held)
 (define (ra-held-line self)
   (let* ((st (jhost-state self)) (at (vector-ref st 3)) (end (vector-ref st 4)))
     (and (fx<? at end)
          (vector-ref st 2)
+         (string? (ra-str st))
          (let* ((cb (ra-str st))
                 (start (if (and (vector-ref st 1) (char=? (string-ref cb at) #\newline)) (fx+ at 1) at))
-                (stop (line-end-in cb start end)))
+                (stop (line-end-in cb start (fxmin end (fx+ start held-line-length)))))
            (and stop
                 (begin
                   (vector-set! st 3 (fx+ stop 1))
                   (vector-set! st 1 (char=? (string-ref cb stop) #\return))
                   (substring cb start stop)))))))
+(register-held-method! "reader-adapter" "readLine" ra-held-line)
 (define (ra-read-line-across self)
   (ra-open! self)
   (let ((st (jhost-state self)) (out #f))
@@ -1757,6 +1794,14 @@
          (throw-jvm 'IllegalArgumentException jolt-nil))
        (vector-set! (jhost-state r) 3 (min n (+ off len)))
        r))))
+;; read() from an array of characters alone, else #f (stream-lock.ss stream-held)
+(define (char-array-reader-held-char self)
+  (let* ((st (held-state self)) (a (held-ref st 0)) (s (and a (jolt-array-vec a))) (i (held-ref st 1)))
+    (and (string? s)
+         (if (fx<? i (held-ref st 3))
+             (begin (held-set! st 1 (fx+ i 1)) (char->integer (string-ref s i)))
+             -1))))
+(register-held-method! "char-array-reader" "read" char-array-reader-held-char)
 ;; How many characters are left, or what a closed one raises.
 (define (char-array-reader-left self)
   (let ((st (jhost-state self)))
@@ -1979,24 +2024,29 @@
 (define-syntax char-writer-own-prints!
   (syntax-rules ()
     ((_ self) (unless (null? (jstream-prints self)) (char-writer-hand-over! self)))))
-;; The piece S into the writer: a character, or what writer-piece-range and
-;; writer-append-text make. S is made before the lock is taken (stream-lock.ss).
-;; HOW is 'unit for write(int), 'array for write(char[], int, int), else 'text.
+;; The piece S into the writer when the buffer has room for it and to spare, else #f
+;; (stream-lock.ss stream-held). To spare, as a piece that fills the buffer is sent on,
+;; and the port of a BufferedWriter holds one character more than its buffer does. Syntax,
+;; as newLine is little more than this.
+(define-syntax char-writer-held-put
+  (syntax-rules ()
+    ((_ self s)
+     (let ((port (held-ref (held-state self) 0)))
+       (and (null? (held-prints self))
+            (not (held-half self))
+            (cond ((char? s) (and (fx>? (textual-port-output-count port) 2) (begin (put-char port s) #t)))
+                  ((string? s) (and (fx>? (textual-port-output-count port) (fx+ (string-length s) 1))
+                                    (begin (put-string port s) #t)))
+                  (else #f)))))))
+;; Any piece S: a character, or what writer-piece-range and writer-append-text make. It is
+;; made before the lock is taken (stream-lock.ss). HOW is 'unit for write(int), 'array for
+;; write(char[], int, int), else 'text.
 (define (char-writer-put! self s how)
-  (char-writer-own-prints! self)
-  (let ((port (char-writer-port self))
-        (count (cond ((string? s) (string-length s)) ((char? s) 1) (else #f))))
-    (if (and count
-             (or (not jolt-mt?) (not (jstream-lock self)))
-             (not (jstream-half self))
-             (not (port-closed? port))
-             (fx<? (fx+ (port-output-index port) count) (or (char-writer-size self) (port-output-size port))))
-        ;; it stays within the buffer, so nothing of the program's runs, and no other
-        ;; thread does
-        (if (char? s) (put-char port s) (put-string port s))
-        (stream-call self #f
-          (let ((port (char-writer-live-port self)) (text (sink-text self (if (char? s) (string s) s))))
-            (char-writer-fill! self port text 0 (string-length text) how))))))
+  (unless (stream-held self (char-writer-held-put self s))
+    (char-writer-own-prints! self)
+    (stream-call self #f
+      (let ((port (char-writer-live-port self)) (text (sink-text self (if (char? s) (string s) s))))
+        (char-writer-fill! self port text 0 (string-length text) how)))))
 ;; COUNT characters of S from START on into SELF's PORT. A BufferedWriter's own buffer
 ;; goes on as the JDK's does: as often as text fills it; when it is full already, for a
 ;; 'unit; and an 'array as long as the buffer or longer goes on whole after it. The port
@@ -2050,7 +2100,10 @@
                     ((self x start end)
                      (char-writer-put! self (writer-append-text self x (list start end)) 'text)
                      self)))
-   (cons "newLine" (lambda (self) (char-writer-put! self #\newline 'text) jolt-nil))
+   (cons "newLine" (lambda (self)
+                     (or (stream-held self (char-writer-held-put self #\newline))
+                         (char-writer-put! self #\newline 'text))
+                     jolt-nil))
    (cons "flush" (lambda (self)
                    (char-writer-own-prints! self)
                    (flush-output-port (char-writer-live-port self))

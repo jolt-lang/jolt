@@ -10840,6 +10840,7 @@
   ;; close read on (review of the pull request, 2026-09-16).
   {:suite "java.util.zip / DeflaterInputStream" :label "read(byte[]) after a close the wrapped stream refused, with a given Deflater" :expected "[\"java.io.IOException\" \"Stream closed\"]" :actual "(let [s (let [b (java.io.ByteArrayInputStream. (byte-array (map int (.getBytes \"hello hello hello\" \"UTF-8\")))) inner (proxy [java.io.InputStream] [] (read ([] (.read b)) ([buf off len] (.read b buf off len))) (close [] (throw (java.io.IOException. \"close failed\"))))] (java.util.zip.DeflaterInputStream. inner (java.util.zip.Deflater.)))] (try (.close s) (catch java.io.IOException e nil)) (try (.read s (byte-array 32)) (catch Throwable t [(.getName (class t)) (.getMessage t)])))" :portability :jvm}
   {:suite "java.util.zip / DeflaterInputStream" :label "read(byte[]) after a close the wrapped stream refused, with the stream's own Deflater" :expected "[\"java.io.IOException\" \"Stream closed\"]" :actual "(let [s (let [b (java.io.ByteArrayInputStream. (byte-array (map int (.getBytes \"hello hello hello\" \"UTF-8\")))) inner (proxy [java.io.InputStream] [] (read ([] (.read b)) ([buf off len] (.read b buf off len))) (close [] (throw (java.io.IOException. \"close failed\"))))] (java.util.zip.DeflaterInputStream. inner))] (try (.close s) (catch java.io.IOException e nil)) (try (.read s (byte-array 32)) (catch Throwable t [(.getName (class t)) (.getMessage t)])))" :portability :jvm}
+  {:suite "java.util.zip / DeflaterInputStream" :label "read() after a close the wrapped stream refused, when a stream over it has read ahead" :expected "[\"java.io.IOException\" \"Stream closed\"]" :actual "(let [b (java.io.ByteArrayInputStream. (byte-array (map #(unchecked-byte (mod (* % %) 251)) (range 20000)))) inner (proxy [java.io.InputStream] [] (read ([] (.read b)) ([buf off len] (.read b buf off len))) (close [] (throw (java.io.IOException. \"close failed\")))) s (java.util.zip.DeflaterInputStream. inner)] (.readByte (java.io.DataInputStream. s)) (try (.close s) (catch java.io.IOException e nil)) (try (.read s) (catch Throwable t [(.getName (class t)) (.getMessage t)])))" :portability :jvm}
   {:suite "java.util.zip / InflaterInputStream" :label "read(byte[]) after a close the wrapped stream refused" :expected "[\"java.lang.NullPointerException\" \"Inflater has been closed\"]" :actual "(let [s (let [b (java.io.ByteArrayInputStream. (byte-array [120 -100 75 -54 73 -52 72 -126 98 0 31 2 4 -58])) inner (proxy [java.io.InputStream] [] (read ([] (.read b)) ([buf off len] (.read b buf off len))) (close [] (throw (java.io.IOException. \"close failed\"))))] (java.util.zip.InflaterInputStream. inner))] (try (.close s) (catch java.io.IOException e nil)) (try (.read s (byte-array 32)) (catch Throwable t [(.getName (class t)) (.getMessage t)])))" :portability :jvm}
   {:suite "java.util.zip / GZIPInputStream" :label "read(byte[]) after a close the wrapped stream refused" :expected "[\"java.lang.NullPointerException\" \"Inflater has been closed\"]" :actual "(let [s (let [b (java.io.ByteArrayInputStream. (byte-array (let [o (java.io.ByteArrayOutputStream.)] (with-open [g (java.util.zip.GZIPOutputStream. o)] (.write g (.getBytes \"hello hello\" \"UTF-8\"))) (vec (.toByteArray o))))) inner (proxy [java.io.InputStream] [] (read ([] (.read b)) ([buf off len] (.read b buf off len))) (close [] (throw (java.io.IOException. \"close failed\"))))] (java.util.zip.GZIPInputStream. inner))] (try (.close s) (catch java.io.IOException e nil)) (try (.read s (byte-array 32)) (catch Throwable t [(.getName (class t)) (.getMessage t)])))" :portability :jvm}
   ;; java.util.zip.DeflaterOutputStream (host/chez/java/zip-out-streams.ss): JDK 21
@@ -12905,6 +12906,82 @@
                   :decoder (chars? (InputStreamReader. (FileInputStream. f)))}]
       (.delete f)
       answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "threads that read and push back, or write, a character at a time lose and repeat nothing"
+   :expected "{:pushback true, :writer true, :byte-stream true}"
+   :actual "(do (import '(java.io BufferedOutputStream BufferedWriter ByteArrayOutputStream PushbackReader StringReader StringWriter))
+    (let [text (apply str (map #(char (+ 97 (mod % 26))) (range 20000)))
+          by-four (fn [f] (mapv deref (doall (for [t (range 4)] (future (f t))))))
+          r (PushbackReader. (StringReader. text) 8)
+          sw (StringWriter.)
+          w (BufferedWriter. sw 16)
+          bo (ByteArrayOutputStream.)
+          o (BufferedOutputStream. bo 16)
+          want (frequencies (mapcat #(repeat 3000 %) \"abcd\"))]
+      {:pushback (= (frequencies text)
+                    (frequencies (mapcat #(map char %)
+                                         (by-four (fn [_] ; puts back every one it reads, and takes what is there then
+                                                    (loop [seen []]
+                                                      (let [c (.read r)]
+                                                        (if (neg? c)
+                                                          seen
+                                                          (do (.unread r (int c))
+                                                              (let [d (.read r)]
+                                                                (recur (if (neg? d) seen (conj seen d)))))))))))))
+       :writer (do (by-four (fn [t] (dotimes [_ 1000] (.write w (int (+ 97 t))) (.append w (char (+ 97 t))) (.write w (str (char (+ 97 t)))) (.newLine w))))
+                   (.close w)
+                   (= (frequencies (str sw)) (assoc want \\newline 4000)))
+       :byte-stream (do (by-four (fn [t] (dotimes [_ 3000] (.write o (int (+ 97 t))))))
+                        (.close o)
+                        (= (frequencies (str bo)) want))}))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a call that throws leaves the stream to the next thread"
+   :expected "{:read [\"once\" 97], :line [\"once\" \"aa\"], :pushback [\"once\" 97], :overflow [\"Pushback buffer overflow\" \"Pushback buffer overflow\"], :bytes [\"once\" 97], :write [\"once\" nil], :write-bytes [\"once\" nil], :closed [\"Stream closed\" \"Stream closed\"], :closed-line [\"Stream closed\" \"Stream closed\"]}"
+   :actual "(do (import '(java.io BufferedInputStream BufferedOutputStream BufferedReader BufferedWriter IOException InputStream OutputStream
+                      PushbackReader Reader StringReader Writer))
+    (let [_ @(future 1)
+          once (fn [] (let [n (atom 0)] #(when (= 1 (swap! n inc)) (throw (IOException. \"once\")))))
+          msg (fn [f] (try (f) (catch Exception e (ex-message e))))
+          here-then-there (fn [f] [(msg f) (deref (future (msg f)) 8000 :stuck)])
+          reader #(let [fail (once) left (atom 2)]
+                    (proxy [Reader] []
+                      (read ([] (fail) 97)
+                            ([buf off len]
+                             (fail)
+                             (if (neg? (swap! left dec)) -1 (do (aset ^chars buf (int off) \\a) 1))))
+                      (close [])))
+          in (let [fail (once)]
+               (proxy [InputStream] []
+                 (read ([] (fail) 97) ([buf off len] (fail) (aset ^bytes buf (int off) (byte 97)) 1))))
+          w (let [fail (once)] (proxy [Writer] [] (write ([x] (fail)) ([x off len] (fail))) (flush []) (close [])))
+          o (let [fail (once)] (proxy [OutputStream] [] (write ([x] (fail)) ([x off len] (fail)))))
+          full (doto (PushbackReader. (StringReader. \"ab\")) (.unread (int \\x)))
+          closed (doto (BufferedReader. (StringReader. \"ab\")) (.close))]
+      {:read (let [r (BufferedReader. (reader))] (here-then-there #(.read r)))
+       :line (let [r (BufferedReader. (reader))] (here-then-there #(.readLine r)))
+       :pushback (let [r (PushbackReader. (reader))] (here-then-there #(.read r)))
+       :overflow (here-then-there #(.unread full (int \\y)))
+       :bytes (let [s (BufferedInputStream. in)] (here-then-there #(.read s)))
+       :write (let [b (BufferedWriter. w 2)] (here-then-there #(.write b \"abcdefgh\")))
+       :write-bytes (let [b (BufferedOutputStream. o 2)] (here-then-there #(.write b (byte-array 8))))
+       :closed (here-then-there #(.read closed))
+       :closed-line (here-then-there #(.readLine closed))}))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a line of any length is one line, with one thread and with several"
+   :expected "true"
+   :actual "(do (import '(java.io BufferedReader ByteArrayInputStream InputStreamReader PushbackReader StringReader))
+    (let [lengths [0 1 8191 8192 65535 65536 65537 70000]
+          text (apply str (mapcat (fn [n end] [(apply str (repeat n \\a)) end]) lengths (cycle [\"\\n\" \"\\r\\n\" \"\\r\"])))
+          bytes-reader #(InputStreamReader. (ByteArrayInputStream. (.getBytes ^String text \"UTF-8\")) \"UTF-8\")
+          sizes (fn [^BufferedReader r] (mapv count (take-while some? (repeatedly #(.readLine r)))))
+          all (fn [] [(sizes (BufferedReader. (StringReader. text)))
+                      (sizes (BufferedReader. (bytes-reader)))
+                      (sizes (BufferedReader. (bytes-reader) 16))
+                      (sizes (BufferedReader. (PushbackReader. (StringReader. text))))])
+          alone (all)
+          _ @(future 1)
+          beside (all)]
+      (= [lengths] (distinct (concat alone beside)))))"
    :portability :jvm}
   {:suite "io / a stream several threads use" :label "print, pr and println to one writer from several threads lose and repeat nothing"
    :expected "[true true]"

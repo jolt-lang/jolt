@@ -6207,6 +6207,29 @@
           _ (.close w)]
       (= (frequencies (for [t (range 6) k (range 40)] (piece t k)))
          (frequencies (.split (str sb) \"\\n\")))))"}
+ {:suite "io / a stream several threads use" :label "go blocks that read and push back, or write, a character at a time lose and repeat nothing"
+   :expected "[true true]"
+   :expr "(do (require '[clojure.core.async :as a])
+    (import '(java.io BufferedWriter PushbackReader StringReader StringWriter))
+    (let [text (apply str (map #(char (+ 97 (mod % 26))) (range 20000)))
+          by-six (fn [f] (mapv a/<!! (doall (for [t (range 6)] (a/go (f t))))))
+          r (PushbackReader. (StringReader. text) 8)
+          sw (StringWriter.)
+          w (BufferedWriter. sw 16)]
+      [(= (frequencies text)
+          (frequencies (mapcat #(map char %)
+                               (by-six (fn [_]
+                                         (loop [seen []]
+                                           (let [c (.read r)]
+                                             (if (neg? c)
+                                               seen
+                                               (do (.unread r (int c))
+                                                   (let [d (.read r)]
+                                                     (recur (if (neg? d) seen (conj seen d)))))))))))))
+       (do (by-six (fn [t] (dotimes [_ 1000] (.write w (int (+ 97 t))) (.append w (char (+ 97 t))) (.newLine w))))
+           (.close w)
+           (= (frequencies (str sw))
+              (assoc (frequencies (mapcat #(repeat 2000 %) \"abcdef\")) \\newline 6000)))]))"}
   ;; load-file: this suite has the loader, the corpus does not
   {:suite "reader / errors over a line-numbering reader" :label "a reader conditional short of a form in a file names its line" :expected "\"read-cond starting on line 3 requires an even number of forms\"" :expr "(let [f (java.io.File/createTempFile \"rcl\" \".cljc\")] (try (spit f \"\\n\\n#?(:clj)\") (load-file (str f)) (catch Throwable e (loop [e e] (if-let [c (ex-cause e)] (recur c) (ex-message e)))) (finally (.delete f))))"}
   {:suite "reader / errors over a line-numbering reader" :label "an unclosed list in a file names the line it started on" :expected "\"EOF while reading, starting at line 3\"" :expr "(let [f (java.io.File/createTempFile \"rcl\" \".clj\")] (try (spit f \"\\n\\n(+ 1\\n\") (load-file (str f)) (catch Throwable e (loop [e e] (if-let [c (ex-cause e)] (recur c) (ex-message e)))) (finally (.delete f))))"}

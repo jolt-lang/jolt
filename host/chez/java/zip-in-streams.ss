@@ -162,12 +162,14 @@
 
 ;; close(): lines 126-139. The Deflater ends only if the stream made it. The
 ;; JDK clears the stream in a finally, so it is closed even when the wrapped
-;; close throws. EXTRA marks the stream closed before the wrapped close runs, and
-;; the throw goes to whatever closed the port: close, slurp or a reader. The port
-;; stays open when the throw leaves this, so the next use closes it quietly
-;; (zin-live-port).
+;; close throws. EXTRA, the stream's port while it is open, marks it closed before the
+;; wrapped close runs, and the throw goes to whatever closed the port: close, slurp or a
+;; reader. The port stays open when the throw leaves this, so it is emptied, for a read()
+;; of what it holds (io-streams.ss in-stream-held-byte), and the next use closes it
+;; quietly (zin-live-port).
 (define (zin-deflate-close z)
   (unless (eq? (zin-extra z) 'closed)
+    (set-port-input-size! (zin-extra z) 0)
     (zin-extra-set! z 'closed)
     (when (zin-owned z) (deflater-end! (zin-codec z)))
     (record-method-dispatch (zin-inner z) "close" jolt-nil)))
@@ -188,9 +190,11 @@
     (when (jolt-nil? in) (zip-throw "java.lang.NullPointerException" "Null input"))
     (when (jolt-nil? def) (zip-throw "java.lang.NullPointerException" "Null deflater"))
     (when (< size 1) (zip-throw "java.lang.IllegalArgumentException" "Buffer size < 1"))
-    (make-zin-stream
-     (make-zin "java.util.zip.DeflaterInputStream" in def owned (na-byte-array size) 0 #f
-               zin-deflate-read zin-deflate-available zin-deflate-close #f))))
+    (let* ((z (make-zin "java.util.zip.DeflaterInputStream" in def owned (na-byte-array size) 0 #f
+                        zin-deflate-read zin-deflate-available zin-deflate-close #f))
+           (self (make-zin-stream z)))
+      (zin-extra-set! z (in-stream-port self))
+      self)))
 
 ;; --- in-stream methods for these streams ------------------------------------
 ;; Each override answers for a zip stream and hands any other in-stream to the

@@ -17,6 +17,9 @@
 %             that is not the fast one (Object.wait, a dead fiber's monitor,
 %             a weak CAS that failed spuriously) takes the slow exit
 %   exitslow  (bk held) free the word, signal ONE waiter (any), release bk
+%   quick     monitor-quick (host/chez/locks.ss): CAS free -> tok, which names no
+%             context, one short stretch of work, CAS tok -> free; where either
+%             fails it is the ordinary enter or the slow exit
 %
 % There are no spurious wakeups, so a lost wakeup shows up as a context stuck in
 % `waiting` rather than being rescued by a retry. A weak CAS that fails spuriously
@@ -26,11 +29,13 @@
 % every waiter is covered by the contended mark or a pending signal,
 % only a context on its way out ever holds a word it is not running under, and
 % (with two contexts) each context can always get back into the critical section.
-% Two mutants must be caught (a model that passes its mutant proves nothing): one
-% frees a CONTENDED word on the fast exit, the other claims a free word unmarked
-% while others still wait, so no later exit signals them.
+% Three mutants must be caught (a model that passes its mutant proves nothing): one
+% frees a CONTENDED word on the fast exit, one does so at the end of a quick section,
+% and one claims a free word unmarked while others still wait, so no later exit
+% signals them.
 
 :- dynamic mutant/0.
+:- dynamic mutant_quick/0.
 :- dynamic mutant_claim/0.
 :- dynamic nthreads/1.
 
@@ -55,6 +60,10 @@ step(S, T, S2) :- pc(S,T,crit), S = s(own(T),M,C,Ps), setpc(s(free,M,C,Ps), T, i
 step(S, T, S2) :- pc(S,T,crit), S = s(cont(T),M,C,Ps), mutant, setpc(s(free,M,C,Ps), T, idle, S2).
 step(S, T, S2) :- pc(S,T,crit), S = s(cont(T),_,_,_), \+ mutant, setpc(S, T, exitlock, S2).
 step(S, T, S2) :- pc(S,T,crit), S = s(own(T),_,_,_), setpc(S, T, exitlock, S2).
+step(S, T, S2) :- pc(S,T,idle), S = s(free,M,C,Ps), setpc(s(own(tok),M,C,Ps), T, quick, S2).
+step(S, T, S2) :- pc(S,T,quick), S = s(own(tok),M,C,Ps), setpc(s(free,M,C,Ps), T, idle, S2).
+step(S, T, S2) :- pc(S,T,quick), S = s(cont(tok),M,C,Ps), mutant_quick, setpc(s(free,M,C,Ps), T, idle, S2).
+step(S, T, S2) :- pc(S,T,quick), S = s(W,_,_,_), ( W = own(_) -> true ; \+ mutant_quick ), setpc(S, T, exitlock, S2).
 step(S, T, S2) :- pc(S,T,exitlock), S = s(W,none,C,Ps), setpc(s(W,T,C,Ps), T, exitslow, S2).
 step(S, T, S2) :- pc(S,T,exitslow), S = s(_,T,[],Ps), setpc(s(free,none,[],Ps), T, idle, S2).
 step(S, T, S2) :- pc(S,T,exitslow), S = s(_,T,C,Ps), C \== [], member(X, C), ord_del_element(C, X, C1),
@@ -80,7 +89,8 @@ closure(R, Good, Final) :-
     sort(N0, New),
     ( New == [] -> Final = Good ; ord_union(Good, New, G2), closure(R, G2, Final) ).
 
-in_crit(S, T) :- threads(Ts), member(T, Ts), pc(S, T, crit).
+in_crit(S, T) :- threads(Ts), member(T, Ts), pc(S, T, P), memberchk(P, [crit, quick]).
+exiting(S, tok) :- !, threads(Ts), member(T, Ts), pc(S, T, P), memberchk(P, [quick, exitlock, exitslow]), !.
 exiting(S, X) :- pc(S, X, P), memberchk(P, [crit, acquired, exitlock, exitslow]).
 
 mutex_violation(R) :- member(S, R), in_crit(S, A), in_crit(S, B), A < B.
@@ -128,6 +138,10 @@ main :-
     ( uncovered_waiter(MR) -> format("  ok   mutant (fast exit frees a contended word) is caught~n")
     ; format("  FAIL mutant was not caught: the model cannot see a lost wakeup~n"), nb_setval(failed, true) ),
     retract(mutant),
+    assertz(mutant_quick), reachable(QR),
+    ( uncovered_waiter(QR) -> format("  ok   mutant (a quick section frees a contended word) is caught~n")
+    ; format("  FAIL quick mutant was not caught~n"), nb_setval(failed, true) ),
+    retract(mutant_quick),
     assertz(mutant_claim), reachable(CR),
     ( uncovered_waiter(CR) -> format("  ok   mutant (slow claim leaves the word unmarked) is caught~n")
     ; format("  FAIL claim mutant was not caught~n"), nb_setval(failed, true) ),

@@ -584,11 +584,11 @@
 (define (string->line-stream s) (make-stream 'ref (list->cseq (string-lines s))))
 ;; BufferedReader.lines: a line is read when the stream is asked for it, as a program may
 ;; read on where the stream stopped. (HELD rdr) is the next line when the reader has all
-;; of it already, else #f. So only (NEXT rdr), the line or #f at the end, can fail, and an
-;; IOException is UncheckedIOException then (nio-file.ss).
+;; of it already, else #f (stream-lock.ss stream-held). So only (NEXT rdr), the line or #f
+;; at the end, can fail, and an IOException is UncheckedIOException then (nio-file.ss).
 (define (reader-line-stream rdr held next)
   (define (more)
-    (let ((line (or (stream-call rdr #f (held rdr))
+    (let ((line (or (stream-held rdr (held rdr))
                     (unchecked-io (lambda () (stream-call rdr #f (next rdr)))))))
       (if line (cseq-lazy line more) jolt-nil)))
   (make-stream 'ref (st-lazy more)))

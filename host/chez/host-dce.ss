@@ -171,7 +171,8 @@
 ;; a computed tag — its callers spell the tag). alias-/derive-host-methods! read
 ;; their parent's table at boot and fail without it, so their strings count too.
 (define hdce-tag-heads
-  '(register-host-methods! alias-host-methods! derive-host-methods! guard-stream-methods!))
+  '(register-host-methods! alias-host-methods! derive-host-methods! guard-stream-methods!
+    register-held-method!))
 (define hdce-tag-syms
   '(make-jhost make-jstream host-method-ref host-method-behind host-method-entries host-methods-tbl
     host-methods-parent alias-host-methods! derive-host-methods!))

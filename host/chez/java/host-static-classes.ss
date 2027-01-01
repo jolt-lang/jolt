@@ -1337,7 +1337,9 @@
 (define (pwo-text self) (strings-append (reverse (unbox (pwo-buf self)))))
 (define (pwo-add! self s)
   (unless (fx=? (string-length s) 0)
-    (stream-call self #t (set-box! (pwo-buf self) (cons s (unbox (pwo-buf self)))))))
+    (stream-call self (pwo-put! self s) (pwo-put! self s))))
+(define (pwo-put! self s)
+  (let ((b (pwo-buf self))) (set-box! b (cons s (unbox b))) #t))
 (define (pwo-flush! self)
   (let ((b (pwo-buf self)) (ff (pwo-flush-fn self)))
     (unless (or (pwo-closed? self) (null? (unbox b)))
@@ -2919,18 +2921,33 @@
 ;; The next line, or #f at the end.
 (define (string-reader-line self)
   (let* ((s (sr-s self)) (p (sr-pos self)) (len (string-length s)))
-    (and (< p len)
-         (let ((stop (line-end-in s p len)))
-           (sr-pos! self (cond ((not stop) len) ((crlf-at? s stop) (+ stop 2)) (else (+ stop 1))))
-           (substring s p (or stop len))))))
+    (and (< p len) (string-reader-line-to self s p (or (line-end-in s p len) len)))))
+;; The line from P to STOP, where its terminator or the end of S is.
+(define (string-reader-line-to self s p stop)
+  (sr-pos! self (cond ((fx=? stop (string-length s)) stop) ((crlf-at? s stop) (fx+ stop 2)) (else (fx+ stop 1))))
+  (substring s p stop))
+;; read(), but for a closed reader's, which is #f (stream-lock.ss stream-held)
+(define (string-reader-held-char self)
+  (let* ((st (held-state self)) (s (held-ref st 0)) (p (held-ref st 1)))
+    (and s
+         (if (fx<? p (string-length s))
+             (begin (held-set! st 1 (fx+ p 1)) (char->integer (string-ref s p)))
+             -1))))
+(register-held-method! "string-reader" "read" string-reader-held-char)
+;; readLine(), when the line has a terminator and is no longer than is looked for under a
+;; held lock, else #f
+(define (string-reader-held-line self)
+  (let* ((st (held-state self)) (s (held-ref st 0)) (p (held-ref st 1)))
+    (and s
+         (let ((stop (line-end-in s p (fxmin (string-length s) (fx+ p held-line-length)))))
+           (and stop (string-reader-line-to self s p stop))))))
+(register-held-method! "string-reader" "readLine" string-reader-held-line)
 (register-host-methods! "string-reader"
   (list (cons "read" (with-charbuffer-read (lambda (self . rest)
                        (let ((s (sr-s self)) (p (sr-pos self)))
                          (cond
                            ;; .read() -> one char code, -1 at EOF
-                           ((null? rest)
-                            (if (>= p (string-length s)) -1
-                                (begin (sr-pos! self (+ p 1)) (->num (char->integer (string-ref s p))))))
+                           ((null? rest) (string-reader-held-char self))
                            ;; .read(cbuf, off, len) -> fill cbuf, return count or -1 at EOF
                            (else
                             (let-values (((cbuf off len) (reader-read-buf-args rest)))
@@ -2974,10 +2991,7 @@
         ;; enormous line.
         (cons "readLine" (lambda (self) (or (string-reader-line self) jolt-nil)))
         ;; lines: BufferedReader over jolt's own readers IS the wrapped reader
-        (cons "lines" (lambda (self)
-                        (reader-line-stream self
-                          (lambda (self) (and (vector-ref (jhost-state self) 0) (string-reader-line self)))
-                          string-reader-line)))
+        (cons "lines" (lambda (self) (reader-line-stream self string-reader-held-line string-reader-line)))
         (cons "ready" (lambda (self) (sr-s self) #t))
         (cons "close" (lambda (self) (vector-set! (jhost-state self) 0 #f) jolt-nil))))
 
@@ -3025,8 +3039,6 @@
 (define (pbr-open! st)
   (when (and (fx>? (vector-length st) 11) (vector-ref st 11))
     (throw-jvm 'java.io.IOException "Stream closed")))
-;; Can a read be answered from what was pushed back (stream-lock.ss)?
-(define (pushback-reader-holds-char? self) (pair? (vector-ref (jhost-state self) 1)))
 ;; Room for N more characters above what is pushed back, or the JDK's IOException.
 (define (pbr-room! st n)
   (when (fx>? (vector-length st) 11)
@@ -3111,18 +3123,75 @@
        (let ((line? (eq? (vector-ref st 5) 'line)))
          (vector-set! st 5 #f)
          (if (and raw? (not line?)) c (pbr-next st raw?))))
-      (else
-       (vector-set! st 5 (eqv? n 13))
-       (cond
-         ((or (eqv? n 13) (eqv? n 10))
-          (vector-set! st 3 (+ 1 (vector-ref st 3)))
-          (vector-set! st 9 #f)
-          (if raw? c (->num 10)))
-         ((or (jolt-nil? c) (and n (< n 0)))
-          ;; a bulk read ends the line only when it has nothing else to answer
-          (unless raw? (pbr-end-line! st))
-          c)
-         (else (vector-set! st 9 #t) c))))))
+      (else (pbr-count-line! st c n raw?)))))
+;; C, which the wrapped reader answered and whose number is N, as it is handed out.
+(define (pbr-count-line! st c n raw?)
+  (vector-set! st 5 (eqv? n 13))
+  (cond
+    ((or (eqv? n 13) (eqv? n 10))
+     (vector-set! st 3 (+ 1 (vector-ref st 3)))
+     (vector-set! st 9 #f)
+     (if raw? c (->num 10)))
+    ((or (jolt-nil? c) (and n (< n 0)))
+     ;; a bulk read ends the line only when it has nothing else to answer
+     (unless raw? (pbr-end-line! st))
+     c)
+    (else (vector-set! st 9 #t) c)))
+;; What read() of C does to the column and the line start. LINE-START?: C is a line feed
+;; or the end of the input.
+(define (pbr-count-column! st line-start?)
+  (held-set! st 7 (held-ref st 6))
+  (held-set! st 6 line-start?)
+  (held-set! st 4 (if line-start? 1 (+ 1 (held-ref st 4)))))
+;; unread of the unit U, and the same back.
+(define (pbr-push-unit! st u)
+  (vector-set! st 4 (- (vector-ref st 4) 1))
+  (vector-set! st 1 (cons u (vector-ref st 1)))
+  (vector-set! st 6 (vector-ref st 7)))
+
+;; read(), when what it answers is pushed back or held by the wrapped reader, else #f
+;; (stream-lock.ss stream-held). So is unread(int | char) with room for one more. A
+;; capture, and the \n that may follow a \r, are left to the methods.
+(define (pushback-reader-held-char self)
+  (let* ((st (held-state self)) (pushed (held-ref st 1)))
+    (and (if (null? pushed) (jstream? (held-ref st 0)) (fixnum? (car pushed)))
+         (pbr-plain? st)
+         (let ((c (if (null? pushed)
+                      (pbr-held-unit st)
+                      (begin (held-set! st 1 (cdr pushed)) (car pushed)))))
+           (and c
+                (begin (pbr-count-column! st (or (fx=? c 10) (fx=? c -1)))
+                       c))))))
+(define (pushback-reader-held-unread self ch)
+  (let ((st (held-state self)))
+    (and (pbr-plain? st)
+         (or (fixnum? ch) (char? ch))
+         (let room ((n 1) (l (vector-ref st 1)))
+           (if (null? l)
+               (<= n (vector-ref st 10))
+               (and (fx<? n 8) (room (fx+ n 1) (cdr l)))))
+         (begin (pbr-push-unit! st (if (char? ch) (char->integer ch) ch))
+                jolt-nil))))
+(register-held-method! "pushback-reader" "read" pushback-reader-held-char)
+(register-held-method! "pushback-reader" "unread" pushback-reader-held-unread)
+;; Open, and with no capture.
+(define (pbr-plain? st)
+  (and (fx>? (vector-length st) 13) (not (vector-ref st 11)) (not (vector-ref st 13))))
+(define (pbr-held-unit st)
+  (cond ((not (vector-ref st 2)) (reader-held-char (vector-ref st 0)))
+        ((or (vector-ref st 5) (pbr-unbuffered? st)) #f)
+        ((reader-held-char (vector-ref st 0)) => (lambda (c) (pbr-count-line! st c c #f)))
+        (else #f)))
+;; read() of R, which the reader that asks has the lock of, from what R holds, else #f. A
+;; library's own read of it (class-extensions.ss) is called as any method is.
+(define (reader-held-char r)
+  (and (jstream? r)
+       (not (fx=? (caar method-dispatch-arms) arm-priority-user-override))
+       (let ((tag (jhost-tag r)))
+         (cond ((eq? tag string-reader-tag) (string-reader-held-char r))
+               ((eq? tag reader-adapter-tag) (ra-held-char r))
+               ((eq? tag char-reader-tag) (char-reader-held-char r))
+               (else #f)))))
 ;; Every java.io.Reader has close(), so the JVM's PushbackReader.close can call
 ;; in.close() unconditionally. jolt can be handed something a JVM PushbackReader
 ;; could not, a program's reify with a read and no close at all, and dispatching one at
@@ -3178,40 +3247,33 @@
                    (loop (+ i 1)))))
             (else (->num (+ i (jnum->exact (record-method-dispatch (vector-ref st 0) "skip"
                                              (jolt-vector (->num (- n i))))))))))))
+(define (pbr-read self)
+  (let* ((st (held-state self)) (len (vector-length st)) (pushed (held-ref st 1)))
+    (when (and (fx>? len 11) (held-ref st 11)) (pbr-open! st))
+    (let* ((c (cond
+                ((pair? pushed) (held-set! st 1 (cdr pushed)) (car pushed))
+                ((held-ref st 2) (pbr-next st #f))
+                (else (read-unit (held-ref st 0)))))
+           (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
+      (pbr-count-column! st (or (eqv? n 10) (eqv? n -1) (jolt-nil? c)))
+      (when (and (fx>? len 13) (held-ref st 13) n (>= n 0))
+        (pbr-capture! st (cons (integer->char n) (pbr-capture st))))
+      c)))
+;; .read(cbuf, off, len) -> what is pushed back, and then, with room left, one bulk read of
+;; the wrapped reader. Count, or -1 at immediate EOF.
+(define (pbr-read-array self args)
+  (let ((st (jhost-state self)))
+    (pbr-open! st)
+    (let*-values (((cbuf off len) (reader-read-buf-args args))
+                  ((pushed) (pbr-read-pushed! st cbuf off len)))
+      (if (>= pushed len)
+          (->num pushed)
+          (let ((n ((if (vector-ref st 2) pbr-read-lines! pbr-read-inner!)
+                    st cbuf (+ off pushed) (- len pushed))))
+            (->num (cond ((>= n 0) (+ pushed n)) ((= pushed 0) -1) (else pushed))))))))
 (register-host-methods! "pushback-reader"
-  (list (cons "read"
-          (with-charbuffer-read
-          (lambda (self . rest)
-            (define (read1)
-              (let* ((st (jhost-state self)) (pushed (vector-ref st 1))
-                     (c (cond
-                          ((pair? pushed) (vector-set! st 1 (cdr pushed)) (car pushed))
-                          ((vector-ref st 2) (pbr-next st #f))
-                          (else (read-unit (vector-ref st 0)))))
-                     (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
-                (vector-set! st 7 (vector-ref st 6))
-                (cond ((or (eqv? n 10) (eqv? n -1) (jolt-nil? c))
-                       (vector-set! st 6 #t)
-                       (vector-set! st 4 1))
-                      (else
-                       (vector-set! st 6 #f)
-                       (vector-set! st 4 (+ 1 (vector-ref st 4)))))
-                (when (and n (>= n 0) (pbr-capture st))
-                  (pbr-capture! st (cons (integer->char n) (pbr-capture st))))
-                c))
-            (pbr-open! (jhost-state self))
-            (if (null? rest)
-                (read1)
-                ;; .read(cbuf, off, len) -> what is pushed back, and then, with room
-                ;; left, one bulk read of the wrapped reader. Count, or -1 at
-                ;; immediate EOF.
-                (let-values (((cbuf off len) (reader-read-buf-args rest)))
-                  (let* ((st (jhost-state self)) (pushed (pbr-read-pushed! st cbuf off len)))
-                    (if (>= pushed len)
-                        (->num pushed)
-                        (let ((n ((if (vector-ref st 2) pbr-read-lines! pbr-read-inner!)
-                                  st cbuf (+ off pushed) (- len pushed))))
-                          (->num (cond ((>= n 0) (+ pushed n)) ((= pushed 0) -1) (else pushed)))))))))))
+  (list (cons "read" (with-charbuffer-read
+                       (case-lambda ((self) (pbr-read self)) ((self . args) (pbr-read-array self args)))))
         (cons "markSupported" (lambda (self) #f))
         (cons "mark" (lambda (self limit) (pbr-no-mark)))
         (cons "reset" (lambda (self) (pbr-no-mark)))
@@ -3238,9 +3300,7 @@
                 ;; PushbackReader's and leave them)
                 (else
                  (pbr-room! st 1)
-                 (vector-set! st 4 (- (vector-ref st 4) 1))
-                 (vector-set! st 1 (cons (if (number? ch) ch (->num (char->cp ch))) (vector-ref st 1)))
-                 (vector-set! st 6 (vector-ref st 7))
+                 (pbr-push-unit! st (if (number? ch) ch (->num (char->cp ch))))
                  (let ((cs (pbr-capture st)))
                    (cond ((pair? cs) (pbr-capture! st (cdr cs)))
                          (cs (throw-jvm 'StringIndexOutOfBoundsException

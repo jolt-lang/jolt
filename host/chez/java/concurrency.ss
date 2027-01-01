@@ -1639,24 +1639,24 @@
 ;; #(bk owner count cv fibers box wcv waiters)
 ;;   bk     the bookkeeping mutex — held across a decision, never across a body
 ;;   owner  the OWNER WORD: the FIBER when a fiber holds it, else the thread's
-;;          interrupt box (current-interrupt-box), or #f when free — or that
-;;          identity wrapped in a monitor-contended record once some contender is
-;;          waiting for it. The
+;;          interrupt box (current-interrupt-box), or #f when free, or #t while a
+;;          monitor-quick (locks.ss) has it — or what it was wrapped in a
+;;          monitor-contended record once some contender is waiting for it. The
 ;;          uncontended enter and exit are one compare-and-swap on this word and
 ;;          never take bk; see "the owner word" below
 ;;   count  reentrancy depth for the owner
 ;;   cv     thread waiters; condition-wait releases bk atomically with blocking
 ;;   fibers parked fiber waiters, resumed by the release
-;;   box    the interrupt box of the OS thread the owner took it on — the THREAD
-;;          identity (current-os-thread-box, not the fiber's own box), which is
-;;          what monitor-owner? needs when the owner is a fiber
+;;   box    for an owner that is a fiber, the interrupt box of the OS thread it took
+;;          it on — the THREAD identity (current-os-thread-box, not the fiber's own
+;;          box), which is what monitor-owner? needs then
 ;;   wcv    the WAIT SET's condition — Object.wait/notify, not monitor entry
 ;;   waiters the wait set itself, FIFO. The last two are the condition-variable
 ;;          half and are documented at monitor-object-wait! below; every monitor
 ;;          carries them, but a monitor nobody waits on never touches them.
 (define monitor-i-bk 0)
-(define monitor-i-owner 1)
-(define monitor-i-count 2)
+(define monitor-i-owner (monitor-word-slot))   ; locks.ss, whose monitor-quick takes it too
+(define monitor-i-count (monitor-count-slot))
 (define monitor-i-cv 3)
 (define monitor-i-fibers 4)
 (define monitor-i-box 5)
@@ -1690,6 +1690,10 @@
 ;; releases it; no store-load fence is needed, because both sides agree through
 ;; one CAS'd location.
 ;;
+;; monitor-quick (locks.ss) takes the word for #t, which is no context: what runs under it
+;; cannot ask who the owner is, nor enter again. It waits for nobody: a word that is taken
+;; sends its caller to the ordinary enter.
+;;
 ;; Model-checked in tools/monitor-model.pl (`make monitormodel`; every interleaving
 ;; of three contexts, no spurious wakeups so a lost one cannot be rescued by a
 ;; retry): mutual exclusion, no deadlock, every waiter can leave its wait and is
@@ -1708,16 +1712,19 @@
 (define-record-type monitor-contended (fields id) (nongenerative jolt-monitor-contended-v1))
 (define (monitor-word-id w) (if (monitor-contended? w) (monitor-contended-id w) w))
 (define (monitor-owner-id m) (monitor-word-id (vector-ref m monitor-i-owner)))
-;; Take a free word for me: CAS #f -> me, then the owner's own fields.
-(define (monitor-claim! m me) (monitor-claim-as! m me))
-;; WORD is me, or me wrapped in monitor-contended (monitor-claim-slow!).
-(define (monitor-claim-as! m word)
-  (and (vector-cas! m monitor-i-owner #f word)
-       (begin
-         (memory-order-acquire)
-         (vector-set! m monitor-i-box (current-os-thread-box))
-         (vector-set! m monitor-i-count 1)
-         #t)))
+;; Take a free word: CAS #f -> WORD, then the owner's own fields. WORD is the context that
+;; takes it, or that context in a monitor-contended (monitor-claim-slow!). Its thread is
+;; noted for a fiber alone: any other context is its thread's box. Syntax, as the
+;; uncontended enter is little more than this.
+(define-syntax monitor-claim!
+  (syntax-rules ()
+    ((_ m word)
+     (and (sa-uvector-cas! m (monitor-word-slot) #f word)
+          (begin
+            (memory-order-acquire)
+            (unless (eq? (virtual-register 0) 0) (vector-set! m monitor-i-box (current-os-thread-box)))
+            (sa-uvector-set! m (monitor-count-slot) 1)
+            #t)))))
 ;; THE RELEASE SIGNALS ONE THREAD (jolt#1654), so the duty to wake the next one
 ;; travels with the monitor: a slow claim made while other contenders wait takes the
 ;; word already marked contended (monitor-claim-slow!), and that owner's exit then
@@ -1730,9 +1737,8 @@
   (or (fx>? (jolt-cv-threads (vector-ref m monitor-i-cv)) 0)
       (pair? (vector-ref m monitor-i-fibers))))
 (define (monitor-claim-slow! m me)
-  (if (monitor-entry-waiters? m)
-      (monitor-claim-as! m (make-monitor-contended me))
-      (monitor-claim! m me)))
+  (let ((word (if (monitor-entry-waiters? m) (make-monitor-contended me) me)))
+    (monitor-claim! m word)))
 ;; Signal one entry thread once the word is free (bk held). The caller resumes the
 ;; fibers outside bk.
 (define (monitor-wake-entry! m)
@@ -1778,7 +1784,16 @@
 ;; section: two fibers on one carrier share a thread and therefore shared the old
 ;; answer. A fiber is only ever compared and used as a list element here, so nothing
 ;; depends on the record's shape.
-(define (monitor-self) (or (jolt-current-fiber) (current-interrupt-box)))
+;;
+;; Open-coded for the enter and the exit: virtual register 0 is the running fiber, or 0,
+;; and 9 this thread's interrupt box, once it has one (java/host-static-methods.ss).
+(define-syntax monitor-self/i
+  (syntax-rules ()
+    ((_) (let ((f (virtual-register 0)))
+           (if (eq? f 0)
+               (let ((b (virtual-register 9))) (if (box? b) b (current-os-thread-box)))
+               f)))))
+(define (monitor-self) (monitor-self/i))
 
 ;; Does `me` own m? Normally one eq?, and the second arm is not a loosening of it but
 ;; the completion of it.
@@ -1865,7 +1880,7 @@
 ;; it again only to commit.
 (define (monitor-enter-masked! m)
   (jolt-locks-enter!)
-  (let* ((me (monitor-self)) (w (vector-ref m monitor-i-owner)))
+  (let* ((me (monitor-self/i)) (w (sa-uvector-ref m (monitor-word-slot))))
     (cond
       ((and (not w) (monitor-claim! m me)) (void))
       ;; reentrant: the word is mine (a contender may have wrapped it), and the
@@ -1996,14 +2011,16 @@
 ;; and before the IllegalMonitorState throw, which must not leave it raised.
 (define (monitor-exit! m) (monitor-exit* m #f))
 (define (monitor-exit* m masked?)
-  (let* ((me (monitor-self)) (w (vector-ref m monitor-i-owner)) (n (vector-ref m monitor-i-count)))
+  (let* ((me (monitor-self/i))
+         (w (sa-uvector-ref m (monitor-word-slot)))
+         (n (sa-uvector-ref m (monitor-count-slot))))
     (cond
       ;; reentrant exit by the owner: its own count, no word change
-      ((and (eq? (monitor-word-id w) me) (fx>? n 1))
+      ((and (fx>? n 1) (eq? (monitor-word-id w) me))
        (vector-set! m monitor-i-count (fx- n 1)))
       ;; uncontended release: me -> #f. Fails only if a contender marked the word
       ;; since, and then the slow exit wakes it.
-      ((and (eq? w me) (begin (memory-order-release) (vector-cas! m monitor-i-owner me #f)))
+      ((and (eq? w me) (begin (memory-order-release) (sa-uvector-cas! m (monitor-word-slot) me #f)))
        (void))
       (else (monitor-exit-slow! m me masked?)))
     (when masked? (jolt-locks-exit!))))
@@ -2023,51 +2040,45 @@
                  fs)
                '()))))
     (for-each sa-fiber-resume wake)))
+;; The end of a monitor-quick (locks.ss) whose compare-and-swap failed: a contender has
+;; marked the word, or it failed for nothing.
+(define (monitor-quick-exit! m)
+  (vector-set! m monitor-i-count 1)
+  (monitor-exit-slow! m #t #f)
+  (jolt-locks-exit!))
 
-;; The enter happens OUTSIDE the dynamic-wind, and the exit asks whether this is a
-;; real exit. Both halves matter and neither is the obvious spelling.
+;; THUNK under the monitor. A raise and run-interruptible's escape release it through a
+;; winder, which is pushed and popped by hand, as a jolt `finally`'s is (rt.ss
+;; jolt-wind-inline): dynamic-wind takes its body as a closure, and with the flag that one
+;; would need here it cost as much as the enter and the exit together.
 ;;
-;; A before-thunk that entered would re-enter on every resume, because a park escapes
-;; through this wind and the rewind re-runs it — the same trap dyn-with-frame
-;; describes for a binding frame, and the same answer: do it once, outside.
+;; A park is not an exit: the monitor is meant to still be held when the fiber comes back,
+;; which is the entire point of the owner field. So the winder carries the mark of a
+;; `finally` (values.ss jolt-finally-in), and a park takes it off the chain before it
+;; escapes (fibers.ss jolt-park-drop-finallys!); the resume has the whole chain again. The
+;; enter is not the winder's, as a resume would run it once more.
 ;;
-;; A park is not an exit, so the after-thunk must not release: the monitor is meant to
-;; still be held when the fiber comes back, which is the entire point of the field
-;; above. jolt-park-unwinding? is the seam that tells the two apart, and it is the
-;; same one load-namespace* uses to keep its claim across a park. A raise and
-;; run-interruptible's escape are REAL exits and answer #f, so those still release.
-;;
-;; WHAT THIS AFTER-THUNK RESTS ON, and where it is checked. A CHEAP park (java/sm.ss)
-;; never rewinds: it escapes, skips this after-thunk on the jolt-park-unwinding? test,
-;; and comes back through the fiber thunk with the wind gone — so the release would
-;; never run and the monitor would be held for the life of the process, with every later
-;; contender waiting and no error anywhere. The reason that cannot happen is that
-;; `locking` hands its body over as a THUNK and `fn*` is opaque to the CPS pass, so a
-;; park in there falls back to a capture, which rewinds properly.
+;; WHAT THE WINDER RESTS ON, and where it is checked. A CHEAP park (java/sm.ss) never
+;; rewinds: it escapes and comes back through the fiber thunk with the winder gone — so
+;; the release would never run and the monitor would be held for the life of the process,
+;; with every later contender waiting and no error anywhere. The reason that cannot happen
+;; is that `locking` hands its body over as a THUNK and `fn*` is opaque to the CPS pass, so
+;; a park in there falls back to a capture, which rewinds properly.
 ;;
 ;; It is the same thing parameterize and binding rely on and sm.ss's invariant names all
 ;; three — but this one is invisible to the check sm.ss cites. run-gosm.ss section 1c
-;; scans the EMITTED Scheme for a rewritten park site inside a dynamic-wind, and the wind
-;; here is inside a host procedure the emission merely calls, so nothing textual can see
+;; scans the EMITTED Scheme for a rewritten park site inside a dynamic-wind, and the winder
+;; here is a host procedure's, which the emission merely calls, so nothing textual can see
 ;; it. Section 1d is the one that covers this shape: a park inside `locking` is not
 ;; rewritten, with controls for the parks either side of the monitor that must stay
 ;; cheap, and section 2 checks that the monitor is actually released afterwards by having
 ;; a second go block take it.
 ;;
-;; NEITHER END MAY BE ESCAPED, and that is why the release on a normal return is in
-;; the body. run-interruptible leaves by jumping out of a timer interrupt, so any
-;; event check can be the escape point (see monitor-enter-masked!):
-;;
-;;   the enter leaves the counted-lock depth raised and the body drops it, so the
-;;   wind is in place before an escape can land after the claim. The body and not the
-;;   before-thunk, because a resume re-runs the before-thunk.
-;;
-;;   dynamic-wind pops the winder BEFORE it calls the after-thunk, and the
-;;   after-thunk's own entry is a check, so an escape there skipped the release
-;;   that the after-thunk was about to make. So a normal return releases inside the
-;;   body, still wound and masked across the release and the flag that tells the
-;;   after-thunk it is done. The after-thunk is left the raises and
-;;   escapes, which are already under way when it runs.
+;; NEITHER END MAY BE ESCAPED. run-interruptible leaves by jumping out of a timer
+;; interrupt, so any event check can be the escape point (see monitor-enter-masked!). The
+;; enter leaves the counted-lock depth raised until the winder is in place, and a normal
+;; return raises it again before the winder comes off and until the monitor is released.
+;; The winder is left the raises and escapes, which are already under way when it runs.
 ;;
 ;; A body that let go of the monitor itself (a bare monitor-exit) gets the exit's
 ;; IllegalMonitorStateException, as a synchronized block's own monitorexit does on
@@ -2075,20 +2086,14 @@
 (define-syntax monitor-run-masked      ; after a masked enter of m
   (syntax-rules ()
     ((_ m thunk)
-     (let ((held #t))
-       (dynamic-wind
-         (lambda () #f)
-         (lambda ()
-           (jolt-locks-exit!)
-           (let ((r (thunk)))
-             (jolt-locks-enter!)
-             (set! held #f)
-             (monitor-exit* m #t)
-             r))
-         (lambda ()
-           (when (and held (not (jolt-park-unwinding?)))
-             (set! held #f)
-             (monitor-exit! m))))))))
+     (begin
+       (sa-winders-set! (cons (sa-make-winder jolt-finally-in (lambda () (monitor-exit! m))) (sa-winders)))
+       (jolt-locks-exit!)
+       (let ((r (thunk)))
+         (jolt-locks-enter!)
+         (sa-winders-set! (cdr (sa-winders)))
+         (monitor-exit* m #t)
+         r)))))
 (define (jolt-call-with-monitor m thunk)
   (monitor-enter-masked! m)
   (monitor-run-masked m thunk))
