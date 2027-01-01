@@ -1942,46 +1942,47 @@
         (cons "getDeclaredMethods" (lambda (self) (class-method-array self)))
         (cons "getMethods" (lambda (self) (class-method-array self)))
         ;; getMethod / getDeclaredMethod: the JVM selects an overload by parameter
-        ;; TYPES; jolt has no signatures, so it selects by parameter COUNT and
-        ;; raises NoSuchMethodException when nothing matches — the exception the
-        ;; callers that ask this way are already catching.
+        ;; TYPES, which jolt knows for the methods of the program's interfaces; any
+        ;; other it selects by parameter COUNT. NoSuchMethodException when nothing
+        ;; matches — the exception the callers that ask this way are already catching.
         (cons "getDeclaredMethod" (lambda (self name . params) (class-find-method self name params)))
         (cons "getMethod" (lambda (self name . params) (class-find-method self name params)))
         (cons "getConstructor" (lambda (self . params) (class-find-ctor self params)))
         (cons "getDeclaredConstructor" (lambda (self . params) (class-find-ctor self params)))))
 
-;; How many parameters a reflective lookup was asked for. Java spells these
+;; The names of the classes a reflective lookup was asked for. Java spells these
 ;; (String, Class...) so from Clojure the types arrive as ONE array — the usual
 ;; (into-array Class [...]) — but a caller may also spell them out, and nil is the
 ;; no-argument case either way.
-(define (jreflect-arity params)
-  (cond ((null? params) 0)
-        ((and (null? (cdr params)) (jolt-nil? (car params))) 0)
-        ((and (null? (cdr params)) (jolt-array? (car params)))
-         (ja-len (car params)))
-        ((and (null? (cdr params)) (or (pvec? (car params)) (cseq? (car params))))
-         (length (seq->list (jolt-seq (car params)))))
-        (else (length params))))
+(define (jreflect-wanted params)
+  (map (lambda (c) (cond ((jclass? c) (jclass-jvm-name c)) ((jolt-nil? c) "null") (else (jolt-str-piece c))))
+       (cond ((not (and (pair? params) (null? (cdr params)))) params)
+             ((jolt-nil? (car params)) '())
+             ((jolt-array? (car params)) (ja->list (car params)))
+             ((or (pvec? (car params)) (cseq? (car params))) (seq->list (jolt-seq (car params))))
+             (else params))))
+(define (throw-no-such-method cls name want)
+  (throw-jvm 'NoSuchMethodException (string-append (jclass-name cls) "." name "(" (jreflect-param-str want) ")")))
 (define (class-find-method cls name params)
-  (let* ((want (jreflect-arity params))
+  (let* ((want (jreflect-wanted params))
          (ms (ja->list (class-method-array cls)))
-         (named (filter (lambda (m) (string=? (reflect-method-name m) name)) ms)))
-    (or (find (lambda (m) (fx=? want (reflect-method-arity m))) named)
+         (named (filter (lambda (m) (string=? (reflect-method-name m) name)) ms))
+         (counted (filter (lambda (m) (not (reflect-method-declared m))) named)))
+    (or (find (lambda (m) (equal? want (cdr (reflect-method-classes m)))) named)
+        (find (lambda (m) (fx=? (length want) (reflect-method-arity m))) counted)
         ;; Parameter counts are a FLOOR, not a signature: most registered statics
         ;; are (lambda args …) and report 0, so an exact-count miss is far more
         ;; often jolt not knowing the arity than the method not existing. A name
         ;; that IS registered therefore answers with its member rather than
         ;; raising — the caller gets the method it asked for, with the parameter
         ;; types jolt has for everything (Object). Only an unknown NAME raises.
-        (and (pair? named) (car named))
-        (throw-jvm 'NoSuchMethodException
-                   (string-append (jclass-name cls) "." name "(" (jreflect-param-str (jreflect-object-params want)) ")")))))
+        (and (pair? counted) (car counted))
+        (throw-no-such-method cls name want))))
 (define (class-find-ctor cls params)
-  (let ((want (jreflect-arity params))
+  (let ((want (jreflect-wanted params))
         (cs (seq->list (jolt-seq (class-constructors cls)))))
-    (or (find (lambda (c) (= want (jnum->exact (vector-ref (jhost-state c) 1)))) cs)
-        (throw-jvm 'NoSuchMethodException
-                   (string-append (jclass-name cls) ".<init>(" (jreflect-param-str (jreflect-object-params want)) ")")))))
+    (or (find (lambda (c) (= (length want) (jnum->exact (vector-ref (jhost-state c) 1)))) cs)
+        (throw-no-such-method cls "<init>" want))))
 
 ;; java.lang.reflect.Method, enough of one to name it, say where it was declared,
 ;; and call it.
@@ -2004,21 +2005,19 @@
                 ((bitwise-bit-set? mask k) (fx- k drop))
                 (else (loop (fx+ k 1))))))
       0))
-(define (reflect-method-arity self)
-  (let ((st (jhost-state self)))
-    ;; A method built from a dispatch rule rather than a proc cannot report its
-    ;; parameter count off an arity mask (the rule accepts anything), so it
-    ;; pins the count in a fifth slot. The members jolt enumerates keep four
-    ;; slots and derive the count from the proc, as before.
-    (if (and (fx>? (vector-length st) 4) (not (eq? #f (vector-ref st 4))))
-        (vector-ref st 4)
-        (reflect-method-param-count (reflect-method-fn self) (reflect-method-static? self)))))
+;; The names of the classes an interface of the program's declares for its method, (result
+;; param ...), or #f: jolt's registries carry no signature for any other.
+(define (reflect-method-declared self) (vector-ref (jhost-state self) 4))
+;; The same of any method: one that declares none takes Objects, as many as its proc does,
+;; and answers one.
+(define (reflect-method-classes self)
+  (or (reflect-method-declared self)
+      (object-classes (fx+ 1 (reflect-method-param-count (reflect-method-fn self) (reflect-method-static? self))))))
+(define (reflect-method-arity self) (fx- (length (reflect-method-classes self)) 1))
 ;; public, plus static for a class-statics entry (the bit clojure.reflect renders as :static
 ;; and every "is this a static method" filter reads) and abstract for an interface's.
 (define (reflect-method-modifiers self)
   (cond ((reflect-method-static? self) 9) ((reflect-method-fn self) 1) (else 1025)))
-;; A method an interface declares: it has no code, and a call of it is one of its name.
-(define (make-abstract-method cls name argc) (make-jhost "reflect-method" (vector cls name #f #f argc)))
 (register-host-methods! "reflect-method"
   (list (cons "getName" (lambda (self) (reflect-method-name self)))
         (cons "getDeclaringClass" (lambda (self) (jolt-class-for (reflect-method-cls self))))
@@ -2026,13 +2025,10 @@
         (cons "getParameterCount" (lambda (self) (->num (reflect-method-arity self))))
         (cons "getParameterTypes"
               (lambda (self)
-                (make-jolt-array
-                 (make-vector (reflect-method-arity self) (jolt-class-for "java.lang.Object"))
-                 "java.lang.Class")))
-        ;; jolt's registries carry no return or throws signature; Object and empty
-        ;; are the honest answers, and they are what the JVM reports for an
-        ;; Object-returning method with no checked exceptions anyway.
-        (cons "getReturnType" (lambda (self) (jolt-class-for "java.lang.Object")))
+                (make-jolt-array (list->vector (map jolt-class-for (cdr (reflect-method-classes self))))
+                                 "java.lang.Class")))
+        (cons "getReturnType" (lambda (self) (jolt-class-for (car (reflect-method-classes self)))))
+        ;; no throws clause is known
         (cons "getExceptionTypes" (lambda (self) (make-jolt-array (vector) "java.lang.Class")))
         (cons "getModifiers" (lambda (self) (->num (reflect-method-modifiers self))))
         ;; Method.invoke(obj, Object... args) — from Clojure the varargs arrive as
@@ -2053,10 +2049,10 @@
         (cons "canAccess" (lambda (self target) #t))
         (cons "toString"
               (lambda (self)
-                (jreflect-member-str (reflect-method-modifiers self)
-                                     "java.lang.Object"
-                                     (reflect-method-cls self) (reflect-method-name self)
-                                     (jreflect-param-str (jreflect-object-params (reflect-method-arity self))))))))
+                (let ((types (map (lambda (c) (jclass-type-name (jolt-class-for c))) (reflect-method-classes self))))
+                  (jreflect-member-str (reflect-method-modifiers self) (car types)
+                                       (reflect-method-cls self) (reflect-method-name self)
+                                       (jreflect-param-str (cdr types))))))))
 (register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "reflect-method")))
                       (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
 ;; The type's registered methods as a Method[]. type-registry is
@@ -2072,10 +2068,11 @@
          (acc '()))
     ;; not a row of another overload, NAME(parameters) (host-static.ss
     ;; host-overload-name): NAME has one of its own
-    (define (add! owner name f static?)
+    (define (add! owner name f static? classes)
       (unless (overload-row-name? name)
-        (set! acc (cons (make-jhost "reflect-method" (vector owner name f static?)) acc))))
-    ;; The protocol registry's methods — but only the ones the type DECLARES.
+        (set! acc (cons (make-jhost "reflect-method" (vector owner name f static? classes)) acc))))
+    ;; The protocol registry's methods — but only the ones the type DECLARES, and one
+    ;; of an interface of the program's once for each count of arguments it has there.
     ;; An extend/extend-type/extend-protocol implementation is filed in the same
     ;; registry and is not a member of the class: the JVM's extend writes the
     ;; protocol's method table and leaves the class alone, so reflection over a
@@ -2086,16 +2083,20 @@
         (vector-for-each
          (lambda (proto pi)
            (unless (extend-impl-table? pi)
-             (let-values (((names fns) (hashtable-entries pi)))
+             (let-values (((declared) (program-iface-methods (proto-iface-name proto)))
+                          ((names fns) (hashtable-entries pi)))
                (vector-for-each
                 (lambda (n f)
                   (unless (or (string=? n extend-mark) (string=? n inline-mark))
-                    (add! nm n f #f)))
+                    (let ((ms (filter (lambda (m) (string=? (car m) (class-munge-name n))) declared)))
+                      (if (null? ms)
+                          (add! nm n f #f #f)
+                          (for-each (lambda (m) (add! nm (car m) f #f (cdr m))) ms)))))
                 names fns))))
          protos impls)))
-    ;; the methods an interface of the program's declares, a definterface's or a protocol's
-    (for-each (lambda (m) (set! acc (cons (make-abstract-method nm (car m) (cdr m)) acc)))
-              (program-iface-methods nm))
+    ;; the methods an interface of the program's declares, a definterface's or a protocol's:
+    ;; they have no code, and a call of one is a call of its name
+    (for-each (lambda (m) (add! nm (car m) #f #f (cdr m))) (program-iface-methods nm))
     ;; the shim's instance methods, for a class a jhost tag models. Two tags can
     ;; name one class, so both are walked; a name registered under both surfaces
     ;; twice, as an interface method inherited twice does on the JVM. A tag's
@@ -2103,9 +2104,9 @@
     ;; as getMethods lists a superclass's public methods on the JVM.
     (for-each
      (lambda (tag)
-       (for-each (lambda (e) (add! nm (car e) (cdr e) #f)) (host-method-entries tag)))
+       (for-each (lambda (e) (add! nm (car e) (cdr e) #f #f)) (host-method-entries tag)))
      (jhost-tags-for-fqn fqn))
-    (for-each (lambda (p) (add! nm (car p) (cdr p) #t)) (class-static-members nm #t))
+    (for-each (lambda (p) (add! nm (car p) (cdr p) #t #f)) (class-static-members nm #t))
     (make-jolt-array (list->vector (reverse acc)) "java.lang.reflect.Method")))
 
 ;; ---- Reflector/getMethods (SCI's reflective lookup) -------------------------
@@ -2117,7 +2118,7 @@
 ;; cond over the receiver, so nothing enumerates them: those (and any name the
 ;; class does not have, which dispatch reports at the call the way every other
 ;; jolt interop miss does) answer with a stand-in that carries the dispatch
-;; RULE instead of a proc. Its arity cannot come off a proc, so it pins one.
+;; RULE instead of a proc. The rule takes any count, so the one asked for is given.
 (define (make-dispatch-method cls-name method-name arity static?)
   (make-jhost
    "reflect-method"
@@ -2126,7 +2127,7 @@
                (lambda args (apply host-static-call cls-name method-name args))
                (lambda (self . args)
                  (record-method-dispatch self method-name (list->cseq args))))
-           static? arity)))
+           static? (object-classes (fx+ arity 1)))))
 
 (define (reflect-get-methods cls arity method-name static?)
   (let* ((want (jnum->exact arity))

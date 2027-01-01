@@ -3674,6 +3674,15 @@
               (cons (string->number (substring row from to)) (loop to)))
             '())))))
 
+(define (row-split row sep)
+  (let loop ((i 0))
+    (let ((end (row-index row sep i)))
+      (if end
+          (cons
+            (substring row i end)
+            (loop (fx+ end (string-length sep))))
+          (list (substring row i (string-length row)))))))
+
 (define (row-methods row)
   (let loop ((i 1) (acc '()))
     (let ((end (and (fx<? i (string-length row))
@@ -3689,10 +3698,14 @@
                 acc)))
           (reverse acc)))))
 
-(define (declare-iface-methods! iface row)
+(define iface-method-classes
+  (make-hashtable string-hash string=?))
+
+(define (declare-iface-methods! iface row classes)
   (jolt-with-mutex
     rec-tbl-mu
-    (hashtable-set! iface-abstract-methods iface row)))
+    (hashtable-set! iface-abstract-methods iface row)
+    (hashtable-set! iface-method-classes iface classes)))
 
 (define (iface-abstract-method? iface name argc)
   (row-has?
@@ -3730,6 +3743,8 @@
                 (protocol-sigs key))))
     (and sig (cons (sig-name sig) (sig-counts sig)))))
 
+(define (object-classes n) (make-list n "java.lang.Object"))
+
 (define (program-iface-methods iface)
   (cond
     ((protocol-key-of-iface iface) =>
@@ -3738,11 +3753,23 @@
          append
          (map (lambda (sig)
                 (let ((nm (class-munge-name (sig-name sig))))
-                  (map (lambda (n) (cons nm n)) (sig-counts sig))))
+                  (map (lambda (n) (cons nm (object-classes (fx+ n 1))))
+                       (sig-counts sig))))
               (protocol-sigs key)))))
     ((hashtable-ref jch-program-ifaces iface #f)
-     (row-methods
-       (hashtable-ref iface-abstract-methods iface " ")))
+     (let ((methods (row-methods
+                      (hashtable-ref iface-abstract-methods iface " ")))
+           (classes (hashtable-ref
+                      iface-method-classes
+                      iface
+                      jolt-nil)))
+       (if (jolt-nil? classes)
+           (map (lambda (m)
+                  (cons (car m) (object-classes (fx+ (cdr m) 1))))
+                methods)
+           (map (lambda (m cs) (cons (car m) (row-split cs ",")))
+                methods
+                (row-split classes " ")))))
     (else '())))
 
 (define (protocol-abstract-method? key name argc)
@@ -7479,13 +7506,13 @@
 
 (def-var! "jolt.host" "class-tag-of" class-tag-of)
 
-(define (make-interface-class nm row)
+(define (make-interface-class nm row classes)
   (let ((iface (string-append
                  (jch-munge-segments (chez-current-ns))
                  "."
                  nm)))
     (jch-register-program-iface! iface)
-    (declare-iface-methods! iface row)
+    (declare-iface-methods! iface row classes)
     (let ((c (jolt-class-for iface)))
       (def-var! (chez-current-ns) nm c)
       c)))

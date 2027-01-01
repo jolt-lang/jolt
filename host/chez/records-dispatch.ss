@@ -2836,12 +2836,12 @@
       (symbol-t-name sym)))
 (def-var! "jolt.host" "class-tag-of" class-tag-of)
 ;; definterface: the interface NM of the current namespace, ROW its methods as the
-;; interface tables have them (protocols.ss row-index). The name holds the class, as an
-;; import's does.
-(define (make-interface-class nm row)
+;; interface tables have them (protocols.ss row-index) and CLASSES what they take and
+;; answer (declare-iface-methods!). The name holds the class, as an import's does.
+(define (make-interface-class nm row classes)
   (let ((iface (string-append (jch-munge-segments (chez-current-ns)) "." nm)))
     (jch-register-program-iface! iface)
-    (declare-iface-methods! iface row)
+    (declare-iface-methods! iface row classes)
     (let ((c (jolt-class-for iface)))
       (def-var! (chez-current-ns) nm c)
       c)))

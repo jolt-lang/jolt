@@ -4862,17 +4862,17 @@
                           (filter (lambda (k) (bitwise-bit-set? mask k)) ctor-arity-probe))))))
       (else (jolt-vector)))))
 ;; "long,java.lang.Object", the parameter list a member's toString prints between its
-;; parens. jolt has a signature only for the constructor of a program's type, whose fields
-;; it is; any other parameter is an Object, and what is real of such a list is its length.
+;; parens. jolt has a signature for the constructor of a program's type, whose fields it
+;; is, and for a method of a program's interface; any other parameter is an Object, and
+;; what is real of such a list is its length.
 (define (jreflect-param-str types)
   (if (null? types)
       ""
       (fold-left (lambda (acc t) (string-append acc "," t)) (car types) (cdr types))))
-(define (jreflect-object-params n) (make-list n "java.lang.Object"))
 (define (ctor-param-types self)
   (let* ((st (jhost-state self))
          (fields (map (lambda (f) (or (cadr f) "java.lang.Object")) (chez-type-fields (jclass-name (vector-ref st 0))))))
-    (append fields (jreflect-object-params (fxmax 0 (fx- (vector-ref st 1) (length fields)))))))
+    (append fields (object-classes (fxmax 0 (fx- (vector-ref st 1) (length fields)))))))
 (register-host-methods! "class-ctor"
   (list (cons "getParameterCount" (lambda (self) (->num (vector-ref (jhost-state self) 1))))
         (cons "getParameterTypes"

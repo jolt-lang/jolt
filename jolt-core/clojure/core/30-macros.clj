@@ -651,18 +651,31 @@
               (if i (assoc acc i g) (conj acc g))))
           [] (group-by-head items)))
 
-;; The descriptor a class file gives a method parameter or return of this hint, as
-;; the JVM's ClassFormatError prints it: a primitive's letter, else the class with
-;; dots. No hint is Object.
+(def ^:private prim-tag-names
+  #{"double" "long" "float" "int" "short" "byte" "char" "boolean"})
+
+;; The class a method's parameter or result has by its hint, as gen-interface reads
+;; one: a primitive, an array of one, a name with its package, or one of java.lang.
+;; No hint is Object.
+(defn- hint-class-name [tag]
+  (let [t (str (or tag "Object"))
+        arrays {"ints" "[I" "longs" "[J" "floats" "[F" "doubles" "[D" "shorts" "[S"
+                "booleans" "[Z" "bytes" "[B" "chars" "[C"}]
+    (cond
+      (or (= t "void") (contains? prim-tag-names t) (some #{\. \[} t)) t
+      (get arrays t) (get arrays t)
+      :else (str "java.lang." t))))
+
+;; The descriptor a class file gives that class, as the JVM's ClassFormatError prints
+;; it: a primitive's letter, an array's name, else the class with dots.
 (defn- method-type-descriptor [tag]
-  (let [t (when tag (str tag))
+  (let [c (hint-class-name tag)
         prims {"long" "J" "double" "D" "int" "I" "boolean" "Z" "float" "F"
                "short" "S" "byte" "B" "char" "C" "void" "V"}]
     (cond
-      (nil? t) "Ljava.lang.Object;"
-      (get prims t) (get prims t)
-      (some #{\.} t) (str "L" t ";")
-      :else (str "Ljava.lang." t ";"))))
+      (get prims c) (get prims c)
+      (= \[ (first c)) c
+      :else (str "L" c ";"))))
 
 ;; A method's parameter descriptors, the receiver left out.
 (defn- method-param-descriptors [argv]
@@ -832,8 +845,6 @@
           (and mt (:num mt)) "num"
           :else nil)))
 
-(def ^:private prim-tag-names
-  #{"double" "long" "float" "int" "short" "byte" "char" "boolean"})
 (defn- prim-field? [f] (contains? prim-tag-names (deftype-field-tag f)))
 ;; The public no-arg methods a defrecord's class has besides its own and Object's.
 (def ^:private record-nullary-methods
@@ -1399,13 +1410,18 @@
 ;; The interface is a class of this namespace, mapped by its name and answered, with
 ;; no type behind it: what is kept of its methods is their names and argument
 ;; counts, " name/count name/count ", for the AbstractMethodError of a type that
-;; leaves one out.
+;; leaves one out, and for reflection, when one hints a class, the classes of each,
+;; "result,param,param result ...".
 (defmacro definterface [name-sym & sigs]
   (when (some (fn [sig] (some #{\-} (name (strip-with-meta-form (first sig))))) sigs)
     (throw (IllegalArgumentException. "Interface methods must not contain '-'")))
-  `(make-interface-class ~(name (strip-with-meta-form name-sym))
-                         ~(apply str " " (mapcat (fn [sig] [(name (strip-with-meta-form (first sig))) "/" (count (second sig)) " "])
-                                                 sigs))))
+  (let [tags (map (fn [[nm params]] (map (fn [x] (:tag (meta x))) (cons nm params))) sigs)]
+    `(make-interface-class
+       ~(name (strip-with-meta-form name-sym))
+       ~(apply str " " (mapcat (fn [sig] [(name (strip-with-meta-form (first sig))) "/" (count (second sig)) " "])
+                               sigs))
+       ~(when (some some? (apply concat tags))
+          (apply str (interpose " " (map (fn [ts] (apply str (interpose "," (map hint-class-name ts)))) tags)))))))
 
 ;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
 ;; String methods: the macro runs on every host.
