@@ -548,6 +548,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not have left the `$` in: `LispReader$ReaderException`, and not `ReaderException`.
 - `extend` takes any function-like value for a method: a keyword, a map, a set, a var
   or a multimethod. Calling the method threw ClassCastException.
+- A `definterface` method hinted `^double` or `^long` casts its result and primitive
+  parameters on `deftype`, `defrecord`, `reify` and `proxy`, matching the JVM.
+- `Process.getInputStream` and `getErrorStream` support `mark` and `reset`, as
+  `BufferedInputStream`s on the JDK do.
+- `binding` and `with-bindings` run the var's validator before pushing a frame, and
+  `declare` or a valueless `def` over a macro clears its `:macro` flag.
+- `System/getProperties` returns one `Properties` object kept in sync with
+  `System/setProperty` and `System/clearProperty`.
+- A regex that does not compile and `1/0` report their own position in source.
+- An integer `case` sends a non-`Number` to its default regardless of custom `equiv`,
+  `clojure.reflect` names array classes with `[]`, `str` of an unmodifiable `Map.Entry`
+  delegates to the entry it wraps, and `count` of a type's own `ISeq` steps by `next`
+  alone without calling `first`.
+- Stream `.read`, `.readLine` and `.write` that stay within the stream's buffer take the
+  stream's lock for that moment alone once a second thread has started, avoiding the
+  2.2–2.6x slowdown in multithreaded programs.
 - `:line` and `:column` metadata counts a lone carriage return as a line end, as
   `LineNumberingPushbackReader` does.
 - `LocalDate/now`, `LocalTime/now`, `LocalDateTime/now`, `Year/now`, `YearMonth/now` and
