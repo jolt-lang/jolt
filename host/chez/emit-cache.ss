@@ -314,7 +314,7 @@
     (ec-flag! d c)
     (when c (ec-cell! d c))
     (ec-flag! d (hc-seed-ns? ns))
-    (ec-flag! d (var-redefined? ns nm))
+    (ec-flag! d (jolt-truthy? (hc-var-redefined? #f ns nm)))
     (ec-datum! d (hc-protocol-method-var? #f ns nm))
     (ec-datum! d (hc-type-factory? #f ns nm))
     (ec-datum! d (hc-protocol-call-key #f ns nm 1))

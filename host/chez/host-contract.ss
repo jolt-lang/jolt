@@ -1554,8 +1554,23 @@
                    (jolt-var "clojure.core" "*print-level*") jolt-nil
                    (jolt-var "clojure.core" "*print-meta*") #f)
     (lambda () (jolt-pr-str node))))
+;; Does the var hold something other than its first definition gave it? Another def leaves
+;; a mark (rt.ss var-redefined?). Another root, as from alter-var-root, counts for a seed
+;; var, and only until its own fn is back, as with-redefs puts it.
 (define (hc-var-redefined? ctx ns-name nm)
-  (if (var-redefined? ns-name nm) #t jolt-nil))
+  (if (or (var-redefined? ns-name nm) (seed-fn-replaced? ns-name nm)) #t jolt-nil))
+;; seed var -> the fn it booted with, kept from the first time its root is written again
+(define seed-fn-roots (make-eq-hashtable))
+(define seed-fn-roots-mu (make-mutex))
+(define (seed-fn-root-written! c)
+  (let ((root (var-cell-root c)))
+    (when (and (procedure? root) (hc-seed-ns? (var-cell-ns c)))
+      (jolt-with-mutex seed-fn-roots-mu
+        (unless (hashtable-contains? seed-fn-roots c) (hashtable-set! seed-fn-roots c root))))))
+(define (seed-fn-replaced? ns-name nm)
+  (and (fx> (hashtable-size seed-fn-roots) 0)
+       (let* ((c (var-cell-lookup ns-name nm)) (own (and c (hashtable-ref seed-fn-roots c #f))))
+         (and own (not (eq? own (var-cell-root c)))))))
 (define (hc-stash-inline! ctx ns-name nm m)
   (let ((fqn (string-append ns-name "/" nm)))
     (jolt-with-mutex inline-stash-mu
@@ -1592,7 +1607,7 @@
              (hashtable-delete! inline-stash-live c)
              (hashtable-delete! inline-stash-table
                                 (string-append (var-cell-ns c) "/" (var-cell-name c))))))))
-(set-var-root-write-hook! inline-stash-root-written!)
+(set-var-root-write-hook! (lambda (c) (inline-stash-root-written! c) (seed-fn-root-written! c)))
 ;; A var made dynamic (.setDynamic) or given ^:redef meta after its body was
 ;; stashed opts out the same way a def written ^:dynamic does: neither writes the
 ;; root, so the stash outlives it, and a caller compiled afterwards must go

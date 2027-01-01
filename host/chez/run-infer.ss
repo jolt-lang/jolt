@@ -320,6 +320,23 @@
 (gate-check "a loop local recur rebinds is no error"
             (lv "(loop [x \"a\" i 0] (if (< i 1) (recur 1 (inc i)) (+ x 1)))") "0/0/0")
 (gate-check "a dead hint is lint only"            (lv "(fn [^short n] n)") "0/0/1")
+;; A form can give a library fn's var another fn, which takes what it likes. A native op
+;; is compiled in place, so a call of it never reads the var.
+(gate-check "a call of a fn the form replaces"    (lv "(with-redefs [shuffle identity] (shuffle 5))") "0/0/0")
+(gate-check "...wherever it is called"
+            (lv "(let [f (fn [] (shuffle 5))] (with-redefs [shuffle identity] (f)))") "0/0/0")
+(gate-check "...and however it is replaced"
+            (lv "(do (alter-var-root #'shuffle (constantly identity)) (shuffle 5))") "0/0/0")
+(gate-check "...and not of another"
+            (lv "(let [f (fn [] (shuffle 5))] (with-redefs [rand-nth identity] (f)))") "1/0/0")
+(gate-check "...nor of a native op"
+            (lv "(let [f (fn [] (inc :a))] (with-redefs [inc identity] (f)))") "1/0/0")
+;; So can a form that ran before it. Only the fn the library gave the var is the library's.
+(let ((cell (jolt-var "clojure.core" "shuffle")) (own (var-deref "clojure.core" "shuffle")))
+  (jolt-alter-var-root cell (lambda (_) (lambda (x) x)))
+  (gate-check "a call of a fn the program has replaced" (lv "(fn [] (shuffle 5))") "0/0/0")
+  (jolt-alter-var-root cell (lambda (_) own))
+  (gate-check "...and has put back"               (lv "(fn [] (shuffle 5))") "1/0/0"))
 
 (set-record-shapes! U (jolt-hash-map))
 

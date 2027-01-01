@@ -30,7 +30,7 @@
             [jolt.passes.types.records :refer
              [*field-type-box* factory-shape record-type-from-entry record-t? map->-self-for-record?]]
             [jolt.passes.types.fields :refer [call-writes new-writes method-writes every-record]]
-            [jolt.passes.types.program :refer [var-key dl-call-mark]]
+            [jolt.passes.types.program :refer [var-key dl-call-mark held-vars mark-held]]
             [jolt.passes.types.params :refer [rebound-params param-types arity-ret nhint-seeded-doubles]]
             [jolt.passes.types.impls :refer [method-impls register-impl-invoke?]]
             [jolt.passes.types.narrow :refer [class-on pure-node? refined]]
@@ -1309,9 +1309,14 @@
   ;; only reached under wp-infer!'s binding) so an untagged record field reads its
   ;; inferred type, not :any.
   (binding [*field-type-box* (:field-types unit)]
-    (let [env (assoc (mk-env unit true) :report-only? true)]
-      (infer node {} env)
-      (vec @(get env :diags)))))
+    (let [check (fn [node]
+                  (let [env (assoc (mk-env unit true) :report-only? true)]
+                    (infer node {} env)
+                    (vec @(get env :diags))))
+          found (check node)
+          ;; a call of a fn that the form itself replaces is of whatever it puts there
+          held (when (seq found) (held-vars [node] [] false))]
+      (if (seq held) (check (mark-held held node)) found))))
 
 ;; A check's :error diagnostics are a compile error. The first one is the
 ;; message and names the position; the rest are listed under it, so one compile
