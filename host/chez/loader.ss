@@ -228,15 +228,24 @@
 ;; unless it is a built-in one.
 (define (ldr-read-tagged x)
   (let* ((tag (jolt-get x rdr-kw-tag)) (form (jolt-get x rdr-kw-form))
+         (tm0 (jolt-get x rdr-kw-tag-meta))
+         ;; Metadata on the tag symbol is read (and its nested data readers run)
+         ;; before the tagged form itself, as LispReader's CtorReader reads the tag first.
+         (tm (if (pmap? tm0) (rdr-form->data tm0) jolt-nil))
          (inner (ldr-apply-readers form)))
     (cond
       ((rdr-data-reader tag) => (lambda (rdr) (rdr-tagged-value x (ldr-read-with rdr tag inner))))
       ((and (rdr-data-tag? tag) (not (memq tag rdr-built-in-tags)) (rdr-default-data-reader-fn))
        => (lambda (f)
             (rdr-tagged-value x
-              (ldr-run-reader tag inner (lambda (v) (jolt-invoke f (rdr-tag->symbol tag) v))))))
-      ((eq? inner form) x)
-      (else (rdr-make-tagged tag inner)))))
+              (ldr-run-reader tag inner (lambda (v) (jolt-invoke f (rdr-tag-symbol tag tm) v))))))
+      ((and (eq? inner form) (eq? tm tm0)) x)
+      (else
+       (let* ((r (rdr-make-tagged tag inner))
+              (r (if (pmap? tm) (jolt-assoc1 r rdr-kw-tag-meta tm) r))
+              (mns (jolt-get x rdr-kw-map-ns))
+              (r (if (jolt-nil? mns) r (jolt-assoc1 r rdr-kw-map-ns mns))))
+         (rdr-copied-tag x r))))))
 ;; One value with no code of its own (time-literals #time/date -> a Date) carries the
 ;; call that makes it again (host-contract.ss hc-carry-reader-value!): the emitter
 ;; writes that call, which rebuilds it at startup. A collection holding such a value

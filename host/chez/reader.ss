@@ -31,6 +31,7 @@
 (define rdr-kw-uuid (keyword #f "#uuid"))
 (define rdr-kw-regex (keyword #f "regex"))
 (define rdr-kw-map-ns (keyword #f "map-ns"))
+(define rdr-kw-tag-meta (keyword #f "tag-meta"))
 
 ;; A unique sentinel meaning "no form here" (EOF, or a close delimiter that the
 ;; caller — read-seq — must consume). Never a legal jolt value, so unambiguous.
@@ -1360,10 +1361,11 @@
 ;; walks what the reader keeps beside the form as well: the metadata of a
 ;; collection or symbol (^{:k %} []) and the form inside a preserved #?.
 ;; Discarded #_ forms are scanned by rdr-read-anon-fn.
+(define (rdr-anon-scan-meta-map m max-box rest-box)
+  (when (pmap? m)
+    (pmap-fold-fwd m (lambda (k v acc) (rdr-anon-scan v max-box rest-box) acc) #f)))
 (define (rdr-anon-scan-meta f max-box rest-box)
-  (let ((m (jolt-meta f)))
-    (when (pmap? m)
-      (pmap-fold-fwd m (lambda (k v acc) (rdr-anon-scan v max-box rest-box) acc) #f))))
+  (rdr-anon-scan-meta-map (jolt-meta f) max-box rest-box))
 (define (rdr-anon-scan f max-box rest-box)
   (when (or (symbol-t? f) (pvec? f) (cseq? f) (pmap? f))
     (rdr-anon-scan-meta f max-box rest-box))
@@ -1376,8 +1378,12 @@
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (seq->list f)))
     ((rdr-anon-set? f)
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (seq->list (jolt-get f rdr-kw-value))))
-    ((rdr-tagged-form? f) (rdr-anon-scan (jolt-get f rdr-kw-form) max-box rest-box))
-    ((jtagged? f) (rdr-anon-scan (jtagged-form f) max-box rest-box))
+    ((rdr-tagged-form? f)
+     (rdr-anon-scan-meta-map (jolt-get f rdr-kw-tag-meta) max-box rest-box)
+     (rdr-anon-scan (jolt-get f rdr-kw-form) max-box rest-box))
+    ((jtagged? f)
+     (rdr-anon-scan (jtagged-tag f) max-box rest-box)
+     (rdr-anon-scan (jtagged-form f) max-box rest-box))
     ((pmap? f)
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (or (rdr-map-order-ref f) '())))
     ((jolt-reader-conditional-record? f)
@@ -1427,9 +1433,19 @@
     ((rdr-anon-set? f)
      (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value)))) slots rest-sym))
     ((rdr-tagged-form? f)
-     (rdr-anon-keep-meta f (rdr-copied-tag f (jolt-assoc1 f rdr-kw-form (rdr-anon-replace (jolt-get f rdr-kw-form) slots rest-sym)))
-                         slots rest-sym))
-    ((jtagged? f) (jolt-tagged-literal (jtagged-tag f) (rdr-anon-replace (jtagged-form f) slots rest-sym)))
+     (let* ((tm (jolt-get f rdr-kw-tag-meta))
+            (tm2 (if (pmap? tm) (rdr-anon-replace-meta tm slots rest-sym) tm))
+            (v (jolt-get f rdr-kw-form))
+            (v2 (rdr-anon-replace v slots rest-sym))
+            (dst (if (and (eq? tm2 tm) (eq? v2 v))
+                     f
+                     (let* ((d (if (eq? v2 v) f (jolt-assoc1 f rdr-kw-form v2)))
+                            (d (if (eq? tm2 tm) d (jolt-assoc1 d rdr-kw-tag-meta tm2))))
+                       (rdr-copied-tag f d)))))
+       (rdr-anon-keep-meta f dst slots rest-sym)))
+    ((jtagged? f)
+     (jolt-tagged-literal (rdr-anon-replace (jtagged-tag f) slots rest-sym)
+                          (rdr-anon-replace (jtagged-form f) slots rest-sym)))
     ((pmap? f)
      (let ((kv (rdr-map-order-ref f)))
        (rdr-anon-keep-meta f (if kv (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv)) f) slots rest-sym)))
@@ -1767,6 +1783,18 @@
         ((null? (cdr es)) es)
         (else (cons (rdr-nsmap-key mapns (car es))
                     (cons (cadr es) (rdr-nsmap-kvs mapns (cddr es)))))))
+;; Run any data readers inside X (or its metadata) when X is read directly as a
+;; tag, map namespace, or ## symbolic name rather than kept as a form. During a
+;; speculative stream look (rdr-look), put it off and answer FALLBACK so the look
+;; defers user code until the whole form has arrived.
+(define rdr-later-sym (jolt-symbol #f " jolt.later "))
+(define (rdr-settle-head x fallback)
+  (cond
+    ((or (rdr-scan-mode) (rdr-keep-tags)) x)
+    ((and (symbol-t? x) (not (pmap? (symbol-t-meta x)))) x)
+    ((rdr-settled? x) x)
+    ((rdr-put-off) fallback)
+    (else (rdr-form->data x))))
 ;; #:ns{…}, #::alias{…} and #::{…}, I just past the first colon. LispReader's reads the
 ;; namespace as a form like any other, and judges it once it has seen the { of the map.
 ;; Blank text or a { where the namespace would be is none at all, which #:: alone goes without.
@@ -1777,13 +1805,15 @@
          (none? (or blank? (and (< i end) (char=? (string-ref s i) #\{))))
          (nowhere "Namespaced map must specify a namespace"))
     (when (and blank? (not auto?)) (rdr-error-at s i i #t nowhere))
-    (let-values (((ns j pending) (if none? (values jolt-nil i '()) (rdr-take-form s i i end '()))))
+    (let*-values (((ns j pending) (if none? (values jolt-nil i '()) (rdr-take-form s i i end '())))
+                  ((ns) (if none? ns (begin (rdr-note-discard! ns) (rdr-settle-head ns rdr-later-sym)))))
       (rdr-read-nsmap-body s j end (if blank? nowhere "Namespaced map must specify a map") pending
         (lambda (k)
           (cond
             ((and auto? (jolt-nil? ns)) (rdr-current-ns s i))
             ((not (and (symbol-t? ns) (not (symbol-t-ns ns)))) (rdr-bad-map-ns s i k #f ns))
             ((not auto?) (symbol-t-name ns))
+            ((eq? ns rdr-later-sym) (symbol-t-name ns))
             ((let ((r (rdr-resolver)) (nm (symbol-t-name ns)))
                (if r (rdr-resolver-alias r nm) (chez-resolve-alias (chez-current-ns) nm))))
             ;; a scan reads a file's forms before its ns form has made the aliases, and
@@ -1795,9 +1825,10 @@
 (define (rdr-read-edn-ns-map s i end)
   (let-values (((ns j) (rdr-read-form s i end)))
     (when (rdr-eof? ns) (rdr-missing-form s i j))
-    (unless (and (symbol-t? ns) (not (symbol-t-ns ns))) (rdr-bad-map-ns s i j 'token ns))
-    (rdr-read-nsmap-body s j end "Namespaced map must specify a map" '()
-                         (lambda (k) (symbol-t-name ns)))))
+    (let ((ns (rdr-settle-head ns rdr-later-sym)))
+      (unless (and (symbol-t? ns) (not (symbol-t-ns ns))) (rdr-bad-map-ns s i j 'token ns))
+      (rdr-read-nsmap-body s j end "Namespaced map must specify a map" '()
+                           (lambda (k) (symbol-t-name ns))))))
 (define (rdr-bad-map-ns s i j peek? ns)
   (rdr-error-at s i j peek? (string-append "Namespaced map must specify a valid namespace: "
                                             (java-string-of (rdr-form->data ns)))))
@@ -2145,7 +2176,8 @@
       ((char=? c #\#)                    ; ## symbolic value: ##Inf / ##-Inf / ##NaN
        ;; the reference reads a whole FORM here, so what follows ## may be any
        ;; form, and only a symbol can name a symbolic value
-       (let-values (((o j pending) (rdr-take-form s (- i 1) (+ i 1) end '())))
+       (let*-values (((o j pending) (rdr-take-form s (- i 1) (+ i 1) end '()))
+                     ((o) (begin (rdr-note-discard! o) (rdr-settle-head o (jolt-symbol #f "Inf")))))
          (let ((name (and (symbol-t? o) (not (symbol-t-ns o)) (symbol-t-name o))))
            (rdr-made
              (cond ((equal? name "Inf") +inf.0)
@@ -2194,28 +2226,36 @@
        (let*-values (((pos) (and (rdr-stamps-pos?)
                                  (let-values (((line col) (rdr-form-line-col s (- i 1))))
                                    (cons line col))))
-                     ((tag j pending) (rdr-take-form s i i end '())))
+                     ((tag j pending) (rdr-take-form s i i end '()))
+                     ((tag) (if (symbol-t? tag) tag (rdr-settle-head tag rdr-later-sym))))
          (unless (symbol-t? tag) (rdr-error-at s i j 'token "Reader tag must be a symbol"))
          (let-values (((form k pending) (rdr-take-form s j j end pending)))
            (rdr-made (rdr-tagged s i k pos tag form) k pending)))))))
 ;; The FORM ending at K under TAG, whose # stood at POS and before I.
 (define (rdr-tagged s i k pos tag form)
   (cond
-    ((rdr-keep-tags) (jolt-tagged-literal tag (rdr-form->data form)))
+    ((rdr-keep-tags) (jolt-tagged-literal (rdr-form->data tag) (rdr-form->data form)))
     ;; #ns.Type{..}/[..], a record literal. EDN passes dotted tags to its data readers
     ;; just like any other tag.
     ((and (rdr-record-tag? tag) (not (rdr-edn-mode)) (not (rdr-suppress-read?)))
-     ;; It runs the type's factory, so it is code execution at read time and the JVM's
-     ;; CtorReader refuses it under *read-eval* false, as #= is.
-     (unless (rdr-read-eval?)
-       (rdr-error-at s i k 'token "Record construction syntax can only be used when *read-eval* == true"))
-     (or (rdr-put-off)
-         (begin
-           (rdr-stop-at! s k 'token)
-           (rdr-record-ctor-form (jolt-str-piece tag) form))))
+     (rdr-note-discard! tag)
+     (let ((settled (rdr-settle-head tag rdr-later-sym)))
+       (if (eq? settled rdr-later-sym)
+           rdr-later-sym
+           (begin
+             ;; It runs the type's factory, so it is code execution at read time and the JVM's
+             ;; CtorReader refuses it under *read-eval* false, as #= is.
+             (unless (rdr-read-eval?)
+               (rdr-error-at s i k 'token "Record construction syntax can only be used when *read-eval* == true"))
+             (or (rdr-put-off)
+                 (begin
+                   (rdr-stop-at! s k 'token)
+                   (rdr-record-ctor-form (jolt-str-piece tag) form)))))))
     (else
      (let* ((name (jolt-str-piece tag))
-            (x (rdr-make-tagged (keyword #f (string-append "#" name)) form)))
+            (tm (symbol-t-meta tag))
+            (x (rdr-make-tagged (keyword #f (string-append "#" name)) form))
+            (x (if (pmap? tm) (jolt-assoc1 x rdr-kw-tag-meta tm) x)))
        (when (and pos (member name '("inst" "uuid"))) (rdr-literal-pos-set! x pos))
        (rdr-note-tag! s x k)))))
 
@@ -2415,6 +2455,10 @@
             ((char=? (string-ref bare i) #\/)
              (jolt-symbol (substring bare 0 i) (substring bare (+ i 1) (string-length bare))))
             (else (loop (+ i 1)))))))
+;; The tag symbol for TAG, carrying TM when the tag itself had reader metadata (# ^:m tag ...).
+(define (rdr-tag-symbol tag tm)
+  (let ((sym (rdr-tag->symbol tag)))
+    (if (pmap? tm) (symbol-t-with-meta sym tm) sym)))
 ;; What *data-readers* has for the tag keyword :#time/date, or #f. The table's values
 ;; are vars (loader.ss load-data-readers!), or whatever the program put there; the JVM
 ;; casts one to IFn and calls it, so callers jolt-invoke what they get.
@@ -2525,25 +2569,25 @@
 ;; #uuid and #"regex" are built in; any other tag is applied from *data-readers*,
 ;; then *default-data-reader-fn*. An unregistered tag with no default handler stays
 ;; a tagged FORM (lenient — clojure.edn raises instead).
-(define (rdr-construct-tag tag inner)
+(define (rdr-construct-tag tag inner tm)
   (cond
     ;; the reader's own forms, not #tags: a regex, and an M literal by its numeric text
     ((eq? tag rdr-kw-regex) (jolt-re-pattern inner))
     ((eq? tag rdr-kw-bigdec) (rdr-built-in-value tag inner))
-    ((rdr-edn-mode) => (lambda (make) (rdr-call-program (lambda () (make (rdr-tag->symbol tag) inner)))))
+    ((rdr-edn-mode) => (lambda (make) (rdr-call-program (lambda () (make (rdr-tag-symbol tag tm) inner)))))
     ;; *suppress-read*: LispReader's CtorReader answers a TaggedLiteral for
     ;; every #tag without consulting a reader, #inst and #uuid included.
-    ((rdr-suppress-read?) (jolt-tagged-literal (rdr-tag->symbol tag) inner))
+    ((rdr-suppress-read?) (jolt-tagged-literal (rdr-tag-symbol tag tm) inner))
     ;; *data-readers* comes first, for #inst and #uuid too
     ((rdr-data-reader tag)
      => (lambda (rdr) (rdr-call-program (lambda () (jolt-invoke rdr inner)))))
     ((memq tag rdr-built-in-tags) (rdr-built-in-value tag inner))
     ((rdr-default-data-reader-fn)
-     => (lambda (dfn) (rdr-call-program (lambda () (jolt-invoke dfn (rdr-tag->symbol tag) inner)))))
+     => (lambda (dfn) (rdr-call-program (lambda () (jolt-invoke dfn (rdr-tag-symbol tag tm) inner)))))
     ;; no reader for the tag: a proper tagged-literal value, like Clojure's
     ;; *default-data-reader-fn* (tagged-literal), so tagged-literal? / :tag / :form /
     ;; printing all work — not the internal reader form.
-    (else (jolt-tagged-literal (rdr-tag->symbol tag) inner))))
+    (else (jolt-tagged-literal (rdr-tag-symbol tag tm) inner))))
 
 ;; --- syntax-quote lowering for the data path ---------------------------------
 ;; Expands `(syntax-quote FORM)` to the JVM-compatible seq/concat/list form at
@@ -2828,9 +2872,13 @@
      ;; Lower (syntax-quote FORM) to JVM-compatible data and convert the result.
      (rdr-form->data (rdr-syntax-quote-lower (rdr-marked x))))
     ((rdr-tagged-form? x)
-     (let ((inner (rdr-form->data (jolt-get x rdr-kw-form))))
+     (let* ((tm0 (jolt-get x rdr-kw-tag-meta))
+            ;; Metadata written on the tag symbol is read (and its nested tags run)
+            ;; before the tagged form itself, as LispReader's CtorReader reads the tag first.
+            (tm (if (pmap? tm0) (rdr-form->data tm0) jolt-nil))
+            (inner (rdr-form->data (jolt-get x rdr-kw-form))))
        (rdr-tagged-value x
-         (rdr-reading-tag x (lambda () (rdr-construct-tag (jolt-get x rdr-kw-tag) inner))))))
+         (rdr-reading-tag x (lambda () (rdr-construct-tag (jolt-get x rdr-kw-tag) inner tm))))))
     ((rdr-set-form? x)
      (let-values (((items changed) (rdr-conv-each (vector->list (pvec-v (jolt-get x rdr-kw-value))))))
        (when changed (rdr-check-distinct! items cdr))

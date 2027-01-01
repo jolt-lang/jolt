@@ -6262,4 +6262,7 @@
  {:suite "future / Future methods" :label "future? returns true on a defrecord implementing Future even in a compiled branch"
   :expr "(do (defrecord UnitDoneF [v] java.util.concurrent.Future (get [_] v) (get [_ _ _] v) (isDone [_] true) (isCancelled [_] false) (cancel [_ _] false)) (let [f (->UnitDoneF 1)] [(future? f) (if (future? f) :yes :no)]))"
   :expected "[true :yes]"}
+ {:suite "reader / tag metadata" :label "tag metadata survives quoted unknown tags, load-string data readers, streaming auto-ns maps, and invalid nested #inst under load-string"
+  :expr "(let [ran (atom [])] (require '[clojure.string :as tmstr]) [(meta (:tag (load-string \"'# ^:m foo/bar 1\"))) (binding [*default-data-reader-fn* tagged-literal] (meta (:tag (load-string \"# ^:m foo/bar 1\")))) (let [ord (atom [])] (binding [*data-readers* {'my/t (fn [x] (swap! ord conj x) x) 'my/id (fn [x] (swap! ord conj [:id x]) x)}] [(load-string \"(do # ^{:a #my/t 3} my/id #my/t 4 # ^{:a #my/t 5} my/id #my/t 6)\") @ord])) (binding [*data-readers* {'my/t (fn [x] (swap! ran conj x) x) 'my/a (constantly 'tmstr)}] [(with-in-str \"#::#my/a 0{:b 1}\" (read)) (meta (:tag (binding [*default-data-reader-fn* tagged-literal] (with-in-str \"# ^{:a #my/t 1} foo/bar 1\" (read))))) @ran]) (try (load-string \"# ^{:a #inst \\\"bad\\\"} inst \\\"2020-01-01\\\"\") :no-throw (catch Throwable _ :threw))])"
+  :expected "[{:m true} {:m true} [6 [3 4 [:id 4] 5 6 [:id 6]]] [#:clojure.string{:b 1} {:a 1} [1]] :threw]"}
 ]
