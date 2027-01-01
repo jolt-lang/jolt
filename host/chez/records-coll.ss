@@ -1081,31 +1081,6 @@
         ;; must still end the walk, so it is asked for its seq, once.
         ((self-iseq-method x "more") => (lambda (m) (jolt-seq (jolt-invoke m x))))
         (else (abstract-method-throw x "next"))))
-;; Convert to a cseq walk for operations that need a canonical cell (count,
-;; reduce over a type without its own reduce, etc). A reify's methods are
-;; closures of the instance, so each cell of a reify seq reads its own.
-(define (jrec-iseq->cseq x)
-  (define (step s first-m next-m more-m)
-    (jolt-make-lazy-seq
-      (lambda ()
-        (let ((tail (cond (next-m (jolt-invoke next-m s))
-                          (more-m (let ((r (jolt-invoke more-m s)))
-                                    (if (jolt-nil? (jolt-seq r)) jolt-nil r)))
-                          (else jolt-nil))))
-          (jolt-cons (jolt-invoke first-m s)
-                     (cond ((jolt-nil? tail) jolt-nil)
-                           ((and (jrec? tail) (jrec? s) (eq? (jrec-tag tail) (jrec-tag s)))
-                            (step tail first-m next-m more-m))
-                           ;; walked here, not through jolt-seq: that would force
-                           ;; the tail's first cell, and its tail's, eagerly
-                           ((and (jreify? tail) (self-iseq-method tail "first") (jolt-seq? tail))
-                            (step tail (self-iseq-method tail "first")
-                                  (self-iseq-method tail "next") (self-iseq-method tail "more")))
-                           (else (jolt-seq tail))))))))
-  (let ((first-m (self-iseq-method x "first")))
-    (if first-m
-        (jolt-seq (step x first-m (self-iseq-method x "next") (self-iseq-method x "more")))
-        (abstract-method-throw x "first"))))
 ;; RT.seqFrom: one seq() call, then its answer as-is when it is already an
 ;; ISeq (a fresh view included); nil stays nil; any other seqable is coerced as
 ;; before. Asking jolt-seq on the answer here was the re-entry that hung #2385.
