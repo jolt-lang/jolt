@@ -82,6 +82,7 @@ inline-body 21
 regexanchorprims 21
 zlibunit 21
 corpustraced 130
+corpusbuilt 250
 unittraced 165
 ondemand 20
 ondemandreads 25

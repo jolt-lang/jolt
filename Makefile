@@ -122,7 +122,7 @@ endif
 JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke emitcachesmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
-  corpustraced unittraced unituncached readscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
+  corpustraced corpusbuilt unittraced unituncached readscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
   devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable ondemand ondemandreads expandpreempt poolshape coreproc grenadine sentinelthrow \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer typeconstraint inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
@@ -184,7 +184,7 @@ install: build
 # naming the covered tree is written ONLY on a complete pass. `make gate-status`
 # answers "is this working tree gated?" — which is not something to remember.
 
-CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait exitteardown watchsmoke fifofallback completionssmoke depscpcache depsunit \
+CI-GATES := submodules values flonumprint recordinline corpus corpustraced corpusbuilt nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait exitteardown watchsmoke fifofallback completionssmoke depscpcache depsunit \
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke emitcachesmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer typeconstraint inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash stringloops opfacts instancemiss constinline \
@@ -597,12 +597,16 @@ fibersresidue:
 	@$(CHEZ) --script bench/fibers/residue.ss
 	@$(CHEZ) --script bench/fibers/churn.ss
 
-# Corpus conformance vs JVM-sourced expecteds, with and without tracing.
+# Corpus conformance vs JVM-sourced expecteds, with and without tracing, and as a
+# release build compiles each row: typed as a whole, direct-linked and inlined.
 corpus:
 	@$(CHEZ) --script host/chez/run-corpus.ss
 
 corpustraced:
 	@JOLT_TRACE=1 $(CHEZ) --script host/chez/run-corpus.ss
+
+corpusbuilt:
+	@JOLT_CORPUS_BUILT=1 $(CHEZ) --script host/chez/run-corpus.ss
 
 # Host-specific cases on fresh caches and with the cache disabled.
 unit:
