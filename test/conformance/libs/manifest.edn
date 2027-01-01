@@ -430,7 +430,7 @@
    :paths ["src" "resources" "test"]
    :deps ["@spec.alpha/src/main/clojure"
           "@test.check/src/main/clojure" "@spec-tools/src"
-          "@test.chuck/src" "@ordered/src"]
+          "@test.chuck/src" "@test.chuck/resources" "@ordered/src"]
    ;; sci is what malli.core/eval runs on: malli's own :test alias carries it,
    ;; and malli.sci's evaluator dynaloads sci.core/eval-string* and fails with
    ;; ::sci-not-available when it is absent — 72 errors' worth across
@@ -445,8 +445,10 @@
    ;; already needs 2400s, and 0.12.51 ran past it.
    :local-deps ["~time" "!vendor/sci"]
    ;; malli's own deps, from the upstream deps.edn; jolt resolves the source out
-   ;; of the Maven jars.
+   ;; of the Maven jars. instaparse is test.chuck's, whose generators malli asks for
+   ;; when a schema has a regex.
    :extra-deps {borkdude/dynaload {:mvn/version "0.3.5"}
+                instaparse/instaparse {:mvn/version "1.4.10"}
                 borkdude/edamame {:mvn/version "1.5.37"}
                 fipp/fipp {:mvn/version "0.6.29"}
                 mvxcvi/arrangement {:mvn/version "2.1.0"}}
@@ -487,14 +489,9 @@
    ;;     eduction validates and parses; that is the 104 identical? failures in
    ;;     parser-test and the 12 in core-test.
    ;;
-   ;; Where the residue sits, per target/libconformance/malli.log: 9 of the 12
-   ;; failures are malli.transform-test, then instrument-test (1), error-test (1)
-   ;; and provider-test (1). The 9 errors are generator-test (6), instrument-test
-   ;; (2) and parser-test (1). Instrument-test's three ask whether a fn with
-   ;; primitive hints implements a clojure.lang.IFn$O..O interface. Several
-   ;; draw from (mg/sample s {:seed 0}), and a fixed seed drawing different
-   ;; values here than on the JVM is the same family as test.check's :tolerance,
-   ;; not a malli bug.
+   ;; Where the residue sits, per target/libconformance/malli.log: the three of
+   ;; instrument-test ask whether a fn with primitive hints implements a
+   ;; clojure.lang.IFn$O..O interface.
    ;;
    ;; The heaviest row in the gate, and the cost is jolt's, not the assertion
    ;; count. malli.core-test's validation-test deliberately abandons a
