@@ -3090,6 +3090,9 @@
         (runs-for-each (lambda (x) (if (pair-run? x) (pairs-put! t (pair-run-kvs x)) (tmap-conj-entry! t x))) runs)
         (runs-for-each (lambda (x) (tset-put! t x)) runs))
     (jolt-persistent! t)))
+;; Is a value of the host's such a source too (a view over a persistent map,
+;; java/apersistent-map.ss)? #f until a host sets it.
+(define jolt-inert-source-hook #f)
 ;; A source whose fold runs no code but the conj!: a realized collection held
 ;; in place, or a seq over one -- a vector's (a cseqv with no chunk rest after
 ;; it) or one that knows its count (a cseqn: a list, an array's, a string's,
@@ -3099,7 +3102,8 @@
 (define (into-inert-source? from)
   (or (pvec? from) (pmap? from) (pset? from) (string? from) (jolt-nil? from)
       (empty-list-t? from) (cseqn? from)
-      (and (cseqv? from) (not (cseqv-crest from)))))
+      (and (cseqv? from) (not (cseqv-crest from)))
+      (and jolt-inert-source-hook (jolt-inert-source-hook from))))
 ;; the elements of a seq that knows its count
 (define (cseqn->vector s)
   (let* ((n (cseqn-cnt s)) (v (make-vector n)))

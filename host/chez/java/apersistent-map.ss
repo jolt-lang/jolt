@@ -29,19 +29,29 @@
 (define (pmv-has-entry? v e)
   (let ((kv (map-entry-kv e)) (m (pmv-map v)))
     (and kv (jolt-contains? m (car kv)) (objects-equals? (jolt-get m (car kv)) (cdr kv)))))
-(define (pmv-register! tag fqn super kind part has?)
+;; the elements of a view as a list, in the map's order: OF each key and value of a
+;; hash or array map, the seq PART answers of any other
+(define (pmv-elems m part of)
+  (define (add k v acc) (cons (of k v) acc))
+  (cond ((not (pmap? m)) (seq->list (part m)))
+        ((hnode? (pmap-root m)) (reverse! (pmap-fold-fwd m add '())))
+        (else (pmap-fold m add '()))))
+(define (pmv-register! tag fqn super kind part of has?)
   (jx-class! tag fqn (list super))
-  (jx-register! tag kind (lambda (v) (seq->list (part (pmv-map v)))) (lambda (v) (jolt-count (pmv-map v))) has? #f)
+  (jx-register! tag kind (lambda (v) (pmv-elems (pmv-map v) part of)) (lambda (v) (jolt-count (pmv-map v))) has? #f)
   (register-view-seq! tag (lambda (v) (part (pmv-map v))))
   (register-host-methods! tag
     (list (cons "size" (lambda (self) (->num (jolt-count (pmv-map self)))))
+          (cons "isEmpty" (lambda (self) (eqv? 0 (jolt-count (pmv-map self)))))
           (cons "iterator" (lambda (self) (make-jiterator (part (pmv-map self)))))))
   (when has? (register-host-methods! tag (list (cons "contains" has?)))))
 (pmv-register! "jx-pm-keyset" "clojure.lang.APersistentMap$5" "java.util.AbstractSet" 'set
-               jolt-keys (lambda (v k) (jolt-contains? (pmv-map v) k)))
-(pmv-register! "jx-pm-values" "clojure.lang.APersistentMap$6" "java.util.AbstractCollection" 'coll jolt-vals #f)
+               jolt-keys (lambda (k v) k) (lambda (v k) (jolt-contains? (pmv-map v) k)))
+(pmv-register! "jx-pm-values" "clojure.lang.APersistentMap$6" "java.util.AbstractCollection" 'coll jolt-vals (lambda (k v) v) #f)
 (pmv-register! "jx-pm-entryset" "clojure.lang.APersistentMap$4" "java.util.AbstractSet" 'entries
-               jolt-seq pmv-has-entry?)
+               jolt-seq make-map-entry pmv-has-entry?)
+(define-jhost-tag-pred (pm-view? t) (member t '("jx-pm-keyset" "jx-pm-values" "jx-pm-entryset")))
+(set! jolt-inert-source-hook pm-view?)
 (set! persistent-map-view
   (lambda (m name)
     (make-jhost (cond ((string=? name "keySet") "jx-pm-keyset") ((string=? name "values") "jx-pm-values") (else "jx-pm-entryset"))
