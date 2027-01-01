@@ -87,7 +87,8 @@
     ifn? sequential? associative? true? false? float? list? not boolean map-entry? ident?])
 (def ^:private names '[x y z])
 
-;; What the definitions before the form being made give it to call, as in `calls`.
+;; What the definitions before the form being made give it to call, as in `calls`. One that
+;; could call itself, or a fn that calls it, might never end.
 (def ^:private defined (atom []))
 (defn- pick-defined [percent] (when (and (seq @defined) (chance? percent)) (pick @defined)))
 (defn- miscounted
@@ -241,6 +242,11 @@
 ;; defined before it: [form, what it gives to call, the name of a value or nil].
 (defn- numbered [prefix i] (symbol (str prefix i)))
 (defn- a-body [ps vals] (gen (pick (conj kinds :any :any)) (+ 1 (roll 2)) (into (vec vals) ps)))
+(defn- made
+  "FORM with every part of it made, out of what is defined now."
+  [form]
+  (dorun (tree-seq coll? seq form))
+  form)
 (defn- a-fn [i vals]
   (let [nm (numbered "f" i) [k1 k2] (repeatedly 2 (fn [] (pick kinds)))]
     (case (roll 10)
@@ -282,8 +288,8 @@
   [_ _]
   (if-let [fns (seq (filter (fn [[f]] (str/starts-with? (str f) "f")) @defined))]
     (let [f (first (pick (vec fns))) had @defined]
-      (reset! defined [])               ; a fn that calls what calls it may never end
-      (let [body (a-body '[z] [])]
+      (reset! defined [])               ; the others may call the one it replaces
+      (let [body (made (a-body '[z] []))]
         (reset! defined had)
         [(list 'alter-var-root (list 'var f) (list 'fn '[_] (list 'fn '[& z] body))) []]))
     ['(do nil) []]))
@@ -295,6 +301,7 @@
     (if (< j (+ 2 (roll 4)))
       (let [make (case (roll 12) (0 1 2 3 4 5) a-fn (6 7) a-type (8 9) a-protocol 10 a-value 11 (if (chance? 40) a-replacement a-value))
             [form gives value] (make j vals)]
+        (made form)
         (swap! defined into gives)
         (recur (inc j) (conj forms form) (if value (conj vals value) vals)))
       (conj forms (gen (pick (conj kinds :any :any)) (+ 2 (roll 2)) vals)))))
