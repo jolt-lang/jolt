@@ -1689,13 +1689,18 @@
                 (begin (sa-uvector-set! arr used k) (sa-uvector-set! arr (sa-ufx+ used 1) v)
                        (loop (cddr kvs) (sa-ufx+ used 2)))))))))
 (define (amap-slots->pmap arr) (make-pmap arr (fxsra (vector-length arr) 1)))
-;; array -> hash: the slots become a trie. Keys are distinct by construction.
+;; array -> hash: the slots become a trie, returning (values root cnt).
+;; Most array maps have distinct keys, but (PersistentArrayMap. Object[])
+;; can hold duplicate slots whose count drops on promotion to a HAMT.
 (define (amap->hnode arr)
   (let ((n (vector-length arr)) (added (box #f)))
-    (let loop ((i 0) (root empty-hnode))
-      (if (fx>=? i n) root
+    (let loop ((i 0) (root empty-hnode) (cnt 0))
+      (if (fx>=? i n)
+          (values root cnt)
           (let ((k (vector-ref arr i)))
-            (loop (fx+ i 2) (node-assoc root 0 (key-hash k) k (vector-ref arr (fx+ i 1)) added)))))))
+            (set-box! added #f)
+            (let ((r (node-assoc root 0 (key-hash k) k (vector-ref arr (fx+ i 1)) added)))
+              (loop (fx+ i 2) r (if (unbox added) (fx+ cnt 1) cnt))))))))
 
 ;; --- assoc / dissoc -----------------------------------------------------------
 ;; growth rule (PersistentArrayMap.assoc): a new key appends to the slots while
@@ -1812,7 +1817,8 @@
                         (pmap-cnt m))))
         ((pmap-array-keep? (pmap-cnt m) k)
          (make-pmap (vec-append2 root k v) (fx+ (pmap-cnt m) 1)))
-        (else (pmap-hash-assoc m (amap->hnode root) k v))))
+        (else (let-values (((hroot hcnt) (amap->hnode root)))
+                (pmap-hash-assoc (make-pmap hroot hcnt) hroot k v)))))
 
 (define (pmap-assoc m k v)
   (let ((root (pmap-root m)))
@@ -2863,7 +2869,7 @@
     ((_ lp idx rk (i ...) () miss) miss)
     ((_ lp idx rk (i ...) ((j k) rest ...) miss)
      (if (eq? rk k)
-         (let ((j idx)) (lp (sa-ufx+ idx 2) i ...))
+         (let ((j (if (sa-ufx<? j 0) idx j))) (lp (sa-ufx+ idx 2) i ...))
          (amap-scan-slot lp idx rk (i ...) (rest ...) miss)))))
 ;; (i k v) ...: i names the scan variable holding k's slot index (-1 if absent).
 ;; The edit of ROOT, an array-mode map's slots, in one pass. INT? is a literal, #t
@@ -3017,9 +3023,10 @@
                         ((pmap-array-keep? (pmap-cnt m) k)
                          (%mk-pmap (vec-append2 root k nv) (fx+ (pmap-cnt m) 1) 0 (pmap-meta m)))
                         (else
-                         (let ((r (pmap-hash-assoc m (amap->hnode root) k nv))
-                               (mt (pmap-meta m)))
-                           (if (eq? mt jolt-nil) r (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt))))))
+                         (let-values (((hroot hcnt) (amap->hnode root)))
+                           (let ((r (pmap-hash-assoc (make-pmap hroot hcnt) hroot k nv))
+                                 (mt (pmap-meta m)))
+                             (if (eq? mt jolt-nil) r (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt)))))))
                     (let* ((old-var (amap-get root k jolt-nil))
                            (nv compute-expr))
                       (jolt-assoc3 m k nv)))
@@ -3177,17 +3184,30 @@
 ;; block-copied via sa-subvector and only the remaining span is compacted.
 ;; FALLBACK is the chained pmap-dissoc for hash-mode maps, non-stable keys and an
 ;; integer beside a boxed number; INT? is amap-assoc-slots'.
+;; Track whether any target key matches more than once in ROOT; if so, ROOT
+;; holds duplicate keys (e.g. from PersistentArrayMap(Object[])) and we fall
+;; back to chained single-key dissoc so each key arg removes one occurrence.
+(define-syntax amap-dissoc-scan
+  (syntax-rules ()
+    ((_ lp i rk hits first last bail (s ...) () miss) miss)
+    ((_ lp i rk hits first last bail (s ...) ((f k) rest ...) miss)
+     (if (eq? rk k)
+         (if f
+             bail
+             (let ((f #t))
+               (lp (sa-ufx+ i 2) (sa-ufx+ hits 1) (if (fx<? first 0) i first) i s ...)))
+         (amap-dissoc-scan lp i rk hits first last bail (s ...) (rest ...) miss)))))
 (define-syntax amap-dissoc-slots
   (syntax-rules ()
-    ((_ int? coll root fallback k ...)
+    ((_ int? coll root fallback (seen k) ...)
      (let ((n (vector-length root)) (cnt (pmap-cnt coll)))
-       (let lp ((i 0) (hits 0) (first -1) (last -1))
+       (let lp ((i 0) (hits 0) (first -1) (last -1) (seen #f) ...)
          (if (sa-ufx<? i n)
              (let ((rk (sa-uvector-ref root i)))
-               (cond ((amap-key-in? rk k ...)
-                      (lp (sa-ufx+ i 2) (sa-ufx+ hits 1) (if (fx<? first 0) i first) i))
-                     ((and int? (amap-boxed-key? rk)) (meta-carry coll fallback))
-                     (else (lp (sa-ufx+ i 2) hits first last))))
+               (amap-dissoc-scan lp i rk hits first last (meta-carry coll fallback) (seen ...) ((seen k) ...)
+                 (if (and int? (amap-boxed-key? rk))
+                     (meta-carry coll fallback)
+                     (lp (sa-ufx+ i 2) hits first last seen ...))))
              (cond
                ((fx=? hits 0) coll)
                ((fx=? hits cnt) (%mk-pmap amap-no-slots 0 0 (pmap-meta coll)))
@@ -3213,24 +3233,24 @@
                   (%mk-pmap out (fx- cnt hits) 0 (pmap-meta coll)))))))))))
 (define-syntax amap-dissoc-keys
   (syntax-rules ()
-    ((_ coll fallback k ...)
+    ((_ coll fallback (s k) ...)
      (cond
        ((pmap? coll)
         (let ((root (pmap-root coll)))
           (cond ((or (hnode? root) (not (amap-all-stable? k ...))) (meta-carry coll fallback))
-                ((or (fixnum? k) ...) (amap-dissoc-slots #t coll root fallback k ...))
-                (else (amap-dissoc-slots #f coll root fallback k ...)))))
+                ((or (fixnum? k) ...) (amap-dissoc-slots #t coll root fallback (s k) ...))
+                (else (amap-dissoc-slots #f coll root fallback (s k) ...)))))
        ((jolt-nil? coll) jolt-nil)
        (else (jolt-dissoc-other coll (list k ...)))))))
 (define jolt-dissoc
   (case-lambda
     ((coll k1 k2)
-     (amap-dissoc-keys coll (pmap-dissoc (pmap-dissoc coll k1) k2) k1 k2))
+     (amap-dissoc-keys coll (pmap-dissoc (pmap-dissoc coll k1) k2) (s1 k1) (s2 k2)))
     ((coll k1 k2 k3)
-     (amap-dissoc-keys coll (pmap-dissoc (pmap-dissoc (pmap-dissoc coll k1) k2) k3) k1 k2 k3))
+     (amap-dissoc-keys coll (pmap-dissoc (pmap-dissoc (pmap-dissoc coll k1) k2) k3) (s1 k1) (s2 k2) (s3 k3)))
     ((coll k1 k2 k3 k4)
      (amap-dissoc-keys coll
-       (pmap-dissoc (pmap-dissoc (pmap-dissoc (pmap-dissoc coll k1) k2) k3) k4) k1 k2 k3 k4))
+       (pmap-dissoc (pmap-dissoc (pmap-dissoc (pmap-dissoc coll k1) k2) k3) k4) (s1 k1) (s2 k2) (s3 k3) (s4 k4)))
     ((coll k)
      (cond ((pmap? coll) (meta-carry coll (pmap-dissoc coll k)))
            ((jolt-nil? coll) jolt-nil)

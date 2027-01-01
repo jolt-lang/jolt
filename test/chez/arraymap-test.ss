@@ -36,6 +36,13 @@
       (and (pmap? m1) (pmap-array? m1) (fx=? 4 (vector-length (pmap-root m1))) (fx=? 2 (pmap-cnt m1))
            (pmap? m2) (pmap-array? m2) (fx=? 40 (vector-length (pmap-root m2))) (fx=? 20 (pmap-cnt m2))
            (not (jolt-nil? (pmap-meta m2))))))
+(ok "promoting a duplicate-key PersistentArrayMap recomputes exact HAMT count"
+    (let ((m1 (evv "(assoc (clojure.lang.PersistentArrayMap. (object-array [:a 1 :a 2 \"c\" 3 \"d\" 4 \"e\" 5 \"f\" 6 \"g\" 7 \"h\" 8 \"i\" 9])) \"j\" 10)"))
+          (m2 (evv "(update (clojure.lang.PersistentArrayMap. (object-array [:a 1 :a 2 \"c\" 3 \"d\" 4 \"e\" 5 \"f\" 6 \"g\" 7 \"h\" 8 \"i\" 9])) \"j\" (fn [_] 10))"))
+          (m3 (evv "(persistent! (assoc! (transient (clojure.lang.PersistentArrayMap. (object-array [:a 1 :a 2 \"c\" 3 \"d\" 4 \"e\" 5 \"f\" 6 \"g\" 7 \"h\" 8 \"i\" 9]))) \"j\" 10))")))
+      (and (hnode? (pmap-root m1)) (fx=? 9 (pmap-cnt m1))
+           (hnode? (pmap-root m2)) (fx=? 9 (pmap-cnt m2))
+           (hnode? (pmap-root m3)) (fx=? 9 (pmap-cnt m3)))))
 (ok "a literal past 8 with keyword tail is array mode" (pmap-array? (evv "{\"a\" 0 \"b\" 1 \"c\" 2 \"d\" 3 \"e\" 4 \"f\" 5 \"g\" 6 \"h\" 7 :i 8 :j 9}")))
 (ok "a literal past 8 with a non-keyword tail is hash mode" (hnode? (pmap-root (evv "{:a 0 :b 1 :c 2 :d 3 :e 4 :f 5 :g 6 :h 7 \"i\" 8 :j 9}"))))
 (ok "zipmap of 8 is array mode, of 9 hash mode"

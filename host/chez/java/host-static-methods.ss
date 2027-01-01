@@ -256,8 +256,7 @@
     ((meta arr)
      (unless (or (pmap? meta) (jolt-nil? meta) (jolt-truthy? (jolt-map? meta)))
        (jolt-checkcast-fail meta "clojure.lang.IPersistentMap"))
-     (pam-from-array meta arr))
-    (_ (throw-no-ctor "clojure.lang.PersistentArrayMap"))))
+     (pam-from-array meta arr))))
 (register-class-ctor! "PersistentArrayMap" pam-ctor)
 (register-class-ctor! "clojure.lang.PersistentArrayMap" pam-ctor)
 ;; clojure.lang.PersistentHashMap/createWithCheck: the same duplicate-checking
