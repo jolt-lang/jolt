@@ -602,7 +602,8 @@
      (let-values (((items changed) (hc-walk-items visit clean (seq->list form))))
        (if (not changed)
            form
-           (let ((new (hc-keep-identity form (apply jolt-list items))))
+           (let ((new (hc-keep-identity form
+                        (if (cseq-list? form) (apply jolt-list items) (rdr-rt-list items)))))
              (when (rdr-ctor-call? form) (rdr-mark-ctor-form new))
              new))))
     ((pvec? form)
@@ -1157,7 +1158,7 @@
     (if (or (jolt-nil? m)
             (zero? (jolt-count (jolt-dissoc m rdr-kw-line rdr-kw-column))))
         out
-        (jolt-list (hc-sym "with-meta") out (hc-sq-lower ctx m gsmap)))))
+        (rdr-rt-list3 (hc-sym "with-meta") out (hc-sq-lower ctx m gsmap)))))
 
 (define (hc-sq-lower-bare ctx form gsmap)
   (cond
@@ -1181,20 +1182,20 @@
      (hc-sq-lower ctx (hc-syntax-quote-lower ctx (rdr-marked form)) gsmap))
     ((rdr-marker? form "unquote-splicing") (rdr-splice-outside-list))
     ((hc-literal? form) form)
-    ((symbol-t? form) (jolt-list (hc-sym "quote") (hc-sq-symbol ctx form gsmap)))
+    ((symbol-t? form) (rdr-rt-list2 (hc-sym "quote") (hc-sq-symbol ctx form gsmap)))
     ;; a record literal whose type was not loaded when it was read: the JVM's
     ;; reader would have built the record, which syntax-quote hands back whole,
     ;; so its constructor call stays a call rather than becoming list data
     ((rdr-ctor-call? form) form)
     ((hc-list? form)
-     (apply jolt-list (hc-sym "__sqcat")
-            (map (lambda (it) (hc-sq-lower-part ctx it gsmap)) (seq->list form))))
+     (rdr-rt-list (cons (hc-sym "__sqcat")
+                        (map (lambda (it) (hc-sq-lower-part ctx it gsmap)) (seq->list form)))))
     ((hc-vec? form)
-     (apply jolt-list (hc-sym "__sqvec")
-            (map (lambda (it) (hc-sq-lower-part ctx it gsmap)) (seq->list form))))
+     (rdr-rt-list (cons (hc-sym "__sqvec")
+                        (map (lambda (it) (hc-sq-lower-part ctx it gsmap)) (seq->list form)))))
     ((hc-set? form)
-     (apply jolt-list (hc-sym "__sqset")
-            (map (lambda (it) (hc-sq-lower-part ctx it gsmap)) (seq->list (hc-set-items form)))))
+     (rdr-rt-list (cons (hc-sym "__sqset")
+                        (map (lambda (it) (hc-sq-lower-part ctx it gsmap)) (seq->list (hc-set-items form))))))
     ((hc-map? form)
      (let ((pairs (map (lambda (p) (seq->list p)) (seq->list (hc-map-pairs form)))))
        (define (parts lower)
@@ -1208,17 +1209,17 @@
        (if (exists (lambda (p) (or (rdr-marker? (car p) "unquote-splicing")
                                    (rdr-marker? (cadr p) "unquote-splicing")))
                    pairs)
-           (jolt-list (jolt-symbol "clojure.core" "apply") (jolt-symbol "clojure.core" "hash-map")
-                      (apply jolt-list (hc-sym "__sqcat") (parts hc-sq-lower-part)))
-           (apply jolt-list (hc-sym "__sqmap") (parts hc-sq-lower)))))
-    (else (jolt-list (hc-sym "quote") form))))            ; tagged (char/regex/...) etc.
+           (rdr-rt-list3 (jolt-symbol "clojure.core" "apply") (jolt-symbol "clojure.core" "hash-map")
+                         (rdr-rt-list (cons (hc-sym "__sqcat") (parts hc-sq-lower-part))))
+           (rdr-rt-list (cons (hc-sym "__sqmap") (parts hc-sq-lower))))))
+    (else (rdr-rt-list2 (hc-sym "quote") form))))            ; tagged (char/regex/...) etc.
 
 ;; a list/vector/set element: a ~@ splice passes through (its seq is spliced by
 ;; __sqcat), any other item is wrapped (__sq1 <lowered>) so __sqcat flattens it.
 (define (hc-sq-lower-part ctx item gsmap)
   (if (rdr-marker? item "unquote-splicing")
       (rdr-marked item)
-      (jolt-list (hc-sym "__sq1") (hc-sq-lower ctx item gsmap))))
+      (rdr-rt-list2 (hc-sym "__sq1") (hc-sq-lower ctx item gsmap))))
 
 (define (hc-syntax-quote-lower ctx inner)
   (hc-sq-lower ctx inner (make-hashtable string-hash string=?)))
