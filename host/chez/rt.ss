@@ -2793,6 +2793,18 @@
           (when (eq? (var-cell-dyn-bound? c) 'lazy)
             (var-cell-dyn-bound?-set! c #f)))
         cells))))
+(define (jolt-mark-lazy-ns-cells! ns)
+  (let ((cells (jolt-with-mutex var-table-mu
+                 (let ((b (hashtable-ref (unbox ns-cells-index-box) ns #f)))
+                   (if b (hashtable-values b) '#())))))
+    (when (fx>? (vector-length cells) 0)
+      (vector-for-each
+        (lambda (c)
+          (when (and (not (var-cell-defined? c))
+                     (not (var-cell-dyn-bound? c)))
+            (var-cell-dyn-bound?-set! c 'lazy)))
+        cells)
+      (memory-order-release))))
 (define (ns-index-names)
   (jolt-with-mutex var-table-mu
     (let-values (((ks vs) (hashtable-entries (unbox ns-cells-index-box))))

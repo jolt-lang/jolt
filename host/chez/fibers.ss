@@ -987,12 +987,14 @@
        (jolt-thread-begun?)))
 (define jolt-thread-begun? (guard (e (#t (lambda () #t))) sa-thread-adopted?))
 (define (jolt-between-fibers?) (and (not (jolt-current-fiber)) (jolt-on-carrier?)))
-;; Is this a fiber that has committed to a park, or was woken since, and has not made
-;; the switch ('parked and 'ready below)? A raise or an escape there would leave it
-;; running with a wake on its way.
+;; Is this a fiber that is not actively running its body — committed to a park
+;; or woken before switching ('parked / 'ready), or already terminal and running
+;; its completion monitors ('done / 'dead)? A raise or escape there would leave
+;; it running with a wake on its way, or abort a completion monitor (such as
+;; f/join's promise delivery or a pool release) and strand waiters.
 (define (jolt-park-committed?)
   (let ((f (jolt-current-fiber)))
-    (and f (memq (jolt-fiber-state f) '(parked ready)) #t)))
+    (and f (not (eq? (jolt-fiber-state f) 'running)))))
 ;; #t on a thread whose loop runs fibers, while it does.
 (define jolt-on-carrier? (sa-make-fresh-parameter #f))
 

@@ -939,7 +939,6 @@
 (define jolt-pending-eval-ring (make-vector jolt-eval-source-max #f))
 (define jolt-pending-eval-head 0)
 (define jolt-pending-eval-count 0)
-(define jolt-eval-markers-dirty? #f)
 (define (jolt-flush-eval-markers!/locked)
   (when (fx>? jolt-pending-eval-count 0)
     (let* ((cnt jolt-pending-eval-count)
@@ -953,15 +952,7 @@
             (vector-set! jolt-pending-eval-ring idx #f)
             (when rec
               (jolt-install-eval-markers! (vector-ref rec 0) (vector-ref rec 1) (vector-ref rec 2))))
-          (loop (fx+ i 1))))))
-  (when jolt-eval-markers-dirty?
-    (memory-order-release)
-    (set! jolt-eval-markers-dirty? #f)))
-(define (jolt-flush-eval-markers!)
-  (if jolt-eval-markers-dirty?
-      (jolt-with-mutex jolt-eval-source-mutex
-        (jolt-flush-eval-markers!/locked))
-      (memory-order-acquire)))
+          (loop (fx+ i 1)))))))
 
 (define (jolt-register-eval-marker-table! scm . info)
   (define base (ce-info-line-base info))
@@ -1002,9 +993,7 @@
     (vector-set! jolt-pending-eval-ring jolt-pending-eval-head (vector name base table))
     (set! jolt-pending-eval-head (fxmod (fx+ jolt-pending-eval-head 1) jolt-eval-source-max))
     (when (fx<? jolt-pending-eval-count jolt-eval-source-max)
-      (set! jolt-pending-eval-count (fx+ jolt-pending-eval-count 1)))
-    (memory-order-release)
-    (set! jolt-eval-markers-dirty? #t)))
+      (set! jolt-pending-eval-count (fx+ jolt-pending-eval-count 1)))))
 
 ;; Resolve an eval-path frame's (name . offset) to a clj line, or #f when the
 ;; name was evicted / never registered or no marker precedes the offset.

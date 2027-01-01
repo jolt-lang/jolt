@@ -3857,6 +3857,9 @@
                                 (string=? (caar (reverse graph)) entry-ns))
                            (reverse (cdr (reverse graph)))
                            graph))
+           ;; keep all data-reader namespaces for lazy partitioning before
+           ;; filtering out ones already in graph-rest or walked
+           (all-reader-pairs reader-pairs)
            ;; only keep reader pairs not already in graph-rest or walked
            (reader-pairs
              (filter (lambda (p)
@@ -3904,7 +3907,7 @@
                                   (not (bld-profile-use))))
               (lazy-set (if lazy-enabled?
                             (bld-partition-lazy-nses ordered entry-ns step1-loaded
-                                                     reader-pairs (bld-lazy-mode)
+                                                     all-reader-pairs (bld-lazy-mode)
                                                      (bld-eager-names))
                             (make-hashtable string-hash string=?))))
       ;; 2. emit each app namespace. Every mode but dev runs the inference +

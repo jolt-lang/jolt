@@ -364,5 +364,18 @@
   (ok "concurrent deferred flush: zero misses across callsites/site-bases/eval-markers/fn-forms"
       (= misses 0)))
 
+;; jolt-mark-lazy-ns-cells! marks pre-interned undefined cells 'lazy without
+;; disturbing already-defined cells or 'nil dynamic-binding state
+(let* ((pre-undef (jolt-var "lt.prelazy" "u"))
+       (pre-def   (def-var! "lt.prelazy" "d" 99)))
+  (ok "pre-lazy cell starts with dyn-bound? = #f" (not (var-cell-dyn-bound? pre-undef)))
+  (jolt-mark-lazy-ns-cells! "lt.prelazy")
+  (ok "jolt-mark-lazy-ns-cells! marks undefined cell 'lazy and leaves defined cell alone"
+      (and (eq? (var-cell-dyn-bound? pre-undef) 'lazy)
+           (not (var-cell-dyn-bound? pre-def))))
+  (jolt-clear-lazy-ns-cells! "lt.prelazy")
+  (ok "jolt-clear-lazy-ns-cells! clears 'lazy back to #f"
+      (not (var-cell-dyn-bound? pre-undef))))
+
 (printf "load-tables: ~a checks, ~a failures\n" total fails)
 (when (> fails 0) (exit 1))

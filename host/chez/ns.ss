@@ -592,7 +592,11 @@
     (for-each (lambda (nm) (hashtable-set! lazy-ns-unit-by-ns nm u)) namespaces)
     (when (null? (cdr lazy-ns-units))
       (add-var-table-miss-hook! (lambda (ns k) (ns-lazy-unit-hook ns)))
-      (add-lazy-ns-hooks! ns-lazy-unit-pending? ns-lazy-unit-hook))))
+      (add-lazy-ns-hooks! ns-lazy-unit-pending? ns-lazy-unit-hook))
+    ;; Any var-cells already interned for these namespaces before registration
+    ;; (e.g. from boot prologue literals or data readers) must be marked 'lazy
+    ;; so first deref/invoke forces the unit instead of reading unbound.
+    (for-each jolt-mark-lazy-ns-cells! namespaces)))
 (define (lazy-ns-units-namespaces)
   (apply append (map lazy-ns-unit-namespaces lazy-ns-units)))
 ;; #f only for a registered unit whose code is not in yet.
