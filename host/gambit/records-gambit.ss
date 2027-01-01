@@ -1800,8 +1800,13 @@
     (else #f)))
 
 (define (count-by-seq x)
-  (jolt-count
-    (if (self-iseq? x) (jrec-iseq->cseq x) (jolt-seq x))))
+  (let loop ((s (if (self-iseq? x) x (jolt-seq x))) (n 0))
+    (if (and (self-iseq? s)
+             (not (if (jrec? s)
+                      (jrec-cl s "count")
+                      (reify-core-method s "count"))))
+        (loop (self-iseq-next s) (fx+ n 1))
+        (+ n (jolt-count s)))))
 
 (define (count-of-entry x) 2)
 

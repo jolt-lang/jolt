@@ -701,7 +701,12 @@
         ((or (is? "java.util.Collection") (is? "java.util.Map")) (iface-method x "size" #f))
         ((is? "java.util.Map$Entry") count-of-entry)
         (else #f)))
-(define (count-by-seq x) (jolt-count (if (self-iseq? x) (jrec-iseq->cseq x) (jolt-seq x))))
+;; By next alone: a first may be dear, or throw. What counts itself says how many are left.
+(define (count-by-seq x)
+  (let loop ((s (if (self-iseq? x) x (jolt-seq x))) (n 0))
+    (if (and (self-iseq? s) (not (if (jrec? s) (jrec-cl s "count") (reify-core-method s "count"))))
+        (loop (self-iseq-next s) (fx+ n 1))
+        (+ n (jolt-count s)))))
 (define (count-of-entry x) 2)
 (register-count-arm! (lambda (coll) (or (and (jrec? coll) (not (jrec-plain? coll)))
                                         (jolt-transient? coll)))
