@@ -311,6 +311,8 @@
                 ;; scan clean and then fail the dump on the very same graph, with no
                 ;; path to name — and ^{:test fn} is where deftest puts a test body.
                 ((var-cell? x)
+                 (when (eq? (var-cell-dyn-bound? x) 'lazy)
+                   (jolt-force-lazy-cell! x))
                  (let ((vp (string-append "#'" (var-cell-ns x) "/" (var-cell-name x))))
                    (walk (var-cell-root x) (cons vp path))
                    (let ((m (var-cell-meta x)))
@@ -1875,6 +1877,8 @@
              ;; into the rebuilt one.
              (walk-var-cell
               (lambda (x path)
+                (when (eq? (var-cell-dyn-bound? x) 'lazy)
+                  (jolt-force-lazy-cell! x))
                 (let* ((vp (string-append "#'" (var-cell-ns x) "/" (var-cell-name x)))
                        (mp (cons (string-append vp " meta") path))
                        (m (var-cell-meta x)))
@@ -2585,18 +2589,21 @@
         (when (fx<? i (vector-length ks))
           (let* ((cell (vector-ref vs i))
                  (ns (var-cell-ns cell))
-                 (nm (var-cell-name cell))
-                 (root (var-cell-root cell)))
+                 (nm (var-cell-name cell)))
             (when (and (if want (member ns want) (not (image-system-ns? ns)))
-                       ;; code is already in the restoring build; only data moves
-                       (not (procedure? root))
-                       (not (jolt-var-unbound? root)))
-              (let ((h (image-handler-for root)))
-                (set! out (cons (cons (string-append ns "/" nm)
-                                      (if h
-                                          (make-image-handled (jolt-invoke (cadr h) root))
-                                          root))
-                                out)))))
+                       (eq? (var-cell-dyn-bound? cell) 'lazy))
+              (jolt-force-lazy-cell! cell))
+            (let ((root (var-cell-root cell)))
+              (when (and (if want (member ns want) (not (image-system-ns? ns)))
+                         ;; code is already in the restoring build; only data moves
+                         (not (procedure? root))
+                         (not (jolt-var-unbound? root)))
+                (let ((h (image-handler-for root)))
+                  (set! out (cons (cons (string-append ns "/" nm)
+                                        (if h
+                                            (make-image-handled (jolt-invoke (cadr h) root))
+                                            root))
+                                  out))))))
           (loop (fx+ i 1)))))
     out))
 

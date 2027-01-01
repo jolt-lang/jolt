@@ -2651,82 +2651,14 @@
 (define bld-lazy-unit-entries (make-parameter '()))
 (define bld-finalize-blob! (make-parameter #f))
 
-;; Pure-def forms allowed at top level of a Tier-2 lazy namespace. Anything else
-;; (defmethod, extend-protocol, extend-type, alter-var-root, swap!, reset!, set!,
-;; top-level I/O or registrations) keeps the namespace eager so its side effects
-;; run before -main.
-(define bld-pure-top-heads
-  '("ns" "in-ns" "def" "defn" "defn-" "defmacro" "definline" "defonce"
-    "declare" "defprotocol" "defmulti" "defrecord" "deftype" "definterface"
-    "defstruct" "defcfn" "defnative" "defextern" "comment"
-    "require" "use" "import" "refer" "refer-clojure"))
-;; Top-level calls inside a (def x (...)) initializer that indicate an external
-;; side effect (registration, mutation, I/O) rather than a pure value definition.
-(define bld-impure-init-heads
-  '("alter-var-root" "swap!" "reset!" "vreset!" "vswap!" "set!"
-    "add-watch" "remove-watch" "add-tap" "remove-tap" "send" "send-off" "dosync"
-    "println" "prn" "print" "printf" "spit" "sh"
-    "__register-class-statics!" "__register-class-methods!" "__register-class-ctor!"
-    "extend-class!" "extend-protocol" "extend-type" "extend" "defmethod"
-    "prefer-method" "derive" "underive" "install!" "register-class-provider!"))
-
-(define (bld-sym-simple-name x)
-  (and (symbol-t? x) (symbol-t-name x)))
-
-(define (bld-init-looks-impure? expr)
-  (cond
-    ((cseq? expr)
-     (let ((items (seq->list expr)))
-       (if (null? items)
-           #f
-           (let ((h (bld-sym-simple-name (car items))))
-             (cond
-               ;; A fn/fn* body does not run at namespace load time.
-               ((and h (or (string=? h "fn") (string=? h "fn*") (string=? h "quote")
-                           (string=? h "delay") (string=? h "comment")))
-                #f)
-               ((and h (or (member h bld-impure-init-heads)
-                           (bld-prefix? h "register-")
-                           (bld-suffix? h "!")))
-                #t)
-               (else (exists bld-init-looks-impure? (cdr items))))))))
-    ((or (pvec? expr) (pset? expr)) (exists bld-init-looks-impure? (seq->list expr)))
-    ((pmap? expr)
-     (let ((bad #f))
-       (pmap-fold expr (lambda (k v a)
-                         (when (or (bld-init-looks-impure? k) (bld-init-looks-impure? v))
-                           (set! bad #t))
-                         a)
-                  #f)
-       bad))
-    (else #f)))
-
 ;; Does NS (whose source file is FILE) consist solely of pure definitions so it
 ;; can safely defer loading until one of its vars or the namespace itself is
-;; touched?
+;; touched? Delegates to loader.ss's shared allowlist classifier (allowing
+;; defrecord/deftype because bld-emit-lazy-providers! emits class providers for
+;; lazy types).
 (define (bld-ns-lazy-eligible? ns file)
   (guard (e (#t #f))
-    (let ((forms (bld-scan-forms ns file)))
-      (define (pure-form? f)
-        (cond
-          ((not (cseq? f)) #t)
-          (else
-           (let ((items (seq->list f)))
-             (if (null? items)
-                 #t
-                 (let ((h (bld-sym-simple-name (car items))))
-                   (cond
-                     ((not h) #f)
-                     ((string=? h "do") (for-all pure-form? (cdr items)))
-                     ((or (string=? h "def") (string=? h "defonce"))
-                      (let ((rest (cdr items)))
-                        ;; (def name), (def name init), (def name "doc" init)
-                        (cond ((<= (length rest) 1) #t)
-                              ((= (length rest) 2) (not (bld-init-looks-impure? (cadr rest))))
-                              (else (not (bld-init-looks-impure? (caddr rest)))))))
-                     ((member h bld-pure-top-heads) #t)
-                     (else #f))))))))
-      (for-all pure-form? forms))))
+    (jolt-lazy-pure-forms? (bld-scan-forms ns file) #t)))
 
 ;; Static :require/:use closure ONLY (no :include, no class providers), starting
 ;; from NAMES. Uses bld-ns-required already populated by bld-require-closure.
@@ -2904,11 +2836,11 @@
   (let* ((bv (read-file-bytes blob-path))
          (n (bytevector-length bv))
          (p (open-output-file h 'replace)))
-    (put-string p "const unsigned char jolt_app_blob[] = {\n")
+    (put-string p "#include <stdint.h>\nconst unsigned char jolt_app_blob[] = {\n")
     (do ((i 0 (fx+ i 1))) ((fx= i n))
       (put-string p (vector-ref bld-hex-bytes (bytevector-u8-ref bv i)))
       (when (fx= (fxand i 15) 15) (put-char p #\newline)))
-    (put-string p (string-append "\n};\nunsigned int jolt_app_blob_len = " (number->string n) ";\n"))
+    (put-string p (string-append "\n};\nconst uint64_t jolt_app_blob_len = " (number->string n) "ULL;\n"))
     (close-port p)))
 
 ;; Namespaces defined in the runtime image before the CLI loads jolt.main and
@@ -4222,9 +4154,15 @@
                           (bld-write-lazy-blob! blob-path embeds-list lazy-unit-entries)))))
               ;; A closed world whose core shook cleanly and which never compiles at
               ;; run time keeps only the host Scheme its program reaches (host-dce.ss).
+              ;; Include lazy app unit sources so helpers reachable only from lazy
+              ;; namespaces are never stripped from the runtime half.
               (when (and split? core-strs drop-compiler? (not library?)
                          (not (bld-profile-gen?)) (not (getenv "JOLT_NO_HOST_SHAKE")))
-                (let ((r (hdce-shake! rt-ss (cons flat-ss (append eager-group-files (list post-ss))))))
+                (let ((r (hdce-shake! rt-ss
+                                      (cons flat-ss
+                                            (append eager-group-files
+                                                    (map cadr lazy-unit-entries)
+                                                    (list post-ss))))))
                   (display (string-append "jolt build: host shake kept "
                                           (number->string (car r)) " of "
                                           (number->string (cadr r)) " runtime forms\n")))
@@ -5381,7 +5319,7 @@
         (if has-blob? "#include \"app_blob_data.h\"\n" "")
         (bld-boot-prefetch-defn)
         (if has-blob?
-            "static void jolt_app_exe_init(void) {\n  jolt_exe_init();\n  Sforeign_symbol(\"jolt_app_blob\", (void *)jolt_app_blob);\n}\n"
+            "static void jolt_app_exe_init(void) {\n  jolt_exe_init();\n  Sforeign_symbol(\"jolt_app_blob\", (void *)jolt_app_blob);\n  Sforeign_symbol(\"jolt_app_blob_len\", (void *)&jolt_app_blob_len);\n}\n"
             "")
         "int main(int argc, char *argv[]) {\n"
         (bld-boot-prefetch-call)
@@ -5717,7 +5655,9 @@
     "void* jolt_lookup(const char* name) { return jolt_lookup_fn ? jolt_lookup_fn(name) : 0; }\n"
     "extern void jolt_register_linked(void);\n"
     "static void jolt_library_symbols(void) { jolt_register_zlib(); jolt_register_linked();"
-    (if has-blob? " Sforeign_symbol(\"jolt_app_blob\", (void *)jolt_app_blob);" "")
+    (if has-blob?
+        " Sforeign_symbol(\"jolt_app_blob\", (void *)jolt_app_blob); Sforeign_symbol(\"jolt_app_blob_len\", (void *)&jolt_app_blob_len);"
+        "")
     " }\n"
     "int jolt_library_init(int argc, char** argv) {\n"
     "  if (!argv) argc = 0;  /* Sscheme_start reads argv[0..argc-1]; a NULL argv means no args */\n"

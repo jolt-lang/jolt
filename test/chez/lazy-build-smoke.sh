@@ -140,6 +140,16 @@ cat > "$tmp/src/lazyapp/core.clj" <<'CLJ'
     "--embed"
     (println (slurp (io/resource "hello.txt")))
 
+    "--meta-watch"
+    (let [fired (atom 0)
+          _ (add-watch #'lazyapp.pure/*dyn* :k (fn [_ _ _ _] (swap! fired inc)))
+          _ (alter-meta! #'lazyapp.pure/compute assoc :checked true)]
+      (println (pr-str [@fired (:checked (meta #'lazyapp.pure/compute)) (:doc (meta #'lazyapp.pure/compute))])))
+
+    "--concurrent"
+    (let [futs (doall (for [_ (range 8)] (future (pure/compute 0))))]
+      (println (pr-str (mapv deref futs))))
+
     (println "unknown")))
 CLJ
 
@@ -167,6 +177,32 @@ check "Default: --provider autoloads lazy provider unit" "pong-from-provider" "$
 t1_prov_loads="$(JOLT_DEBUG_LAZY_UNITS=1 "$tmp/bin-lazy" --provider 2>&1 >/dev/null | grep -c 'loading lazy unit ns:lazyapp.prov' || true)"
 check "Default: --provider triggers lazy unit load" "1" "$t1_prov_loads"
 check "Default: --embed reads resource from app_lazy.blob" "hello-from-lazy-blob" "$("$tmp/bin-lazy" --embed)"
+check "Default: add-watch and alter-meta! force lazy unit cleanly" '[0 true "pure helper doc"]' "$("$tmp/bin-lazy" --meta-watch)"
+check "Default: concurrent futures force lazy unit cleanly" "[42 42 42 42 42 42 42 42]" "$("$tmp/bin-lazy" --concurrent)"
+
+echo "--- building closed-world host-shaken binary with lazy unit ---"
+mkdir -p "$tmp/cw/src/cw"
+cat > "$tmp/cw/deps.edn" <<'EDN'
+{:paths ["src"]}
+EDN
+cat > "$tmp/cw/src/cw/lazy_re.clj" <<'CLJ'
+(ns cw.lazy-re)
+
+(defn extract-nums [s]
+  (vec (re-seq #"\d+" s)))
+CLJ
+cat > "$tmp/cw/src/cw/main.clj" <<'CLJ'
+(ns cw.main
+  (:require [cw.lazy-re :as lr]))
+
+(defn -main [& args]
+  (if (= (first args) "--re")
+    (println (pr-str (lr/extract-nums "a12b345c6")))
+    (println "cw-ok")))
+CLJ
+(cd "$tmp/cw" && JOLT_NO_USER_DEPS=1 "$root/$jolt" build -m cw.main -o "$tmp/bin-cw" >/dev/null)
+check "Closed-world host-shake: eager path loads 0 lazy units" "0" "$(JOLT_DEBUG_LAZY_UNITS=1 "$tmp/bin-cw" 2>&1 >/dev/null | grep -c 'loading lazy unit' || true)"
+check "Closed-world host-shake: lazy unit keeps host helpers (re-seq)" '["12" "345" "6"]' "$("$tmp/bin-cw" --re)"
 
 echo "--- building signable (cc-linked jolt_app_blob) ---"
 (cd "$tmp" && JOLT_NO_USER_DEPS=1 "$root/$jolt" build --signable -m lazyapp.core -o "$tmp/bin-signable" >/dev/null)

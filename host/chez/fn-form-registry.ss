@@ -87,6 +87,7 @@
 ;; hashing until first query eliminates thousands of hashtable probes per start
 ;; while preserving exact reuse/epoch/flags semantics.
 (define fn-reg-pending '())
+(define fn-reg-dirty? #f)
 (define (fn-reg-flush!/locked)
   (when (pair? fn-reg-pending)
     (let ((ops (reverse fn-reg-pending)))
@@ -120,12 +121,15 @@
                    (hashtable-set! fn-name-reused name #t)
                    (fn-forms-strong! name))
                  (if flags
-                     (hashtable-set! fn-flags-tbl name flags)
+                     (begin (memory-order-release) (hashtable-set! fn-flags-tbl name flags))
                      (when (fx>? (hashtable-size fn-flags-tbl) 0)
-                       (hashtable-delete! fn-flags-tbl name)))
+                       (hashtable-set! fn-flags-tbl name #f)))
+                 (memory-order-release)
                  (set-cdr! cell reg))))
             ((pos)
-             (hashtable-set! fn-pos-tbl (vector-ref op 1) (cons (vector-ref op 2) (vector-ref op 3))))
+             (let ((p (cons (vector-ref op 2) (vector-ref op 3))))
+               (memory-order-release)
+               (hashtable-set! fn-pos-tbl (vector-ref op 1) p)))
             ((class)
              (let ((name (vector-ref op 1)) (cls (vector-ref op 2)))
                (fn-name-note! name)
@@ -135,12 +139,17 @@
                             (and (fx>? (hashtable-size fn-form-tbl/w) 0)
                                  (hashtable-ref fn-form-tbl/w (vector-ref op 1) #f)))))
                (when (and reg (fx>? (vector-length reg) 4))
+                 (memory-order-release)
                  (vector-set! reg 4 (vector-ref op 2)))))))
-        ops))))
+        ops)))
+  (when fn-reg-dirty?
+    (memory-order-release)
+    (set! fn-reg-dirty? #f)))
 (define (fn-reg-flush!)
-  (when (pair? fn-reg-pending)
-    (jolt-with-mutex fn-form-tbl-mu
-      (fn-reg-flush!/locked))))
+  (if fn-reg-dirty?
+      (jolt-with-mutex fn-form-tbl-mu
+        (fn-reg-flush!/locked))
+      (memory-order-acquire)))
 
 ;; #t once any transient (eval'd) literal has ever been registered into a /w
 ;; table. On normal AOT loads without runtime eval, this stays #f so lookups
@@ -232,10 +241,12 @@
                 (begin (hashtable-set! fn-name-reused name #t)
                        (fn-forms-strong! name)
                        (fn-flags-note! name)
+                       (memory-order-release)
                        (hashtable-set! fn-form-tbl name reg))
-                (begin (set! fn-weak-ever-used? #t)
-                       (fn-flags-note! name)
-                       (hashtable-set! fn-form-tbl/w (fn-transient-key name) reg)))))
+                (begin (fn-flags-note! name)
+                       (hashtable-set! fn-form-tbl/w (fn-transient-key name) reg)
+                       (memory-order-release)
+                       (set! fn-weak-ever-used? #t)))))
         ;; Strong load-time registration: capture epoch and non-default flags
         ;; now, defer all string hashing until first lookup.
         (let ((epoch (jolt-resolve-epoch-in ns))
@@ -243,7 +254,9 @@
           (jolt-with-mutex fn-form-tbl-mu
             (set! fn-reg-pending
                   (cons (vector 'form name form ns free-names lv mk cls epoch flags)
-                        fn-reg-pending))))))
+                        fn-reg-pending))
+            (memory-order-release)
+            (set! fn-reg-dirty? #t)))))
   jolt-nil)
 ;; registration vector -> jolt-resolve-epoch-in its ns (rt.ss) when it was registered: a
 ;; recompile from the source is the load's own compile only while that epoch
@@ -266,9 +279,16 @@
         (begin
           (fn-reg-flush!/locked)
           (let-values (((t k) (fn-reg-target name fn-pos-tbl fn-pos-tbl/w)))
-            (when (eq? t fn-pos-tbl/w) (set! fn-weak-ever-used? #t))
-            (hashtable-set! t k (cons file table))))
-        (set! fn-reg-pending (cons (vector 'pos name file table) fn-reg-pending))))
+            (let ((p (cons file table)))
+              (memory-order-release)
+              (hashtable-set! t k p))
+            (when (eq? t fn-pos-tbl/w)
+              (memory-order-release)
+              (set! fn-weak-ever-used? #t))))
+        (begin
+          (set! fn-reg-pending (cons (vector 'pos name file table) fn-reg-pending))
+          (memory-order-release)
+          (set! fn-reg-dirty? #t))))
   jolt-nil)
 (define (fn-pos-parse s)
   (let ((p (open-input-string s)))
@@ -307,9 +327,14 @@
           (fn-reg-flush!/locked)
           (fn-name-note! name)
           (let-values (((t k) (fn-reg-target name fn-class-only-tbl fn-class-only-tbl/w)))
-            (when (eq? t fn-class-only-tbl/w) (set! fn-weak-ever-used? #t))
-            (hashtable-set! t k cls)))
-        (set! fn-reg-pending (cons (vector 'class name cls) fn-reg-pending))))
+            (hashtable-set! t k cls)
+            (when (eq? t fn-class-only-tbl/w)
+              (memory-order-release)
+              (set! fn-weak-ever-used? #t))))
+        (begin
+          (set! fn-reg-pending (cons (vector 'class name cls) fn-reg-pending))
+          (memory-order-release)
+          (set! fn-reg-dirty? #t))))
   jolt-nil)
 
 ;; Names registered more than once. A literal inside a def takes the same name
@@ -349,9 +374,16 @@
       (let ((um (jolt-truthy? (var-cell-deref (car cs))))
             (as (jolt-truthy? (var-cell-deref (cdr cs)))))
         (let-values (((t k) (fn-reg-target name fn-flags-tbl fn-flags-tbl/w)))
-          (cond ((or um (not as)) (hashtable-set! t k (cons um as)))
-                ;; nearly every registration, into a table nearly always empty
-                ((fx>? (hashtable-size t) 0) (hashtable-delete! t k))))))))
+          (cond ((or um (not as))
+                 (let ((p (cons um as)))
+                   (memory-order-release)
+                   (hashtable-set! t k p)))
+                ;; nearly every registration, into a table nearly always empty;
+                ;; never hashtable-delete! on the strong table read unlocked by fn-flags-of.
+                ((fx>? (hashtable-size t) 0)
+                 (if (eq? t fn-flags-tbl)
+                     (hashtable-set! t k #f)
+                     (hashtable-delete! t k)))))))))
 (define (fn-flags-of name)
   (or (fn-reg-ref fn-flags-tbl fn-flags-tbl/w name) fn-flags-default))
 ;; The class a registered literal's closures report, from the name its code
@@ -388,6 +420,7 @@
                      (when (fx<? (hashtable-size t) 4096)
                        (let ((t2 (hashtable-copy t #t)))
                          (hashtable-set! t2 nm tok)
+                         (memory-order-release)
                          (set-box! fn-class-token-box t2)))))
                  (and (not (eq? tok 'none)) tok)))))))
 (set! procedure-class-token-hook fn-literal-class-token)
@@ -410,11 +443,15 @@
 (define (image-fn-form-maker! name mk)
   (jolt-with-mutex fn-form-tbl-mu
     (if (and (not (fn-forms-transient?)) (pair? fn-reg-pending))
-        (set! fn-reg-pending (cons (vector 'maker name mk) fn-reg-pending))
+        (begin
+          (set! fn-reg-pending (cons (vector 'maker name mk) fn-reg-pending))
+          (memory-order-release)
+          (set! fn-reg-dirty? #t))
         (let ((reg (or (hashtable-ref fn-form-tbl name #f)
                        (and (fx>? (hashtable-size fn-form-tbl/w) 0)
                             (hashtable-ref fn-form-tbl/w name #f)))))
           (when (and reg (fx>? (vector-length reg) 4))
+            (memory-order-release)
             (vector-set! reg 4 mk)))))
   jolt-nil)
 

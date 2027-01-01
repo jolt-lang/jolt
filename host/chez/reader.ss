@@ -2206,7 +2206,10 @@
                 (cond
                   ((or (not v) (jolt-nil? v)) #f)
                   ((procedure? v) v)
-                  ((var-cell? v) (let ((fn (var-cell-root v))) (and (procedure? fn) fn)))
+                  ((var-cell? v)
+                   (when (eq? (var-cell-dyn-bound? v) 'lazy)
+                     (jolt-force-lazy-cell! v))
+                   (let ((fn (var-cell-root v))) (and (procedure? fn) fn)))
                   ((and (symbol-t? v) (not (jolt-nil? (symbol-t-ns v))))
                    (guard (e (#t #f))
                      (let ((fn (var-deref (symbol-t-ns v) (symbol-t-name v))))

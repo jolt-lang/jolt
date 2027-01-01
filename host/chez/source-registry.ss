@@ -831,6 +831,7 @@
 (define jolt-pending-eval-ring (make-vector jolt-eval-source-max #f))
 (define jolt-pending-eval-head 0)
 (define jolt-pending-eval-count 0)
+(define jolt-eval-markers-dirty? #f)
 (define (jolt-flush-eval-markers!/locked)
   (when (fx>? jolt-pending-eval-count 0)
     (let* ((cnt jolt-pending-eval-count)
@@ -844,11 +845,15 @@
             (vector-set! jolt-pending-eval-ring idx #f)
             (when rec
               (jolt-install-eval-markers! (vector-ref rec 0) (vector-ref rec 1) (vector-ref rec 2))))
-          (loop (fx+ i 1)))))))
+          (loop (fx+ i 1))))))
+  (when jolt-eval-markers-dirty?
+    (memory-order-release)
+    (set! jolt-eval-markers-dirty? #f)))
 (define (jolt-flush-eval-markers!)
-  (when (fx>? jolt-pending-eval-count 0)
-    (jolt-with-mutex jolt-eval-source-mutex
-      (jolt-flush-eval-markers!/locked))))
+  (if jolt-eval-markers-dirty?
+      (jolt-with-mutex jolt-eval-source-mutex
+        (jolt-flush-eval-markers!/locked))
+      (memory-order-acquire)))
 
 (define (jolt-register-eval-marker-table! scm . info)
   (define base (ce-info-line-base info))
@@ -889,13 +894,16 @@
     (vector-set! jolt-pending-eval-ring jolt-pending-eval-head (vector name base table))
     (set! jolt-pending-eval-head (fxmod (fx+ jolt-pending-eval-head 1) jolt-eval-source-max))
     (when (fx<? jolt-pending-eval-count jolt-eval-source-max)
-      (set! jolt-pending-eval-count (fx+ jolt-pending-eval-count 1)))))
+      (set! jolt-pending-eval-count (fx+ jolt-pending-eval-count 1)))
+    (memory-order-release)
+    (set! jolt-eval-markers-dirty? #t)))
 
 ;; Resolve an eval-path frame's (name . offset) to a clj line, or #f when the
 ;; name was evicted / never registered or no marker precedes the offset.
 (define (jolt-eval-source-entry name offset)
-  (jolt-flush-eval-markers!)
-  (let ((tbl (hashtable-ref jolt-eval-marker-registry name #f)))
+  (let ((tbl (jolt-with-mutex jolt-eval-source-mutex
+               (jolt-flush-eval-markers!/locked)
+               (hashtable-ref jolt-eval-marker-registry name #f))))
     (and tbl (jolt-marker-line-from-table tbl offset))))
 (define (jolt-eval-source-line name offset)
   (jolt-marker-entry-line (jolt-eval-source-entry name offset)))

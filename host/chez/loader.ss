@@ -192,7 +192,10 @@
 (define (ldr-reader-fn rdr)
   (cond
     ((procedure? rdr) rdr)
-    ((var-cell? rdr) (let ((f (var-cell-root rdr))) (and (procedure? f) f)))
+    ((var-cell? rdr)
+     (when (eq? (var-cell-dyn-bound? rdr) 'lazy)
+       (jolt-force-lazy-cell! rdr))
+     (let ((f (var-cell-root rdr))) (and (procedure? f) f)))
     ((and (symbol-t? rdr) (not (jolt-nil? (symbol-t-ns rdr))))
      (guard (e (#t #f))
        (let ((v (var-deref (symbol-t-ns rdr) (symbol-t-name rdr))))
@@ -996,11 +999,16 @@
 ;; a plain Chez / Gambit host.
 (define aot-bytes-hash-c 'unset)
 (define (aot-bytes-hash-fn)
-  (when (eq? aot-bytes-hash-c 'unset)
-    (set! aot-bytes-hash-c
-      (guard (e (#t #f))
-        (jolt-foreign-proc-safe "jolt_fnv1a_bytes" '(u8* size_t) 'unsigned-32))))
-  aot-bytes-hash-c)
+  (let ((cfn aot-bytes-hash-c))
+    (if (not (eq? cfn 'unset))
+        cfn
+        (jolt-with-mutex ldr-tbl-mu
+          (when (eq? aot-bytes-hash-c 'unset)
+            (let ((p (guard (e (#t #f))
+                       (jolt-foreign-proc-safe "jolt_fnv1a_bytes" '(u8* size_t) 'unsigned-32))))
+              (memory-order-release)
+              (set! aot-bytes-hash-c p)))
+          aot-bytes-hash-c))))
 (define (aot-bytes-hash bv)
   (let ((n (bytevector-length bv))
         (cfn (aot-bytes-hash-fn)))
@@ -1414,7 +1422,8 @@
           v))))
 (define (aot-ct-lazy-safe? name)
   (aot-ct-state name)
-  (hashtable-ref aot-ct-lazy-memo (aot-memo-key name) #f))
+  (jolt-with-mutex ldr-tbl-mu
+    (hashtable-ref aot-ct-lazy-memo (aot-memo-key name) #f)))
 ;; "0 <surface>" → the surface string; anything else (an older "0" with no
 ;; digest included) → #f.
 (define (aot-ct-inert-surface s)
@@ -1773,20 +1782,32 @@
 ;; content hashing.
 (define ldr-immutable-roots (make-hashtable string-hash string=?))
 (define ldr-immutable-dir-roots '())
+(define (aot-strip-trailing-sep r)
+  (let loop ((n (string-length r)))
+    (if (and (fx>? n 1)
+             (let ((c (string-ref r (fx- n 1))))
+               (or (char=? c #\/) (char=? c #\\))))
+        (loop (fx- n 1))
+        (if (fx=? n (string-length r)) r (substring r 0 n)))))
 (def-var! "jolt.host" "add-immutable-roots!"
   (lambda (roots)
     (jolt-with-mutex ldr-tbl-mu
-      (for-each (lambda (r)
-                  (when (string? r)
-                    (hashtable-set! ldr-immutable-roots r #t)
-                    ;; Directories (not .jar/.zip files) also enter the prefix
-                    ;; list for path-under-root matching.
-                    (let ((n (string-length r)))
-                      (unless (or (and (fx>=? n 4)
-                                       (or (string=? (substring r (fx- n 4) n) ".jar")
-                                           (string=? (substring r (fx- n 4) n) ".zip")))
-                                  (member r ldr-immutable-dir-roots))
-                        (set! ldr-immutable-dir-roots (cons r ldr-immutable-dir-roots))))))
+      (for-each (lambda (r0)
+                  (when (string? r0)
+                    (let ((r (aot-strip-trailing-sep r0)))
+                      (hashtable-set! ldr-immutable-roots r0 #t)
+                      (hashtable-set! ldr-immutable-roots r #t)
+                      ;; Directories (not .jar/.zip files) also enter the prefix
+                      ;; list for path-under-root matching.
+                      (let ((n (string-length r)))
+                        (unless (or (fx=? n 0)
+                                    (and (fx>=? n 4)
+                                         (or (string=? (substring r (fx- n 4) n) ".jar")
+                                             (string=? (substring r (fx- n 4) n) ".zip")))
+                                    (member r ldr-immutable-dir-roots))
+                          (let ((next (cons r ldr-immutable-dir-roots)))
+                            (memory-order-release)
+                            (set! ldr-immutable-dir-roots next)))))))
                 (seq->list roots)))
     jolt-nil))
 ;; FILE's jar and entry when FILE is an entry of a release jar, else #f.
@@ -1807,7 +1828,8 @@
                #f
                (let* ((r (car rs)) (rlen (string-length r)))
                  (if (and (fx>? flen (fx+ rlen 1))
-                          (char=? (string-ref file rlen) #\/)
+                          (let ((sep (string-ref file rlen)))
+                            (or (char=? sep #\/) (char=? sep #\\)))
                           (string=? (substring file 0 rlen) r))
                      (cons r (substring file (fx+ rlen 1) flen))
                      (loop (cdr rs)))))))))
@@ -1861,13 +1883,20 @@
   (let ((st (hashtable-ref aot-release-stores jar #f)))
     (if (and st (eqv? (vector-ref st 0) stamp))
         (vector-ref st 1)
-        (let ((tbl (aot-release-store-read (aot-release-store-path jar stamp))))
+        (let* ((tbl (aot-release-store-read (aot-release-store-path jar stamp)))
+               (entry (vector stamp tbl)))
+          (memory-order-release)
           (jolt-with-mutex ldr-tbl-mu
-            (hashtable-set! aot-release-stores jar (vector stamp tbl)))
-          tbl))))
+            (let ((cur (hashtable-ref aot-release-stores jar #f)))
+              (if (and cur (eqv? (vector-ref cur 0) stamp))
+                  (vector-ref cur 1)
+                  (begin
+                    (hashtable-set! aot-release-stores jar entry)
+                    tbl))))))))
 (define (aot-dir-store root)
   (or (hashtable-ref aot-dir-stores root #f)
       (let ((tbl (aot-dir-store-read (aot-dir-store-path root))))
+        (memory-order-release)
         (jolt-with-mutex ldr-tbl-mu
           (or (hashtable-ref aot-dir-stores root #f)
               (begin (hashtable-set! aot-dir-stores root tbl) tbl))))))
@@ -1894,6 +1923,7 @@
             (let ((tbl (aot-release-store (car je) stamp))
                   (path (aot-release-store-path (car je) stamp)))
               (jolt-with-mutex ldr-tbl-mu
+                (memory-order-release)
                 (hashtable-set! tbl (cdr je) lh)
                 (guard (e (else #f))
                   (aot-mkdir-p (path-parent path))
@@ -1914,7 +1944,9 @@
             (let ((tbl (aot-dir-store (car de)))
                   (path (aot-dir-store-path (car de))))
               (jolt-with-mutex ldr-tbl-mu
-                (hashtable-set! tbl (cdr de) (vector stamp (car lh) (cdr lh)))
+                (let ((entry (vector stamp (car lh) (cdr lh))))
+                  (memory-order-release)
+                  (hashtable-set! tbl (cdr de) entry))
                 (guard (e (else #f))
                   (aot-mkdir-p (path-parent path))
                   (aot-sweep-parts! (path-parent path))
@@ -2412,122 +2444,258 @@
     (if open
         (aot-info (string-append "deferred " name " until " open " settles"))
         (publish!))))
-;; Does Clojure source text SRC contain only pure definitions (no defmethod,
-;; extend-protocol, extend-type, alter-var-root, set!, top-level I/O/mutators),
-;; making it safe to defer on AOT cache replay under --lazy-ns / JOLT_LAZY_NS=1?
-(define aot-lazy-pure-heads
-  '("ns" "in-ns" "def" "defn" "defn-" "defmacro" "definline" "defonce"
-    "declare" "defprotocol" "defmulti" "definterface"
-    "defstruct" "defcfn" "defnative" "defextern" "comment"
+;; Sound purity classifier shared by lazy AOT replay (loader.ss) and lazy build
+;; units (build.ss). Accepts only pure top-level definition forms whose load-time
+;; initializers and metadata expressions are strictly built from allowlisted pure
+;; forms/core value operations. Any side-effecting form (defmethod, extend-*,
+;; definterface, top-level calls, IIFEs, reader conditionals, Java interop,
+;; unknown functions/macros) returns #f so the namespace stays eager.
+(define jolt-lazy-pure-def-heads
+  '("defn" "defn-" "defmacro" "definline" "defprotocol"
+    "defstruct" "defcfn" "defnative" "defextern"))
+(define jolt-lazy-pure-ns-heads
+  '("ns" "in-ns" "declare" "comment"
     "require" "use" "import" "refer" "refer-clojure"))
-(define aot-lazy-impure-inits
-  '("alter-var-root" "swap!" "reset!" "vreset!" "vswap!" "set!"
-    "add-watch" "remove-watch" "add-tap" "remove-tap" "send" "send-off" "dosync"
-    "println" "prn" "print" "printf" "spit" "sh"
-    "__register-class-statics!" "__register-class-methods!" "__register-class-ctor!"
-    "extend-class!" "extend-protocol" "extend-type" "extend" "defmethod"
-    "prefer-method" "derive" "underive" "install!" "register-class-provider!"))
-(define (aot-str-prefix? s pre)
-  (let ((n (string-length s)) (m (string-length pre)))
-    (and (fx>=? n m) (string=? (substring s 0 m) pre))))
-(define (aot-str-suffix? s suf)
-  (let ((n (string-length s)) (m (string-length suf)))
-    (and (fx>=? n m) (string=? (substring s (fx- n m) n) suf))))
-(define (aot-init-impure? expr)
-  (cond
-    ((cseq? expr)
-     (let ((items (seq->list expr)))
-       (if (null? items)
-           #f
-           (let ((h (and (symbol-t? (car items)) (symbol-t-name (car items)))))
-             (cond
-               ((and h (or (string=? h "fn") (string=? h "fn*") (string=? h "quote")
-                           (string=? h "delay") (string=? h "comment")))
-                #f)
-               ((and h (or (member h aot-lazy-impure-inits)
-                           (aot-str-prefix? h "register-")
-                           (aot-str-suffix? h "!")))
-                #t)
-               (else (exists aot-init-impure? (cdr items))))))))
-    ((or (pvec? expr) (pset? expr)) (exists aot-init-impure? (seq->list expr)))
-    ((pmap? expr)
-     (let ((bad #f))
-       (pmap-fold expr (lambda (k v a)
-                         (when (or (aot-init-impure? k) (aot-init-impure? v)) (set! bad #t))
-                         a)
-                  #f)
-       bad))
-    (else #f)))
+(define jolt-lazy-pure-deferred-heads
+  '("fn" "fn*" "quote" "delay" "comment" "var"))
+(define jolt-lazy-pure-init-ops
+  '(;; pure control flow & local bindings
+    "let" "let*" "if" "if-not" "when" "when-not" "when-let" "if-let"
+    "when-some" "if-some" "cond" "case" "and" "or" "do" "not"
+    ;; fresh local state containers (invisible outside the def'd var)
+    "atom" "volatile!" "ref"
+    ;; pure higher-order combinators (construct closures without invoking args)
+    "comp" "partial" "juxt" "fnil" "complement" "constantly" "memoize"
+    "every-pred" "some-fn"
+    ;; pure arithmetic & numeric coercion
+    "+" "-" "*" "/" "+'" "-'" "*'" "quot" "rem" "mod" "inc" "dec" "inc'" "dec'"
+    "max" "min" "abs" "bit-and" "bit-or" "bit-xor" "bit-not"
+    "bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right"
+    "int" "long" "double" "float" "short" "byte" "char" "boolean" "num"
+    "bigint" "bigdec" "rationalize" "numerator" "denominator"
+    ;; pure predicates & comparisons
+    "=" "not=" "==" "<" "<=" ">" ">=" "nil?" "some?" "true?" "false?"
+    "zero?" "pos?" "neg?" "even?" "odd?" "number?" "integer?" "string?"
+    "keyword?" "symbol?" "vector?" "map?" "set?" "seq?" "coll?" "fn?" "ifn?"
+    "identical?" "compare"
+    ;; pure strings, symbols, keywords, regexes
+    "str" "name" "namespace" "keyword" "symbol" "subs" "re-pattern"
+    "format" "pr-str" "print-str"
+    ;; pure collections & non-HOF sequence constructors
+    "list" "list*" "vector" "vec" "hash-map" "array-map" "sorted-map"
+    "hash-set" "sorted-set" "set" "cons" "conj" "assoc" "assoc-in" "dissoc"
+    "select-keys" "merge" "keys" "vals" "key" "val"
+    "first" "second" "next" "rest" "last" "butlast"
+    "ffirst" "nfirst" "fnext" "nnext" "nth" "get" "get-in" "contains?" "find"
+    "count" "empty" "empty?" "not-empty" "reverse" "range" "repeat"
+    "take" "drop" "concat" "seq" "zipmap" "interleave" "interpose"
+    "partition" "partition-all" "flatten" "distinct" "dedupe"
+    "subvec" "rseq" "peek" "pop" "sort" "frequencies" "make-hierarchy"))
+
+(define (jolt-lazy-core-head-name sym excluded)
+  (and (symbol-t? sym)
+       (let ((ns (symbol-t-ns sym))
+             (nm (symbol-t-name sym)))
+         (cond
+           ((and (string? ns) (string=? ns "clojure.core")) nm)
+           ((and (or (not ns) (jolt-nil? ns))
+                 (not (member nm excluded)))
+            nm)
+           (else #f)))))
+
+(define (jolt-lazy-ns-excluded-core forms)
+  (let ((excl '()))
+    (for-each
+      (lambda (f)
+        (when (cseq? f)
+          (let ((items (seq->list f)))
+            (when (and (pair? items) (symbol-t? (car items))
+                       (string=? (symbol-t-name (car items)) "ns"))
+              (for-each
+                (lambda (cl)
+                  (when (cseq? cl)
+                    (let ((ci (seq->list cl)))
+                      (when (and (pair? ci) (keyword-t? (car ci))
+                                 (string=? (keyword-t-name (car ci)) "refer-clojure"))
+                        (let loop ((xs (cdr ci)))
+                          (when (and (pair? xs) (pair? (cdr xs)))
+                            (let ((k (car xs)) (v (cadr xs)))
+                              (when (and (keyword-t? k)
+                                         (string=? (keyword-t-name k) "exclude")
+                                         (or (pvec? v) (cseq? v) (pset? v)))
+                                (for-each (lambda (s)
+                                            (when (symbol-t? s)
+                                              (set! excl (cons (symbol-t-name s) excl))))
+                                          (seq->list v)))
+                              (when (and (keyword-t? k)
+                                         (string=? (keyword-t-name k) "rename")
+                                         (pmap? v))
+                                (pmap-fold v (lambda (_kk vv acc)
+                                               (when (symbol-t? vv)
+                                                 (set! excl (cons (symbol-t-name vv) excl)))
+                                               acc)
+                                           #f)))
+                            (loop (cddr xs))))))))
+                (cdr items))))))
+      forms)
+    excl))
+
+(define (jolt-lazy-pure-forms? forms allow-types?)
+  (guard (e (#t #f))
+    (let ((excluded (jolt-lazy-ns-excluded-core forms)))
+      (define (pure-meta? x)
+        (let ((m (jolt-meta x)))
+          (or (not m) (jolt-nil? m) (pure-expr? m))))
+      (define (pure-expr? expr)
+        (cond
+          ((jolt-reader-conditional-record? expr) #f)
+          ((or (number? expr) (string? expr) (boolean? expr) (char? expr)
+               (jolt-nil? expr) (keyword-t? expr) (regex-t? expr)
+               (bytevector? expr) (empty-list-t? expr))
+           #t)
+          ((symbol-t? expr) (pure-meta? expr))
+          ((or (pvec? expr) (pset? expr))
+           (and (pure-meta? expr) (for-all pure-expr? (seq->list expr))))
+          ((pmap? expr)
+           (and (pure-meta? expr)
+                (let ((ok #t))
+                  (pmap-fold expr
+                    (lambda (k v a)
+                      (when (and ok (not (and (pure-expr? k) (pure-expr? v))))
+                        (set! ok #f))
+                      a)
+                    #f)
+                  ok)))
+          ((cseq? expr)
+           (and (pure-meta? expr)
+                (let ((items (seq->list expr)))
+                  (if (null? items)
+                      #t
+                      (let ((head (car items)) (args (cdr items)))
+                        (cond
+                          ((keyword-t? head) (for-all pure-expr? args))
+                          (else
+                           (let ((h (jolt-lazy-core-head-name head excluded)))
+                             (cond
+                               ((not h) #f)
+                               ((member h jolt-lazy-pure-deferred-heads) #t)
+                               ;; 1- or 2-arg into only; 3-arg into runs an arbitrary transducer.
+                               ((string=? h "into")
+                                (and (or (fx=? (length args) 1) (fx=? (length args) 2))
+                                     (for-all pure-expr? args)))
+                               ((member h jolt-lazy-pure-init-ops)
+                                (for-all pure-expr? args))
+                               (else #f))))))))))
+          (else #f)))
+      (define (pure-defn-attrs? rest)
+        ;; Check var-name metadata and any optional docstring/attr-map before params.
+        (and (pair? rest)
+             (symbol-t? (car rest))
+             (pure-meta? (car rest))
+             (let* ((xs (cdr rest))
+                    (xs (if (and (pair? xs) (string? (car xs))) (cdr xs) xs)))
+               (if (and (pair? xs) (pmap? (car xs)))
+                   (pure-expr? (car xs))
+                   #t))))
+      (define (pure-form? f)
+        (cond
+          ((jolt-reader-conditional-record? f) #f)
+          ((cseq? f)
+           (let ((items (seq->list f)))
+             (if (null? items)
+                 #t
+                 (let ((h (jolt-lazy-core-head-name (car items) excluded))
+                       (rest (cdr items)))
+                   (cond
+                     ((not h) #f)
+                     ((string=? h "do") (for-all pure-form? rest))
+                     ((string=? h "comment") #t)
+                     ((string=? h "ns")
+                      (and (pair? rest) (symbol-t? (car rest)) (pure-meta? (car rest))))
+                     ((or (string=? h "def") (string=? h "defonce"))
+                      (and (pair? rest)
+                           (symbol-t? (car rest))
+                           (pure-meta? (car rest))
+                           (cond ((fx=? (length rest) 1) #t)
+                                 ((fx=? (length rest) 2) (pure-expr? (cadr rest)))
+                                 ((fx=? (length rest) 3)
+                                  (and (string? (cadr rest)) (pure-expr? (caddr rest))))
+                                 (else #f))))
+                     ((string=? h "defmulti")
+                      (and (fx>=? (length rest) 2)
+                           (symbol-t? (car rest))
+                           (pure-meta? (car rest))
+                           (for-all pure-expr? (cdr rest))))
+                     ((member h jolt-lazy-pure-def-heads)
+                      (pure-defn-attrs? rest))
+                     ((and allow-types?
+                           (or (string=? h "defrecord") (string=? h "deftype")))
+                      (and (pair? rest) (symbol-t? (car rest)) (pure-meta? (car rest))))
+                     ((member h jolt-lazy-pure-ns-heads) #t)
+                     (else #f))))))
+          (else (pure-expr? f))))
+      (for-all pure-form? forms))))
+
 (define (aot-source-lazy-safe? src)
   (guard (e (#t #f))
-    (define (pure-form? f)
-      (cond
-        ((not (cseq? f)) #t)
-        (else
-         (let ((items (seq->list f)))
-           (if (null? items)
-               #t
-               (let ((h (and (symbol-t? (car items)) (symbol-t-name (car items)))))
-                 (cond
-                   ((not h) #f)
-                   ((string=? h "do") (for-all pure-form? (cdr items)))
-                   ((or (string=? h "def") (string=? h "defonce"))
-                    (let ((rest (cdr items)))
-                      (cond ((<= (length rest) 1) #t)
-                            ((= (length rest) 2) (not (aot-init-impure? (cadr rest))))
-                            (else (not (aot-init-impure? (caddr rest)))))))
-                   ((member h aot-lazy-pure-heads) #t)
-                   (else #f))))))))
-    (parameterize ((rdr-scan-mode #t) (rdr-suppress-pos #t))
-      (let ((end (string-length src)))
-        (let loop ((i 0))
-          (if (fx>=? i end)
-              #t
-              (let-values (((form j) (rdr-read-top src i end)))
-                (cond ((or (rdr-eof? form) (fx<=? j i)) #t)
-                      ((not (pure-form? form)) #f)
-                      (else (loop j))))))))))
+    (let ((forms
+           (parameterize ((rdr-scan-mode #t) (rdr-suppress-pos #t))
+             (let ((end (string-length src)))
+               (let loop ((i 0) (acc '()))
+                 (if (fx>=? i end)
+                     (reverse acc)
+                     (let-values (((form j) (rdr-read-top src i end)))
+                       (if (or (rdr-eof? form) (fx<=? j i))
+                           (reverse acc)
+                           (loop j (cons form acc))))))))))
+      (jolt-lazy-pure-forms? forms #f))))
 
 ;; --- lazy AOT namespace deferral (--lazy-ns / JOLT_LAZY_NS=1, #2590) ---------
-;; Namespaces deferred during AOT cache replay: ns -> #t. Registered into
-;; rt.ss's lazy-ns hooks and var-table-miss-hook so creating a var-cache cell
-;; does not force the namespace, while any runtime deref, resolve, ns-publics,
-;; explicit require, or :reload loads it transparently via aot-load-or-compile.
+;; Namespaces deferred during AOT cache replay: ns -> (file . so) while pending,
+;; 'loading while a thread/fiber is actively loading it, or #f once loaded/dropped.
+;; Written exclusively under ldr-load-mu (never hashtable-delete!, so unlocked
+;; single-key probes in aot-lazy-ns-pending? are sound on Chez strong tables).
+;; Registered into rt.ss's lazy-ns hooks and var-table-miss-hook so creating a
+;; var-cache cell does not force the namespace, while any runtime deref, resolve,
+;; ns-publics, explicit require, or :reload loads it transparently and blocks
+;; concurrent readers until the load completes.
 (define aot-lazy-ns-tbl (make-hashtable string-hash string=?))
+(define aot-lazy-ns-count 0)
 (define (aot-lazy-ns-pending? nm)
-  (and (fx>? (hashtable-size aot-lazy-ns-tbl) 0)
+  (and (fx>? aot-lazy-ns-count 0)
        (hashtable-ref aot-lazy-ns-tbl nm #f)
        #t))
 (define (aot-lazy-ns-drop! nm)
-  (when (and (fx>? (hashtable-size aot-lazy-ns-tbl) 0)
+  (when (and (fx>? aot-lazy-ns-count 0)
              (hashtable-ref aot-lazy-ns-tbl nm #f))
-    (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-lazy-ns-tbl nm))))
+    (jolt-with-mutex ldr-load-mu
+      (let ((cur (hashtable-ref aot-lazy-ns-tbl nm #f)))
+        (when (pair? cur)
+          (hashtable-set! aot-lazy-ns-tbl nm #f)
+          (set! aot-lazy-ns-count (fx- aot-lazy-ns-count 1)))))))
 (define aot-forced-snapshot (make-thread-parameter #f))
 (define (aot-lazy-ns-force! nm)
-  (let ((entry (and (fx>? (hashtable-size aot-lazy-ns-tbl) 0)
-                    (jolt-with-mutex ldr-tbl-mu
-                      (let ((e (hashtable-ref aot-lazy-ns-tbl nm #f)))
-                        (when e
-                          (hashtable-delete! aot-lazy-ns-tbl nm)
-                          ;; Clear any stale loaded-ns mark left by an earlier (remove-ns nm)
-                          ;; + *loaded-libs* disj so load-namespace* actually loads nm instead
-                          ;; of deduping on loaded-ns + the *loaded-libs* mark added at defer time.
-                          (hashtable-delete! loaded-ns nm))
-                        e)))))
-    (and entry
-         (begin
-           ;; Force outside any enclosing AOT replay's aot-loading-file binding so
-           ;; nested requires run cleanly and errors report against nm's own file.
-           ;; Carry the deferred T0 (file . so) snapshot so edits made after require
-           ;; (e.g. jolt.reload's unload hook) replay the T0 version instead of
-           ;; compiling half-edited T1 source prematurely.
-           (parameterize ((aot-loading-file #f)
-                          (aot-forced-snapshot (cons nm entry)))
-             (load-namespace* nm #f))
-           #t))))
+  (and (fx>? aot-lazy-ns-count 0)
+       (hashtable-ref aot-lazy-ns-tbl nm #f)
+       (begin
+         ;; Force outside any enclosing AOT replay's aot-loading-file binding so
+         ;; nested requires run cleanly and errors report against nm's own file.
+         ;; ldr-begin-load! atomically claims the T0 (file . so) snapshot while
+         ;; keeping aot-lazy-ns-tbl[nm] = 'loading so concurrent readers block
+         ;; until the load completes.
+         (parameterize ((aot-loading-file #f))
+           (load-namespace* nm #f))
+         #t)))
 (define (aot-lazy-ns-names)
-  (if (fx>? (hashtable-size aot-lazy-ns-tbl) 0)
-      (jolt-with-mutex ldr-tbl-mu (vector->list (hashtable-keys aot-lazy-ns-tbl)))
+  (if (fx>? aot-lazy-ns-count 0)
+      (jolt-with-mutex ldr-load-mu
+        (let-values (((ks vs) (hashtable-entries aot-lazy-ns-tbl)))
+          (let ((n (vector-length ks)))
+            (let loop ((i 0) (acc '()))
+              (if (fx=? i n)
+                  acc
+                  (loop (fx+ i 1)
+                        (if (vector-ref vs i) (cons (vector-ref ks i) acc) acc)))))))
       '()))
 (add-var-table-miss-hook! (lambda (ns k) (aot-lazy-ns-force! ns)))
 (add-lazy-ns-hooks! aot-lazy-ns-pending? aot-lazy-ns-force!)
@@ -2567,33 +2735,43 @@
         (not (jolt-ref? libs-ref))
         (jolt-contains? (txn-read libs-ref) (jolt-symbol #f name)))))
 (define (aot-defer-target! target entry)
+  ;; Clear any stale loaded-ns mark before deferring (aot-can-defer-target?
+  ;; already checked (not (ns-dedup-loaded? target))).
   (jolt-with-mutex ldr-tbl-mu
-    (hashtable-set! aot-lazy-ns-tbl target entry)
-    ;; A deferred namespace is not loaded yet; clear any stale loaded-ns mark
-    ;; (e.g. from remove-ns + *loaded-libs* disj) before adding to *loaded-libs*.
     (hashtable-delete! loaded-ns target))
-  ;; Mark in *loaded-libs* so tools like jolt.reload / tools.namespace see the
-  ;; required namespace as loaded; loaded-ns stays unmarked until forced so
-  ;; direct non-replay requires still load it.
-  (ldr-libs-update! (lambda (s) (pset-conj s (jolt-symbol #f target))))
-  (aot-info (string-append "defer-lazy " target))
-  ;; Walk cached transitive dependencies so pure transitive deps also join
-  ;; *loaded-libs* and lazy deferral, while any non-lazy-safe (side-effecting)
-  ;; transitive dep still loads eagerly.
-  (let ((own (aot-own-key target)))
-    (when own
-      (for-each
-        (lambda (d)
-          (unless (or (ns-dedup-loaded? d)
-                      (aot-lazy-ns-pending? d)
-                      (jolt-with-mutex ldr-load-mu (hashtable-ref ldr-loading d #f)))
-            (let ((de (aot-can-defer-target? d)))
-              (if de
-                  (aot-defer-target! d de)
-                  (parameterize ((aot-loading-file #f))
-                    (load-namespace* d #f))))))
-        (aot-dep-list target own))))
-  #t)
+  (let ((deferred?
+         (jolt-with-mutex ldr-load-mu
+           (and (not (hashtable-ref ldr-loading target #f))
+                (not (ns-dedup-loaded? target))
+                (not (hashtable-ref aot-lazy-ns-tbl target #f))
+                (begin
+                  (memory-order-release)
+                  (hashtable-set! aot-lazy-ns-tbl target entry)
+                  (set! aot-lazy-ns-count (fx+ aot-lazy-ns-count 1))
+                  #t)))))
+    (when deferred?
+      ;; Mark in *loaded-libs* so tools like jolt.reload / tools.namespace see the
+      ;; required namespace as loaded; loaded-ns stays unmarked until forced so
+      ;; direct non-replay requires still load it.
+      (ldr-libs-update! (lambda (s) (pset-conj s (jolt-symbol #f target))))
+      (aot-info (string-append "defer-lazy " target))
+      ;; Walk cached transitive dependencies so pure transitive deps also join
+      ;; *loaded-libs* and lazy deferral, while any non-lazy-safe (side-effecting)
+      ;; transitive dep still loads eagerly.
+      (let ((own (aot-own-key target)))
+        (when own
+          (for-each
+            (lambda (d)
+              (unless (or (ns-dedup-loaded? d)
+                          (aot-lazy-ns-pending? d)
+                          (jolt-with-mutex ldr-load-mu (hashtable-ref ldr-loading d #f)))
+                (let ((de (aot-can-defer-target? d)))
+                  (if de
+                      (aot-defer-target! d de)
+                      (parameterize ((aot-loading-file #f))
+                        (load-namespace* d #f))))))
+            (aot-dep-list target own)))))
+    #t))
 
 (define (aot-compile-and-cache name file src own)
   (let ((sink (aot-new-dep-sink))
@@ -2927,11 +3105,29 @@
 ;; bypass the cache and the embedded branch alike — live editing must win over
 ;; either a stale cache or a stale embedded fasl. ldr-source-only? is honored so
 ;; the build driver (jb-emit-cli-ns) keeps loading source to emit it.
+(define (aot-safe-load-forced! name sfile so file)
+  (let ((defs (vector name (make-eq-hashtable))))
+    (define (recover! why)
+      (aot-info (string-append why " forced cache for " name ", falling back"))
+      (delete-file so #f)
+      (aot-undo-captured-defs! defs)
+      (aot-load-or-compile name file #f))
+    (let ((state (guard (e ((jolt-throw-condition? e) (raise e))
+                           (else 'corrupt))
+                   (aot-complete-reset! name)
+                   (parameterize ((jolt-def-capture defs))
+                     (ldr-with-compiled-ns-vars sfile
+                       (lambda () (aot-load-compiled sfile so))))
+                   (if (aot-complete? name) 'ok 'incomplete))))
+      (case state
+        ((ok) (aot-complete-reset! name))
+        ((incomplete) (recover! "incomplete"))
+        (else (recover! "corrupt"))))))
+
 (define (aot-load-or-compile name file force?)
   (cond
     ;; Forced lazy AOT namespace: replay the exact T0 (file . so) snapshot that
-    ;; was deferred, so post-require edits on disk (e.g. jolt.reload unload)
-    ;; never compile half-edited T1 source prematurely.
+    ;; was deferred, with corrupt/incomplete .so recovery back to source.
     ((let ((snap (aot-forced-snapshot)))
        (and (not force?) (pair? snap) (string=? (car snap) name)
             (file-exists? (cddr snap))
@@ -2942,8 +3138,7 @@
                            (aot-dep-sink #f)
                            (io-file-read-sink #f))
               (aot-info (string-append "hit " name))
-              (ldr-with-compiled-ns-vars sfile
-                (lambda () (aot-load-compiled sfile so)))))))
+              (aot-safe-load-forced! name sfile so file)))))
     ;; install-owned + an embedded fasl baked in: load the compiled code.
     ;; Sinks are #f like a cache hit: the fasl re-runs its own requires and
     ;; reads, which the bytes already describe, so there is nothing to capture.
@@ -3719,18 +3914,37 @@
                (or (ldr-wait-for-load! name deadline) (loop)))
               ;; step 4. Inside a :reload-all, "loaded" means loaded by THIS
               ;; extent; a load that failed rolled its mark back, so it retries.
-              ((and (not force?) (ns-dedup-loaded? name)
-                    (or (not (ldr-reload-all?)) (ldr-reloaded-in-extent? name)))
+              ;; A deferred lazy AOT entry is NOT loaded yet, even though
+              ;; *loaded-libs* lists it.
+              ((let ((lazy-entry (and (fx>? aot-lazy-ns-count 0)
+                                      (hashtable-ref aot-lazy-ns-tbl name #f))))
+                 (and (not force?) (not lazy-entry) (ns-dedup-loaded? name)
+                      (or (not (ldr-reload-all?)) (ldr-reloaded-in-extent? name))))
                (ldr-decided! me 'loaded))
               ;; step 6. Masked from the claim on (jolt-wind*, locks.ss), and
               ;; load-namespace* drops it once its wind holds the claim: an
               ;; interrupt's escape in between left the claim standing and every
               ;; later require of the namespace waiting on it.
-              (else (let ((seen (ldr-reload-all?)))
-                      (when seen (hashtable-set! seen name #t)))
-                    (hashtable-set! ldr-loading name me)
-                    (jolt-locks-enter!)
-                    (ldr-decided! me 'claimed)))))))))
+              (else (let* ((seen (ldr-reload-all?))
+                           (lazy-entry (and (fx>? aot-lazy-ns-count 0)
+                                            (hashtable-ref aot-lazy-ns-tbl name #f))))
+                      (when seen (hashtable-set! seen name #t))
+                      (hashtable-set! ldr-loading name me)
+                      (jolt-locks-enter!)
+                      (cond
+                        ((and (pair? lazy-entry) (not force?) (not seen))
+                         ;; Keep aot-lazy-ns-tbl[name] truthy ('loading) until
+                         ;; ldr-end-load! so concurrent readers block here
+                         ;; instead of observing jolt-var-unbound.
+                         (hashtable-set! aot-lazy-ns-tbl name 'loading)
+                         (ldr-decided! me (cons 'claimed lazy-entry)))
+                        ((pair? lazy-entry)
+                         ;; Explicit :reload / :reload-all drops the T0 snapshot
+                         ;; and loads fresh from disk.
+                         (hashtable-set! aot-lazy-ns-tbl name #f)
+                         (set! aot-lazy-ns-count (fx- aot-lazy-ns-count 1))
+                         (ldr-decided! me 'claimed))
+                        (else (ldr-decided! me 'claimed))))))))))))
 
 ;; Step 11: drop the claim and wake everyone waiting on this namespace. Broadcast
 ;; and not signal — the waiters re-check a condition that may not be true for all
@@ -3744,9 +3958,18 @@
 ;; on to wait again registers itself afresh and no resume is ever delivered twice.
 ;; sa-fiber-resume takes only its carrier's run-queue mutex, which is the last lock
 ;; in the order, so calling it from here closes no cycle.
-(define (ldr-end-load! name)
+(define (ldr-end-load! name finished? lazy-entry)
   (jolt-with-mutex ldr-load-mu
     (hashtable-delete! ldr-loading name)
+    (when lazy-entry
+      (if finished?
+          (when (hashtable-ref aot-lazy-ns-tbl name #f)
+            (memory-order-release)
+            (hashtable-set! aot-lazy-ns-tbl name #f)
+            (set! aot-lazy-ns-count (fx- aot-lazy-ns-count 1)))
+          (when (eq? (hashtable-ref aot-lazy-ns-tbl name #f) 'loading)
+            (memory-order-release)
+            (hashtable-set! aot-lazy-ns-tbl name lazy-entry))))
     (let ((fs (hashtable-ref ldr-fiber-waiters name '())))
       (unless (null? fs)
         (hashtable-delete! ldr-fiber-waiters name)
@@ -3800,77 +4023,42 @@
   ;; in yet: bring it in before any loader lock is taken, as the require's alias
   ;; and the vars named through it resolve straight from the var table
   (ns-lazy-unit-hook name)
-  ;; Any explicit load/reload of a deferred lazy AOT namespace clears its
-  ;; pending deferral before claiming the load.
-  (aot-lazy-ns-drop! name)
   ;; steps 1-6 above: 'loaded and 'recursive are both "complete normally, do
-  ;; nothing"; only 'claimed means this thread owns the load and must run it.
-  (when (eq? 'claimed (ldr-begin-load! name force?))
-    ;; read AFTER claiming, not before: while this thread was waiting in step 2
-    ;; another may have loaded the namespace and then had its own load fail, and
-    ;; a stale #t here would make the guard below skip the rollback.
-    (let ((lv (fx- (jolt-locks-held) 1))
-          (was-loaded? (ns-dedup-loaded? name))
-          (finished? #f))
-      ;; step 11/12: drop the claim and wake the waiters on EVERY exit. dynamic-wind
-      ;; and not a guard: a guard only sees a raise, and any other way out of the
-      ;; body — a continuation escaping the load — would leave the claim standing,
-      ;; which is a namespace no other thread can ever load and no error to say why.
-      ;; The inner guard in ldr-load-body still rolls the mark back and re-raises, so
-      ;; the throw path is unchanged.
-      ;;
-      ;; A PARK is the one escape that is not an exit, and it has to be told apart
-      ;; from the others. A fiber whose load parks — a top-level (<!! ch) in a
-      ;; namespace required from a go block on the :fiber backend — comes back and
-      ;; carries the load on from the park point, on the SAME thread, because R0(d)
-      ;; pins a fiber to its carrier for life. Treating that as an exit dropped the
-      ;; claim, woke the waiters onto a half-built namespace, and then made the
-      ;; resume die in ldr-assert-claim! with the mark still standing and the
-      ;; rollback stranded in the abandoned guard — so the namespace was wedged
-      ;; loaded-but-empty for the life of the process and every later require of it
-      ;; no-op'd. jolt-park-unwinding? answers that question: cleanup belonging to
-      ;; the real exit does not run on a park.
-      ;;
-      ;; jolt's own try/finally used to consult the same flag and no longer does.
-      ;; The back end now emits a shared marker (values.ss jolt-finally-in) as
-      ;; every finally's before-thunk and the scheduler drops those winders off
-      ;; the chain before it escapes, so a finally never runs on a park in the
-      ;; first place. That trick is not available here, because THIS wind needs a
-      ;; before-thunk of its own: ldr-assert-claim! has to re-run when the fiber
-      ;; resumes. A winder that must rewind cannot be dropped, so it stays on the
-      ;; chain and asks instead. It is the only such site left.
-      ;;
-      ;; And when it IS the real exit, a body that neither finished nor raised
-      ;; (a continuation escaping the load for good) never reached ldr-load-body's
-      ;; guard, so the mark is rolled back here instead. Idempotent against the
-      ;; guard's own rollback on the throw path.
-      ;;
-      ;; RFC 0014: an install namespace's registrations belong to the provider
-      ;; that DECLARES it, whichever way the load was reached — the class-miss
-      ;; autoload, or a plain require from another provider's install namespace
-      ;; (host-static.ss lib-with-install-ns-mark, jolt#926).
-      ;;
-      ;; The load's jar reads share one reader per archive (zip-file.ss
-      ;; call-with-zipdir-read-scope); a nested load joins the outer one's scope.
-      ;;
-      ;; ldr-begin-load! returned masked; the wind drops the mask as the body
-      ;; starts and holds it again from the body's return through the release
-      ;; (jolt-wind*, locks.ss), so no escape lands with the claim unowned by a
-      ;; winder. lv is the depth before ldr-begin-load! raised it.
-      (dynamic-wind
-        (lambda () (ldr-assert-claim! name))
-        (jolt-masked-body
-          (lambda ()
-            (when (or (not run?) (run?))
-              (call-with-zipdir-read-scope
-                (lambda ()
-                  (parameterize ((ldr-loading-ctx (ldr-load-ctx)))
-                    (lib-with-install-ns-mark name (lambda () (ldr-load-body name force? was-loaded?)))))))
-            (set! finished? #t)))
-        (jolt-masked-cleanup lv
-          (unless (jolt-park-unwinding?)
-            (unless (or finished? was-loaded?) (ldr-unmark-loaded! name))
-            (ldr-end-load! name)))))))
+  ;; nothing"; 'claimed (or ('claimed . lazy-entry)) means this thread owns the
+  ;; load and must run it.
+  (let ((claim (ldr-begin-load! name force?)))
+    (when (or (eq? claim 'claimed) (and (pair? claim) (eq? (car claim) 'claimed)))
+      (let* ((lazy-entry (and (pair? claim) (cdr claim)))
+             ;; read AFTER claiming, not before: while this thread was waiting in step 2
+             ;; another may have loaded the namespace and then had its own load fail, and
+             ;; a stale #t here would make the guard below skip the rollback.
+             (lv (fx- (jolt-locks-held) 1))
+             (was-loaded? (if lazy-entry
+                              (begin
+                                ;; Clear any stale loaded-ns mark left by remove-ns
+                                ;; + *loaded-libs* disj before replaying the T0 snapshot.
+                                (jolt-with-mutex ldr-tbl-mu (hashtable-delete! loaded-ns name))
+                                #f)
+                              (ns-dedup-loaded? name)))
+             (finished? #f))
+        (dynamic-wind
+          (lambda () (ldr-assert-claim! name))
+          (jolt-masked-body
+            (lambda ()
+              (when (or (not run?) (run?))
+                (call-with-zipdir-read-scope
+                  (lambda ()
+                    (parameterize ((ldr-loading-ctx (ldr-load-ctx))
+                                   (aot-forced-snapshot (if lazy-entry
+                                                            (cons name lazy-entry)
+                                                            (aot-forced-snapshot))))
+                      (lib-with-install-ns-mark name (lambda () (ldr-load-body name force? was-loaded?)))))))
+              (when lazy-entry (jolt-clear-lazy-ns-cells! name))
+              (set! finished? #t)))
+          (jolt-masked-cleanup lv
+            (unless (jolt-park-unwinding?)
+              (unless (or finished? was-loaded?) (ldr-unmark-loaded! name))
+              (ldr-end-load! name finished? lazy-entry))))))))
 
 ;; --- a dependency's :jolt/native libraries, loaded on first require ----------
 ;; jolt.main loads the project's own natives at startup and hands each
@@ -4123,7 +4311,6 @@
       ((and (not force-named?) (aot-can-defer-target? target))
        => (lambda (entry) (aot-defer-target! target entry)))
       (else
-       (when (aot-lazy-ns-pending? target) (aot-lazy-ns-drop! target))
        (load-namespace* target force-named?)))))
 
 ;; :verbose writes what load-lib would have done as the forms that do it, to

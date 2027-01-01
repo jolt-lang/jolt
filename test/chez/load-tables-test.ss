@@ -226,5 +226,143 @@
              (= (var-cell-deref cy) 88)
              (= forced-count 1)))))
 
+;; concurrent lazy var forcing: Thread B must wait until Thread A finishes loading
+;; and must never observe jolt-var-unbound, even while Thread A re-entrantly reads.
+(let ((mu (make-mutex))
+      (cv (make-condition))
+      (state 'pending)
+      (in-load? #f)
+      (reentrant-val #f))
+  (add-lazy-ns-hooks!
+    (lambda (ns) (and (not (eq? state 'loaded)) (string=? ns "lt.clazy")))
+    (lambda (ns)
+      (when (string=? ns "lt.clazy")
+        (jolt-with-mutex mu
+          (when (eq? state 'pending)
+            (set! state 'loading)
+            (set! in-load? #t)
+            (condition-broadcast cv)
+            ;; Hold the load open briefly while Thread B races on var-cell-deref
+            (def-var! "lt.clazy" "a" 101)
+            ;; Re-entrant read on loading thread must return value without looping
+            (set! reentrant-val (var-cell-deref (jolt-var "lt.clazy" "a")))
+            (sleep (make-time 'time-duration 20000000 0))
+            (def-var! "lt.clazy" "b" 202)
+            (jolt-clear-lazy-ns-cells! "lt.clazy")
+            (memory-order-release)
+            (set! state 'loaded)
+            #t)))))
+  (let ((ca (jolt-var "lt.clazy" "a"))
+        (cb (jolt-var "lt.clazy" "b"))
+        (res-b (make-vector 4 #f))
+        (done-mu (make-mutex))
+        (done-cv (make-condition))
+        (done-n 0))
+    (fork-thread
+      (lambda ()
+        (var-cell-deref ca)
+        (jolt-with-mutex done-mu
+          (set! done-n (+ done-n 1))
+          (condition-broadcast done-cv))))
+    ;; Wait until Thread A has entered the load before releasing 4 racing readers
+    (jolt-with-mutex mu
+      (let wait () (unless in-load? (condition-wait cv mu) (wait))))
+    (do ((i 0 (+ i 1))) ((= i 4))
+      (let ((idx i))
+        (fork-thread
+          (lambda ()
+            (vector-set! res-b idx (var-cell-deref cb))
+            (jolt-with-mutex done-mu
+              (set! done-n (+ done-n 1))
+              (condition-broadcast done-cv))))))
+    (jolt-with-mutex done-mu
+      (let wait () (unless (= done-n 5) (condition-wait done-cv done-mu) (wait))))
+    (ok "concurrent lazy var: re-entrant read during load succeeds" (equal? reentrant-val 101))
+    (ok "concurrent lazy var: all racing readers wait and see defined root 202"
+        (and (equal? (vector-ref res-b 0) 202)
+             (equal? (vector-ref res-b 1) 202)
+             (equal? (vector-ref res-b 2) 202)
+             (equal? (vector-ref res-b 3) 202)))
+    (ok "concurrent lazy var: 'lazy cleared after load"
+        (and (not (eq? (var-cell-dyn-bound? ca) 'lazy))
+             (not (eq? (var-cell-dyn-bound? cb) 'lazy))))))
+
+;; alter-meta!, reset-meta!, add-watch force lazy vars before mutating
+(let ((forced #f))
+  (add-lazy-ns-hooks!
+    (lambda (ns) (and (not forced) (string=? ns "lt.meta")))
+    (lambda (ns)
+      (when (and (not forced) (string=? ns "lt.meta"))
+        (set! forced #t)
+        (def-var-with-meta! "lt.meta" "v" 10 (jolt-hash-map (keyword #f "orig") #t))
+        (jolt-clear-lazy-ns-cells! "lt.meta")
+        #t)))
+  (let ((cv (jolt-var "lt.meta" "v")))
+    (jolt-alter-meta! cv jolt-assoc (keyword #f "added") #t)
+    (ok "lazy var: alter-meta! forces lazy ns and preserves original meta"
+        (and forced
+             (jolt-truthy? (jolt-get (jolt-meta cv) (keyword #f "orig")))
+             (jolt-truthy? (jolt-get (jolt-meta cv) (keyword #f "added")))))))
+
+(let ((forced #f)
+      (watch-fired 0))
+  (add-lazy-ns-hooks!
+    (lambda (ns) (and (not forced) (string=? ns "lt.watch")))
+    (lambda (ns)
+      (when (and (not forced) (string=? ns "lt.watch"))
+        (set! forced #t)
+        (def-var! "lt.watch" "w" 55)
+        (jolt-clear-lazy-ns-cells! "lt.watch")
+        #t)))
+  (let ((cw (jolt-var "lt.watch" "w")))
+    (jolt-add-watch cw (keyword #f "k")
+                    (lambda (_k _r _o _n) (set! watch-fired (+ watch-fired 1))))
+    (ok "lazy var: add-watch forces lazy ns before attaching watch (no spurious fire)"
+        (and forced (= (var-cell-deref cw) 55) (= watch-fired 0)))))
+
+;; ns-cells-index-box remove-ns hides namespace from ns-index-names
+(def-var! "lt.rmns" "z" 1)
+(ok "ns-cells-index: contains lt.rmns before remove-ns"
+    (and (member "lt.rmns" (vector->list (ns-index-names))) #t))
+(jolt-remove-ns (jolt-symbol #f "lt.rmns"))
+(ok "ns-cells-index: remove-ns clears cell and hides ns from ns-index-names"
+    (and (not (ns-cells-ref "lt.rmns" "z"))
+         (not (member "lt.rmns" (vector->list (ns-index-names))))))
+
+;; concurrent deferred flush for callsites, site-bases, eval-markers, fn-form-registry
+(let ((mu (make-mutex))
+      (cv (make-condition))
+      (done 0)
+      (misses 0))
+  (do ((t 0 (+ t 1))) ((= t 4))
+    (let ((tid t))
+      (fork-thread
+        (lambda ()
+          (do ((i 0 (+ i 1))) ((= i 50))
+            (let* ((k (string-append "lt.conc-" (number->string tid) "-" (number->string i)))
+                   (fn-k (string-append "jfn$lt.conc/" k "$0")))
+              (jolt-register-callsite! k (+ i 1) "lt.conc/callee" #f)
+              (parameterize ((jolt-unit-line-base (+ 1000 i)))
+                (jolt-register-site-base! k))
+              (jolt-restore-eval-markers! (string-append "jolt-eval-src-conc-" k) 1 (vector (cons 0 (+ 20 i))))
+              (image-register-fn-form! fn-k '(fn* [] 1) "lt.conc" '())
+              (unless (equal? (jolt-callsite-fn-callees k) '("lt.conc/callee"))
+                (jolt-with-mutex mu (set! misses (+ misses 1))))
+              (unless (equal? (jolt-site-resolve-pair (cons k (+ jolt-line-rel-flag 5)))
+                              (cons k (+ 1005 i)))
+                (jolt-with-mutex mu (set! misses (+ misses 1))))
+              (unless (equal? (jolt-eval-source-line (string-append "jolt-eval-src-conc-" k) 2)
+                              (+ 20 i))
+                (jolt-with-mutex mu (set! misses (+ misses 1))))
+              (unless (fn-form-ref fn-k)
+                (jolt-with-mutex mu (set! misses (+ misses 1))))))
+          (jolt-with-mutex mu
+            (set! done (+ done 1))
+            (condition-broadcast cv))))))
+  (jolt-with-mutex mu
+    (let wait () (unless (= done 4) (condition-wait cv mu) (wait))))
+  (ok "concurrent deferred flush: zero misses across callsites/site-bases/eval-markers/fn-forms"
+      (= misses 0)))
+
 (printf "load-tables: ~a checks, ~a failures\n" total fails)
 (when (> fails 0) (exit 1))

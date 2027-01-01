@@ -577,7 +577,7 @@
 (define (set-lazy-ns-unit-on-loaded! f) (set! lazy-ns-unit-on-loaded! f))
 (define (ns-lazy-unit-pending? nm)
   (let ((u (hashtable-ref lazy-ns-unit-by-ns nm #f)))
-    (and u (not (lazy-ns-unit-loaded? u)) (eq? (vector-ref u 1) 'pending))))
+    (and u (not (lazy-ns-unit-loaded? u)))))
 (define (ns-lazy-unit-known? nm)
   (and (hashtable-ref lazy-ns-unit-by-ns nm #f) #t))
 (define (register-lazy-ns-unit! name namespaces . more)
@@ -653,6 +653,7 @@
               (sa-call-deferring-collections (* 64 1024 1024)
                 (lambda () (lazy-ns-unit-load-code! u)))
               (for-each lazy-ns-unit-on-loaded! (lazy-ns-unit-namespaces u))
+              (for-each jolt-clear-lazy-ns-cells! (lazy-ns-unit-namespaces u))
               (set! ok #t))
             (lambda ()
               (if ok
@@ -729,6 +730,7 @@
 
 (define (jolt-in-ns desig)
   (let* ((nm (ns-symbol->name desig)) (_ (ns-undefer! nm)) (n (intern-ns! nm)))
+    (jolt-force-lazy-ns! nm)
     ;; set the THREAD-LOCAL current ns; *ns* reads derive from it (dyn-binding.ss),
     ;; so this is per-thread — concurrent nREPL sessions don't clobber each other.
     ;; A binding conveyed from another thread is that thread's own, and in-ns is a
@@ -813,6 +815,7 @@
 (define (jolt-ns-aliases . desig)
   (let ((cns (if (pair? desig) (ns-existing-name (car desig)) (chez-current-ns)))
         (m (jolt-hash-map)))
+    (jolt-force-lazy-ns! cns)
     (let ((es (ns-sub-entries ns-alias-table cns)))
       (when es
         (vector-for-each
@@ -827,6 +830,7 @@
 ;; the mapping in the JVM's namespace table).
 (define (jolt-ns-refers desig)
   (let* ((cns (ns-existing-name desig))
+         (_ (jolt-force-lazy-ns! cns))
          (m (if (string=? cns "clojure.core")
                 (jolt-hash-map)
                 (pmap-fold (ns-vars-pmap-when "clojure.core"
@@ -963,7 +967,8 @@
 ;; it reads them out of exists. jolt-ns-map below goes through this variable, so
 ;; that extension reaches ns-map too.
 (define (jolt-ns-imports . desig)
-  (when (pair? desig) (jolt-the-ns (car desig)))
+  (when (pair? desig)
+    (jolt-force-lazy-ns! (jns-name (jolt-the-ns (car desig)))))
   jolt-default-imports)
 
 ;; ns-map: every mapping visible in the ns — the java.lang imports, the refers
@@ -1052,6 +1057,7 @@
 ;; then clojure.core. Returns the var or nil (never interns).
 (define (jolt-ns-resolve ns-desig sym)
   (let* ((cns (jns-name (jolt-the-ns ns-desig)))   ; the-ns throws if the ns is missing (JVM parity)
+         (_ (jolt-force-lazy-ns! cns))
          (sns (symbol-t-ns sym)) (nm (symbol-t-name sym))
          (c (if (string? sns)
                 (var-cell-lookup (or (chez-resolve-alias cns sns) sns) nm)
@@ -1090,9 +1096,7 @@
     (jolt-with-mutex var-table-mu
       (hashtable-delete! ns-has-vars-set nm)  ; keep the O(1) index honest, else a
                                               ; later require of nm would no-op
-      (hashtable-delete! ns-cells-index nm)   ; and the ns->cells bucket with it
-      (when (string=? nm "clojure.core") (set! core-cells-bucket #f))
-      (ns-removed-hook nm)
+      (ns-cells-remove-ns!/locked nm)         ; and the ns->cells bucket with it
       (vector-for-each
         (lambda (k) (let ((c (hashtable-ref var-table k #f)))
                       (when (and c (string=? (var-cell-ns c) nm))
@@ -1101,6 +1105,7 @@
                         ;; table is strong (rt.ss), and a re-def makes a new cell
                         (jolt-with-mutex var-linked-mu (hashtable-delete! var-linked-tbl c)))))
         (hashtable-keys var-table)))
+    (ns-removed-hook nm)
     (note-var-edit! nm 'removed)
     n))
 
@@ -1612,6 +1617,8 @@
 (define (jolt-alter-meta! ref f . args)
   (cond
     ((var-cell? ref)
+     (when (eq? (var-cell-dyn-bound? ref) 'lazy)
+       (jolt-force-lazy-cell! ref))
      (jolt-with-meta-monitor ref
        (lambda ()
          (let* ((cur (or (var-cell-meta ref) (jolt-hash-map)))
@@ -1636,6 +1643,8 @@
   (check-meta-map m)
   (cond
     ((var-cell? ref)
+     (when (eq? (var-cell-dyn-bound? ref) 'lazy)
+       (jolt-force-lazy-cell! ref))
      (jolt-with-meta-monitor ref
        (lambda ()
          (var-cell-meta-set! ref m)
