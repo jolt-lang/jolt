@@ -842,7 +842,7 @@
 ;; The int arguments are cast first, in order, and then the arrays are looked at.
 (define-syntax arraycopy-int
   (syntax-rules ()
-    ((_ i) (if (and (fixnum? i) (fx<=? -2147483648 i 2147483647)) i (arraycopy-cast-int i)))))
+    ((_ i) (let ((v i)) (if (and (fixnum? v) (fx<=? -2147483648 v 2147483647)) v (arraycopy-cast-int v))))))
 (define (arraycopy-cast-int i)
   (let ((n (->idx i))) (index-int-check! n) n))
 (define (sys-arraycopy src src-pos dst dst-pos len)
