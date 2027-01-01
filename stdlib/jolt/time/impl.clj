@@ -68,9 +68,12 @@
 ;; would then carry the library into every binary of a program that depends on it.
 (def ^:private clock-class "java.time.Clock")
 (defn- own-clock?
-  "Is c a program's own Clock, a proxy of the class?"
+  "Is c a program's own Clock, a proxy of the class? Check IProxy before
+  Class/forName so nil, ZoneOffset, ZoneId, and other non-proxies do not
+  autoload java.time.Clock's provider (jolt.time.zoned) on every 0-arg now."
   [c]
-  (.isInstance (Class/forName clock-class) c))
+  (and (instance? clojure.lang.IProxy c)
+       (.isInstance (Class/forName clock-class) c)))
 
 (defn clock-nanos
   "The epoch nanos a Clock reads, or the wall clock's for anything else, so a bare
@@ -104,11 +107,17 @@
          :else (host/cast-throw c "java.time.Clock"))))
 
 (defn- offset-nanos
-  "ZONE's offset at the epoch second SECS, or the default zone's for nil."
+  "ZONE's offset at the epoch second SECS, or the default zone's for nil.
+  A ZoneOffset carries a fixed :secs offset, so reading it directly avoids
+  loading ZoneRules / Instant for (LocalDate/now ZoneOffset/UTC)."
   [zone secs]
-  (if zone
-    (* u/nanos-per-sec (.getTotalSeconds (.getOffset (.getRules zone) (java.time.Instant/ofEpochSecond secs))))
-    (* 1000000 (.getOffset (java.util.TimeZone/getDefault) (* 1000 secs)))))
+  (cond
+    (nil? zone)
+    (* 1000000 (.getOffset (java.util.TimeZone/getDefault) (* 1000 secs)))
+    (= :jolt.time/zone-offset (type-of zone))
+    (* u/nanos-per-sec (field zone :secs))
+    :else
+    (* u/nanos-per-sec (.getTotalSeconds (.getOffset (.getRules zone) (java.time.Instant/ofEpochSecond secs))))))
 
 (defn local-nanos
   "The nanos a local `now` splits into days and time of day: the instant moved by

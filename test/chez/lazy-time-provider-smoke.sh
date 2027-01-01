@@ -164,5 +164,44 @@ check "built binary: plain LocalDate does not load jolt.time.temporal" "0" "$dat
 (cd "$tmp" && JOLT_NO_USER_DEPS=1 "$root/$jolt" build -m tapp.nodate -o "$tmp/bin-nodate" >/dev/null)
 check "built binary: date-free .get works" "ok" "$("$tmp/bin-nodate")"
 
+# 8. 0-arg LocalDate/now and Instant/now must NOT autoload java.time.Clock's provider
+#    (own-clock? used to call Class/forName "java.time.Clock" on nil, pulling jolt.time.zoned
+#    and 10+ namespaces into every program calling LocalDate/now or Instant/now).
+mkdir -p "$tmp/fake-clock/src/fake"
+cat > "$tmp/fake-clock/deps.edn" <<'EDN'
+{:paths ["src"]
+ :jolt/provides {fake.clock ["java.time.Clock"]}}
+EDN
+cat > "$tmp/fake-clock/src/fake/clock.clj" <<'CLJ'
+(ns fake.clock)
+(def loaded true)
+CLJ
+cat > "$tmp/clock-app.edn" <<EDN
+{:deps {local/fake-clock {:local/root "$tmp/fake-clock"}}}
+EDN
+
+out_ld_now="$(JOLT_NO_USER_DEPS=1 "$jolt" -Sdeps "$(cat "$tmp/clock-app.edn")" -e '
+  (let [d (java.time.LocalDate/now)
+        loaded (set (map name (loaded-libs)))]
+    (println (pr-str [(some? d)
+                      (contains? loaded "jolt.time.local")
+                      (contains? loaded "fake.clock")
+                      (contains? loaded "jolt.time.temporal")
+                      (contains? loaded "jolt.time.instant")])))')"
+check "LocalDate/now does not autoload java.time.Clock provider or temporal/instant" \
+  '[true true false false false]' "$out_ld_now"
+
+out_inst_now="$(JOLT_NO_USER_DEPS=1 "$jolt" -Sdeps "$(cat "$tmp/clock-app.edn")" -e '
+  (let [i (java.time.Instant/now)
+        loaded (set (map name (loaded-libs)))]
+    (println (pr-str [(some? i)
+                      (contains? loaded "jolt.time.instant")
+                      (contains? loaded "fake.clock")
+                      (contains? loaded "jolt.time.local")
+                      (contains? loaded "jolt.time.enums")
+                      (contains? loaded "jolt.time.temporal")])))')"
+check "Instant/now does not autoload java.time.Clock provider or local/enums/temporal" \
+  '[true true false false false false]' "$out_inst_now"
+
 echo "lazy-time-provider-smoke: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]
