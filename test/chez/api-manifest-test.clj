@@ -245,8 +245,6 @@
    [["getFD" 0]]
    "java.io.FileOutputStream"
    [["getFD" 0]]
-   "java.io.PrintStream"
-   [["charset" 0]]
    "java.lang.Boolean"
    [["describeConstable" 0]]
    "java.lang.Byte"
@@ -264,7 +262,7 @@
    "java.lang.Short"
    [["describeConstable" 0]]
    "java.lang.String"
-   [["describeConstable" 0] ["resolveConstantDesc" 1] ["splitWithDelimiters" 2]]
+   [["describeConstable" 0] ["resolveConstantDesc" 1]]
    "java.net.URI"
    [["parseServerAuthority" 0]]
    "java.net.URL"
@@ -302,8 +300,7 @@
     ["requireEnd" 0] ["reset" 1] ["results" 0] ["toMatchResult" 0]
     ["useAnchoringBounds" 1] ["usePattern" 1] ["useTransparentBounds" 1]]
    "java.util.regex.Pattern"
-   [["asMatchPredicate" 0] ["asPredicate" 0] ["namedGroups" 0] ["splitAsStream" 1]
-    ["splitWithDelimiters" 2]]})
+   [["asMatchPredicate" 0] ["asPredicate" 0] ["namedGroups" 0] ["splitAsStream" 1]]})
 
 (def object-methods #{"getClass" "hashCode" "toString" "equals" "wait" "notify" "notifyAll"})
 

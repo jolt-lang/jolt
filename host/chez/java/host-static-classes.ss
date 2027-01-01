@@ -883,7 +883,7 @@
                  (equal? tag "print-stream")))
         ""
         (begin
-          (jvm-range-check (if (or (equal? tag "writer") (and (< len 0) (not (equal? tag "piped-writer"))))
+          (jvm-range-check (if (or (equal? tag "writer") (equal? tag "char-array-writer") (and (< len 0) (not (equal? tag "piped-writer"))))
                                'IndexOutOfBoundsException
                                'StringIndexOutOfBoundsException)
                            (string-length s) off (+ off len))
@@ -999,6 +999,42 @@
 ;; (str sw) / print a StringWriter -> its accumulated content, like the JVM
 ;; (str calls toString) — data.csv writes CSV to a StringWriter and reads it back.
 (register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "writer"))) sb-str*)
+
+;; java.io.CharArrayWriter: synchronized character buffer writer over the same
+;; StringBuffer backing as StringWriter, with toCharArray, size, reset, writeTo.
+(let ((ctor (lambda args
+              (let ((size (if (null? args) 32 (jnum->exact (car args)))))
+                (when (< size 0)
+                  (throw-jvm 'IllegalArgumentException
+                             (string-append "Negative initial size: " (number->string size))))
+                (let ((st (make-sb-state "" size)))
+                  (make-locked-sb "string-buffer" st)
+                  (make-jhost "char-array-writer" st))))))
+  (register-class-ctor! "CharArrayWriter" ctor)
+  (register-class-ctor! "java.io.CharArrayWriter" ctor))
+(register-host-methods! "char-array-writer"
+  (list (cons "write" (lambda (self x . rest) (sb-append*! self (writer-piece-range self x rest)) jolt-nil))
+        (cons "write([C)" (lambda (self x . rest)
+                            (when (jolt-nil? x) (throw-null-array "cbuf"))
+                            (sb-append*! self (writer-piece-range self x rest)) jolt-nil))
+        (cons "write(String)" (lambda (self s off len)
+                                (sb-append*! self (writer-piece-range self s (list off len))) jolt-nil))
+        (cons "append" (lambda (self x . rest) (sb-append*! self (writer-append-text self x rest)) self))
+        (cons "flush" (lambda (self) jolt-nil))
+        (cons "close" (lambda (self) jolt-nil))
+        (cons "size" (lambda (self) (sb-length* self)))
+        (cons "reset" (lambda (self)
+                        (record-method-dispatch (vector-ref (jhost-state self) 2) "setLength" (list->cseq (list 0)))
+                        jolt-nil))
+        (cons "toCharArray" (lambda (self) (jolt-str-to-char-array (sb-str* self))))
+        (cons "writeTo" (lambda (self out)
+                          (when (jolt-nil? out) (throw-jvm 'NullPointerException jolt-nil))
+                          (let ((s (sb-str* self)))
+                            (record-method-dispatch out "write"
+                              (list->cseq (list (jolt-str-to-char-array s) 0 (string-length s)))))
+                          jolt-nil))
+        (cons "toString" (lambda (self) (sb-str* self)))))
+(register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "char-array-writer"))) sb-str*)
 
 ;; a writer over a real Chez port — the values *out* / *err* hold. write/append
 ;; push to the port (so (.write *out* s) and (binding [*out* *err*] …) work);
@@ -1153,6 +1189,7 @@
       (and (jhost? t)
            (not (string=? (jhost-tag t) "port-writer"))
            (not (string=? (jhost-tag t) "writer"))
+           (not (string=? (jhost-tag t) "char-array-writer"))
            (not (sb-jhost? t)))
       (and (not (jhost? t)) (iface-method t "write" #f) #t)))
 ;; Text into a target that is not a Writer of its own: stdout/stderr, a
@@ -4489,6 +4526,10 @@
                 ;; JVM's limit; it used to be dropped, so
                 ;; (.split COLON "user:pass:word" 2) split three ways.
                 (jvm-split-array (regex-t-irx obj) (rx-charseq->string (car rest)) (split-limit-arg rest 1)))
+               ((string=? method-name "splitWithDelimiters")
+                (if (fx=? (length rest) 2)
+                    (jvm-split-with-delimiters-array (regex-t-irx obj) (rx-charseq->string (car rest)) (split-limit-arg rest 1))
+                    (dispatch-miss obj method-name rest)))
                ((string=? method-name "pattern") (regex-t-source obj))
                ((or (string=? method-name "toString")) (regex-t-source obj))
                ;; (.matcher pattern s) -> a Matcher (matcher-t) for stepping matches.

@@ -276,7 +276,7 @@
      ("matches" 0) ("region" 2) ("regionEnd" 0) ("regionStart" 0) ("replaceAll" 1)
      ("replaceFirst" 1) ("reset" 0) ("start" 0 1))
     (("java.util.regex.Pattern")
-     ("flags" 0) ("matcher" 1) ("pattern" 0) ("split" 1 2))))
+     ("flags" 0) ("matcher" 1) ("pattern" 0) ("split" 1 2) ("splitWithDelimiters" 2))))
 (define (api-add-dispatch-methods! methods class)
   (for-each
     (lambda (group)

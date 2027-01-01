@@ -28,6 +28,7 @@
     ("ByteArrayOutputStream" 0 1)
     ("ConcurrentHashMap" 0 1 2 3)
     ("CharArrayReader" 1 3)
+    ("CharArrayWriter" 0 1)
     ("CountDownLatch" 1)
     ("CyclicBarrier" 1 2)
     ("Date" 0 1 3 5 6)

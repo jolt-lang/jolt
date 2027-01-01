@@ -107,8 +107,12 @@
 (defmacro with-in-str
   "Evaluates body with *in* bound to a fresh reader over string s."
   [s & body]
-  `(binding [*in* (__string-reader ~s)]
-     ~@body))
+  `(let [s# (__string-reader ~s)]
+     (try
+       (binding [*in* s#]
+         ~@body)
+       (finally
+         (.close s#)))))
 
 (defn read+string
   "Like read, plus the exact text consumed, as [form text]. Carries the same

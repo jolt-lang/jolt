@@ -696,6 +696,9 @@
     ("user-thread" "interrupt" 0)
     ("vthread-builder" "name" 1 2)
     ("user-thread" "join" 0 1 2)
+    ("char-array-writer" "append" 1 3)
+    ("char-array-writer" "write" 1 3)
+    ("char-array-writer" "write([C)" 1 3)
     ("writer" "append" 1 3)
     ("writer" "write" 1 3)
     ("writer" "write([C)" 1 3)
@@ -2517,6 +2520,11 @@
                 (let-values (((cls mem) (member-claim-split m)))
                   (map (lambda (c) (string-append c "#" mem)) (class-spellings (list cls)))))
               members)))
+;; Static members core's jolt.time.base installs on runtime classes (Date/from,
+;; Timestamp/from): register at boot so calling one before referencing
+;; java.time.Instant autoloads jolt.time.base instead of reporting a missing member.
+(for-each (lambda (k) (hashtable-set! lib-member-claims-tbl k (car core-class-providers)))
+          (member-claim-spellings '("java.util.Date#from" "java.sql.Timestamp#from")))
 (define (lib-member-provider tags member)
   (and (fx>? (hashtable-size lib-member-claims-tbl) 0)
        (jolt-with-mutex lib-claims-mu
@@ -2610,6 +2618,13 @@
                               (if (jolt-nil? coordinate) #f coordinate)
                               (seq->list classes))
     jolt-nil))
+(def-var! "jolt.host" "autoload-member!"
+  (lambda (cls mem)
+    (if (and (string? cls) (string? mem)
+             (fx>? (hashtable-size lib-member-claims-tbl) 0)
+             (lib-member-autoload! (jch-tags cls) mem))
+        #t
+        #f)))
 
 (define (lib-provider-for class)
   (let loop ((ps lib-class-providers))

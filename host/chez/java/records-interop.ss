@@ -1369,6 +1369,22 @@
                             ((exc-throwable? x) (throwable-given c jolt-nil x))
                             (else (throw-no-ctor c))))))
   "java.lang.ExceptionInInitializerError")
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda (() (throwable-given c jolt-nil jolt-nil))
+                 ((target) (throwable-given c jolt-nil (exc-cause target)))
+                 ((target m) (throwable-given c (exc-string m) (exc-cause target)))))
+  "java.lang.reflect.InvocationTargetException")
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda ((t) (throwable-given c jolt-nil (exc-cause t)))
+                 ((t m) (throwable-given c (exc-string m) (exc-cause t)))))
+  "java.lang.reflect.UndeclaredThrowableException")
+(register-exc-ctor!
+  (lambda (c)
+    (lambda (s cls key)
+      (jolt-host-throwable/detail c (exc-string s) (vector (exc-string cls) (exc-string key)))))
+  "java.util.MissingResourceException")
 (register-exc-ctor! #f
   "java.lang.VirtualMachineError" "java.util.IllegalFormatException"
   "java.util.IllegalFormatArgumentIndexException" "clojure.lang.LockingTransaction$RetryEx")
@@ -1865,6 +1881,9 @@
     ("java.lang.TypeNotPresentException" ("typeName" . 0))
     ("java.lang.EnumConstantNotPresentException" ("enumType" . 0) ("constantName" . 1))
     ("java.lang.ExceptionInInitializerError" ("getException" . ,(lambda (t) (throwable-cause t))))
+    ("java.lang.reflect.InvocationTargetException" ("getTargetException" . ,(lambda (t) (throwable-cause t))))
+    ("java.lang.reflect.UndeclaredThrowableException" ("getUndeclaredThrowable" . ,(lambda (t) (throwable-cause t))))
+    ("java.util.MissingResourceException" ("getClassName" . 0) ("getKey" . 1))
     ("clojure.lang.ArityException" (".actual" . 0) (".name" . 1))
     ("clojure.lang.LispReader$ReaderException" (".line" . ,(exc-data-reader exc-kw-line))
      (".column" . ,(exc-data-reader exc-kw-column)) (".data" . ,(lambda (t) (jolt-ex-info-record-data t))))

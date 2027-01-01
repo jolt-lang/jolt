@@ -1188,6 +1188,7 @@
 (jch-register-supers! "java.nio.file.DirectoryIteratorException" '("java.util.ConcurrentModificationException"))
 (jch-register-supers! "java.util.NoSuchElementException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.InputMismatchException" '("java.util.NoSuchElementException"))
+(jch-register-supers! "java.util.MissingResourceException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.EmptyStackException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.io.UncheckedIOException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.concurrent.RejectedExecutionException" '("java.lang.RuntimeException"))
@@ -1329,6 +1330,8 @@
 (jch-register-supers! "java.lang.NoSuchMethodException" '("java.lang.ReflectiveOperationException"))
 (jch-register-supers! "java.lang.NoSuchFieldException" '("java.lang.ReflectiveOperationException"))
 (jch-register-supers! "java.lang.IllegalAccessException" '("java.lang.ReflectiveOperationException"))
+(jch-register-supers! "java.lang.reflect.InvocationTargetException" '("java.lang.ReflectiveOperationException"))
+(jch-register-supers! "java.lang.reflect.UndeclaredThrowableException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.lang.CloneNotSupportedException" '("java.lang.Exception"))
 (jch-register-supers! "java.util.concurrent.CancellationException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.sql.SQLException" '("java.lang.Exception" "java.lang.Iterable"))
@@ -1487,6 +1490,7 @@
 (jch-register-supers! "java.io.BufferedReader" '("java.io.Reader"))
 (jch-register-supers! "java.io.BufferedWriter" '("java.io.Writer"))
 (jch-register-supers! "java.io.StringWriter" '("java.io.Writer"))
+(jch-register-supers! "java.io.CharArrayWriter" '("java.io.Writer"))
 ;; StringBuilder is a CharSequence and an Appendable, which is what lets count/seq/
 ;; nth and the regex entry points take one the way they take a String.
 ;; Comparable<StringBuilder> since JDK 11, like StringBuffer below
@@ -2283,6 +2287,7 @@
     ;; (instance? java.io.OutputStream x).
     ("print-stream" . "java.io.PrintStream")
     ("writer" . "java.io.StringWriter")
+    ("char-array-writer" . "java.io.CharArrayWriter")
     ("string-reader" . "java.io.StringReader")
     ("char-array-reader" . "java.io.CharArrayReader")
     ("piped-reader" . "java.io.PipedReader")
@@ -2426,7 +2431,7 @@
 ;; and three hand-copied literal lists is how one of them silently stops accepting
 ;; a value the other two do ((io/copy in System/out) -> "unsupported output type").
 (define (text-sink-tag? t)
-  (or (string=? t "writer")
+  (or (string=? t "writer") (string=? t "char-array-writer")
       (string=? t "port-writer") (string=? t "print-writer")
       (string=? t "piped-writer") (string=? t "print-stream")))
 ;; the protocol-dispatch / instance? tag list for a jhost value's tag, or #f.

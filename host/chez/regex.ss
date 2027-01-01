@@ -2221,6 +2221,46 @@
   (let-values (((rev n) (re-split-rev irx s limit)))
     (reverse rev)))
 
+;; java.util.regex.Pattern.splitWithDelimiters (JDK 21): like re-split, but each
+;; matched delimiter is kept right after the preceding part.
+(define (re-split-with-delimiters irx s limit)
+  (let* ((s (jolt-need-str s))
+         (len (string-length s))
+         (cap (and limit (fx>? limit 0) (fx- limit 1))))
+    (if (and cap (fx=? cap 0))
+        (list s)
+        (let* ((consumer? (flag-set? (irregex-flags irx) ~consumer?))
+               (src (list s 0 len))
+               (init (cons src 0))
+               (matches (irregex-new-matches irx)))
+          (let loop ((from 0) (index 0) (out '()) (nmatches 0) (prev #f))
+            (let ((m (and (fx<=? from len)
+                          (or (fx=? from 0) (not consumer?))
+                          (begin
+                            (when prev (irregex-reset-matches! matches))
+                            (irregex-match-chunker-set! matches irregex-basic-string-chunker)
+                            (when prev (rx-set-prev-match-end! matches prev))
+                            (irregex-search/matches irx irregex-basic-string-chunker
+                                                    init src from matches)))))
+              (if (not m)
+                  (if (fx=? nmatches 0)
+                      (list s)
+                      (let ((tail-part (if (fx=? index len) "" (substring s index len))))
+                        (reverse (cons tail-part out))))
+                  (let* ((ms (vector-ref m 4))
+                         (me (vector-ref m 6))
+                         (next (if (fx=? ms me) (fx+ me 1) me)))
+                    (cond
+                      ((and (fx=? nmatches 0) (fx=? index 0) (fx=? ms 0) (fx=? me 0))
+                       (loop next index out nmatches me))
+                      ((and cap (fx>=? nmatches cap))
+                       (let ((rest-part (if (fx=? index len) "" (substring s index len))))
+                         (reverse (cons rest-part out))))
+                      (else
+                       (let ((part (if (fx=? index ms) "" (substring s index ms)))
+                             (delim (if (fx=? ms me) "" (substring s ms me))))
+                         (loop next me (cons delim (cons part out)) (fx+ nmatches 1) me))))))))))))
+
 ;; ---- replacing --------------------------------------------------------------
 ;; The same split of labor for clojure.string/replace and replace-first: here
 ;; so rt-core.ss's Gambit string surface replaces on a regex with the code

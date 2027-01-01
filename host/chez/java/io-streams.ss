@@ -1985,7 +1985,7 @@
 ;; java.io.OutputStream, so it is a legitimate thing to wrap in a writer.
 (define (writer-jhost? x)
   (and (jhost? x)
-       (member (jhost-tag x) '("char-writer" "writer" "port-writer" "piped-writer"))
+       (member (jhost-tag x) '("char-writer" "writer" "char-array-writer" "port-writer" "piped-writer"))
        #t))
 ;; state #(port downstream sink class [size]): downstream is the stream this writer
 ;; wraps, when it wraps one; class is the java.io class it reports, #f for a
@@ -3192,11 +3192,13 @@
           (vector-set! new i v)
           (jhost-state-set! self new)))))
 (define (make-print-stream-state target autoflush? charset)
-  (vector target autoflush? charset #f #f (ps-target-kind target)))
+  (vector target autoflush? charset #f #f (ps-target-kind target) charset))
 (define (ps-target self) (vector-ref (jhost-state self) 0))
 (define (ps-autoflush? self) (vector-ref (jhost-state self) 1))
 ;; the charset to encode with, or #f for UTF-8 (System.out and System.err have none)
 (define (ps-charset self) (ps-slot self 2))
+;; the declared charset name before UTF-16 BOM rewriting (for PrintStream.charset())
+(define (ps-orig-charset self) (or (ps-slot self 6) (ps-slot self 2)))
 ;; #t once close is done, 'closing while it runs
 (define (ps-closed? self) (eq? (ps-slot self 3) #t))
 (define (ps-trouble! self) (ps-slot-set! self 4 #t))
@@ -3338,6 +3340,7 @@
    (cons "flush" ps-flush!)
    (cons "close" ps-close)
    (cons "checkError" ps-check-error)
+   (cons "charset" (lambda (self) (charset-for-name (or (ps-orig-charset self) "UTF-8"))))
    (cons "toString" host-object-tostring)))
 (define (make-print-stream target autoflush? charset)
   (make-jstream "print-stream" (make-print-stream-state target autoflush? charset) (stream-lock-over target)))
@@ -3828,23 +3831,23 @@
 (register-host-methods! "char-writer" (list (cons "getEncoding" stream-get-encoding)))
 (reg-ctor! '("FileReader" "java.io.FileReader")
   (lambda (src . rest)   ; (FileReader. f) | (FileReader. f charset)
-    (let ((cs (if (and (pair? rest) (ctor-charset? (car rest))) (charset-arg-name (car rest)) "UTF-8")))
+    (let ((cs? (and (pair? rest) (ctor-charset? (car rest)))))
       (open-file-guarded src
         (lambda (p)
           (let ((bp (open-file-input-port p (file-options) (buffer-mode block))))
-            (stream-with-encoding!
-              (stream-classed!
-                (make-char-reader (guard (e (#t (close-port bp) (raise e)))
-                                    (charset-input-port bp cs p)))
-                "java.io.FileReader")
-              cs)))))))
+            (guard (e (#t (close-port bp) (raise e)))
+              (let ((cs (if cs? (charset-arg-name (car rest)) "UTF-8")))
+                (stream-with-encoding!
+                  (stream-classed!
+                    (make-char-reader (charset-input-port bp cs p))
+                    "java.io.FileReader")
+                  cs)))))))))
 ;; (FileWriter. f), (FileWriter. f append), (FileWriter. f charset) and
 ;; (FileWriter. f charset append). The append flag was read as "the first extra
 ;; argument", so a Charset there opened the file for APPEND.
 (reg-ctor! '("FileWriter" "java.io.FileWriter")
   (lambda (src . rest)
     (let* ((cs? (and (pair? rest) (ctor-charset? (car rest))))
-           (cs (if cs? (charset-arg-name (car rest)) "UTF-8"))
            (flag (if cs? (cdr rest) rest))
            (append? (and (pair? flag) (jolt-truthy? (car flag)))))
       (open-file-guarded src
@@ -3852,7 +3855,9 @@
           (let ((bp (open-file-output-port p
                       (if append? (file-options no-fail no-truncate append) (file-options no-fail))
                       (buffer-mode block))))
-            (stream-with-encoding! (make-charset-writer bp cs #f #t "java.io.FileWriter") cs)))))))
+            (guard (e (#t (close-port bp) (raise e)))
+              (let ((cs (if cs? (charset-arg-name (car rest)) "UTF-8")))
+                (stream-with-encoding! (make-charset-writer bp cs #f #t "java.io.FileWriter") cs)))))))))
 ;; InputStreamReader / OutputStreamWriter decode / encode the wrapped byte stream
 ;; (UTF-8 default; an explicit charset is honored only as UTF-8 here).
 ;;

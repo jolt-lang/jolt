@@ -3719,7 +3719,7 @@
 ;; output stream io/output-stream opens, the JVM's make-writer.
 (define (jolt-io-writer x . opts)
   (cond
-    ((and (jhost? x) (string=? (jhost-tag x) "writer")) x)
+    ((and (jhost? x) (or (string=? (jhost-tag x) "writer") (string=? (jhost-tag x) "char-array-writer"))) x)
     (else (io-cannot-open x #f))))
 
 ;; --- clojure.java.io ns -----------------------------------------------------

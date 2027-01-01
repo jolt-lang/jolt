@@ -810,6 +810,7 @@
           (cons "clojure.walk" "stdlib/clojure/walk.clj")
           (cons "clojure.template" "stdlib/clojure/template.clj")
           (cons "clojure.edn" "stdlib/clojure/edn.clj")
+          (cons "clojure.instant" "stdlib/clojure/instant.clj")
           (cons "clojure.set" "stdlib/clojure/set.clj")
           (cons "clojure.pprint" "stdlib/clojure/pprint.clj")
           (cons "clojure.repl" "stdlib/clojure/repl.clj")

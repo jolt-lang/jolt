@@ -604,20 +604,25 @@
     (and tz
          (if (= (string-length tz) 0)
              "UTC"
-             (let ((tz (if (char=? (string-ref tz 0) #\:) (substring tz 1 (string-length tz)) tz)))
+             (let* ((colon? (char=? (string-ref tz 0) #\:))
+                    (tz (if colon? (substring tz 1 (string-length tz)) tz)))
                (and (> (string-length tz) 0)
-                    (if (char=? (string-ref tz 0) #\/) (tz-zoneinfo-name tz) (tz-env-id tz))))))))
+                    (cond ((char=? (string-ref tz 0) #\/) (tz-zoneinfo-name tz))
+                          ;; a leading colon names a zoneinfo file only, never a POSIX TZ spec
+                          (colon? (tz-java-id tz))
+                          (else (tz-env-id tz)))))))))
 ;; The id of the zone TZ names. One the JDK knows is itself, and GMT+3 is GMT+03:00,
 ;; three hours ahead of UTC. Any other spelling is POSIX's, a name and then the hours
 ;; BEHIND UTC, and has the id of the offset it comes to: UTC+3 is GMT-03:00. A string
 ;; with daylight saving rules is kept and followed, where the JDK takes the offset of
-;; the moment it starts for the whole year.
+;; the moment it starts for the whole year. An unparseable TZ answers "GMT", as on the JDK.
 (define (tz-env-id tz)
   (let ((id (tz-java-id tz)))
     (if (or (not (string=? id "GMT")) (string=? tz "GMT"))
         id
         (let ((rule (tzp-parse-posix-tz tz)))
-          (cond ((not (and (vector? rule) (eq? 'fixed (vector-ref rule 0)))) tz)
+          (cond ((not (vector? rule)) id)
+                ((not (eq? 'fixed (vector-ref rule 0))) tz)
                 ((= 0 (vector-ref rule 1)) id)
                 (else (string-append id (offset-string (vector-ref rule 1) 'iso-hcm))))))))
 ;; What TZ names, looked up once: the JDK too settles its default zone the first time it

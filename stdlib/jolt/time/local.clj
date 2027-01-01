@@ -173,7 +173,13 @@
    "compareTo"      impl/compare-to
    "equals"         (fn [d o] (boolean (and (impl/jt? o) (ld? o) (= (ld-epoch-day d) (ld-epoch-day o)))))
    "hashCode"       ld-hash
-   "atStartOfDay"   (fn [d & _] (local-dt (ld-epoch-day d) 0))
+   "atStartOfDay"   (let [tried? (atom false)]
+                      (fn ([d] (local-dt (ld-epoch-day d) 0))
+                          ([d zone]
+                           (if (and (compare-and-set! tried? false true)
+                                    (jolt.host/autoload-member! "java.time.LocalDate" "atStartOfDay"))
+                             (.atStartOfDay d zone)
+                             (local-dt (ld-epoch-day d) 0)))))
    "atTime"         (fn ([d t] (local-dt (ld-epoch-day d) (time-arg t)))
                         ([d h m] (local-dt (ld-epoch-day d) (nod-of-checked h m 0 0)))
                         ([d h m s] (local-dt (ld-epoch-day d) (nod-of-checked h m s 0)))

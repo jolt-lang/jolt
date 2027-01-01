@@ -15,6 +15,7 @@ all-classes
 allow-unresolved-vars?
 array-value?
 as-subvec
+autoload-member!
 available-processors
 backtrace-string
 bean-getters
