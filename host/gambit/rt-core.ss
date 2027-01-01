@@ -903,7 +903,8 @@
   (let ((c (parameterize ((var-table-lazy-shim-autoload? #f))
              (jolt-var ns name))))
     (var-cell-meta-set! c m)
-    (var-cell-dynamic?-set! c (var-meta-dynamic? m))))
+    (var-cell-dynamic?-set! c (var-meta-dynamic? m))
+    (var-def-macro! c (var-meta-macro? m))))
 ;; runtime-macro flag: a var whose root holds a macro expander fn, so the
 ;; analyzer's form-macro?/form-expand-1 (host-contract.ss) expand it. The
 ;; prelude emits each core/stdlib defmacro as a def-var! of its expander

@@ -3536,7 +3536,8 @@
   (let ((c (parameterize ((var-table-lazy-shim-autoload? #f))
              (jolt-var ns name))))
     (var-cell-meta-set! c m)
-    (var-cell-dynamic?-set! c (var-meta-dynamic? m))))
+    (var-cell-dynamic?-set! c (var-meta-dynamic? m))
+    (var-def-macro! c (var-meta-macro? m))))
 ;; runtime-macro registry: a var whose root holds a macro
 ;; expander fn is flagged here, so the ON-CHEZ analyzer's form-macro?/form-expand-1
 ;; (host-contract.ss) expand it. The prelude emits each core/stdlib defmacro as a
@@ -3546,6 +3547,7 @@
   (let ((c (jolt-var ns name))) (var-def-macro! c #t) c))
 ;; A def says anew whether its var is a macro, as on the JVM, where it replaces the
 ;; metadata the mark is in: a defn over a defmacro is a fn, (def ^:macro m f) a macro.
+;; A def with no value, or a declare, does too, and leaves the expander as the root.
 (define (var-def-macro! c on?)
   (when (or on? (var-cell-macro? c))
     (var-cell-macro-flag! c on?)
@@ -4852,6 +4854,14 @@
                                  (else #f))))
                    (if c (dispatch c) (str-index-of-any t0 a 0))))
              #'(str-index-of-any t0 a0 0)))))))
+;; (.charAt s i) on Chez, S tested at the site or a literal: an in-range fixnum index
+;; reads inline, and jolt-char-at-coerced has the coercion and the error.
+(sa-define-sourced-syntax jolt-char-at/i
+  (syntax-rules ()
+    ((_ s i0) (let ((i i0))
+                (if (and (fixnum? i) (fx>=? i 0) (fx<? i (string-length s)))
+                    (string-ref s i)
+                    (jolt-char-at-coerced s i))))))
 ;; FORM, the code that stands in for a call of the method M of class CLS on T, a
 ;; receiver the compiler has only a hint for (interop.clj hinted-receiver-emit); OK? is
 ;; the test of it. A wrong one is refused here and not by the first thing FORM does with
@@ -4887,6 +4897,9 @@
   (syntax-rules () ((_ e) (let ((x e)) (if (fixnum? x) (fx>? x 0) (jolt-pos? x))))))
 (sa-define-sourced-syntax jolt-neg?/i
   (syntax-rules () ((_ e) (let ((x e)) (if (fixnum? x) (fx<? x 0) (jolt-neg? x))))))
+;; What a case of ints looks its value up by: a fixnum is its own number.
+(sa-define-sourced-syntax jolt-case-int/i
+  (syntax-rules () ((_ e) (let ((x e)) (if (fixnum? x) x (jolt-case-int x))))))
 ;; java.lang.Character's predicates on a char, open-coded for ASCII on Chez
 ;; (calls.clj emit-host-static-call); any other argument -- a wider char, an int
 ;; code point -- takes the static site, FALLBACK, as before. Java's rules in

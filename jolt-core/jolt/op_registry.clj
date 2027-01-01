@@ -240,6 +240,8 @@
    ;; lazy-seq walk (lazy-bridge.ss).
    "make-lazy-seq" {:call "jolt-make-lazy-seq/once" :arity #(= % 1)}
    "coll->cells"   {:call "jolt-coll->cells" :arity #(= % 1)}
+   ;; ...and what a `delay` form makes its value with (30-macros.clj)
+   "make-delay"    {:call "jolt-make-delay" :arity #(= % 1)}
    ;; Asked of every element by the lazy-seq fns that keep a chunked source
    ;; chunked (keep, keep-indexed, ...); through the var it cost a deref and a
    ;; generic invoke each time. The overlay's placeholder (21-coll.clj) still binds
@@ -253,6 +255,8 @@
    "__chunk-end"   {:call "doseq-chunk-end" :arity #(= % 1) :num-result? true}
    "__chunk-after" {:call "doseq-chunk-after" :arity #(= % 1)}
    "__chunk-nth"   {:call "doseq-chunk-nth" :arity #(= % 2)}
+   ;; case's own: the number a case of int constants looks its value up by
+   "__case-int"  {:call "jolt-case-int" :arity #(= % 1)}
    "empty?"      {:call "jolt-empty?"   :arity #(= % 1) :bool? true}
    "peek"        {:call "jolt-peek"    :arity #(= % 1) :elem :or-nil :may-nil? true}
    "pop"         {:call "jolt-pop"     :arity #(= % 1)}

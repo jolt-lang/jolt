@@ -181,8 +181,10 @@
         ;; (= a b) open-codes its common answers on Chez (rt.ss jolt=2/i)
         fixed (if (and (= fixed "jolt=2") (not= :gambit (session/target))) "jolt=2/i" fixed)
         op (or fixed (when nm (native-ops nm)))
-        ;; zero?/pos?/neg? test a fixnum inline on Chez (rt.ss jolt-zero?/i)
-        op (if (and (#{"jolt-zero?" "jolt-pos?" "jolt-neg?" "jolt-nth"} op) (not= :gambit (session/target)))
+        ;; zero?/pos?/neg? test a fixnum inline on Chez (rt.ss jolt-zero?/i), and so
+        ;; does a case of ints
+        op (if (and (#{"jolt-zero?" "jolt-pos?" "jolt-neg?" "jolt-nth" "jolt-case-int"} op)
+                    (not= :gambit (session/target)))
              (str op "/i")
              op)
         arity-ok (when nm (op-arity nm))]

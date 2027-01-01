@@ -818,12 +818,18 @@
       ;; a computed callee can yield ANY IFn — route through jolt-invoke.
       :else (emit-jolt-invoke c))))
 
+(declare ^:private returns-scheme-bool?)
 ;; Calls to a native op, or to a keyword or collection literal.
 (defn- emit-native-invoke [c]
   (let [fnode (:fnode c) arg-nodes (:arg-nodes c) args (:args c) nop (:nop c)
         tail? (:tail? c) order-args (:order-args c)]
     (cond
       (and nop (= 1 (count args)) (cmp1-ops nop)) (str "(begin " (first args) " #t)")
+      ;; (not (nil? x)): over a Scheme boolean it is Scheme's own not. The nil test
+      ;; jolt-not makes of any value is one that the single optimizer pass over code
+      ;; compiled at load leaves standing.
+      (and (= nop "jolt-not") (returns-scheme-bool? (first arg-nodes)))
+      (str "(not " (first args) ")")
       ;; (get coll k [default]) with a struct-typed coll — the inference marked the
       ;; receiver with :hint :struct and a :shape matching the declared field layout.
       ;; Read the field by its static slot instead of the generic jolt-get dispatch.

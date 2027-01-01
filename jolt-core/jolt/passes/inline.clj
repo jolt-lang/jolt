@@ -584,6 +584,17 @@
                            (conj binds [f a])))))
         [env binds]))))
 
+;; A fn that declares no primitive return answers an Object on the JVM, whatever its
+;; body computes, so (/ (f 1) 0) raises where f answers 1.0. The mark is an untyped
+;; param's (bind-args), and goes on the nodes the body can answer with: a fold may
+;; take the let or the branch around one away.
+(defn- boxed-answer [node]
+  (case (get node :op)
+    :let (update node :body boxed-answer)
+    :do (update node :ret boxed-answer)
+    :if (assoc node :then (boxed-answer (get node :then)) :else (boxed-answer (get node :else)))
+    (assoc node :boxed-param true)))
+
 (defn- splice-parts
   "Splice callee f's stashed body at the :invoke node: [body binds env], the
   alpha-renamed body, the let bindings of the args that cannot be
@@ -607,7 +618,7 @@
         ;; RETURN coercion, which for ^long truncates a bignum to its
         ;; low 64 bits and saturates a flonum where a param's raises
         ;; (emit-arity-clause, jolt->fx-ret).
-        rbody (if ret (assoc (coerce-node ret rbody0) :return? true) rbody0)]
+        rbody (if ret (assoc (coerce-node ret rbody0) :return? true) (boxed-answer rbody0))]
     (mark!)
     (charge-growth! (growth-of body args))
     ;; Tell the host this callee's body was actually copied somewhere.

@@ -462,7 +462,8 @@
          (gambit-delay-value-set! d v)
          (gambit-delay-state-set! d 'ready)
          v)))))
-(def-var! "clojure.core" "make-delay" (lambda (thunk) (make-gambit-delay thunk 'pending jolt-nil)))
+(define (jolt-make-delay thunk) (make-gambit-delay thunk 'pending jolt-nil))
+(def-var! "clojure.core" "make-delay" jolt-make-delay)
 (def-var! "clojure.core" "delay?" gambit-delay?)
 (let ((pre jolt-deref))
   (set! jolt-deref

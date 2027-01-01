@@ -301,7 +301,8 @@
 ;; A cast answers differently on a double the JVM holds primitive and one it holds
 ;; boxed (converters.ss), and this pass can prove a double the JVM never unboxes: a
 ;; param typed by the whole-program seeds (:wp-seeded), or an untyped param after a
-;; splice (:boxed-param on the substituted node). Such a value keeps the window's
+;; splice, and what a spliced fn of no declared return answers (:boxed-param on the
+;; node). Such a value keeps the window's
 ;; fast path, where the two agree, and the boxed cast outside it. Division differs
 ;; too: / of two boxed operands raises on a zero divisor, 0.0 included
 ;; (:div-boxed). :boxed-locals, in tenv beside the local kinds, is the set of names
@@ -309,6 +310,7 @@
 ;; boxed :boxed-num, afresh each time, and boxed-operand? reads an annotated node.
 ;; A literal or a long one of the passes widened beside a double (:dbl-widened)
 ;; is no primitive double either: (/ 3 (:x r)) is divide(long, Object).
+(defn- flonum-class? [c] (or (= c :double) (= c :float)))
 (defn- boxed-operand? [n]
   (or (get n :boxed-param) (get n :boxed-num) (get n :dbl-widened)))
 (defn- boxed-result? [n tenv]
@@ -318,8 +320,11 @@
         :local (and (not= :double (get n :dcast))
                     (contains? (or (get tenv :boxed-locals) #{}) (get n :name)))
         ;; a keyword read of a proven-flonum field answers an Object on the JVM,
-        ;; and so does arithmetic with no primitive operand
-        :invoke (or (= :double (get n :num-read)) (get n :boxed-arith))
+        ;; and so does a call of a fn that declares no return, whatever inference
+        ;; proved of it, and arithmetic with no primitive operand
+        :invoke (or (and (= :double (get n :num-read))
+                         (not (flonum-class? (get (get n :fn) :num-ret))))
+                    (get n :boxed-arith))
         :if (or (boxed-operand? (get n :then)) (boxed-operand? (get n :else)))
         :do (boxed-operand? (get n :ret))
         (:let :let-values) (boxed-operand? (get n :body))
@@ -405,7 +410,7 @@
   [node tenv]
   ;; a spliced call of a ^long var (inline.clj long-splice) whatever its body
   (or (true? (get node :jvm-long-splice))
-      (case (get node :op)
+      (case (if (true? (get node :boxed-param)) :boxed (get node :op))
         :const (jvm-long-const? node)
         :local (let [nm (get node :name)]
                  (or (= :long (get tenv nm))
@@ -582,6 +587,9 @@
     (and (contains? array-ctor-kinds nm)
          (contains? (nth (get array-ctor-kinds nm) 1) n))
     [(nth (get array-ctor-kinds nm) 0) node1]
+    ;; a long is the number a case of ints looks it up by
+    (and (= nm "__case-int") (= :long (nth (nth ars 0) 0)))
+    (nth ars 0)
     :else nil))
 
 ;; per-operand class: :double / :long / :bigdec (typed), :wild (a
@@ -597,7 +605,6 @@
           (int-lit? nd) (if (fixnum-lit? (get nd :val)) :wild :wild-big)
           :else :no)))
 
-(defn- flonum-class? [c] (or (= c :double) (= c :float)))
 ;; ...one the JVM holds as a primitive, not in a box
 (defn- prim-flonum? [c nd] (and (flonum-class? c) (not (boxed-operand? nd))))
 
@@ -749,7 +756,8 @@
     (cond
       (and ds (dbl-operands? nm cls argnodes) (fl-comparable-pairs? nm cls argnodes))
       (dbl-arith-invoke ds nm node1 ars argnodes tenv)
-      (and ls (pos? n) (or (long-operands? cls) (literal-long-division? nm cls)))
+      (and ls (pos? n) (or (long-operands? cls)
+                           (and (literal-long-division? nm cls) (not-any? boxed-operand? argnodes))))
       [(propagate ls) (assoc node1 :num-kind :long)]
       ;; bigdec: every operand a bigdec (integer literals allowed, coerced at
       ;; runtime). A flonum operand blocks this (double contagion) and falls

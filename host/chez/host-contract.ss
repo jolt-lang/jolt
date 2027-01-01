@@ -1724,6 +1724,8 @@
     "make-lazy-seq" "coll->cells" "chunked-seq?"
     ;; doseq's chunk walk (natives-transduce.ss): internal names too
     "__chunk-vec" "__chunk-start" "__chunk-end" "__chunk-after" "__chunk-nth"
+    ;; what a case of ints looks its value up by, and what delay makes its value with
+    "__case-int" "make-delay"
     "aget" "aset" "alength"
     "bit-and" "bit-or" "bit-xor" "bit-not"
     "bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right"
@@ -1738,7 +1740,7 @@
     "__unchecked-divide-int" "__unchecked-remainder-int"
     "__unchecked-inc-int" "__unchecked-dec-int" "__unchecked-negate-int"))
 (for-each (lambda (nm) (declare-var! "clojure.core" nm)) hc-native-op-names)
-;; A ^:private one of these (doseq's __chunk-* walk helpers) is plumbing a core
+;; A ^:private one of these (doseq's __chunk-* walk helpers, __case-int) is plumbing a core
 ;; macro's expansion calls from the user's namespace: the back end lowers the
 ;; call to its procedure and never reads the var, so the not-public check that
 ;; guards a var reference does not apply to it (hc-resolve-global).

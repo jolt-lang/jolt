@@ -706,13 +706,17 @@
 ;; the low BITS.
 (define (jolt-integral-value-slow x bits) (jolt-cast-truncate-slow x))
 ;; The number a case of int constants looks X up by (00-syntax.clj case-ints?): the
-;; intValue of an object that is a Number, where X is = to it, and nil where it is
-;; not; X itself for anything else.
+;; intValue of an object that is a Number, where X is = to it, and X itself if it is a
+;; number here. nil, which no such case has, for anything else.
 (define (jolt-case-int x)
-  (if (or (number? x) (not (jolt-number? x)))
-      x
-      (let ((i (jolt-unchecked-int x)))
-        (if (jolt=2 x i) i jolt-nil))))
+  (cond ((number? x) x)
+        ((jolt-number? x)
+         (let ((i (jolt-unchecked-int x)))
+           (if (jolt=2 x i) i jolt-nil)))
+        (else jolt-nil)))
+;; private, as doseq's helpers are: only case's expansion names it
+(def-var! "clojure.core" "__case-int" jolt-case-int)
+(set-var-meta! "clojure.core" "__case-int" (jolt-hash-map (keyword #f "private") #t))
 (def-var! "jolt.host" "case-int" jolt-case-int)
 ;; RT.longCast of such a number, which the checked casts and an index go through, reads
 ;; its doubleValue: past 2^53 a BigDecimal rounds, and past the long range the refusal
