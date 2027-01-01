@@ -177,11 +177,14 @@
 
 (a/register-nanos! :jolt.time/instant inst-nanos)
 
+(defn- from-arg [i method]
+  (impl/arg inst? i "java.time.Instant"
+            (str "Cannot invoke \"java.time.Instant." method "()\" because \"instant\" is null")))
 ;; java.util.Date/from a library Instant (tick's t/inst goes through this). Builds
 ;; a Date via its core (#inst-layer) constructor from the instant's epoch millis.
 (statics! ["Date" "java.util.Date"]
   {"from" (fn [i]
-            (let [ms (u/floor-div (inst-nanos i) 1000000)]
+            (let [ms (u/floor-div (inst-nanos (from-arg i "toEpochMilli")) 1000000)]
               (when-not (and (<= -1000000000000000000 ms) (<= ms 1000000000000000000))
                 (try (u/exact ms) (catch ArithmeticException e (throw (IllegalArgumentException. e)))))
               (java.util.Date. ms)))})
@@ -190,7 +193,7 @@
 ;; do in clojure.instant's read-instant-timestamp.
 (statics! ["java.sql.Timestamp" "Timestamp"]
   {"from" (fn [i]
-             (let [n (inst-nanos i) ms (u/floor-div n 1000000)]
+             (let [n (inst-nanos (from-arg i "getEpochSecond")) ms (u/floor-div n 1000000)]
                (java.sql.Timestamp.
                  (if (<= -1000000000000000000 ms 1000000000000000000)
                    ms
