@@ -32,6 +32,7 @@
 (define rdr-kw-regex (keyword #f "regex"))
 (define rdr-kw-map-ns (keyword #f "map-ns"))
 (define rdr-kw-tag-meta (keyword #f "tag-meta"))
+(define rdr-kw-tag-sym (keyword #f "tag-sym"))
 
 ;; A unique sentinel meaning "no form here" (EOF, or a close delimiter that the
 ;; caller — read-seq — must consume). Never a legal jolt value, so unambiguous.
@@ -81,7 +82,25 @@
   (and (memv c '(#\" #\; #\' #\@ #\^ #\` #\~ #\( #\) #\[ #\] #\{ #\} #\\ #\% #\#)) #t))
 
 (define (rdr-digit? c) (and (char>=? c #\0) (char<=? c #\9)))
+;; Java's Character.isDigit(char): ASCII 0-9 or any BMP Unicode Nd digit.
+;; Used where LispReader / EdnReader / StringReader call Character.isDigit
+;; (leading digit of a number token, octal string escape start).
+(define (rdr-java-digit? c)
+  (or (rdr-digit? c)
+      (and (fx>=? (char->integer c) 128) (java-digit-value c 10) #t)))
 (define (rdr-octal? c) (and (char>=? c #\0) (char<=? c #\7)))
+
+;; JVM RT.list: () is EmptyList, (a) is a 1-element PersistentList, and
+;; (a b ...) is Cons cells ending in a 1-element PersistentList (so list? is
+;; false on 2+ element reader-macro forms like 'x, @x, #'x, #(), `x).
+(define (rdr-rt-list2 a b)
+  (make-cseq a (make-cseqn b jolt-nil sk-list jolt-nil 1) sk-cons jolt-nil))
+(define (rdr-rt-list3 a b c)
+  (make-cseq a (make-cseq b (make-cseqn c jolt-nil sk-list jolt-nil 1) sk-cons jolt-nil) sk-cons jolt-nil))
+(define (rdr-rt-list xs)
+  (cond ((null? xs) jolt-empty-list)
+        ((null? (cdr xs)) (make-cseqn (car xs) jolt-nil sk-list jolt-nil 1))
+        (else (make-cseq (car xs) (rdr-rt-list (cdr xs)) sk-cons jolt-nil))))
 (define (rdr-all-digits? s from to)
   (and (> to from)
        (let loop ((i from))
@@ -411,7 +430,7 @@
   (let loop ((k 0) (acc 0) (j i))
     (if (= k n)
         (values acc j)
-        (let ((d (and (< j (string-length s)) (rdr-hexdigit (string-ref s j)))))
+        (let ((d (and (< j (string-length s)) (java-digit-value (string-ref s j) 16))))
           ;; a non-hex digit or a run shorter than n is a reader error with the
           ;; source position (ex-info), not a raw Chez "bad hex digit" condition.
           (if d
@@ -454,10 +473,10 @@
              ((#\b) (loop (+ i 2) (cons #\backspace acc)))
              ((#\f) (loop (+ i 2) (cons #\page acc)))
              ((#\u)
-               ;; the first character after \u has to be a hex digit; at the end
-               ;; of input the JVM reads -1 and names it as the char U+FFFF
+               ;; the first character after \u has to be a hex digit (Character.digit);
+               ;; at the end of input the JVM reads -1 and names it as the char U+FFFF
                (let ((c1 (if (< (+ i 2) end) (string-ref s (+ i 2)) (integer->char #xFFFF))))
-                 (unless (rdr-hexdigit c1)
+                 (unless (java-digit-value c1 16)
                    (rdr-error-at s i (+ i 3) #f (string-append "Invalid unicode escape: \\u" (string c1)))))
                (let-values (((cp j) (rdr-string-escape-digits s i (+ i 2) end 16 4 #t)))
                  ;; A \u escape is a UTF-16 code unit. jolt chars are Unicode scalars,
@@ -477,10 +496,10 @@
                     (rdr-error-at s i j #f "Invalid character constant: lone surrogate \\u escape"))
                    (else (loop j (cons (integer->char cp) acc))))))
              ;; octal escape \ooo: 1-3 digits (Clojure's \0..\377), so \000 is one
-             ;; null char, not \0 + literal "00". Any decimal digit starts one, as
+             ;; null char, not \0 + literal "00". Any Character.isDigit char starts one, as
              ;; on the JVM, which then rejects the digits that are not octal.
              (else
-              (unless (char-numeric? e)
+              (unless (rdr-java-digit? e)
                 (rdr-error-at s i (+ i 2) #f (string-append "Unsupported escape character: \\" (string e))))
               (let-values (((val j) (rdr-string-escape-digits s i (+ i 1) end 8 3 #f)))
                 (when (> val 255)
@@ -507,8 +526,8 @@
                                            ", should be: " (number->string n))))
          (values acc j))
         (else
-         (let ((d (rdr-hexdigit c)))
-           (unless (and d (< d base))
+         (let ((d (java-digit-value c base)))
+           (unless d
              (rdr-stop-at! s (+ j 1) #f)
              (rdr-raise s i "java.lang.IllegalArgumentException"
                               (keyword "read" "invalid-unicode")
@@ -548,8 +567,8 @@
   (let loop ((k 1) (acc 0))
     (if (= k (string-length name))
         acc
-        (let* ((c (string-ref name k)) (d (rdr-hexdigit c)))
-          (unless (and d (< d base))
+        (let* ((c (string-ref name k)) (d (java-digit-value c base)))
+          (unless d
             (rdr-char-name-error s start j "java.lang.IllegalArgumentException"
                              (keyword "read" "invalid-unicode")
                              (string-append "Invalid digit: " (string c))))
@@ -660,14 +679,14 @@
                        (string-append "Invalid constituent character: "
                                       (string (string-ref s j))))))
 
-;; The JVM's number dispatch: a digit, or a sign with a digit behind it.
+;; The JVM's number dispatch: a Character.isDigit char, or a sign with one behind it.
 (define (rdr-number-lead? s i end)
   (and (< i end)
        (let ((c (string-ref s i)))
-         (or (rdr-digit? c)
+         (or (rdr-java-digit? c)
              (and (or (char=? c #\+) (char=? c #\-))
                   (< (+ i 1) end)
-                  (rdr-digit? (string-ref s (+ i 1))))))))
+                  (rdr-java-digit? (string-ref s (+ i 1))))))))
 
 ;; split a "ns/name" token on the FIRST slash (a lone "/" is name "/")
 (define (rdr-sym-parts tok)
@@ -680,9 +699,9 @@
   (let ((len (string-length tok)))
     (and (> len 0)
          (let ((c0 (string-ref tok 0)))
-           (or (rdr-digit? c0)
+           (or (rdr-java-digit? c0)
                (and (or (char=? c0 #\+) (char=? c0 #\-)) (> len 1)
-                    (rdr-digit? (string-ref tok 1))))))))
+                    (rdr-java-digit? (string-ref tok 1))))))))
 ;; I is the token's own start. A token is scanned whole and then judged, so the
 ;; judgement happens with the source still in hand — which is why these take it
 ;; rather than escaping bare for something further out to label.
@@ -746,28 +765,46 @@
       ((string=? tok "false") #f)
       (else
        (let ((len (string-length tok)))
-         ;; a lone "/" is the division symbol, and "ns//" names it in a
-         ;; namespace (clojure.core//); otherwise a leading or trailing slash
-         ;; leaves an empty ns/name part — an invalid token.
-         (when (and (> len 1)
-                    (or (char=? (string-ref tok 0) #\/)
-                        (and (char=? (string-ref tok (- len 1)) #\/)
-                             (not (and (> len 2) (char=? (string-ref tok (- len 2)) #\/))))))
-           (rdr-invalid-token s i tok))
-         (when (rdr-colon-invalid? tok) (rdr-invalid-token s i tok))
-         (let-values (((ns name) (rdr-sym-parts tok)))
-           (when (and ns (rdr-digit-name? tok) (not (rdr-array-name? tok)))
-             (rdr-invalid-token s i tok))
-           (when (and (char=? (string-ref tok 0) #\%) (rdr-anon-discards) (not (rdr-pct-index tok)))
-             (rdr-error-class s i "java.lang.IllegalStateException" (keyword "read" "invalid-syntax")
-                              "arg literal must be %, %& or %integer"))
-           (jolt-symbol/cut ns name)))))))
-;; Component/N, one digit from 1, is the class of an array to every reader but edn's.
+         ;; Array-class symbol (Clojure 1.12): LispReader's matchSymbol falls
+         ;; through from symbolPat to arraySymbolPat, ([\D&&[^/:]].*)/([1-9]),
+         ;; whenever the last '/' is followed by one ASCII digit 1-9. It splits
+         ;; at that LAST '/' and bypasses symbolPat's colon checks, so a/b/3 ->
+         ;; ["a/b" "3"], x//3 -> ["x/" "3"], and a/::b/3 -> ["a/::b" "3"].
+         (cond
+           ((rdr-array-name? tok)
+            (when (and (char=? (string-ref tok 0) #\%) (rdr-anon-discards))
+              (rdr-error-class s i "java.lang.IllegalStateException" (keyword "read" "invalid-syntax")
+                               "arg literal must be %, %& or %integer"))
+            (jolt-symbol/cut (substring tok 0 (fx- len 2)) (substring tok (fx- len 1) len)))
+           (else
+            ;; a lone "/" is the division symbol, and "ns//" names it in a
+            ;; namespace (clojure.core//); otherwise a leading or trailing slash
+            ;; leaves an empty ns/name part — an invalid token.
+            (when (and (> len 1)
+                       (or (char=? (string-ref tok 0) #\/)
+                           (and (char=? (string-ref tok (- len 1)) #\/)
+                                (not (and (> len 2) (char=? (string-ref tok (- len 2)) #\/))))))
+              (rdr-invalid-token s i tok))
+            (when (rdr-colon-invalid? tok) (rdr-invalid-token s i tok))
+            (let-values (((ns name) (rdr-sym-parts tok)))
+              (when (and ns (rdr-digit-name? tok))
+                (rdr-invalid-token s i tok))
+              (when (and (char=? (string-ref tok 0) #\%) (rdr-anon-discards) (not (rdr-pct-index tok)))
+                (rdr-error-class s i "java.lang.IllegalStateException" (keyword "read" "invalid-syntax")
+                                 "arg literal must be %, %& or %integer"))
+              (jolt-symbol/cut ns name)))))))))
+;; Component/N, one ASCII digit 1-9 after the last '/', is the class of an array
+;; to every reader but edn's: LispReader's arraySymbolPat ([\D&&[^/:]].*)/([1-9]).
 (define (rdr-array-name? t)
   (let ((n (string-length t)))
     (and (not (rdr-edn-mode))
-         (char=? (string-ref t (- n 2)) #\/)
-         (char<=? #\1 (string-ref t (- n 1)) #\9))))
+         (fx>=? n 3)
+         (let ((c0 (string-ref t 0)))
+           (and (not (rdr-digit? c0))
+                (not (char=? c0 #\/))
+                (not (char=? c0 #\:))))
+         (char=? (string-ref t (fx- n 2)) #\/)
+         (char<=? #\1 (string-ref t (fx- n 1)) #\9))))
 
 ;; --- collections ------------------------------------------------------------
 ;; Read forms until the close delimiter; returns (values reversed?-no list j).
@@ -1353,7 +1390,7 @@
           ((string=? nm "%&") 'rest)
           ((and (char<=? #\1 (string-ref nm 1) #\9)
                 (let loop ((k 2))
-                  (or (fx=? k n) (and (char-numeric? (string-ref nm k)) (loop (fx+ k 1))))))
+                  (or (fx=? k n) (and (rdr-digit? (string-ref nm k)) (loop (fx+ k 1))))))
            (string->number (substring nm 1 n)))
           (else #f))))
 (define (rdr-anon-set? f) (and (pmap? f) (eq? (jolt-get f rdr-kw-jolt-type) rdr-kw-jolt-set)))
@@ -1429,7 +1466,12 @@
     ((pvec? f)
      (rdr-anon-keep-meta f (apply jolt-vector (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f))) slots rest-sym))
     ((or (cseq? f) (empty-list-t? f))
-     (rdr-anon-keep-meta f (apply jolt-list (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f))) slots rest-sym))
+     (let ((items (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f))))
+       (rdr-anon-keep-meta f
+                           (if (and (cseq? f) (not (cseq-list? f)))
+                               (rdr-rt-list items)
+                               (apply jolt-list items))
+                           slots rest-sym)))
     ((rdr-anon-set? f)
      (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value)))) slots rest-sym))
     ((rdr-tagged-form? f)
@@ -1474,7 +1516,7 @@
                (body (rdr-anon-replace form slots rest-sym))
                (params (append (vector->list slots)
                                (if rest-sym (list (jolt-symbol #f "&") rest-sym) '()))))
-          (values (jolt-list (jolt-symbol #f "fn*") (apply jolt-vector params) body) j))))))
+          (values (rdr-rt-list3 (jolt-symbol #f "fn*") (apply jolt-vector params) body) j))))))
 
 ;; reader conditionals: jolt's feature set is {:jolt :clj :default}; the FIRST
 ;; clause whose feature key is in the set wins (clause order, like Clojure).
@@ -2256,6 +2298,9 @@
      (let* ((name (jolt-str-piece tag))
             (tm (symbol-t-meta tag))
             (x (rdr-make-tagged (keyword #f (string-append "#" name)) form))
+            (x (if (rdr-tag-needs-sym? tag)
+                   (jolt-assoc1 x rdr-kw-tag-sym (if (pmap? tm) (symbol-t-with-meta tag jolt-nil) tag))
+                   x))
             (x (if (pmap? tm) (jolt-assoc1 x rdr-kw-tag-meta tm) x)))
        (when (and pos (member name '("inst" "uuid"))) (rdr-literal-pos-set! x pos))
        (rdr-note-tag! s x k)))))
@@ -2383,8 +2428,8 @@
             ((char=? c #\`)
              (let-values (((form j pending) (rdr-take-form s i (+ i 1) end '())))
                (rdr-made (cond ((rdr-sq-literal? form) form)
-                               ((or (jolt-nil? form) (boolean? form)) (jolt-list (jolt-symbol #f "quote") form))
-                               (else (jolt-list (jolt-symbol "clojure.core" "syntax-quote") form)))
+                               ((or (jolt-nil? form) (boolean? form)) (rdr-rt-list2 (jolt-symbol #f "quote") form))
+                               (else (rdr-rt-list2 (jolt-symbol "clojure.core" "syntax-quote") form)))
                          j pending)))
             ((char=? c #\@) (rdr-wrap s (+ i 1) end (jolt-symbol "clojure.core" "deref")))
             ;; ~ / ~@ read as clojure.core/unquote(-splicing), like the JVM reader —
@@ -2403,10 +2448,10 @@
              (let-values (((tok j) (rdr-read-token-lead s i end)))
                (values (rdr-token->value tok s i) j))))))))
 
-;; wrap the next form in a 2-element list (READER-MACRO form)
+;; wrap the next form in a 2-element RT.list (Cons + 1-elem PersistentList)
 (define (rdr-wrap s i end head)
   (let-values (((form j pending) (rdr-take-form s i i end '())))
-    (rdr-made (jolt-list head form) j pending)))
+    (rdr-made (rdr-rt-list2 head form) j pending)))
 ;; ^meta target, from K past the ^; AT is where it starts, POS its position.
 (define (rdr-read-caret s at pos k end)
   (let*-values (((mform j pending) (rdr-take-form s at k end '()))
@@ -2446,32 +2491,49 @@
     (if (jolt-nil? m) dst (jolt-with-meta dst (rdr-form->data m)))))
 
 ;; the bare tag SYMBOL for a :#name / :#ns/name reader keyword (strip the leading
-;; #, split a qualified tag on /). *default-data-reader-fn* receives it.
+;; #, split a qualified tag on the first / past index 0). *default-data-reader-fn* receives it.
 (define (rdr-tag->symbol tag)
   (let* ((nm (keyword-t-name tag))
          (bare (if (and (> (string-length nm) 0) (char=? (string-ref nm 0) #\#))
-                   (substring nm 1 (string-length nm)) nm)))
-    (let loop ((i 0))
-      (cond ((>= i (string-length bare)) (jolt-symbol #f bare))
+                   (substring nm 1 (string-length nm)) nm))
+         (len (string-length bare)))
+    (let loop ((i 1))
+      (cond ((>= i len) (jolt-symbol #f bare))
             ((char=? (string-ref bare i) #\/)
-             (jolt-symbol (substring bare 0 i) (substring bare (+ i 1) (string-length bare))))
+             (jolt-symbol (substring bare 0 i) (substring bare (+ i 1) len)))
             (else (loop (+ i 1)))))))
-;; The tag symbol for TAG, carrying TM when the tag itself had reader metadata (# ^:m tag ...).
+;; Does TAG need :tag-sym stored alongside :tag because splitting (str tag) on its
+;; first '/' past index 0 would not recover its ns and name (e.g. array-class tags
+;; like a/b/3, x//3, or a symbol returned by a nested data reader)?
+(define (rdr-tag-needs-sym? tag)
+  (let ((sns (symbol-t-ns tag)) (snm (symbol-t-name tag)))
+    (if (string? sns)
+        (or (fx=? (string-length sns) 0) (and (rdr-string-index-char sns #\/) #t))
+        (let ((slash (rdr-string-index-char snm #\/)))
+          (and slash (fx>? slash 0))))))
+;; The bare tag symbol for tagged form X: its explicit :tag-sym when stored,
+;; else split from its :tag keyword.
+(define (rdr-tagged-sym x)
+  (let ((ts (jolt-get x rdr-kw-tag-sym)))
+    (if (symbol-t? ts) ts (rdr-tag->symbol (jolt-get x rdr-kw-tag)))))
+;; The tag symbol for TAG (a symbol or :#... keyword), carrying TM when the tag
+;; itself had reader metadata (# ^:m tag ...).
 (define (rdr-tag-symbol tag tm)
-  (let ((sym (rdr-tag->symbol tag)))
+  (let ((sym (if (symbol-t? tag) tag (rdr-tag->symbol tag))))
     (if (pmap? tm) (symbol-t-with-meta sym tm) sym)))
-;; What *data-readers* has for the tag keyword :#time/date, or #f. The table's values
-;; are vars (loader.ss load-data-readers!), or whatever the program put there; the JVM
-;; casts one to IFn and calls it, so callers jolt-invoke what they get.
+;; What *data-readers* has for the tag symbol SYM (or keyword :#time/date), or #f.
+;; The table's values are vars (loader.ss load-data-readers!), or whatever the program
+;; put there; the JVM casts one to IFn and calls it, so callers jolt-invoke what they get.
 (define rdr-data-readers-cell #f)
-(define (rdr-data-reader tag)
+(define (rdr-data-reader-sym sym)
   (unless rdr-data-readers-cell
     (set! rdr-data-readers-cell (jolt-var "clojure.core" "*data-readers*")))
-  (and (rdr-data-tag? tag)
-       (rdr-reader-var-value rdr-data-readers-cell
-         (lambda (table)
-           (and (not (eq? table empty-pmap))
-                (rdr-non-nil (jolt-get table (rdr-tag->symbol tag) jolt-nil)))))))
+  (rdr-reader-var-value rdr-data-readers-cell
+    (lambda (table)
+      (and (not (eq? table empty-pmap))
+           (rdr-non-nil (jolt-get table sym jolt-nil))))))
+(define (rdr-data-reader tag)
+  (and (rdr-data-tag? tag) (rdr-data-reader-sym (rdr-tag->symbol tag))))
 (define (rdr-data-tag? tag)              ; not one of the reader's own (:regex, :bigdec)
   (and (keyword? tag)
        (let ((nm (keyword-t-name tag)))
@@ -2570,25 +2632,25 @@
 ;; #uuid and #"regex" are built in; any other tag is applied from *data-readers*,
 ;; then *default-data-reader-fn*. An unregistered tag with no default handler stays
 ;; a tagged FORM (lenient — clojure.edn raises instead).
-(define (rdr-construct-tag tag inner tm)
+(define (rdr-construct-tag tag inner tm tsym)
   (cond
     ;; the reader's own forms, not #tags: a regex, and an M literal by its numeric text
     ((eq? tag rdr-kw-regex) (jolt-re-pattern inner))
     ((eq? tag rdr-kw-bigdec) (rdr-built-in-value tag inner))
-    ((rdr-edn-mode) => (lambda (make) (rdr-call-program (lambda () (make (rdr-tag-symbol tag tm) inner)))))
+    ((rdr-edn-mode) => (lambda (make) (rdr-call-program (lambda () (make (rdr-tag-symbol tsym tm) inner)))))
     ;; *suppress-read*: LispReader's CtorReader answers a TaggedLiteral for
     ;; every #tag without consulting a reader, #inst and #uuid included.
-    ((rdr-suppress-read?) (jolt-tagged-literal (rdr-tag-symbol tag tm) inner))
+    ((rdr-suppress-read?) (jolt-tagged-literal (rdr-tag-symbol tsym tm) inner))
     ;; *data-readers* comes first, for #inst and #uuid too
-    ((rdr-data-reader tag)
+    ((and (rdr-data-tag? tag) (rdr-data-reader-sym tsym))
      => (lambda (rdr) (rdr-call-program (lambda () (jolt-invoke rdr inner)))))
     ((memq tag rdr-built-in-tags) (rdr-built-in-value tag inner))
     ((rdr-default-data-reader-fn)
-     => (lambda (dfn) (rdr-call-program (lambda () (jolt-invoke dfn (rdr-tag-symbol tag tm) inner)))))
+     => (lambda (dfn) (rdr-call-program (lambda () (jolt-invoke dfn (rdr-tag-symbol tsym tm) inner)))))
     ;; no reader for the tag: a proper tagged-literal value, like Clojure's
     ;; *default-data-reader-fn* (tagged-literal), so tagged-literal? / :tag / :form /
     ;; printing all work — not the internal reader form.
-    (else (jolt-tagged-literal (rdr-tag-symbol tag tm) inner))))
+    (else (jolt-tagged-literal (rdr-tag-symbol tsym tm) inner))))
 
 ;; --- syntax-quote lowering for the data path ---------------------------------
 ;; Expands `(syntax-quote FORM)` to the JVM-compatible seq/concat/list form at
@@ -2769,7 +2831,7 @@
     (if (or (jolt-nil? m)
             (zero? (jolt-count (jolt-dissoc m rdr-kw-line rdr-kw-column))))
         out
-        (jolt-list (jolt-symbol "clojure.core" "with-meta") out (rdr-sq-lower m gsmap)))))
+        (rdr-rt-list3 (jolt-symbol "clojure.core" "with-meta") out (rdr-sq-lower m gsmap)))))
 
 (define (rdr-sq-lower-bare form gsmap)
   (cond
@@ -2777,8 +2839,8 @@
     ((rdr-marker? form "unquote-splicing") (rdr-splice-outside-list))
     ((rdr-sq-literal? form) form)
     ((symbol-t? form)
-     (jolt-list (jolt-symbol #f "quote")
-                (rdr-sq-symbol form gsmap)))
+     (rdr-rt-list2 (jolt-symbol #f "quote")
+                   (rdr-sq-symbol form gsmap)))
     ((rdr-ctor-call? form) form)         ; a record literal: a value, as on the JVM
     ;; `() is (clojure.core/list) => (), NOT (clojure.core/list ()) => (()).
     ((empty-list-t? form)
@@ -2789,25 +2851,25 @@
          ;; the nested backquote are independent), then reprocess the result through
          ;; the outer lowering.
          (rdr-sq-lower (rdr-syntax-quote-lower (rdr-marked form)) gsmap)
-         (jolt-list (jolt-symbol "clojure.core" "seq")
-                    (apply jolt-list (jolt-symbol "clojure.core" "concat")
-                           (map (lambda (it) (rdr-sq-lower-part it gsmap))
-                                (seq->list form))))))
+         (rdr-rt-list2 (jolt-symbol "clojure.core" "seq")
+                       (rdr-rt-list (cons (jolt-symbol "clojure.core" "concat")
+                                          (map (lambda (it) (rdr-sq-lower-part it gsmap))
+                                               (seq->list form)))))))
     ((pvec? form)
-     (jolt-list (jolt-symbol "clojure.core" "apply")
-                (jolt-symbol "clojure.core" "vector")
-                (jolt-list (jolt-symbol "clojure.core" "seq")
-                           (apply jolt-list (jolt-symbol "clojure.core" "concat")
-                                  (map (lambda (it) (rdr-sq-lower-part it gsmap))
-                                       (vector->list (pvec-v form)))))))
+     (rdr-rt-list3 (jolt-symbol "clojure.core" "apply")
+                   (jolt-symbol "clojure.core" "vector")
+                   (rdr-rt-list2 (jolt-symbol "clojure.core" "seq")
+                                 (rdr-rt-list (cons (jolt-symbol "clojure.core" "concat")
+                                                    (map (lambda (it) (rdr-sq-lower-part it gsmap))
+                                                         (vector->list (pvec-v form))))))))
     ((rdr-set-form? form)
      (let ((items (jolt-get form rdr-kw-value)))
-       (jolt-list (jolt-symbol "clojure.core" "apply")
-                  (jolt-symbol "clojure.core" "hash-set")
-                  (jolt-list (jolt-symbol "clojure.core" "seq")
-                             (apply jolt-list (jolt-symbol "clojure.core" "concat")
-                                    (map (lambda (it) (rdr-sq-lower-part it gsmap))
-                                         (vector->list (pvec-v items))))))))
+       (rdr-rt-list3 (jolt-symbol "clojure.core" "apply")
+                     (jolt-symbol "clojure.core" "hash-set")
+                     (rdr-rt-list2 (jolt-symbol "clojure.core" "seq")
+                                   (rdr-rt-list (cons (jolt-symbol "clojure.core" "concat")
+                                                      (map (lambda (it) (rdr-sq-lower-part it gsmap))
+                                                           (vector->list (pvec-v items)))))))))
     ((pmap? form)
      (let ((order (rdr-map-order-ref form)))
        (let ((pairs (if order
@@ -2818,24 +2880,24 @@
                                 (acc '()))
                           (if (null? xs) (reverse acc)
                               (r (cddr xs) (cons (list (car xs) (cadr xs)) acc)))))))
-         (jolt-list (jolt-symbol "clojure.core" "apply")
-                    (jolt-symbol "clojure.core" "hash-map")
-                     (jolt-list (jolt-symbol "clojure.core" "seq")
-                                (apply jolt-list (jolt-symbol "clojure.core" "concat")
-                                       (let loop ((ps pairs) (acc '()))
-                                         (if (null? ps) (reverse acc)
-                                             (loop (cdr ps)
-                                                   (cons (rdr-sq-lower-part (cadar ps) gsmap)
-                                                         (cons (rdr-sq-lower-part (caar ps) gsmap)
-                                                               acc)))))))))))
+         (rdr-rt-list3 (jolt-symbol "clojure.core" "apply")
+                       (jolt-symbol "clojure.core" "hash-map")
+                       (rdr-rt-list2 (jolt-symbol "clojure.core" "seq")
+                                     (rdr-rt-list (cons (jolt-symbol "clojure.core" "concat")
+                                                        (let loop ((ps pairs) (acc '()))
+                                                          (if (null? ps) (reverse acc)
+                                                              (loop (cdr ps)
+                                                                    (cons (rdr-sq-lower-part (cadar ps) gsmap)
+                                                                          (cons (rdr-sq-lower-part (caar ps) gsmap)
+                                                                                acc))))))))))))
     (else
-     (jolt-list (jolt-symbol #f "quote") form))))
+     (rdr-rt-list2 (jolt-symbol #f "quote") form))))
 
 (define (rdr-sq-lower-part item gsmap)
   (if (rdr-marker? item "unquote-splicing")
       (rdr-marked item)
-      (jolt-list (jolt-symbol "clojure.core" "list")
-                 (rdr-sq-lower item gsmap))))
+      (rdr-rt-list2 (jolt-symbol "clojure.core" "list")
+                    (rdr-sq-lower item gsmap))))
 
 (define (rdr-syntax-quote-lower form)
   (rdr-sq-lower form (make-hashtable string-hash string=?)))
@@ -2877,9 +2939,10 @@
             ;; Metadata written on the tag symbol is read (and its nested tags run)
             ;; before the tagged form itself, as LispReader's CtorReader reads the tag first.
             (tm (if (pmap? tm0) (rdr-form->data tm0) jolt-nil))
-            (inner (rdr-form->data (jolt-get x rdr-kw-form))))
+            (inner (rdr-form->data (jolt-get x rdr-kw-form)))
+            (tsym (rdr-tagged-sym x)))
        (rdr-tagged-value x
-         (rdr-reading-tag x (lambda () (rdr-construct-tag (jolt-get x rdr-kw-tag) inner tm))))))
+         (rdr-reading-tag x (lambda () (rdr-construct-tag (jolt-get x rdr-kw-tag) inner tm tsym))))))
     ((rdr-set-form? x)
      (let-values (((items changed) (rdr-conv-each (vector->list (pvec-v (jolt-get x rdr-kw-value))))))
        (when changed (rdr-check-distinct! items cdr))
@@ -2907,7 +2970,7 @@
             (rdr-construct (string-append ns "." (substring factory (if map? 5 2) (string-length factory)))
                            (if map? (car args) (apply jolt-vector args))))
           (let-values (((items changed) (rdr-conv-each (seq->list x))))
-            (if changed (apply jolt-list items) x))))
+            (if changed (if (cseq-list? x) (apply jolt-list items) (rdr-rt-list items)) x))))
      (else x)))
 ;; Read DATA always carries metadata, converting its nested forms too — Clojure's
 ;; reader reads a ^{…} map with the same read() as any value, so a set/tagged

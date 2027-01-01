@@ -232,16 +232,20 @@
          ;; Metadata on the tag symbol is read (and its nested data readers run)
          ;; before the tagged form itself, as LispReader's CtorReader reads the tag first.
          (tm (if (pmap? tm0) (rdr-form->data tm0) jolt-nil))
-         (inner (ldr-apply-readers form)))
+         (inner (ldr-apply-readers form))
+         (tsym (rdr-tagged-sym x)))
     (cond
-      ((rdr-data-reader tag) => (lambda (rdr) (rdr-tagged-value x (ldr-read-with rdr tag inner))))
+      ((and (rdr-data-tag? tag) (rdr-data-reader-sym tsym))
+       => (lambda (rdr) (rdr-tagged-value x (ldr-read-with rdr tag inner))))
       ((and (rdr-data-tag? tag) (not (memq tag rdr-built-in-tags)) (rdr-default-data-reader-fn))
        => (lambda (f)
             (rdr-tagged-value x
-              (ldr-run-reader tag inner (lambda (v) (jolt-invoke f (rdr-tag-symbol tag tm) v))))))
+              (ldr-run-reader tag inner (lambda (v) (jolt-invoke f (rdr-tag-symbol tsym tm) v))))))
       ((and (eq? inner form) (eq? tm tm0)) x)
       (else
        (let* ((r (rdr-make-tagged tag inner))
+              (ts (jolt-get x rdr-kw-tag-sym))
+              (r (if (symbol-t? ts) (jolt-assoc1 r rdr-kw-tag-sym ts) r))
               (r (if (pmap? tm) (jolt-assoc1 r rdr-kw-tag-meta tm) r))
               (mns (jolt-get x rdr-kw-map-ns))
               (r (if (jolt-nil? mns) r (jolt-assoc1 r rdr-kw-map-ns mns))))
@@ -277,7 +281,7 @@
              (if changed (rdr-carry-meta x (apply jolt-hash-map kvs)) x)))))
     ((cseq? x)
      (let-values (((items changed) (ldr-conv-each (seq->list x))))
-       (if changed (rdr-carry-meta x (apply jolt-list items)) x)))
+       (if changed (rdr-carry-meta x (if (cseq-list? x) (apply jolt-list items) (rdr-rt-list items))) x)))
     (else x)))
 
 ;; A data_readers file is a map {tag-symbol reader-symbol ...}. The table gets the var of
