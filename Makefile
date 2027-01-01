@@ -123,7 +123,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke emitcachesmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   corpustraced corpusbuilt unittraced unituncached readscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable ondemand ondemandreads expandpreempt poolshape coreproc grenadine sentinelthrow \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fficall fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable ondemand ondemandreads expandpreempt poolshape coreproc grenadine sentinelthrow \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer callcheck typeconstraint inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
   deadhost recordshadow guardcheck emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
@@ -1308,26 +1308,33 @@ loadercache: testbin
 # not :blocking pins the collector the callback needs — and the two signatures
 # the collect-safe convention cannot carry, which jolt must refuse in its own
 # words rather than leave to Chez's expander.
-ffi:
-	@$(CHEZ) --script test/chez/ffi-binding-test.ss
+ffi: fficall
 	@sh test/chez/ffi-widths-test.sh "$(CHEZ)"
 	@sh test/chez/ffi-layout-test.sh "$(CHEZ)"
-	@sh test/chez/ffi-aggregate-test.sh "$(CHEZ)"
-	@sh test/chez/ffi-pointer-call-test.sh
-	@sh test/chez/ffi-callable-by-value-test.sh
-	@sh test/chez/ffi-stack-args-test.sh "$(CHEZ)"
 	@bin/jolt run test/chez/jolt-ffi-scoped-test.clj
 	@bin/jolt run test/chez/jolt-ffi-byte-array-pointer-test.clj
-	@bin/jolt run test/chez/jolt-ffi-arena-test.clj
 	@bin/jolt run test/chez/jolt-ffi-typed-array-test.clj
 	@bin/jolt run test/chez/jolt-ffi-callback-preempt-test.clj
 	@bin/jolt run test/chez/jolt-ffi-callback-var-test.clj
 	@bin/jolt run test/chez/jolt-ffi-string-arg-test.clj
 	@bin/jolt run test/chez/jolt-ffi-docs-test.clj
-	@sh test/chez/ffi-native-error-test.sh "$(CHEZ)"
 	@sh test/chez/ffi-foreign-thread-test.sh
 	@sh test/chez/ffi-gc-stall-test.sh
 	@sh test/chez/collect-safe-activation-test.sh "$(CHEZ)"
+
+# The part of ffi that depends on where C looks for an argument, which Apple arm64
+# decides its own way: variadic arguments and those past the registers go on the
+# stack, packed. Apart so that the macOS job can run it without the rest. The last
+# one is the runtime's own variadic calls.
+fficall:
+	@$(CHEZ) --script test/chez/ffi-binding-test.ss
+	@sh test/chez/ffi-aggregate-test.sh "$(CHEZ)"
+	@sh test/chez/ffi-pointer-call-test.sh
+	@sh test/chez/ffi-callable-by-value-test.sh
+	@sh test/chez/ffi-stack-args-test.sh "$(CHEZ)"
+	@bin/jolt run test/chez/jolt-ffi-arena-test.clj
+	@sh test/chez/ffi-native-error-test.sh "$(CHEZ)"
+	@bin/jolt run test/chez/host-variadic-test.clj
 
 # zlib bindings (host/chez/java/zlib.ss): the z_stream layout, entry-point
 # resolution, checksums, round trips, error codes, dictionaries, parameter

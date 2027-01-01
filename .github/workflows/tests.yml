@@ -406,6 +406,10 @@ jobs:
         run: make faultcontext
       - name: The REPL's terminal (termopen)
         run: make termopen
+      # Variadic arguments go on the stack here and in registers on Linux, so a call
+      # that gets them wrong passes every other job.
+      - name: How C is called (fficall)
+        run: make fficall
       # The exit asks Mach whether each thread sleeps (stub/jolt_exe.h).
       - name: How a process ends (exitteardown)
         run: make exitteardown
