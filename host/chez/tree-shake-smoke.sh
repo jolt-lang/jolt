@@ -254,9 +254,12 @@ run_local_case allow-dynamic-eval-app app.core "" "" bail "" \
   "  app.core/compute -> clojure.core/eval"
 
 # Whole-program inference types a shaken program from the code it keeps:
-# wp-dead-app's dead def calls hot with a string, and hot unboxes to fl* only
-# when that call is left out.
+# wp-dead-app's dead def calls hot with a long, and hot unboxes to fl* only
+# when that call is left out, as the default build, which keeps dead, shows.
 run_local_case wp-dead-app app.core "" '"app.core" "dead"'
+if [ -d "$tmp/wp-dead-app-plain.build" ] && grep -q 'fl\*' "$tmp/wp-dead-app-plain.build"/app-[0-9]*.ss; then
+  echo "  - wp-dead-app: FAIL (dead's call did not widen hot in the default build: nothing for the shake to leave out)"; fail=1
+fi
 if [ -d "$tmp/wp-dead-app-shake.build" ] && ! grep -q 'fl\*' "$tmp/wp-dead-app-shake.build"/app-[0-9]*.ss; then
   echo "  - wp-dead-app: FAIL (the dead caller still widened hot: no fl* in the shaken app)"; fail=1
 fi

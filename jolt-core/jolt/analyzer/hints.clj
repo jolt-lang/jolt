@@ -309,6 +309,14 @@
   (when cls
     (let [r (method-return-class cls method static? (mapv #(arg-jclass ctx % env) args))]
       (when (and (string? r) (not (jvm-prims r))) r))))
+;; Attach a let*'s body class and JVM type so callers outside its scope see them.
+(defn attach-let-types [ctx node body env]
+  (let [jc (node-jclass ctx body env)
+        jt (jvm-type ctx body env)]
+    (cond-> node
+      jc (assoc :let-jclass jc)
+      (string? jt) (assoc :let-jtype jt))))
+
 ;; The parameter classes a resolved call (receiver class cls) casts its
 ;; arguments to, or nil when the call is not resolved to one method — the
 ;; runtime's signature table picks the method as the JVM compiler does, and
@@ -438,7 +446,7 @@
              (if (<= (count (:pairs node)) 8)
                "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
              "clojure.lang.IPersistentMap"))))
-(defn node-jclass [ctx node env]
+(defn- node-jclass [ctx node env]
   (or (:jtag-class node)
       (case (:op node)
         :local (get (:jclasses env) (:name node))
@@ -676,7 +684,7 @@
   (if (jvm-boolean-prim? node env)
     "boolean"
     (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
-(defn jvm-type [ctx node env]
+(defn- jvm-type [ctx node env]
   (cond
     (:jtag-class node) (:jtag-class node)
     (:jtag node) :unknown
@@ -1048,9 +1056,9 @@
 (defn- conj-hint [acc k nm h]
   (if h (update acc k conj [nm h]) acc))
 
-;; One fixed parameter: its name, and each hint it carries filed under its kind.
-(defn- add-param [ctx acc p]
-  (let [nm (form-sym-name p) h (hint-of ctx p) ph (phint-of ctx p)
+;; One fixed parameter: its uniquified name, and each hint it carries filed under its kind.
+(defn- add-param [ctx acc nm p]
+  (let [h (hint-of ctx p) ph (phint-of ctx p)
         nh (nhint-of ctx p) ah (ahint-of ctx p) dh (dead-hint-of ctx p)
         proven? (and ph (phint-proven? p))]
     (-> (update acc :fixed conj nm)
@@ -1070,24 +1078,35 @@
                     "Bad rest parameter, expected symbol"))
   (form-sym-name r))
 
-(defn parse-params [ctx pvec]
+(defn parse-params
   ;; :hints is a vector of [name hint] pairs (vector, not a map, so the caller
   ;; folds it with a plain reduce — no reduce-over-map in the kernel subset).
   ;; :phints is the parallel vector of [name ctor-key] for PROVEN record param
   ;; hints, carrying the specific type for the inference to seed; :uphints is the
   ;; same for the hints a program wrote, which the optimizing passes turn into a
   ;; type test on the param (jolt.passes.types guard-declared-records).
-  (loop [i 0 acc {:fixed [] :rest nil :hints [] :phints [] :uphints [] :nhints []
-                  :ahints [] :dhints [] :jclasses [] :jlocals []}]
-    (if (< i (count pvec))
-      (let [p (nth pvec i)]
-        (when-not (form-sym? p)
-          (analysis-error :analyze/invalid-fn-parameters
-                          "Bad parameter, expected symbol"))
-        (if (= "&" (form-sym-name p))
-          (recur (+ i 2) (assoc acc :rest (rest-param-name (nth pvec (inc i)))))
-          (recur (inc i) (add-param ctx acc p))))
-      acc)))
+  ;; When uniquify-fn is given, duplicate parameter names are renamed BEFORE
+  ;; filing hints so a hint on a shadowed slot (e.g. [^double _ _]) stays on
+  ;; that slot instead of leaking onto the shadowing parameter.
+  ([ctx pvec] (parse-params ctx pvec nil))
+  ([ctx pvec uniquify-fn]
+   (let [[psyms rst]
+         (loop [i 0 ps [] r nil]
+           (if (< i (count pvec))
+             (let [p (nth pvec i)]
+               (when-not (form-sym? p)
+                 (analysis-error :analyze/invalid-fn-parameters
+                                 "Bad parameter, expected symbol"))
+               (if (= "&" (form-sym-name p))
+                 (recur (+ i 2) ps (rest-param-name (nth pvec (inc i))))
+                 (recur (inc i) (conj ps p) r)))
+             [ps r]))
+         raw-names (mapv form-sym-name psyms)
+         fixed (if uniquify-fn (uniquify-fn raw-names rst) raw-names)]
+     (reduce-kv (fn [acc i p] (add-param ctx acc (nth fixed i) p))
+                {:fixed [] :rest rst :hints [] :phints [] :uphints [] :nhints []
+                 :ahints [] :dhints [] :jclasses [] :jlocals []}
+                psyms))))
 
 ;; A reader that lowers ^meta on a collection to a runtime (with-meta <coll> <meta>)
 ;; form (the Chez data reader) wraps an arglist vector carrying a return-type hint

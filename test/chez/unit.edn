@@ -6052,4 +6052,19 @@
  {:suite "type hints / unknown class" :label "array-class-tag rejects array aliases and tag-jtype ignores namespaced prim names"
   :expr "(do (require '[jolt.analyzer.hints :as h]) (let [ctx {:imports {} :ns \"user\"}] [(h/tag-class ctx 'chars/1) (h/tag-class ctx 'foo/int) (boolean (re-matches #\"\\[C@[0-9a-f]+\" ((fn [^chars/1 x] (String/valueOf x)) (char-array \"ok\")))) ((fn [^foo/int x] (String/valueOf x)) \"abc\")]))"
   :expected "[nil nil true \"abc\"]"}
+ {:suite "type hints / duplicate params" :label "hints on a shadowed parameter stay on that slot and never leak onto the shadowing slot"
+  :expr "(let [cce (fn [f] (try (f) :ok (catch ClassCastException _ :cce)))] [((fn [^double _ _] _) 1.0 \"hi\") (cce #((fn [^double _ _] _) \"bad\" \"hi\")) ((fn [^double x & x] x) 1.0 :a :b) (cce #((fn [^double x & x] x) \"bad\" :a)) ((fn [^String _ _] _) \"a\" 42) ((fn [^doubles _ _] _) (double-array 1) \"hi\")])"
+  :expected "[\"hi\" :cce (:a :b) :cce 42 \"hi\"]"}
+ {:suite "core / typed arrays" :label "make-array rejects false, Void/TYPE, and missing dimensions"
+  :expr "(let [c (fn [f] (try (f) :ok (catch Throwable t (.getSimpleName (class t)))))] [(c #(make-array false 1)) (c #(make-array Void/TYPE 1)) (c #(make-array String))])"
+  :expected "[\"ClassCastException\" \"IllegalArgumentException\" \"ArityException\"]"}
+ {:suite "transients" :label "transient checks IEditableCollection and multi-arg assoc!/dissoc!/disj! re-dispatch on returned transient"
+  :expr "(do (defprotocol UnitFakeEdit (asTransient [this])) (deftype UnitBadEdit [] UnitFakeEdit (asTransient [_] :fake)) (deftype UnitT2 [m] clojure.lang.ITransientMap (assoc [_ k v] (UnitT2. (assoc m k v))) (without [_ k] (UnitT2. (dissoc m k))) (persistent [_] [:t2 m]) clojure.lang.ITransientSet (disjoin [_ x] (UnitT2. (disj m x)))) (deftype UnitT1 [m] clojure.lang.ITransientMap (assoc [_ k v] (UnitT2. (assoc m k v))) (without [_ k] (UnitT2. (dissoc m k))) (persistent [_] [:t1 m]) clojure.lang.ITransientSet (disjoin [_ x] (UnitT2. (disj m x)))) [(transient (reify clojure.lang.IEditableCollection (asTransient [_] :reified))) (try (transient (->UnitBadEdit)) (catch ClassCastException _ :cce)) (persistent! (assoc! (UnitT1. {}) :a 1 :b 2 :c 3)) (persistent! (dissoc! (UnitT1. {:a 1 :b 2}) :a :b)) (persistent! (disj! (UnitT1. #{1 2}) 1 2))])"
+  :expected "[:reified :cce [:t2 {:a 1, :b 2, :c 3}] [:t2 {}] [:t2 #{}]]"}
+ {:suite "unchecked-arity" :label "unchecked-add/-subtract/-multiply reject 1-arg and 3-arg calls even with double operands"
+  :expr "(let [ar (fn [f] (try (f) :ok (catch clojure.lang.ArityException _ :arity)))] [(ar #(unchecked-add 1.0)) (ar #(unchecked-subtract 1.0)) (ar #(unchecked-multiply 1.0)) (ar #(unchecked-add 1 2 3.0)) (ar #(unchecked-subtract 1 2 3.0)) (ar #(unchecked-multiply 1 2 3.0))])"
+  :expected "[:arity :arity :arity :arity :arity :arity]"}
+ {:suite "future / Future methods" :label "future? returns true on a defrecord implementing Future even in a compiled branch"
+  :expr "(do (defrecord UnitDoneF [v] java.util.concurrent.Future (get [_] v) (get [_ _ _] v) (isDone [_] true) (isCancelled [_] false) (cancel [_ _] false)) (let [f (->UnitDoneF 1)] [(future? f) (if (future? f) :yes :no)]))"
+  :expected "[true :yes]"}
 ]

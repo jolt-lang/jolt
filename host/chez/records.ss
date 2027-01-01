@@ -519,29 +519,19 @@
             (if (fx=? i (vector-length ks)) acc
                 (loop (fx+ i 1) (cons (cons (vector-ref ks i) (vector-ref vs i)) acc)))))
         '())))
-;; type-tag STRING -> fixed-arity ctor procedure: (lambda (f0 .. fn) (make-jrec ...))
-;; with one arg per field, no rest-list walk. Used by the backend's emit-invoke
-;; a jrec that is coll? — a record, or a deftype implementing a collection
-;; interface (its seq/count/nth/valAt/cons method is registered). find-method-any-
-;; protocol is defined later; resolved at call time. An opaque deftype is not coll?.
+;; a jrec that is coll?: a record, or a deftype that declares IPersistentCollection or
+;; an interface extending it. ILookup, Indexed, Counted or Seqable alone make none, and
+;; neither does a method some other interface or protocol calls cons. jrec-type-isa? is
+;; defined later; resolved at call time.
 (define (jrec-collection? x)
   (and (jrec? x)
-       (or (jrec-record? x)
-           (let ((tag (jrec-rtag x)))
-             ;; coll? is instance? IPersistentCollection — its marker is `cons`
-             ;; (and ISeq's `first`). ILookup(valAt) / Indexed(nth) / Counted(count)
-             ;; / Seqable(seq) alone do NOT make a value coll?, matching the JVM
-             ;; (e.g. core.logic's LVar implements only valAt and is not coll?).
-             (or (find-method-any-protocol tag "cons")
-                 (find-method-any-protocol tag "first"))))
+       (or (jrec-record? x) (jrec-type-isa? x "clojure.lang.IPersistentCollection"))
        #t))
-;; a jrec that is map? — a record, or a deftype implementing clojure.lang
-;; .IPersistentMap (clojure.core.cache's caches do). `without` (dissoc) is the
-;; map-distinctive method: vectors/sets implement Associative/ILookup but not it.
+;; a jrec that is map?: a record, or a deftype that declares IPersistentMap
+;; (clojure.core.cache's caches do).
 (define (jrec-maplike? x)
   (and (jrec? x)
-       (or (jrec-record? x)
-           (find-method-any-protocol (jrec-rtag x) "without"))
+       (or (jrec-record? x) (jrec-type-isa? x "clojure.lang.IPersistentMap"))
        #t))
 (define jolt-deftype-kw (keyword "jolt" "deftype"))
 ;; unique present-vs-absent sentinel for extension-map lookups (so a present nil

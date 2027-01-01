@@ -528,15 +528,13 @@
 (define (jrec-collection? x)
   (and (jrec? x)
        (or (jrec-record? x)
-           (let ((tag (jrec-rtag x)))
-             (or (find-method-any-protocol tag "cons")
-                 (find-method-any-protocol tag "first"))))
+           (jrec-type-isa? x "clojure.lang.IPersistentCollection"))
        #t))
 
 (define (jrec-maplike? x)
   (and (jrec? x)
        (or (jrec-record? x)
-           (find-method-any-protocol (jrec-rtag x) "without"))
+           (jrec-type-isa? x "clojure.lang.IPersistentMap"))
        #t))
 
 (define jolt-deftype-kw (keyword "jolt" "deftype"))
