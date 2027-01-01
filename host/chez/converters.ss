@@ -342,7 +342,9 @@
     ;; (records-dispatch.ss), as LazilyPersistentVector.create reads them
     ((and (not (jolt-seq? coll)) (or (iterable->list coll) (type->array-list coll)))
      => (lambda (xs) (make-pvec (list->vector xs))))
-    (else (check-to-array coll) (make-pvec (list->vector (seq->list coll))))))
+    (else (check-to-array coll)
+          (make-pvec (list->vector (or (and jolt-reduce-elems-hook (jolt-reduce-elems-hook coll))
+                                       (seq->list coll)))))))
 ;; RT.toArray's refusal, which vec and to-array make of a value they cannot walk.
 (define (check-to-array coll)
   (unless (or (pvec? coll) (cseq? coll) (jolt-lazyseq? coll) (pmap? coll) (pset? coll) (string? coll)
