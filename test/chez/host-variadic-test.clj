@@ -1,7 +1,6 @@
 ;; The runtime's own calls of variadic C functions. Apple arm64 reads the variadic
 ;; arguments from the stack, so a call bound with a fixed arity goes wrong there and
 ;; nowhere else, often with a result that says it worked.
-(require '[clojure.string :as str])
 (import '[java.nio.file Files OpenOption Path StandardOpenOption]
         '[java.nio.file.attribute FileAttribute]
         '[java.nio.channels FileChannel])
