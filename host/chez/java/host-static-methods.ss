@@ -833,45 +833,44 @@
 (define (arraycopy-out-of-bounds what i a)
   (arraycopy-range-throw what " " (number->string i) " out of bounds for "
                          (arraycopy-label a) "[" (number->string (ja-len a)) "]"))
-;; The int arguments are cast first, in order, and then the arrays are looked at.
-(define (arraycopy-int i)
-  (let ((n (->idx i))) (index-int-check! n) n))
-(define (sys-arraycopy src src-pos dst dst-pos len)
-  (let* ((sp (arraycopy-int src-pos)) (dp (arraycopy-int dst-pos)) (n (arraycopy-int len)))
-    (sys-arraycopy-ints src sp dst dp n)))
 ;; an arraycopy out of SRC into a place that has the room, as a buffered stream makes
 (define (arraycopy-source-check! src sp n)
   (cond ((jolt-nil? src) (throw-jvm 'NullPointerException jolt-nil))
         ((negative? sp) (arraycopy-out-of-bounds "source index" sp src))
         ((negative? n) (arraycopy-range-throw "length " (number->string n) " is negative"))
         ((> (+ sp n) (ja-len src)) (arraycopy-out-of-bounds "last source index" (+ sp n) src))))
-(define (sys-arraycopy-ints src sp dst dp n)
-  (when (or (jolt-nil? src) (jolt-nil? dst))
-    (throw-jvm 'NullPointerException "arraycopy source or destination is nil"))
-  (unless (jolt-array? src)
-    (arraycopy-store-throw (string-append "source type " (jolt-class-label src) " is not an array")))
-  (unless (jolt-array? dst)
-    (arraycopy-store-throw (string-append "destination type " (jolt-class-label dst) " is not an array")))
-  ;; A copy between different element kinds is the JVM's ArrayStoreException;
-  ;; only reference arrays may differ, and then each element is checked as it is
-  ;; stored (arraycopy-checked! below).
-  (unless (or (eq? (jolt-array-kind src) (jolt-array-kind dst))
-              (and (na-ref-kind? (jolt-array-kind src)) (na-ref-kind? (jolt-array-kind dst))))
-    (arraycopy-store-throw (string-append "type mismatch: can not copy " (arraycopy-label src)
-                                          "[] into " (arraycopy-label dst) "[]")))
-  (let ((slen (ja-len src)) (dlen (ja-len dst)))
-    (cond ((negative? sp) (arraycopy-out-of-bounds "source index" sp src))
-          ((negative? dp) (arraycopy-out-of-bounds "destination index" dp dst))
-          ((negative? n) (arraycopy-range-throw "length " (number->string n) " is negative"))
-          ((> (+ sp n) slen) (arraycopy-out-of-bounds "last source index" (+ sp n) src))
-          ((> (+ dp n) dlen) (arraycopy-out-of-bounds "last destination index" (+ dp n) dst)))
-    ;; ja-copy-range! (natives-array.ss) owns the move: a block copy between two
-    ;; bytevector, flvector or fxvector backings, and the descending walk when the regions overlap
-    ;; forwards inside one array — which is what gives the JVM's "as if the source
-    ;; were copied to a temporary first" without the temporary.
-    ;; Into a typed reference array from one whose component class is not
-    ;; known to be assignable to it, every element is checked.
-    (let ((sk (jolt-array-kind src)) (dk (jolt-array-kind dst)))
+;; The int arguments are cast first, in order, and then the arrays are looked at.
+(define-syntax arraycopy-int
+  (syntax-rules ()
+    ((_ i) (if (and (fixnum? i) (fx<=? -2147483648 i 2147483647)) i (arraycopy-cast-int i)))))
+(define (arraycopy-cast-int i)
+  (let ((n (->idx i))) (index-int-check! n) n))
+(define (sys-arraycopy src src-pos dst dst-pos len)
+  (let* ((sp (arraycopy-int src-pos)) (dp (arraycopy-int dst-pos)) (n (arraycopy-int len)))
+    (when (or (jolt-nil? src) (jolt-nil? dst))
+      (throw-jvm 'NullPointerException "arraycopy source or destination is nil"))
+    (unless (jolt-array? src)
+      (arraycopy-store-throw (string-append "source type " (jolt-class-label src) " is not an array")))
+    (unless (jolt-array? dst)
+      (arraycopy-store-throw (string-append "destination type " (jolt-class-label dst) " is not an array")))
+    (let ((sk (jolt-array-kind src)) (dk (jolt-array-kind dst)) (slen (ja-len src)) (dlen (ja-len dst)))
+      ;; A copy between different element kinds is the JVM's ArrayStoreException;
+      ;; only reference arrays may differ, and then each element is checked as it is
+      ;; stored (arraycopy-checked! below).
+      (unless (or (eq? sk dk) (and (na-ref-kind? sk) (na-ref-kind? dk)))
+        (arraycopy-store-throw (string-append "type mismatch: can not copy " (arraycopy-label src)
+                                              "[] into " (arraycopy-label dst) "[]")))
+      (cond ((fx<? sp 0) (arraycopy-out-of-bounds "source index" sp src))
+            ((fx<? dp 0) (arraycopy-out-of-bounds "destination index" dp dst))
+            ((fx<? n 0) (arraycopy-range-throw "length " (number->string n) " is negative"))
+            ((fx>? (fx+ sp n) slen) (arraycopy-out-of-bounds "last source index" (fx+ sp n) src))
+            ((fx>? (fx+ dp n) dlen) (arraycopy-out-of-bounds "last destination index" (fx+ dp n) dst)))
+      ;; ja-copy-range! (natives-array.ss) owns the move: a block copy between two
+      ;; bytevector, flvector or fxvector backings, and the descending walk when the regions overlap
+      ;; forwards inside one array — which is what gives the JVM's "as if the source
+      ;; were copied to a temporary first" without the temporary.
+      ;; Into a typed reference array from one whose component class is not
+      ;; known to be assignable to it, every element is checked.
       (if (and (string? dk) (not (arraycopy-kind-assignable? sk dk)))
           (arraycopy-checked! src sp dst dp n sk dk)
           (ja-copy-range! src sp dst dp n)))
