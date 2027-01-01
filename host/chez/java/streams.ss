@@ -743,7 +743,8 @@
         (if (null? (method-rest-args->list rest))
             (let ((st (make-stream 'ref (if (jutil-modcount obj)
                                             (if (stream-list-source? obj) (stream-live-list obj) (stream-live-coll obj))
-                                            (if (or (al-family? obj) (hs-hashset? obj) (jutil-collection? obj))
+                                            (if (or (al-family? obj) (hs-hashset? obj)
+                                                    (and (jutil-collection? obj) (not (jx-copies? obj))))
                                             ;; a mutable source is snapshotted, as the JDK's
                                             ;; late-binding spliterator is by the time it runs
                                             (list->cseq (seq->list (jolt-seq obj)))

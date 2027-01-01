@@ -585,6 +585,22 @@
              #(churn c4)
              "taking the first element out of a java.util collection through its iterator is linear in it (hm-order-drop!, java/host-static-classes.ss)"))
 
+    ;; Collections/nCopies keeps its element once: to make one and look at a few of its
+    ;; copies costs the same however many there are. A program that asks for
+    ;; Integer/MAX_VALUE of them had them all in a list, 16 bytes each.
+    (let [looks (fn [n]
+                  (let [l (java.util.Collections/nCopies n :x) seen (atom 0)]
+                    [(.get l (dec n)) (first l) (count (.subList l 1 3)) (.get (.findFirst (.stream l)))
+                     (try (.forEach l (fn [_] (when (= 3 (swap! seen inc)) (throw (IllegalStateException.)))))
+                          (catch IllegalStateException _ @seen))]))]
+      (when-not (= [:x :x 2 :x 3] (looks n1))
+        (println "FAIL complexity java-copies: wrong values before timing")
+        (System/exit 1))
+      (judge "a few of nCopies"
+             #(looks n1)
+             #(looks n2)
+             "nCopies, or a walk of it, lists its copies (jx-copies-list, java/jutil-views.ss)"))
+
     ;; removeAll and retainAll ask the collection they are given about each element,
     ;; which costs a hash set one lookup and a list a search through it. Neither may
     ;; make the call quadratic: a list is asked through a table of its elements. Nothing
