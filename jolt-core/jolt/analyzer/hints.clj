@@ -169,21 +169,26 @@
 ;; tests truthiness — but only to copy a hint from an inlined call onto the local
 ;; it was bound to, which is propagation, not interpretation, and is what a :str
 ;; or :kw hint wants anyway.
+(defn- simple-tag-name [t]
+  (cond (form-sym? t) (when-not (form-sym-ns t) (form-sym-name t))
+        (symbol? t) (when-not (namespace t) (name t))
+        (string? t) t
+        :else nil))
 (defn- str-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "String") (= s "java.lang.String"))))
 (defn- kw-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "Keyword") (= s "clojure.lang.Keyword"))))
 ;; :sb is StringBuilder and :sbuf StringBuffer. Both take the direct-emit path,
 ;; but a StringBuffer is synchronized, as on the JDK, so its direct forms are the
 ;; locking primitives (sb-append*! / sb-str* ...) where a StringBuilder's are the
 ;; unsynchronized ones.
 (defn- sb-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "StringBuilder") (= s "java.lang.StringBuilder"))))
 (defn- sbuf-tag? [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (or (= s "StringBuffer") (= s "java.lang.StringBuffer"))))
 (defn hint-of [ctx sym]
   (let [m (form-sym-meta sym)]
@@ -234,25 +239,29 @@
 (defn- array-word-tag? [tag]
   (and (form-sym? tag) (nil? (form-sym-ns tag)) (contains? array-tags (form-sym-name tag))))
 (defn- array-tag-class [ctx tag]
-  (cond (string? tag) (get array-tags tag)
-        (not (form-sym? tag)) nil
-        (nil? (form-sym-ns tag)) (get array-tags (form-sym-name tag))
-        :else (when-let [dims (array-class-dims (form-sym-name tag))]
-                (array-class-name ctx (form-sym-ns tag) dims))))
+  (let [sym-ns (cond (form-sym? tag) (form-sym-ns tag)
+                     (symbol? tag) (namespace tag)
+                     :else nil)
+        nm (cond (form-sym? tag) (form-sym-name tag)
+                 (symbol? tag) (name tag)
+                 (string? tag) tag
+                 :else nil)]
+    (cond sym-ns (when-not (contains? array-tags sym-ns)
+                   (when-let [dims (array-class-dims nm)]
+                     (array-class-name ctx sym-ns dims)))
+          nm (get array-tags nm)
+          :else nil)))
 (defn tag-class [ctx tag]
   ;; a var's :tag, which def evaluates, may be the Class
   (let [tag (if (class? tag) (.getName tag) tag)]
     (or (array-tag-class ctx tag)
-        (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
-                       (string? tag) tag
-                       :else nil)]
-          (when nm
-            (let [r (resolve-global ctx (symbol nm))]
-              (cond (= :class (:kind r)) (:name r)
-                    ;; a deftype's name is a var here, and so is an import of it
-                    (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
-                                           (resolve-class-hint nm) nil)
-                    :else (or (resolve-class-hint nm) nil))))))))
+        (when-let [nm (simple-tag-name tag)]
+          (let [r (resolve-global ctx (symbol nm))]
+            (cond (= :class (:kind r)) (:name r)
+                  ;; a deftype's name is a var here, and so is an import of it
+                  (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
+                                         (resolve-class-hint nm) nil)
+                  :else (or (resolve-class-hint nm) nil)))))))
 ;; A def's metadata M with its ^Type tag as the name of the class it means in this
 ;; namespace at def time, as the JVM compiler reads it (^String -> java.lang.String,
 ;; ^Rec -> the ns's own); a hint that names none, and an array's word, pass as the
@@ -608,9 +617,11 @@
 ;; nil: the compiler evaluates no metadata but a def's, so ^{:tag 'String} x is (quote
 ;; String).
 (defn- tag-jtype [ctx tag]
-  (let [s (cond (form-sym? tag) (form-sym-name tag) (symbol? tag) (name tag) (string? tag) tag)]
+  (let [s (simple-tag-name tag)]
     (cond (jvm-prims s) s
           (form-list? tag) nil
+          (or (and (form-sym? tag) (form-sym-ns tag))
+              (and (symbol? tag) (namespace tag))) (tag-class ctx tag)
           :else (or (tag-class ctx tag) :unknown))))
 ;; The node of a form, or of a local's init, written with the metadata M: a ^tag in it
 ;; is what the JVM compiler types that as.
@@ -860,7 +871,7 @@
 ;; A ^long / ^double tag -> :long / :double, else nil. The tag is a string on the
 ;; data reader; tolerate a symbol from macroexpansion too.
 (defn tag->nkind [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (cond (= s "double") :double (= s "long") :long :else nil)))
 
 ;; A primitive numeric hint on a BINDING symbol. Drives the fl*/fx* fast path
@@ -880,7 +891,7 @@
 ;; Here it range-checks (and refuses a char, per RT.longCast(Object)). Recorded in
 ;; test/conformance/known-divergences.edn.
 (defn- tag->pnkind [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+  (let [s (simple-tag-name t)]
     (if (= s "int") :long (tag->nkind t))))
 (defn- nhint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->pnkind (get m :tag)))))
@@ -929,7 +940,7 @@
     (let [t (get (form-sym-meta bsym) :tag)
           jt (when (and (some? t) (not (boxed-hinted-local? init env))) (jvm-type ctx init env))]
       (when (contains? jvm-prims jt)
-        (let [k (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))]
+        (let [k (get prim-tag-kinds (simple-tag-name t))]
           (cond (and k (= k (get prim-tag-kinds jt))) k
                 ;; a ^boolean or ^char field of the type whose method this is, bound
                 ;; by the type macro: the class file reads it with no local between
@@ -1000,8 +1011,7 @@
 (def ^:private inert-prim-tags #{"float" "boolean" "char" "byte" "short"})
 (defn- dead-hint-of [ctx sym]
   (let [m (form-sym-meta sym)
-        t (when m (get m :tag))
-        s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
+        s (when m (simple-tag-name (get m :tag)))]
     (when (and s (contains? inert-prim-tags s)) s)))
 
 ;; Push a numeric return hint (from ^double/^long on a defn's name) onto each arity

@@ -498,6 +498,8 @@
 ;; the long overload and wrapped to an int.
 (hashtable-set! class-hint-table "Objects" "java.util.Objects")
 (hashtable-set! class-hint-table "java.util.Objects" "java.util.Objects")
+(hashtable-set! class-hint-table "Collections" "java.util.Collections")
+(hashtable-set! class-hint-table "java.util.Collections" "java.util.Collections")
 (define (resolve-class-hint name) (hashtable-ref class-hint-table name #f))
 (def-var! "jolt.host" "resolve-class-hint" resolve-class-hint)
 

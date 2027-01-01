@@ -2368,8 +2368,11 @@
 ;; the one the Reflector picks for a boxed number and for a target the compiler
 ;; cannot type; a call whose target is a List and whose argument is a primitive
 ;; integer takes the list's "remove(int)".
+(register-method-sig! "java.util.Collection" "size" #f '() "int")
 (register-method-sig! "java.util.List" "remove" #f '("int") "java.lang.Object")
 (register-method-sig! "java.util.Collection" "remove" #f '("java.lang.Object") "boolean")
+(register-method-sig! "java.util.List" "indexOf" #f '("java.lang.Object") "int")
+(register-method-sig! "java.util.List" "lastIndexOf" #f '("java.lang.Object") "int")
 (register-overload-entry! "java.util.List" "remove" '("int") "remove(int)")
 (register-undecided-entry! "java.util.List" "remove" '("int") "remove(int)")
 ;; Comparator.thenComparing takes a Comparator or a key Function. By name an fn is the
@@ -2451,6 +2454,8 @@
    ("java.lang.Character" "[C" ("toChars" 1))
    ("java.util.Collections" "java.util.List" ("synchronizedList" 1) ("unmodifiableList" 1)
     ("checkedList" 2) ("singletonList" 1) ("nCopies" 2) ("emptyList" 0))
+   ("java.util.Collections" "java.util.Collection" ("synchronizedCollection" 1)
+    ("unmodifiableCollection" 1) ("checkedCollection" 2))
    ("java.util.Collections" "java.util.ArrayList" ("list" 1))
    ("java.util.Collections" "java.lang.Object" ("max" 1 2) ("min" 1 2))
    ("java.util.Objects" "java.lang.Object" ("requireNonNull" 1 2) ("requireNonNullElse" 2)

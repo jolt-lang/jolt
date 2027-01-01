@@ -6234,4 +6234,7 @@
   ;; load-file: this suite has the loader, the corpus does not
   {:suite "reader / errors over a line-numbering reader" :label "a reader conditional short of a form in a file names its line" :expected "\"read-cond starting on line 3 requires an even number of forms\"" :expr "(let [f (java.io.File/createTempFile \"rcl\" \".cljc\")] (try (spit f \"\\n\\n#?(:clj)\") (load-file (str f)) (catch Throwable e (loop [e e] (if-let [c (ex-cause e)] (recur c) (ex-message e)))) (finally (.delete f))))"}
   {:suite "reader / errors over a line-numbering reader" :label "an unclosed list in a file names the line it started on" :expected "\"EOF while reading, starting at line 3\"" :expr "(let [f (java.io.File/createTempFile \"rcl\" \".clj\")] (try (spit f \"\\n\\n(+ 1\\n\") (load-file (str f)) (catch Throwable e (loop [e e] (if-let [c (ex-cause e)] (recur c) (ex-message e)))) (finally (.delete f))))"}
+ {:suite "type hints / unknown class" :label "array-class-tag rejects array aliases and tag-jtype ignores namespaced prim names"
+  :expr "(do (require '[jolt.analyzer.hints :as h]) (let [ctx {:imports {} :ns \"user\"}] [(h/tag-class ctx 'chars/1) (h/tag-class ctx 'foo/int) (boolean (re-matches #\"\\[C@[0-9a-f]+\" ((fn [^chars/1 x] (String/valueOf x)) (char-array \"ok\")))) ((fn [^foo/int x] (String/valueOf x)) \"abc\")]))"
+  :expected "[nil nil true \"abc\"]"}
 ]
