@@ -1262,7 +1262,8 @@
           (asked? (proc-fd-mark-shut! in))
           (else (proc-fd-at-exit! in #f))))
   (for-each (lambda (is)
-              (let ((l (and (in-stream? is) (proc-fd-life-of (in-stream-port is)))))
+              ;; one that was marked reads a port of its own over the pipe's
+              (let ((l (and (in-stream? is) (proc-fd-life-of (in-stream-port (or (in-stream-wrapped is) is))))))
                 (when l (proc-fd-at-exit! l asked?))))
             (list (proc-p-stdout-is st) (proc-p-stderr-is st))))
 
@@ -1275,11 +1276,14 @@
 ;; The streams getOutputStream / getInputStream / getErrorStream answer, as
 ;; the JDK's classes: a pipe end on POSIX, a buffered stream over one on
 ;; Windows, and ProcessBuilder's null stream for one that was redirected (PIPE
-;; is #f for those: the spawn made no pipe).
+;; is #f for those: the spawn made no pipe). A pipe end is a BufferedInputStream too,
+;; and so can be marked.
 (define proc-pipe-in-class "java.lang.ProcessImpl$ProcessPipeInputStream")
 (define proc-pipe-out-class "java.lang.ProcessImpl$ProcessPipeOutputStream")
 (define (proc-in-stream port pipe cls)
-  (stream-classed! (make-in-stream port) (if pipe cls "java.lang.ProcessBuilder$NullInputStream")))
+  (if pipe
+      (stream-classed! (make-buffered-in-stream (make-in-stream port)) cls)
+      (stream-classed! (make-in-stream port) "java.lang.ProcessBuilder$NullInputStream")))
 (define (proc-out-stream port pipe cls)
   (if pipe
       (stream-classed! (make-buffered-port-stream port) cls)
