@@ -947,7 +947,7 @@
   (cond ((and (number? v) (exact? v) (integer? v)) (i32 v))
         ((and (flonum? v) (finite? v)) (i32 (exact (truncate v))))
         (else v)))
-(define (call-declared-hash m x) (declared-hash-int (jolt-invoke m x)))
+(define (call-declared-hash m x) (hasheq-may-disagree!) (declared-hash-int (jolt-invoke m x)))
 
 ;; A record no eq arm claims is = only to itself (jolt=2-base ends in eq?), so it
 ;; is Object.hashCode on the JVM: identity. Chez's equal-hash answers ONE constant

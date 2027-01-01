@@ -1712,10 +1712,11 @@
                      (rtag-core-method (jrec-rtag x) method nargs))))
           (jolt-with-mutex
             jrdesc-ifc-mutex
-            (hashtable-set!
-              t
-              method
-              (cons (cons nargs m) (hashtable-ref t method '()))))
+            (let ((cur (hashtable-ref t method '())))
+              (unless (assv nargs cur)
+                (let ((next (cons (cons nargs m) cur)))
+                  (memory-order-release)
+                  (hashtable-set! t method next)))))
           m))))
 
 (define (jrec-proto-method x proto method)
@@ -1778,10 +1779,11 @@
                            (iface-default-hook x method (fx- nargs 1))))))
           (jolt-with-mutex
             jrdesc-ifc-mutex
-            (hashtable-set!
-              t
-              method
-              (cons (cons nargs m) (hashtable-ref t method '()))))
+            (let ((cur (hashtable-ref t method '())))
+              (unless (assv nargs cur)
+                (let ((next (cons (cons nargs m) cur)))
+                  (memory-order-release)
+                  (hashtable-set! t method next)))))
           m))))
 
 (define (own-charseq? x)
@@ -4239,8 +4241,11 @@
                   "clojure.core.protocols/InternalReduce")
             (set! reduce-internal-ext? #t))
           (set! jolt-reduce-ext coll-reduce-ext)))
-       (set! coll-reduce-verdicts (make-vector reduce-kinds #f))
-       (set! kv-reduce-verdicts (make-vector reduce-kinds #f))))))
+       (let ((cv (make-vector reduce-kinds #f))
+             (kv (make-vector reduce-kinds #f)))
+         (when jolt-mt? (memory-order-release))
+         (set! coll-reduce-verdicts cv)
+         (set! kv-reduce-verdicts kv))))))
 
 (def-var!
   "clojure.core"
@@ -6920,17 +6925,20 @@
                     shape
                     (reify-shape-layout shape))))
     (unless (vector-ref layout 3)
-      (for-each
-        (lambda (m fn)
+      (jolt-with-mutex
+        reify-shape-mu
+        (unless (vector-ref layout 3)
           (for-each
-            (lambda (p)
-              (protocol-impl-hook p m fn)
-              (note-reduce-impl! #f p fn))
-            (vector-ref layout 1)))
-        (vector-ref layout 4)
-        fns)
-      (memory-order-release)
-      (vector-set! layout 3 #t))
+            (lambda (m fn)
+              (for-each
+                (lambda (p)
+                  (protocol-impl-hook p m fn)
+                  (note-reduce-impl! #f p fn))
+                (vector-ref layout 1)))
+            (vector-ref layout 4)
+            fns)
+          (memory-order-release)
+          (vector-set! layout 3 #t))))
     (make-jreify (cons (vector-ref layout 0) (list->vector fns))
       (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil #f
       #f)))
@@ -6951,19 +6959,22 @@
     clayout))
 
 (define (reify-note-impls! layout)
-  (let ((fns (cdr (vector-ref layout 5)))
-        (protos (vector-ref layout 1)))
-    (let loop ((ns (vector-ref layout 4)) (i 0))
-      (unless (null? ns)
-        (let ((m (car ns)) (fn (vector-ref fns i)))
-          (for-each
-            (lambda (p)
-              (protocol-impl-hook p m fn)
-              (note-reduce-impl! #f p fn))
-            protos))
-        (loop (cdr ns) (fx+ i 1)))))
-  (memory-order-release)
-  (vector-set! layout 3 #t))
+  (jolt-with-mutex
+    reify-shape-mu
+    (unless (vector-ref layout 3)
+      (let ((fns (cdr (vector-ref layout 5)))
+            (protos (vector-ref layout 1)))
+        (let loop ((ns (vector-ref layout 4)) (i 0))
+          (unless (null? ns)
+            (let ((m (car ns)) (fn (vector-ref fns i)))
+              (for-each
+                (lambda (p)
+                  (protocol-impl-hook p m fn)
+                  (note-reduce-impl! #f p fn))
+                protos))
+            (loop (cdr ns) (fx+ i 1)))))
+      (memory-order-release)
+      (vector-set! layout 3 #t))))
 
 (define (make-reified-closed layout env)
   (unless (vector-ref layout 3) (reify-note-impls! layout))
@@ -7248,9 +7259,12 @@
            reify-satisfies-mu
            (let ((t (or (hashtable-ref reify-satisfies-memo protos #f)
                         (let ((t (make-weak-eq-hashtable)))
+                          (memory-order-release)
                           (hashtable-set! reify-satisfies-memo protos t)
-                          t))))
-             (hashtable-set! t pn-str (cons epoch ans))))
+                          t)))
+                 (cell (cons epoch ans)))
+             (memory-order-release)
+             (hashtable-set! t pn-str cell)))
          ans)))))
 
 (define (jolt-satisfies-walk obj pn-str)

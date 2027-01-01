@@ -1859,8 +1859,11 @@
           (when (string=? proto "clojure.core.protocols/InternalReduce") (set! reduce-internal-ext? #t))
           (set! jolt-reduce-ext coll-reduce-ext)))
        ;; after the flags above, which a verdict is made from
-       (set! coll-reduce-verdicts (make-vector reduce-kinds #f))
-       (set! kv-reduce-verdicts (make-vector reduce-kinds #f))))))
+       (let ((cv (make-vector reduce-kinds #f))
+             (kv (make-vector reduce-kinds #f)))
+         (when jolt-mt? (memory-order-release))
+         (set! coll-reduce-verdicts cv)
+         (set! kv-reduce-verdicts kv))))))
 (def-var! "clojure.core" "__core-reduce-impls-done!"
   (lambda () (set! reduce-core-loading? #f) jolt-nil))
 ;; The impl of PROTO's METHOD to weigh for V: the one V's own type or reify gives,

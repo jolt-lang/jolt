@@ -384,20 +384,24 @@
   [{:keys [dev cached staging] :as state} m from size f]
   ;; one staging buffer, so one read at a time
   (locking staging
-    (if-let [s (or @staging (when cached (reset! staging (alloc dev cached staging-size))))]
-      (loop [offset 0]
-        (if (< offset size)
-          (let [n (min staging-size (- size offset))]
-            (run-commands state
-              (fn [a cb]
-                ;; SHADER_WRITE to TRANSFER_READ, the copy, TRANSFER_WRITE to HOST_READ
-                (vk-cmd-barrier cb 0x800 0x1000 0 1 (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x800) 0 0 0 0)
-                (vk-cmd-copy cb (:handle m) (:handle s) 1 (struct! a :u64 (+ (:offset m 0) from offset) :u64 0 :u64 n))
-                (vk-cmd-barrier cb 0x1000 0x4000 0 1 (struct! a :u32 46 :ptr 0 :u32 0x1000 :u32 0x2000) 0 0 0 0)))
-            (f (:ptr s) offset n)
-            (recur (+ offset n)))
-          true))
-      false)))
+    (let [s (let [cur @staging]
+              (if (nil? cur)
+                (reset! staging (or (when cached (alloc dev cached staging-size)) :none))
+                cur))]
+      (if (not= s :none)
+        (loop [offset 0]
+          (if (< offset size)
+            (let [n (min staging-size (- size offset))]
+              (run-commands state
+                (fn [a cb]
+                  ;; SHADER_WRITE to TRANSFER_READ, the copy, TRANSFER_WRITE to HOST_READ
+                  (vk-cmd-barrier cb 0x800 0x1000 0 1 (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x800) 0 0 0 0)
+                  (vk-cmd-copy cb (:handle m) (:handle s) 1 (struct! a :u64 (+ (:offset m 0) from offset) :u64 0 :u64 n))
+                  (vk-cmd-barrier cb 0x1000 0x4000 0 1 (struct! a :u32 46 :ptr 0 :u32 0x1000 :u32 0x2000) 0 0 0 0)))
+              (f (:ptr s) offset n)
+              (recur (+ offset n)))
+            true))
+        false))))
 
 (defn open
   "The Vulkan device to use, or nil where the machine has no Vulkan loader.
