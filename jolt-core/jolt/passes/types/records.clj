@@ -5,9 +5,11 @@
   whole-program fixpoint folds into per-record field types. Pure over the
   lattice — no inference walk — so jolt.passes.types and the narrowing rules
   (jolt.passes.types.narrow) both build on it."
-  (:require [jolt.passes.types.lattice :refer
-             [struct-type? mk-struct vec-type? mk-vec velem set-type? mk-set selem
-              join nilable? strip-nilable decl]]))
+  (:require [jolt.host :refer [type-factory?]]
+            [jolt.passes.types.kinds :as k]
+            [jolt.passes.types.lattice :refer
+             [struct-type? mk-struct vec-type? mk-items velem set-type? mk-set selem
+              join nilable? strip-nilable decl kinds-of]]))
 
 ;; inferred record field types: ctor-key "ns/->Name" -> {field-kw -> type}. Each
 ;; field's type is the CLOSED join of its ctor-argument types across every reachable
@@ -35,6 +37,32 @@
 (defn map-ctor-key [ctor-key]
   (let [i (.indexOf ^String ctor-key "/->")]
     (str (.substring ^String ctor-key 0 (inc i)) "map" (.substring ^String ctor-key (inc i)))))
+(defn factory-entry
+  "The entry in SHAPES of the type whose factory the var FNODE names was given, or nil. A
+  program can def ->T anew, and what that one makes is its own business."
+  [shapes fnode]
+  ;; the key is a fresh string, so it is built only for a table that has entries
+  (when (pos? (count shapes))
+    (let [shape (get shapes (str (get fnode :ns) "/" (get fnode :name)))]
+      (when (and shape (type-factory? nil (get fnode :ns) (get fnode :name))) shape))))
+(defn factory-shape
+  "The entry in SHAPES of the type that a call of FNODE, a :var node, with N arguments is
+  sure to make one of, or nil."
+  [shapes fnode n]
+  (when-not (get fnode :held)
+    (let [shape (factory-entry shapes fnode)]
+      (when (and shape (= n (count (get shape :fields)))) shape))))
+(defn- munged [s] (apply str (map (fn [c] (if (= c \-) \_ c)) s)))
+(defn class-ctor-key
+  "The ctor-key of the record or deftype in SHAPES whose class is named CLASS, or nil. A
+  class name may spell its namespace munged."
+  [shapes class]
+  (let [dot (if class (.lastIndexOf ^String class ".") -1)
+        ck (when (pos? dot) (str (subs class 0 dot) "/->" (subs class (inc dot))))]
+    (cond (contains? shapes ck) ck
+          (and ck (not (neg? (.indexOf ^String class "_"))))
+          (some (fn [e] (when (= class (munged (get (val e) :type))) (key e))) shapes)
+          :else nil)))
 ;; defrecord emits a map->Name fn whose body is the (->Name (get m :f) ...) site —
 ;; the untyped-map ctor path. Its positional ->Name call is excluded from the direct
 ;; join (a map->Name call demotes the record instead, see jolt.passes.types.fields), so a
@@ -88,9 +116,10 @@
 ;; field. Its struct type therefore carries no field types and no :shape — the
 ;; back end bare-indexes a keyword lookup only through a :shape, and field-type
 ;; answers :any for a key the struct does not list.
+(def ^:private deftype-kinds (k/mask :object))
 (defn record-type-from-entry [rs ctor-key depth shapes]
   (if-not (get rs :record)
-    (assoc (mk-struct {}) :type (get rs :type))
+    (assoc (mk-struct {}) :type (get rs :type) :kinds deftype-kinds)
     (let [fields (get rs :fields)
           tags (get rs :tags)
           fmap (reduce (fn [m i]
@@ -106,13 +135,15 @@
 ;; fold a pass's positional ctor-arg joins into a {ctor-key {field-kw type}} map,
 ;; dropping demoted/escaped records and demoted fields (they read :any; see
 ;; jolt.passes.types.fields) and :any/conflicting fields (the sound default — a conflicting join unboxes nothing). Field types are
-;; projected to a SHALLOW form (type + shape + nilable, no nested :struct) — a deep
+;; projected to a SHALLOW form (type + shape + kinds + nilable, no nested :struct) — a deep
 ;; nilable-Node would embed Node (which re-embeds nilable-Node), deepening each
 ;; fixpoint round and never value-equaling, so the field-type loop wouldn't converge.
 ;; The shallow form is stable and all the read/mark machinery needs (it keys off
 ;; :type/:shape/:nilable, not nested fields — a nilable struct's subfields read :any).
 (defn- shallow-struct [t]
-  (let [base {:type (get t :type) :struct {} :shape (get t :shape)}]
+  (let [base {:type (get t :type) :struct {} :shape (get t :shape)}
+        ks (kinds-of (strip-nilable t))
+        base (if (= ks (kinds-of base)) base (assoc base :kinds ks))]
     (if (nilable? t) (assoc base :nilable true) base)))
 (defn- shallow-field-type* [t rich?]
   (cond
@@ -128,7 +159,7 @@
     (nilable? t)
     (let [b (strip-nilable t)]
       (cond (= b :num) (if rich? t :any)
-            (vec-type? b) (join :nil (mk-vec (shallow-field-type* (velem b) rich?)))
+            (vec-type? b) (join :nil (mk-items (shallow-field-type* (velem b) rich?) (kinds-of b)))
             (set-type? b) (join :nil (mk-set (shallow-field-type* (selem b) rich?)))
             :else t))
     :else :any))

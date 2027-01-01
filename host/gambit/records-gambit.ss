@@ -528,15 +528,13 @@
 (define (jrec-collection? x)
   (and (jrec? x)
        (or (jrec-record? x)
-           (let ((tag (jrec-rtag x)))
-             (or (find-method-any-protocol tag "cons")
-                 (find-method-any-protocol tag "first"))))
+           (jrec-type-isa? x "clojure.lang.IPersistentCollection"))
        #t))
 
 (define (jrec-maplike? x)
   (and (jrec? x)
        (or (jrec-record? x)
-           (find-method-any-protocol (jrec-rtag x) "without"))
+           (jrec-type-isa? x "clojure.lang.IPersistentMap"))
        #t))
 
 (define jolt-deftype-kw (keyword "jolt" "deftype"))
@@ -1192,6 +1190,77 @@
       "{"
       (jolt-str-join-comma (jolt-limited-list-strs entry-strs))
       "}")))
+
+(define (jrec-coll-pr-to! p r shape readable?)
+  (cond
+    ((and (memq shape '(jmap jvec jlist jset))
+          (not (jolt-pr-readable?)))
+     (put-string p (jolt-object-repr r readable?)))
+    ((jolt-print-hash?) (put-string p "#"))
+    (else
+     (with-deeper-print
+       (case shape
+         ((jmap)
+          (pr-entries-to!*
+            p
+            (jolt-seq (record-method-dispatch r "entrySet" jolt-nil))
+            #f))
+         ((map) (pr-entries-to!* p (jolt-seq r) #f))
+         ((seq jlist) (pr-elements-to! p (jolt-seq r) "(" ")"))
+         ((vec jvec) (pr-elements-to! p (jolt-seq r) "[" "]"))
+         (else (pr-elements-to! p (jolt-seq r) "#{" "}")))))))
+
+(define (jrec-field-ext-to! p ps start lim)
+  (let loop ((ps ps) (i start))
+    (cond
+      ((null? ps))
+      ((pr-past-limit? lim i)
+       (unless (fx=? i 0) (put-string p ", "))
+       (put-string p "..."))
+      (else
+       (unless (fx=? i 0) (put-string p ", "))
+       (pr-to! p (caar ps))
+       (put-string p " ")
+       (pr-to! p (cdar ps))
+       (loop (cdr ps) (fx+ i 1))))))
+
+(define (jrec-field-pr-to! p r)
+  (put-string p "#")
+  (put-string p (jch-jvm-spelling (jrec-tag r)))
+  (if (jolt-print-hash?)
+      (put-string p "#")
+      (with-deeper-print
+        (let* ((fkeys (jrdesc-fkeys (jrec-desc r)))
+               (n (vector-length fkeys))
+               (lim (jolt-print-length)))
+          (put-string p "{")
+          (let loop ((i 0))
+            (cond
+              ((fx=? i n)
+               (let ((ext (jrec-ext r)))
+                 (unless (jolt-nil? ext)
+                   (jrec-field-ext-to! p (jrec-ext-pairs ext) i lim))))
+              ((pr-past-limit? lim i)
+               (unless (fx=? i 0) (put-string p ", "))
+               (put-string p "..."))
+              (else
+               (unless (fx=? i 0) (put-string p ", "))
+               (pr-to! p (vector-ref fkeys i))
+               (put-string p " ")
+               (pr-to! p (jrec-field-ref r i))
+               (loop (fx+ i 1)))))
+          (put-string p "}")))))
+
+(define (jrec-pr-to! p r readable?)
+  (cond
+    ((jrec-coll-print-shape r) =>
+     (lambda (shape) (jrec-coll-pr-to! p r shape readable?)))
+    ((or (jrec-record? r)
+         (not (hashtable-ref chez-deftype-tag-set (jrec-tag r) #f)))
+     (jrec-field-pr-to! p r))
+    ((rec-coll-method r "deref")
+     (deref-print-to! p r jrec-deref-print-state readable?))
+    (else (put-string p (jolt-object-repr r readable?)))))
 
 (define-syntax jrec-methods
   (syntax-rules () ((_ x) (vector-ref (jrdesc-ifc/i x) 12))))
@@ -2187,9 +2256,10 @@
 (let ((pred (lambda (x)
               (and (jrec? x) (not (jrec-enum-constant? x))))))
   (register-pr-str-arm! pred (lambda (x) (jrec-pr x #f)))
-  (register-pr-readable-arm!
+  (register-pr-readable-arm! pred (lambda (x) (jrec-pr x #t)))
+  (register-pr-stream-arm!
     pred
-    (lambda (x) (jrec-pr x #t))))
+    (lambda (p x) (jrec-pr-to! p x (jolt-pr-readable?)))))
 
 (register-map-pred-arm! jrec-maplike?)
 
@@ -6199,6 +6269,15 @@
 (register-pr-readable-arm!
   reify-print-shape
   (lambda (x) (jrec-coll-pr x (reify-print-shape x) #t)))
+
+(register-pr-stream-arm!
+  reify-print-shape
+  (lambda (p x)
+    (jrec-coll-pr-to!
+      p
+      x
+      (reify-print-shape x)
+      (jolt-pr-readable?))))
 
 (register-count-arm!
   (lambda (x)

@@ -803,12 +803,16 @@
 (register-str-render! abs-proxy-kind (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
 ;; print-method's java.util arms: a List as (…), a RandomAccess one as […], a Set
 ;; as #{…}, a Map as {…}; any other Collection as #object
-(register-pr-readable-arm! abs-equiv-kind
-  (lambda (x) (if (jolt-pr-readable?)
-                  (jolt-pr-readable (case (abs-proxy-kind x)
-                                      ((list) (list->cseq (abs-elems x)))
-                                      (else (abs-plain x))))
-                  (jolt-object-repr x #f))))
+(define (abs-pr-to! p x)
+  (if (jolt-pr-readable?)
+      (if (eq? (abs-proxy-kind x) 'list)
+          (if (jolt-print-hash?)
+              (put-string p "#")
+              (with-deeper-print (pr-list-elements-to! p (abs-elems x) "(" ")")))
+          (pr-to! p (abs-plain x)))
+      (put-string p (jolt-object-repr x #f))))
+(register-pr-readable-arm! abs-equiv-kind (lambda (x) (pr-to-string abs-pr-to! x)))
+(register-pr-stream-arm! abs-equiv-kind abs-pr-to!)
 ;; ======================================================================================
 ;; java.util.Spliterator
 ;; ======================================================================================

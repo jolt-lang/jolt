@@ -639,7 +639,7 @@
       (bind-named-fn node lambda qname fnsrc-nm src-ns (when reg-here? variadic-fixed) me)
       ;; a bare anonymous variadic fn still needs a binding to register through;
       ;; nothing maps its frame, so a fresh label costs no backtrace fidelity.
-      (bind-anon-fn node lambda qname fnsrc-nm src-ns variadic-fixed
+      (bind-anon-fn node lambda qname fnsrc-nm src-ns (when reg-here? variadic-fixed)
                     (when reg-here? (fresh-label "fnvar"))))))
 
 ;; The specializer owner a literal's body emits under (session *psite-owner*).

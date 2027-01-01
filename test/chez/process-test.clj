@@ -723,6 +723,57 @@
     (check-eq "destroy-tree kills the direct child" (p/alive? p) false))
   (fs/delete-if-exists pidf))
 
+;; Process.children / Process.descendants and ProcessHandle.children / descendants (Java 9).
+;; A two-level tree (p -> child sh -> grandchild sleep) verifies that children
+;; answers only direct children, descendants answers both levels, all four return
+;; a java.util.stream.Stream of ProcessHandle, and a reaped Process answers empty.
+(let [childf (str (fs/create-temp-file {:prefix "jp-child-" :suffix ".pid"}))
+      grandf (str (fs/create-temp-file {:prefix "jp-grand-" :suffix ".pid"}))
+      p (process ["sh" "-c"
+                  (str "sh -c 'sleep 30 & echo $! > " grandf "; wait' & echo $! > " childf "; wait")])]
+  (try
+    (loop [n 0]
+      (when (and (< n 200) (or (str/blank? (slurp childf)) (str/blank? (slurp grandf))))
+        (Thread/sleep 50)
+        (recur (inc n))))
+    (let [cpid (str/trim (slurp childf))
+          gpid (str/trim (slurp grandf))
+          pids (fn [stream] (set (map #(str (.pid %)) (iterator-seq (.iterator stream)))))
+          proc (:proc p)
+          h (.toHandle proc)
+          s-pc (.children proc)
+          s-pd (.descendants proc)
+          s-hc (.children h)
+          s-hd (.descendants h)]
+      (check-eq "Process/ProcessHandle children and descendants return Stream"
+                (mapv #(instance? java.util.stream.Stream %) [s-pc s-pd s-hc s-hd])
+                [true true true true])
+      (let [pc (pids s-pc)
+            pd (pids s-pd)
+            hc (pids s-hc)
+            hd (pids s-hd)]
+        (check-eq "Process.children sees direct child and excludes grandchild"
+                  [(contains? pc cpid) (contains? pc gpid)] [true false])
+        (check-eq "ProcessHandle.children sees direct child and excludes grandchild"
+                  [(contains? hc cpid) (contains? hc gpid)] [true false])
+        (check-eq "Process.descendants sees both direct child and grandchild"
+                  [(contains? pd cpid) (contains? pd gpid)] [true true])
+        (check-eq "ProcessHandle.descendants sees both direct child and grandchild"
+                  [(contains? hd cpid) (contains? hd gpid)] [true true]))
+      (check-eq "Stream operations (toList, stream-seq!) work on Process.descendants"
+                (let [xs (.toList (.descendants proc))
+                      ys (vec (stream-seq! (.children proc)))]
+                  [(>= (count xs) 2) (contains? (set (map #(str (.pid %)) ys)) cpid)])
+                [true true]))
+    (finally
+      (p/destroy-tree p)
+      (.waitFor (:proc p))
+      (fs/delete-if-exists childf)
+      (fs/delete-if-exists grandf)))
+  (check-eq "reaped Process answers empty children and descendants"
+            [(.count (.children (:proc p))) (.count (.descendants (:proc p)))]
+            [0 0]))
+
 ;; A jolt sitting at a stdin prompt must still take SIGTERM, hooks and all. It
 ;; used to wait INSIDE Chez's blocking read, which holds the whole Scheme world:
 ;; nothing else runs, so the watcher could not have woken there (jolt-p9ua).

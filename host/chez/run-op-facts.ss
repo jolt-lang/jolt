@@ -42,9 +42,24 @@
                          {\"map\" {:epos 0} \"mapv\" {:epos 0} \"filter\" {:epos 0}
                           \"filterv\" {:epos 0} \"keep\" {:epos 0} \"remove\" {:epos 0}
                           \"run!\" {:epos 0} \"mapcat\" {:epos 0}})") #t)
-(gate-check "op seq-ops derived"
-            (truth? "(= jolt.op-registry/seq-ops
-                         #{\"count\" \"first\" \"rest\" \"next\" \"seq\" \"nth\"})") #t)
+;; An op that says here what it answers has no second answer in its signature, and
+;; one whose arguments are numbers has a signature that takes nothing else.
+(gate-check "no signature repeats an answer the op-registry gives"
+            (truth? "(= [] (vec (for [[op spec] jolt.op-registry/op-registry
+                                      :let [row (get jolt.passes.types.signatures/core-rows op)]
+                                      :when (and (:gives row)
+                                                 (or (:num-result? spec) (:ret spec) (:elem spec) (:bool? spec)))]
+                                  op)))") #t)
+(gate-check "every :num-args? op's signature takes numbers alone"
+            (truth? "(let [sig-of (fn [op] (get jolt.passes.types.signatures/core op))
+                           numbers jolt.passes.types.kinds/numbers
+                           wrong (for [[op spec] jolt.op-registry/op-registry :when (:num-args? spec)
+                                       n [2 3] :when ((or (:arity spec) (constantly true)) n)
+                                       i (range (if (contains? #{\"<\" \"<=\" \">\" \">=\" \"==\"} op) 2 n))
+                                       :let [d (jolt.passes.types.signatures/domain-at (sig-of op) i n)]
+                                       :when (or (nil? d) (not (jolt.passes.types.kinds/within? (:kinds d) numbers)))]
+                                   [op n i])]
+                       (= [] (vec wrong)))") #t)
 (gate-check "complete nil contracts derived"
             (truth? "(= jolt.op-registry/may-nil-ops
                          #{\"rand-nth\" \"fnext\" \"second\" \"get\" \"nth\" \"find\"

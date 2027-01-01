@@ -37,7 +37,10 @@
                      its type ((min 2.5 1) must stay 1). Comparisons are OUT
                      (bool result).
     :num-result?     result is provably a number (lattice/num-ret-fns).
-    :num-args?       every argument must be a number (check/num-ops).
+    :num-args?       every argument must be a number, so a call runs no jolt fn
+                     (backend_scheme/calls no-jolt-call-procs). What a call may
+                     be handed is jolt.passes.types.signatures' to say; the
+                     op-facts gate holds the two together.
     :pure?           pure AND total — never throws on a legal input, so a fold may
                      duplicate or discard the call (inline/pure-fns). `/`/quot/rem/
                      mod throw on a zero divisor and are OUT; even?/odd? throw on a
@@ -53,8 +56,6 @@
                      peek, ...); derived elem-fns / elem-or-nil-fns.
     :hof-pos         fn-arg index a HOF seeds with the collection's element type
                      (map/mapv/filter/...); derived hof-table.
-    :arg0-seqable?   arg 0 must be seqable/countable; derived seq-ops for the
-                     success-type error domain.
     :str-prim        {arity proc} friendly primitive a proven-string call lowers
                      to (count -> jolt-str-count, str -> jolt-str-cat2/3).
     :may-nil?        the result may be nil at a non-identity arity; derived
@@ -212,9 +213,9 @@
    "__deftype-mutable-slot" {:call "jrec-slot-read" :arity #(= % 4)}
    "__deftype-slot-set!" {:call "jrec-slot-write!" :arity #(= % 5)}
    "nth"         {:call "jolt-nth"     :arity #(or (= % 2) (= % 3))
-                  :elem :or-raise :arg0-seqable? true :may-nil? true}
+                  :elem :or-raise :may-nil? true}
    "count"       {:call "jolt-count"   :arity #(= % 1) :num-result? true
-                  :arg0-seqable? true :str-prim {1 "jolt-str-count"}}
+                  :str-prim {1 "jolt-str-count"}}
    "assoc"       {:call "jolt-assoc"   :arity #(and (>= % 3) (odd? %))
                   :fixed {3 "jolt-assoc3"}}
    "dissoc"      {:call "jolt-dissoc"  :arity #(>= % 1) :fixed {2 "jolt-dissoc2"}}
@@ -268,10 +269,10 @@
    "aset"    {:call "jolt-aset3"  :arity #(= % 3) :inline-only? true}
    "alength" {:call "jolt-alength" :arity #(= % 1) :num-result? true}
    ;; seq
-   "first"   {:call "jolt-first"   :arity #(= % 1) :elem :or-nil :arg0-seqable? true :may-nil? true}
-   "rest"    {:call "jolt-rest"    :arity #(= % 1) :arg0-seqable? true}
-   "next"    {:call "jolt-next"    :arity #(= % 1) :arg0-seqable? true :may-nil? true}
-   "seq"     {:call "jolt-seq"     :arity #(= % 1) :arg0-seqable? true :may-nil? true}
+   "first"   {:call "jolt-first"   :arity #(= % 1) :elem :or-nil :may-nil? true}
+   "rest"    {:call "jolt-rest"    :arity #(= % 1)}
+   "next"    {:call "jolt-next"    :arity #(= % 1) :may-nil? true}
+   "seq"     {:call "jolt-seq"     :arity #(= % 1) :may-nil? true}
    "cons"    {:call "jolt-cons"    :arity #(= % 2)}
    "list"    {:call "jolt-list"}
    "reverse" {:call "jolt-reverse" :arity #(= % 1)}
@@ -303,7 +304,7 @@
    "some?"    {:call "jolt-some?"  :value "jolt-some?-fn"  :arity #(= % 1) :bool? true :pure? true}
    ;; double? is flonum? (host/chez/predicates.ss). Native, like nil?/some?, because
    ;; the numeric pass narrows a local it tests to :double and runs unsafe fl ops
-   ;; on it in the guarded branch (jolt.passes.fold/test-facts): the test
+   ;; on it in the guarded branch (jolt.passes.outcomes): the test
    ;; must be the host predicate, not whatever the var holds.
    "double?"  {:call "jolt-double?" :arity #(= % 1) :bool? true :pure? true}
    ;; the reference inlines identical? (:inline -> Util/identical); a var call
@@ -401,11 +402,9 @@
 (def num-result-ops (keys-with :num-result?))
 ;; Ops whose 1-arg call answers its argument unchanged, number or not, as the
 ;; JVM's do: (+ nil) and (* nil) are nil, (min "s") is "s". So at arity 1 the
-;; result has the argument's type (not :num), and a non-number argument is no
-;; error for the checker. Found by the return-type gate (test/chez/rettype-test.ss).
+;; result has the argument's type (not :num). Found by the return-type gate
+;; (test/chez/rettype-test.ss).
 (def arg1-identity-ops (keys-with :arg1-identity?))
-;; check/num-ops: ops that require every argument to be a number.
-(def num-arg-ops (keys-with :num-args?))
 ;; inline/pure-fns: pure AND total ops (a fold may duplicate or discard them).
 (def pure-ops (keys-with :pure?))
 ;; fold/foldable's key set: seed-tier pure numeric fns that constant-fold.
@@ -435,8 +434,6 @@
                    (when (contains? spec :hof-pos)
                      [op {:epos (get spec :hof-pos)}]))
                  op-registry)))
-;; success-type error domain arg 0 (types.check/seq-ops)
-(def seq-ops (keys-with :arg0-seqable?))
 ;; nil-result contracts (nil may flow out of these)
 (def may-nil-ops (keys-with :may-nil?))
 

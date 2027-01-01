@@ -98,6 +98,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **More calls that can only throw are compile errors.** The compiler rejected
+  `(inc "a")` and `(count 5)`; it now knows what about 200 fns of `clojure.core`,
+  `clojure.string` and `clojure.set` take, so it rejects `(assoc "s" :k 1)`,
+  `(swap! {} assoc :k 1)`, `(name 5)` and `(subs (map inc s) 1)` too. It also follows
+  nil, booleans, characters, sequences, sets and what a map holds under each key, and
+  what a type test leaves for either arm: `(if (number? x) 0 (inc x))` is an error. A
+  call is rejected only when no run of it can return. One inside a `try` that catches,
+  or in a fn literal handed to a call, is a warning of `jolt build`, and so is one in a
+  fn literal inside a vector, map or set handed to a call, which was an error. A fn
+  the program has replaced by then, with `alter-var-root` say, is not checked.
+  `JOLT_CHECK=0` turns the check off.
+- **`jolt build` rejects calls of a program's own fns that can only throw.** It has every
+  definition, so these are compile errors now: a wrong number of arguments to a fn, a
+  constructor or a protocol method; an argument the fn passes on to a call that cannot
+  take it; a use of an answer that cannot be right, `(inc (label x))` where `label`
+  returns a string; and a protocol method called on a type that does not implement it.
+  The message says why: "`app/half` requires a number (line 4 passes it to `/`), but
+  argument 1 ("x") is a string". Only definitions count, never what other callers pass.
+  They are warnings with `--no-direct-link` and in a program that runs code the build
+  cannot see, as `load-string` does, because that code can define a fn again.
+- **A local fn called with a wrong number of arguments is a compile error** everywhere,
+  `jolt run` and the REPL included: `(let [f (fn [a] a)] (f 1 2))`.
+- **More tests type the code under them.** `(instance? String x)`, `(= x "a")`, `case`,
+  `condp`, `cond->` and a test a `let` names, `(let [s? (string? x)] (if s? ..))`, say as
+  much of `x` as `(if (string? x) ..)` does, and of another local bound to the same value.
+  An optimized build reads a record's fields under `(instance? Point p)` without a check,
+  and arithmetic under `(instance? Double x)` runs on floats.
+- **A local is typed by the calls that took it.** Once `(inc x)` has returned `x` is a
+  number, so `(do (println (inc x)) (count x))` is an error, and its message names the
+  line of the call that settled it.
+- **Code that never returns no longer hides a type.** The value of `(if ok 1.5 (throw e))`
+  is a float, as is that of a `case` with no default whose arms are floats and of a `try`
+  whose handler throws, so an optimized build runs what uses it on floats, and
+  `(count (if ok (inc x) (throw e)))` is an error. The variables of a loop keep the types
+  they settle at.
 - **`gpu/read` and `gpu/read-into!` are up to 22x faster on Vulkan** where the
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
@@ -148,6 +183,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(defn bag [] (let [bag {:a 1}] (bag :a)))` the call threw "attempt to apply
   non-procedure", and so did one on a parameter, a destructured local or a `loop` or
   `for` binding.
+- `uri?` answered false for a `java.net.URI`.
+- **`with-redefs`, `alter-var-root` and `intern` reach every call in a built binary.** The
+  code around a call kept what it knew of the first definition: `(nil? (f x))` stayed false
+  of a fn replaced by one that answers nil, and a value read as a float was memory that held
+  something else, which could crash the process. A small fn copied into its callers, a
+  record's `->Name`, a protocol method and core fns such as `slurp`, `vec` and `string?`
+  were not replaced at all. The build now looks for the vars a program gives another value
+  and makes a plain call of each; the calls of all others are compiled as before.
+- `(defn ->Name ..)` after a `defrecord` or `deftype` of that name is what a built binary
+  calls. It still called the type's own constructor.
+- **A stack trace names the line of the call that threw.** Where a call's arguments were
+  on lines of their own the frame had the last argument's line, and for `nth`, a host
+  method, a static or a constructor call often the line of the `defn`. A `jolt run`
+  after a `jolt build` of the same source had no lines at all.
+- A program that calls a protocol method with no arguments builds, and the call throws an
+  ArityException. The build stopped with `invalid syntax (let* ((_r$294) ..`.
+- **`map?` and `coll?` were true of a deftype with a method named `without`, `cons` or
+  `first`**, whatever protocol or interface it belonged to. They ask what the type
+  implements, as `associative?` and `find` do now.
+- `conj!`, `assoc!`, `dissoc!`, `disj!`, `pop!` and `persistent!` take a deftype or a
+  `reify` that implements the transient interface they cast to. They took any deftype
+  with a method of the right name, a persistent map's `assoc` included, and no `reify`.
+- `into-array` and `make-array` take a class for the element type and throw a
+  ClassCastException for anything else: `(into-array "int" [1])` made an `int[]` and
+  `(into-array :a [1])` an `Object[]`. The name of a deftype or a defrecord makes an
+  array of that type, which refuses other values.
 - **Making native regions as a program runs no longer grows by 0.9 MB a region.**
   What compiling one used is freed; its code stays, as a function's does (about
   70 KB). `native-fn` answers the same fn for a region it has already made.

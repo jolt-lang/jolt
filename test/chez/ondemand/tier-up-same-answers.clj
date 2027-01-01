@@ -38,10 +38,10 @@
 
 ;; a throw in a top-level def's value names the call that raised it
 (defn where [s] (try (load-string s) (catch Throwable e [(str (class e)) (ex-data e) (str (class (ex-cause e)))])))
-(println (try (eval '(def ek (inc nil))) (catch Throwable t [(str (class t)) (str (class (ex-cause t)))])))
+(println (try (eval '(def ek (inc @(atom nil)))) (catch Throwable t [(str (class t)) (str (class (ex-cause t)))])))
 (run! #(println (where %))
-      ["(def a 1)\n\n (def ek-d1 (/ 1 0))" "(def b (let [x 1]\n  (/ x 0)))" "(def c [(inc 1)\n (if true (dec nil))])"
-       "(def d (+ 1\n (when true\n  (throw (ex-info \"x\" {})))))" "(def e (first (rest [1 (deref nil)])))"
+      ["(def a 1)\n\n (def ek-d1 (/ 1 0))" "(def b (let [x 1]\n  (/ x 0)))" "(def c [(inc 1)\n (if true (dec @(atom nil)))])"
+       "(def d (+ 1\n (when true\n  (throw (ex-info \"x\" {})))))" "(def e (first (rest [1 (deref @(atom nil))])))"
        "(def f (loop [i 0]\n (if (< i 3) (recur (inc i)) (/ i 0))))" "(defonce g (/ 1 0))" "(do (def h 1) (/ h 0))"])
 
 ;; deref, which deciding a tier-up calls, replaced by a fn that tiers up

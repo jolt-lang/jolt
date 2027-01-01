@@ -29,7 +29,7 @@
                      direct-link? direct-linkable? fresh-label marker-safe-fqn?
                      node-line note-tail-call! prelude-mode? record-shape-for-class
                      register-callsite! seed-mint? source-reg? static-callee
-                     target trace-callsite-reg unsafe-prefix var-cache? with-shadowed with-site marker-head]]
+                     target trace-callsite-reg unsafe-prefix var-cache? with-operands with-shadowed with-site marker-head]]
             [jolt.backend-scheme.hoist
              :refer [*const-pool* hoist-coll-literal
                      emit-top-cells emit-with-cells hoist-const hoist-const-for
@@ -52,8 +52,7 @@
                      *fnsrc-regs* fnsrc-flush]]
             [jolt.backend-scheme.ffi :as ffi :refer [emit-ffi-node]]
             [jolt.backend-scheme.interop :refer [host-call-emit cast-call]]
-            [jolt.backend-scheme.lambda
-             :refer [emit-closed-reify emit-fn emit-nhint-coerce]]
+            [jolt.backend-scheme.lambda :refer [emit-closed-reify emit-fn emit-nhint-coerce]]
             [jolt.backend-scheme.fused :refer [emit-fused-invoke]]
             [jolt.backend-scheme.specialize :as spec :refer [psite-ticked]]
             [jolt.backend-scheme.sentinel :as sentinel]
@@ -145,10 +144,9 @@
 (defn reset-clone-prepass! [unit]
   (reset! (:clone-impl-keys unit) #{}) (reset! (:clone-sites unit) nil)
   (types/reset-clone-double-ret! unit))
-(declare register-impl-invoke)
 (defn contagion-prepass! [unit nodes ns]
   (letfn [(walk [n]
-            (when-some [[type-name proto method fc] (register-impl-invoke n)]
+            (when-some [[type-name proto method fc] (impls/register-impl-invoke? n)]
               (let [ars (:arities fc)]
                 (when (= 1 (count ars))
                   (let [res (types/contagion-specialize-arity unit (first ars) type-name)]
@@ -517,7 +515,7 @@
             tmps (mapv (fn [_] (fresh-label "_ra$")) as)]
         (str "(let* (" (str/join " " (map (fn [t a] (str "(" t " " a ")")) tmps as)) ")"
              " (keep-live " *dbg-scope* ") (" *recur-target* " " (str/join " " tmps) "))"))
-      (ordered-call arg-nodes (mapv emit arg-nodes)
+      (ordered-call node arg-nodes (mapv emit arg-nodes)
                     (fn [as] (str "(" *recur-target* " " (str/join " " as) ")"))))))
 
 ;; (get m k [default]) specialized by what the receiver and key are.
@@ -569,9 +567,9 @@
       :else (order-args (fn [as] (lookup-restore tail? (str "(jolt-get " (first as) " " (emit fnode) (defstr as) ")")))))))
 
 ;; A collection literal or value in call position.
-(defn- emit-coll-call [tail? fnode arg-nodes args]
+(defn- emit-coll-call [node tail? fnode arg-nodes args]
   (note-tail-call! tail?)
-  (ordered-call (cons fnode arg-nodes) (cons (emit fnode) args)
+  (ordered-call node (cons fnode arg-nodes) (cons (emit fnode) args)
                (fn [[c & as]]
                  (lookup-restore tail?
                    (str (if (= :vector (:op fnode))
@@ -645,6 +643,7 @@
         ts (mapv (fn [_] (fresh-label "_va$")) (rest operands))
         binds (apply str (map (fn [t a] (str " (" t " " a ")")) ts (rest operands)))
         kept (fn [s] (if traced? s (str "(jolt-site-kept " s ")")))
+        on-operands (fn [call] (with-operands (:node c) (str "(" vf " " vf-src ")" binds) call))
         ;; the var was redefined (with-redefs, a def), or this site has no pool
         ;; to remember the protocol fn in: as on the JVM, a type that declares
         ;; the protocol in its own body is an interface call that never reads
@@ -655,29 +654,30 @@
         ;; type that declared that one still answers here, as the JVM's
         ;; interface call does (protocols.ss protocol-direct-impl/site).
         slow (fn [shim]
-               (str " (let ((" g (if shim
+               (str "(let ((" g (if shim
                                    (str " (protocol-direct-impl/site " (chez-str-lit (nth pk 0)) " " (chez-str-lit (nth pk 1)) " " (first ts) " " shim ")))")
                                    (str " (protocol-direct-impl " (chez-str-lit (nth pk 0)) " " (chez-str-lit (nth pk 1)) " " (first ts) ")))"))
-                    " (if " g " " (with-site (:node c) (kept (emit-call tail? g ts (:tl c) (:ich c))))
+                    " (if " g " " (kept (emit-call tail? g ts (:tl c) (:ich c)))
                     " (if (procedure? " vf ") " (kept (emit-call tail? vf ts (:tl c) (:ich c)))
                     " " (emit-call tail? invoker (cons vf ts) (:tl c) (:ich c)) ")))"))]
     (cond
       (and pooled? (nth pk 2 nil))
       (let [shim (hoist-const (str "(protocol-fn-of " (chez-str-lit (:ns fnode)) " " (chez-str-lit (:name fnode)) ")"))]
-        (str "(let* ((" vf " " vf-src ")" binds ")"
-             " (if (eq? " vf " " shim ") " (kept (emit-call tail? vf ts (:tl c) (:ich c)))
-             (slow shim) "))"))
+        (on-operands (str "(if (eq? " vf " " shim ") " (kept (emit-call tail? vf ts (:tl c) (:ich c)))
+                          " " (slow shim) ")")))
       pooled?
       (let [shim (hoist-const (str "(protocol-fn-of " (chez-str-lit (:ns fnode)) " " (chez-str-lit (:name fnode)) ")"))
             id (hoist-const (str "(intern-pm-key " (chez-str-lit (nth pk 0)) " " (chez-str-lit (nth pk 1)) ")"))
-            f-call (with-site (:node c) (kept (emit-call tail? f ts (:tl c) (:ich c))))
+            f-call (kept (emit-call tail? f ts (:tl c) (:ich c)))
             vf-call (kept (emit-call tail? vf ts (:tl c) (:ich c)))]
-        (str "(let* ((" vf " " vf-src ")" binds ") (if (eq? " vf " " shim ")"
-             " (let ((" d " (jrec-pic-desc/i " (first ts) ")))"
-             " (if " d " (let ((" f " (jrdesc-vtable-ref " d " " id "))) (if " f " " (psite-ticked c f d f-call) " " vf-call "))"
-             " (let ((" f " (jreify-vtable-ref/i " (first ts) " " id "))) (if " f " " f-call
-             " (let ((" f " (proto-host-vtable-ref " id " " (first ts) "))) (if " f " " f-call " " vf-call "))))))" (slow shim) "))"))
-      :else (str "(let* ((" vf " " vf-src ")" binds ")" (slow nil) ")"))))
+        (on-operands
+          (str "(if (eq? " vf " " shim ")"
+               " (let ((" d " (jrec-pic-desc/i " (first ts) ")))"
+               " (if " d " (let ((" f " (jrdesc-vtable-ref " d " " id "))) (if " f " " (psite-ticked c f d f-call) " " vf-call "))"
+               " (let ((" f " (jreify-vtable-ref/i " (first ts) " " id "))) (if " f " " f-call
+               " (let ((" f " (proto-host-vtable-ref " id " " (first ts) "))) (if " f " " f-call " " vf-call "))))))"
+               " " (slow shim) ")")))
+      :else (on-operands (slow nil)))))
 
 (defn- emit-jolt-invoke [c]
   (let [args (:args c)
@@ -711,7 +711,7 @@
             (if pk
               (emit-proto-site-call c vf (cons fsrc args) callee pk pooled?)
               (emit-open-call c vf (cons fsrc args) callee)))
-          (ordered-call (cons (:fnode c) (:arg-nodes c)) (cons fsrc args)
+          (ordered-call (:node c) (cons (:fnode c) (:arg-nodes c)) (cons fsrc args)
                         (fn [operands]
                           (cond
                             via
@@ -734,7 +734,7 @@
   (and (= :var (:op fnode)) (= "clojure.core" (:ns fnode)) (= "str" (:name fnode))
        (= 1 (count arg-nodes)) (not= :gambit (session/target))))
 
-(defn- emit-str1-call [fnode arg-nodes args order-args]
+(defn- emit-str1-call [node fnode arg-nodes args order-args]
   (if (seed-mint?)
     (order-args (fn [as] (str "(jolt-str1/i " (first as) ")")))
     (let [fsrc (emit fnode)
@@ -742,7 +742,7 @@
       (if cell
         (order-args (fn [as] (str "(jolt-str1/i " cell " " (first as) ")")))
         ;; no cell to read (var cache off): an ordinary call through the var
-        (ordered-call (cons fnode arg-nodes) (cons fsrc args)
+        (ordered-call node (cons fnode arg-nodes) (cons fsrc args)
                       (fn [[f a]] (str "(jolt-invoke " f " " a ")")))))))
 
 ;; The callee by what it is, once no annotation or native op has claimed the call.
@@ -761,14 +761,14 @@
       (emit-rec-type-check node arg-nodes order-args)
       ;; (str x): open-coded on Chez behind a read of the var (emit-str1-call)
       (str1-call? fnode arg-nodes)
-      (emit-str1-call fnode arg-nodes args order-args)
+      (emit-str1-call node fnode arg-nodes args order-args)
       ;; closed-world direct call: the callee var is an app fn def already emitted
       ;; with a Scheme binding — apply it directly, no var lookup, no jolt-invoke.
       ;; Only fn-valued defs qualify; a non-fn invokable value (a map/set/keyword
       ;; held in a var) isn't a Scheme procedure, so it falls through to jolt-invoke
       ;; below (which still uses the direct binding as the invoke target). A defn's
       ;; call to itself is direct while the binding still holds the fn.
-      (and (direct-linkable? (:ns fnode) (:name fnode))
+      (and (not (:held fnode)) (direct-linkable? (:ns fnode) (:name fnode))
            (direct-link-fn? (:ns fnode) (:name fnode))
            (direct-link-callable? (:ns fnode) (:name fnode) (count args)))
       (let [binding-nm (dl-name (:ns fnode) (:name fnode))]
@@ -779,7 +779,7 @@
       ;; arity (make-jrecN), else late-bound dispatch via jolt-invoke.
       (or (emit-seed-callable-invoke fnode args tail? tl ich order-args)
           (when-let [shape (record-ctor-shape fnode (count args))]
-            (emit-record-ctor shape arg-nodes args))
+            (emit-record-ctor node shape arg-nodes args))
           (emit-jolt-invoke c)))))
 
 ;; a :local callee: a known procedure (the letrec-bound self-name of a named
@@ -858,7 +858,7 @@
       ;; Operands are let*-bound because each appears twice; let* also fixes
       ;; left-to-right evaluation, so this does not need order-args.
       (and nop (bit-fx-ops nop) (= (count args) (second (bit-fx-ops nop))))
-      (emit-bit-fx-call tail? args (:tl c) (:ich c) nop)
+      (emit-bit-fx-call (:node c) tail? args (:tl c) (:ich c) nop)
       ;; a generic native op.
       nop (order-args (fn [as] (emit-call tail? nop as (:tl c) (:ich c))))
       ;; (:k coll [default]) -> (jolt-get coll :k [default]) — the key (fnode) is a
@@ -875,7 +875,7 @@
       ;; before the key/default args. A VECTOR literal invokes as nth (a bad
       ;; index throws, IPersistentVector.invoke); maps/sets invoke as get.
       (= (:kind c) :coll)
-      (emit-coll-call tail? fnode arg-nodes args)
+      (emit-coll-call (:node c) tail? fnode arg-nodes args)
       :else (emit-head-invoke c))))
 
 ;; (instance? T x) usually has the same T — a class literal or a type's ctor
@@ -934,19 +934,19 @@
 ;; test and read, so what is left for the other branch is jolt-nth-rest/i (rt.ss).
 ;; A CONST-IDX? read, which is destructuring rather than a loop, keeps only the
 ;; tail's read inline (collections.ss pvec-nth-const/i).
-(defn- emit-vec-idx-read [callee const-idx? tail? tl ich order-args]
+(defn- emit-vec-idx-read [{:keys [node nop tail? tl ich order-args]} const-idx?]
   (let [v (fresh-label "_c$") k (fresh-label "_k$")
-        callee (if (= "jolt-nth/i" callee) "jolt-nth-rest/i" callee)]
+        callee (if (= "jolt-nth/i" nop) "jolt-nth-rest/i" nop)]
     (order-args
      (fn [as]
-       (str "(let ((" v " " (first as) ") (" k " " (second as) "))"
-            (if (= :gambit (session/target))
-              (str " (if (and (pvec? " v ") (fixnum? " k ") (fx>=? " k " 0) (fx<? " k " (pvec-cnt " v ")))")
-              ;; the record test and the count open-coded (rt.ss)
-              (str " (if (pvec-in-range/i " v " " k ")"))
-            (if const-idx? " (pvec-nth-const/i " " (pvec-nth-in-range ")
-            v " " k ") "
-            (emit-call tail? callee [v k] tl ich) "))")))))
+       (with-operands node (str "(" v " " (first as) ") (" k " " (second as) ")")
+         (str (if (= :gambit (session/target))
+                (str "(if (and (pvec? " v ") (fixnum? " k ") (fx>=? " k " 0) (fx<? " k " (pvec-cnt " v ")))")
+                ;; the record test and the count open-coded (rt.ss)
+                (str "(if (pvec-in-range/i " v " " k ")"))
+              (if const-idx? " (pvec-nth-const/i " " (pvec-nth-in-range ")
+              v " " k ") "
+              (emit-call tail? callee [v k] tl ich) ")"))))))
 
 ;; The calls that get a per-site cache of their own (instance?, a deftype's own
 ;; field, class-for, a protocol fn's dispatch), or nil for any other call.
@@ -975,9 +975,10 @@
       ;; the names are constants, so only the receiver and the method's own
       ;; arguments are operands
       (protocol-shim-call? (:fnode c) arg-nodes)
-      (emit-pic-call {:proto (:val (first arg-nodes)) :method (:val (second arg-nodes))}
+      (emit-pic-call (assoc (:node c) :proto (:val (first arg-nodes)) :method (:val (second arg-nodes)))
                      tail?
-                     (fn [build] (ordered-call (vec (drop 2 arg-nodes)) (vec (drop 2 (:args c))) build))))))
+                     (fn [build]
+                       (ordered-call (:node c) (vec (drop 2 arg-nodes)) (vec (drop 2 (:args c))) build))))))
 
 ;; The runtime helper a hinted-array access lowers to, by the flag
 ;; jolt.passes.numeric set: [flag helper chez-only?]. Each takes the node's
@@ -1080,7 +1081,7 @@
        ;; would have made. Chez only: the read is the runtime's
        ;; pvec-nth-in-range macro, which code Gambit evaluates cannot see.
        (and (:vec-idx node) (:nop c) (not= :gambit (session/target)))
-       (emit-vec-idx-read (:nop c) (= :const (:op (second arg-nodes))) tail? tl ich order-args)
+       (emit-vec-idx-read c (= :const (:op (second arg-nodes))))
        ;; a call lowered to a Chez primitive or jolt macro applied to its
        ;; operands (direct-op-name)
        (direct-op-name node)
@@ -1092,8 +1093,9 @@
        (:div-boxed node)
        (order-args (fn [[a b]]
          (let [x (fresh-label "_dn$") y (fresh-label "_dd$")]
-           (str "(let* ((" x " " a ") (" y " " b ")) (if (" (unsafe-prefix) "fl= " y " 0.0) (jolt-div2 "
-                x " " y ") (" (unsafe-prefix) "fl/ " x " " y ")))"))))
+           (with-operands node (str "(" x " " a ") (" y " " b ")")
+             (str "(if (" (unsafe-prefix) "fl= " y " 0.0) (jolt-div2 " x " " y ")"
+                  " (" (unsafe-prefix) "fl/ " x " " y "))")))))
        (:num-kind node) (emit-numeric (:num-kind node) (:name (:fnode c)) (:args c) order-args)
        ;; a (/ ...) with a primitive double or float operand (jolt.passes.numeric
        ;; :div-prim, one flag per step): a primitive step divides as IEEE does, the
@@ -1130,7 +1132,7 @@
         :ich (node-inline-chain node)
         :nop (native-op fnode (count args))
         :kind (ifn-kind fnode (count args))
-        :order-args (fn [build] (ordered-call arg-nodes args build))}))))))
+        :order-args (fn [build] (ordered-call node arg-nodes args build))}))))))
 
 ;; try/catch/finally emission and lexical sentinel-throw lowering live in
 ;; jolt.backend-scheme.sentinel.
@@ -1173,12 +1175,6 @@
      :else false)))
 
 
-;; A (register-inline-method type-name proto method fn) / register-method call whose
-;; fn arg is a single-arity impl literal. Returns [type-name proto method fn-node] or
-;; nil — the seed of a contagion-specialized clone.
-(defn- register-impl-invoke [node]
-  (impls/register-impl-invoke? node))
-
 ;; Emit a contagion-specialized clone of an impl alongside its registration, when the
 ;; impl body has a :num field beside a proven :double operand. Re-specializes on the
 ;; emit (run-passes'd) IR — eligibility is deterministic, so it agrees with whatever
@@ -1187,26 +1183,21 @@
 ;; so the clone and impl land under the same tag the devirt site's :devirt-type names.
 (defn- emit-impl-clone [node]
   (when-some [u @jolt.op-registry/current-unit-box]
-   (when-some [[type-name proto method fc] (register-impl-invoke node)]
+   (when-some [[type-name proto method fc] (impls/register-impl-invoke? node)]
     (let [ars (:arities fc)]
       (when (= 1 (count ars))
         (let [res (types/contagion-specialize-arity u (first ars) type-name)]
           (when (nth res 1)
-            (let [spar (nth res 0)
-                  sym (fresh-label "_jcf$")
+            (let [spar (nth res 0) sym (fresh-label "_jcf$")
                   clone (emit (numeric/annotate {:op :fn :arities [spar]}))]
               (str "(define " sym " " clone ") (register-clone* "
-                   (chez-str-lit type-name) " " (chez-str-lit proto) " "
-                   (chez-str-lit method) " " sym ")")))))))))
+                   (chez-str-lit type-name) " " (chez-str-lit proto) " " (chez-str-lit method) " " sym ")")))))))))
 
 ;; Wrap emit-invoke so an eligible impl registration also emits its contagion clone as
 ;; a sibling. The non-eligible path is byte-identical to before (no clone emitted).
 (defn- emit-invoke-maybe-clone [node]
-  (let [base (emit-invoke node)]
-    (with-site node
-      (if-some [c (emit-impl-clone node)]
-        (str "(begin " c " " base ")")
-        base))))
+  (let [base (with-site node (emit-invoke node))]
+    (if-some [c (emit-impl-clone node)] (str "(begin " c " " base ")") base)))
 
 ;; A def: the var, its init, and the linked or cached forms it takes.
 (defn- emit-def-node [node]
@@ -1324,7 +1315,7 @@
                                (node-inline-chain node))
             call (host-call-emit emit (assoc node :sited-target (or tt t) :sited-args as))]
         (if (seq binds)
-          (str "(let* (" binds ") (jolt-site! " site ") " call ")")
+          (with-operands node binds (str "(jolt-site! " site ") " call))
           (str "(begin (jolt-site! " site ") " call ")")))
       ;; A method a library type implements runs jolt code, so a
       ;; non-tail call restores the slot like any other
@@ -1454,10 +1445,10 @@
                 ;; Args bound in source order when ordering is observable:
                 ;; (UUID. (.getLong in) (.getLong in)) must read the high half
                 ;; first, as on the JVM.
-                (ordered-call arg-nodes (mapv emit arg-nodes)
+                (ordered-call node arg-nodes (mapv emit arg-nodes)
                  (fn [args]
-                (if (and s (= (count (get s :fields)) (count arg-nodes)) (<= (count arg-nodes) 6))
-                  (emit-record-ctor s arg-nodes args)
+                (if (and s (= (count (get s :fields)) (count arg-nodes)))
+                  (emit-record-ctor node s arg-nodes args)
                   (let [tail (if (empty? args) "" (str " " (str/join " " args)))]
                     ;; a per-site cache of the resolved ctor on Chez, in a pool
                     ;; (host-static.ss host-new-site-ctor/i). The marker sits
@@ -1507,7 +1498,7 @@
 (defn- emit-map-literal [node]
   (let [kvs (mapcat (fn [p] [(nth p 0) (nth p 1)]) (:pairs node))]
     (if (unique-keyword-key-literal? node)
-      (ordered-call kvs (mapv emit kvs)
+      (ordered-call node kvs (mapv emit kvs)
         (fn [strs] (str "(amap-slots->pmap (vector " (str/join " " strs) "))")))
       (emit-ordered (if (ir/distinct-const-keys? (map first (:pairs node)))
                       "jolt-hash-map"
@@ -1664,7 +1655,7 @@
      ;; stomp the slot). The host raising from inside that call — string-append
      ;; on nil — is then reported at this fn and line, TCO having erased the
      ;; frame. Untraced and non-tail emission is byte-identical to before.
-     :host-call (emit-host-call-node node)
+     :host-call (with-site node (emit-host-call-node node))
     (:let :let-values :loop :recur) (emit-binding-form node)
     (:ffi-layout :ffi-fn :ffi-callable :native-region) (emit-ffi-node emit node)
     :fn (emit-fn emit node)

@@ -192,10 +192,12 @@
 ;; lowering rule beats two).
 (let ((e (emitf "u" "(fn* ([^double a ^double b ^double c] (+ a b c)))")))
   (ok "3-arg double + folds into nested binary fl+" (has? e "(#3%fl+ (#3%fl+ ")))
-;; the unchecked ops are 2-arg PROCEDURES, so an unfolded call was an arity error
-;; at run time rather than a syntax error at compile time.
+;; unchecked-add is strictly 2-arg (jolt-985, matching JVM Clojure): a 3-arg call
+;; must NOT fold into nested jolt-uncadd2, whereas nested 2-arg calls specialize.
 (let ((e (emitf "u" "(fn* ([^long a ^long b ^long c] (unchecked-add a b c)))")))
-  (ok "3-arg unchecked-add folds into nested jolt-uncadd2" (has? e "(jolt-uncadd2 (jolt-uncadd2 ")))
+  (ok "3-arg unchecked-add does not fold into nested jolt-uncadd2" (not (has? e "(jolt-uncadd2 (jolt-uncadd2 "))))
+(let ((e (emitf "u" "(fn* ([^long a ^long b ^long c] (unchecked-add (unchecked-add a b) c)))")))
+  (ok "nested 2-arg unchecked-add emits nested jolt-uncadd2" (has? e "(jolt-uncadd2 (jolt-uncadd2 ")))
 ;; comparisons keep their own expansion: (< a b c) is (and (< a b) (< b c)), which
 ;; is a chain over the ORIGINAL operands, not a fold over the previous result.
 (let ((e (emitf "u" "(fn* ([^long a ^long b ^long c] (< a b c)))")))
@@ -313,9 +315,12 @@
 (ok "n-ary long + overflow-checks each step, not just the result"
     (eq? (ev "(try ((fn* ([^long a ^long b ^long c] (+ a b c))) 9223372036854775807 1 -1) (catch ArithmeticException e :overflow))")
          (keyword #f "overflow")))
-(ok "3-arg unchecked-add runtime wraps at each step (no throw)"
+(ok "3-arg unchecked-add throws ArityException"
+    (eq? (ev "(try ((fn* ([^long a ^long b ^long c] (unchecked-add a b c))) 9223372036854775807 1 1) (catch clojure.lang.ArityException _ :arity))")
+         (keyword #f "arity")))
+(ok "nested 2-arg unchecked-add runtime wraps at each step (no throw)"
     (= -9223372036854775807
-       (jnum->exact (ev "((fn* ([^long a ^long b ^long c] (unchecked-add a b c))) 9223372036854775807 1 1)"))))
+       (jnum->exact (ev "((fn* ([^long a ^long b ^long c] (unchecked-add (unchecked-add a b) c))) 9223372036854775807 1 1)"))))
 ;; the site this regressed on: a three-term long hash mix.
 (ok "three-term long hash mix runtime"
     (= 902766131
@@ -424,6 +429,19 @@
 (jolt-compile-eval "(def stale-acc (fn* ([] (loop [acc 0.0 i 0] (if (< i 2) (recur (+ acc (stale-d)) (inc i)) acc)))))" "u")
 (jolt-compile-eval "(def stale-let (fn* ([] (let [x (stale-d)] (* x x)))))" "u")
 (ok "^double call site before redefinition" (eqv? 1.5 (ev "(stale-user)")))
+;; ...wherever the call stands in what the op takes
+(define stale-shapes
+  '(("a loop's exit" . "(loop [i 0] (if (< i 2) (recur (inc i)) (stale-d)))")
+    ("a try's body" . "(try (stale-d) (finally nil))")
+    ("a catch" . "(try (throw (ex-info \"x\" {})) (catch Exception _ (stale-d)))")
+    ("an if beside a throw" . "(if (identity true) (stale-d) (throw (ex-info \"x\" {})))")
+    ("a case arm" . "(case (identity 1) 1 (stale-d))")
+    ("a loop var" . "(loop [x 0.5 i 0] (if (< i 2) (recur (stale-d) (inc i)) x))")))
+(define stale-fns
+  (map (lambda (s) (cons (car s) (ev (string-append "(fn* ([] (+ 0.5 " (cdr s) ")))")))) stale-shapes))
+(for-each (lambda (s) (ok (string-append "^double call before redefinition, in " (car s))
+                          (eqv? 1.5 ((cdr s)))))
+          stale-fns)
 (jolt-compile-eval "(def stale-d (fn* ([] \"x\")))" "u")
 (define (raises-cce? call)
   (jolt= (keyword #f "cce")
@@ -432,9 +450,15 @@
 (ok "stale ^double site raises on a string" (raises-cce? "(stale-user)"))
 (ok "stale ^double accumulator raises on a string" (raises-cce? "(stale-acc)"))
 (ok "stale ^double let-bound operand raises on a string" (raises-cce? "(stale-let)"))
+(jolt-compile-eval "(def raises-cce? (fn* ([f] (try (f) false (catch ClassCastException _ true)))))" "u")
+(for-each (lambda (s) (ok (string-append "stale ^double call raises on a string, in " (car s))
+                          (eq? #t ((ev "raises-cce?") (cdr s)))))
+          stale-fns)
 (jolt-compile-eval "(def stale-d (fn* ([] 2)))" "u")
 (ok "stale ^double site widens a long" (eqv? 2.5 (ev "(stale-user)")))
 (ok "stale ^double let-bound operand widens a long" (eqv? 4.0 (ev "(stale-let)")))
+(for-each (lambda (s) (ok (string-append "stale ^double call widens a long, in " (car s)) (eqv? 2.5 ((cdr s)))))
+          stale-fns)
 
 ;; --- Part 1 (jolt-30q9): (double x)/(long x)/(int x)/(float x) casts ---
 ;; A non-shadowed clojure.core cast becomes a :coerce node carrying the checked
@@ -674,6 +698,49 @@
 (ok "a rebound double? var does not reach the guarded fl ops"
     (jolt= (ev "(with-redefs [double? (fn [_] true)] ((fn [x] (if (double? x) (* x x) :no)) \"s\"))")
            (keyword #f "no")))
+;; ...whatever the test or the local is called there (jolt.passes.outcomes)
+(for-each (lambda (src) (ok (string-append "a flonum under its test: " src) (has? (emitf "u" src) "(#3%fl* ")))
+  '("(fn* ([x] (if (instance? Double x) (* x x) 0.0)))"
+    "(fn* ([x] (let [d? (double? x)] (if d? (* x x) 0.0))))"
+    "(fn* ([x y] (let [d? (and y (double? x))] (when d? (* x x)))))"
+    "(fn* ([x] (let [y x] (if (double? y) (* x x) 0.0))))"
+    "(fn* ([x] (let [y x] (if (double? x) (* y y) 0.0))))"
+    "(fn* ([x y] (if (or (not (double? x)) y) 0.0 (* x x))))"
+    "(fn* ([x] (condp instance? x Double (* x x) 0.0)))"
+    "(fn* ([x] (let [d? (double? x)] (fn* ([] (if d? (* x x) 0.0))))))"))
+(for-each (lambda (src) (ok (string-append "no flonum for certain: " src) (has? (emitf "u" src) "(jolt-n* ")))
+  '("(fn* ([x] (if (instance? Number x) (* x x) 0.0)))"
+    "(fn* ([x] (if (instance? Float x) (* x x) 0.0)))"
+    "(fn* ([x] (if (= x 1.5) (* x x) 0.0)))"
+    "(fn* ([x y] (let [d? (double? x) x y] (if d? (* x x) 0.0))))"
+    "(fn* ([x y] (let [d? (double? x) d? y] (if d? (* x x) 0.0))))"
+    "(fn* ([x y] (let [z x x y] (if (double? z) (* x x) 0.0))))"
+    "(fn* ([x] (let [d? (double? x)] (fn* ([x] (if d? (* x x) 0.0))))))"
+    "(fn* ([x] (let [d? (double? x)] (fn* ([d?] (if d? (* x x) 0.0))))))"
+    "(fn* ([x] (let [d? (double? x)] (fn* ([& x] (if d? (* x x) 0.0))))))"
+    "(fn* ([x] (let [d? (double? x)] (fn* x ([] (if d? (* x x) 0.0))))))"
+    "(fn* ([x y] (let [d? (double? x)] (loop [x (first y)] (if d? (* x x) (recur 1))))))"
+    "(fn* ([x f] (let [d? (double? x)] (try (f) (catch Exception x (if d? (* x x) 0.0))))))"
+    "(fn* ([x] (let [d? (double? x)] (letfn [(x [] 1)] (if d? (* x x) 0.0)))))"
+    ;; a rerun of the body reads x nil
+    "(fn* ([x] (let [d? (double? x)] (lazy-seq (if d? (cons (* x x) nil) nil)))))"))
+(ok "nor does a rebound identical? condp tests with"
+    (jolt= (ev "(with-redefs [identical? (fn [_ _] true)] ((fn [x] (condp identical? x 1.5 (* x x) :no)) \"s\"))")
+           (keyword #f "no")))
+;; Two tests can say it together. An fl op takes what it is handed without a look, so
+;; it goes by native ops only, which with-redefs does not reach; number? is no such op.
+(ok "two native tests make a flonum together"
+    (has? (emitf "u" "(fn* ([x] (if (and (or (double? x) (nil? x)) (pos? x)) (* x x) 0.0)))") "(#3%fl* x x)"))
+(for-each (lambda (src) (ok (string-append "a fn that can be rebound says nothing: " src) (has? (emitf "u" src) "(jolt-n* ")))
+  '("(fn* ([x] (if (and (or (double? x) (string? x)) (number? x)) (* x x) 0.0)))"
+    "(fn* ([x] (if (and (or (double? x) (nil? x)) (not (coll? x)) (number? x)) (* x x) 0.0)))"
+    "(fn* ([x] (let [n? (number? x)] (if (and (or (double? x) (nil? x)) n?) (* x x) 0.0))))"))
+(ok "a rebound number? does not hand a string to an fl op"
+    (jolt= (ev "(with-redefs [number? (fn [_] true)]
+                  (try ((fn [x] (if (and (or (double? x) (string? x)) (number? x)) (* x 2.0) :no)) \"abcdefgh\")
+                       (catch ClassCastException _ :cast)))")
+           (keyword #f "cast")))
+
 
 ;; --- ^double let/loop hints (jolt-3h7.3). The JVM does not convert a hinted
 ;; local's value, but each primitive arithmetic use unboxes it (RT.doubleCast), so
@@ -708,6 +775,48 @@
 (ok "over a flonum, the answer is unchanged" (jolt= ((hinted "(+ (* x x) x)") (ev "[1.5]")) 3.75))
 (ok "a hinted loop local (JVM: 16.0)"
     (jolt= ((ev "(fn* ([y] (loop [^double x (first y) i 0] (if (< i 2) (recur (* x x) (inc i)) x))))") (ev "[2]")) 16.0))
+
+;; --- kinds through code that does not answer, loops, tries and cases ---
+;; A throw and a recur have no value, so what stands beside one keeps its kind, and a
+;; loop or a try answers what its body does.
+(define (all-fl? src)
+  (let ((e (emitf "u" src)))
+    (and (has? e "(#3%fl") (not (has? e "(jolt-n*")) (not (has? e "(jolt-n+")))))
+(define-syntax fl-row
+  (syntax-rules () ((_ name src) (ok name (all-fl? src)))))
+(fl-row "a throw arm leaves the kind of the other"
+        "(fn* ([^double x c] (* (if c x (throw (ex-info \"x\" {}))) 2.0)))")
+(fl-row "...through a let"
+        "(fn* ([^double x c] (let [a (if c x (throw (ex-info \"x\" {})))] (* a a))))")
+(fl-row "a loop answers what its exits do"
+        "(fn* ([^double x ^long n] (* 2.0 (loop [a x i 0] (if (< i n) (recur (* a 1.5) (inc i)) a)))))")
+(fl-row "a loop inside a loop feeds the outer var"
+        "(fn* ([^long n] (loop [a 0.0 i 0] (if (< i n) (recur (loop [b a j 0] (if (< j n) (recur (+ b 1.5) (inc j)) b)) (inc i)) a))))")
+(fl-row "a try answers its body or its catch"
+        "(fn* ([^double x] (* 2.0 (try (* x x) (catch Exception e 1.5)))))")
+(fl-row "a case with no default"
+        "(fn* ([k ^double x] (* 2.0 (case k :a x :b 1.5))))")
+(fl-row "a case with an arm that throws"
+        "(fn* ([k ^double x] (* 2.0 (case k :a x :b (throw (ex-info \"x\" {})) 1.5))))")
+(fl-row "a case through a table"
+        "(fn* ([k ^double x] (* 2.0 (case k \"a\" x \"b\" 1.5 \"c\" x \"d\" x \"e\" x \"f\" x \"g\" x \"h\" x \"i\" x \"j\" x))))")
+(let ((e (emitf "u" "(fn* ([^long m] (loop [i 0 n 0] (if (< i m) (recur (inc i) (if (= i 5) 0 (inc n))) n))))")))
+  (ok "a counter reset by a literal stays a long" (not (has? e "(jolt-n"))))
+(let ((e (emitf "u" "(fn* ([^long m] (loop [i 0 s 0] (if (< i m) (recur (inc i) (loop [j 0 t s] (if (< j m) (recur (inc j) (+ t j)) t))) s))))")))
+  (ok "a sum through a loop in a loop stays a long" (not (has? e "(jolt-n"))))
+;; ...and what is not one kind has none
+(ok "a loop with two kinds of exit has no kind"
+    (has? (emitf "u" "(fn* ([^double x y ^long n] (* 2.0 (loop [i 0] (if (< i n) (recur (inc i)) (if (= i 3) x y))))))") "(jolt-n*"))
+(ok "a catch of another kind leaves a try none"
+    (has? (emitf "u" "(fn* ([^double x y] (* 2.0 (try (* x x) (catch Exception e y)))))") "(jolt-n*"))
+(ok "a literal beside a throw stays an integer that promotes"
+    (jolt= (ev "(let [n (if (identity true) 2 (throw (ex-info \"x\" {})))] (* n 9223372036854775807))") (ev "18446744073709551614N")))
+(ok "a recur in a fn inside a loop is not the loop's"
+    (jolt= (ev "(loop [a 1.5 i 0] (if (< i 2) (recur (* a 2.0) (inc i)) [a ((fn [b j] (if (< j 2) (recur (str b) (inc j)) b)) a 0)]))")
+           (ev "[6.0 \"6.0\"]")))
+(ok "a catch's name hides the local of that name"
+    (jolt= (ev "(let [e 1.5] (try (throw (ex-info \"x\" {})) (catch Exception e (try (* e 2.0) (catch ClassCastException _ :cce)))))")
+           (keyword #f "cce")))
 
 (printf "~a/~a passed~n" (- total fails) total)
 (exit (if (zero? fails) 0 1))

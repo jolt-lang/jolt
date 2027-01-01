@@ -13,7 +13,7 @@
 (define analyze              (var-deref "jolt.analyzer" "analyze"))
 (define set-record-shapes!   (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
-(define wp-infer!            (var-deref "jolt.passes.types" "wp-infer!"))
+(define wp-infer!            (var-deref "jolt.passes.types.whole" "wp-infer!"))
 (define param-num-seeds-for  (var-deref "jolt.passes.types" "param-num-seeds-for"))
 (define inject-wp-nhints     (var-deref "jolt.passes" "inject-wp-nhints"))
 (define annotate             (var-deref "jolt.passes.numeric" "annotate"))
@@ -101,14 +101,19 @@
 ;; --- calls by name (jolt#2365) ---------------------------------------------------
 ;; A literal name escapes the fns it can name; a name built at run time, code run
 ;; from data, or the fn as a value seeds nothing; a call in a def nothing reaches
-;; counts for neither. -main escapes from every program, so BY-NAME leaves it out.
+;; counts for neither. BY-NAME answers which of the program's fns escape, but for -main,
+;; which does from every program.
 (define (by-name main-src . more)
   (let ((nodes (append (list (anode "(def hot (fn [x] (* x x)))")
                              (anode "(def cool (fn [x] (* x 2)))")
                              (anode main-src))
                        (map anode more))))
     (let-values (((open escapes) (dce-wp-by-name nodes '() '() "user/-main")))
-      (list (and open #t) (list-sort string<? (filter (lambda (e) (not (string=? e "user/-main"))) escapes))))))
+      (list (and open #t)
+            (list-sort string<?
+              (filter (lambda (e) (and (member e (fold-left dce-def-keys '() nodes))
+                                       (not (string=? e "user/-main"))))
+                      escapes))))))
 (gate-check "by-name: a name built at run time opens the program"
             (by-name "(def -main (fn [] ((resolve (symbol \"user\" \"hot\")) 3)))") '(#t ()))
 (gate-check "by-name: a literal qualified name escapes that fn"
@@ -131,6 +136,14 @@
             (list (by-name "(def -main (fn [s] (clojure.lang.Var/find s)))")
                   (by-name "(def -main (fn [] (clojure.lang.Var/find 'user/hot)))"))
             '((#t ()) (#f ("user/hot"))))
+(gate-check "by-name: a literal name escapes a library's fns too"
+            (map (lambda (src)
+                   (let-values (((open escapes) (dce-wp-by-name (list (anode src)) '() '() "user/-main")))
+                     (list-sort string<? escapes)))
+                 '("(def -main (fn [] (resolve 'clojure.core/slurp)))"
+                   "(def -main (fn [] (resolve 'upper-case)))"
+                   "(def -main (fn [] (slurp (clojure.string/upper-case \"f\"))))"))
+            '(("clojure.core/slurp" "user/-main") ("clojure.string/upper-case" "user/-main") ("user/-main")))
 (gate-check "by-name: .findInternedVar is ns-resolve"
             (list (by-name "(def -main (fn [n s] (.findInternedVar n s)))")
                   (by-name "(def -main (fn [n] (.findInternedVar n 'hot)))"))
@@ -163,10 +176,11 @@
 (gate-check "by-name: a def inside a do is one too"
             (by-name "(def -main (fn [] ((resolve 'inner) 3)))" "(do (def inner (fn [x] x)))")
             '(#f ("user/inner")))
-;; A def only a literal name reaches runs, so its own calls count.
+;; A def only a literal name reaches runs, so its own calls count; its literal-name
+;; escape stays in escapes even when the program opens, so bld-held-marker holds it.
 (gate-check "by-name: a computed resolve in a fn reached by name opens the program"
             (by-name "(def -main (fn [] ((resolve 'go) \"hot\")))"
-                     "(def go (fn [s] ((resolve (symbol s)) 3)))") '(#t ()))
+                     "(def go (fn [s] ((resolve (symbol s)) 3)))") '(#t ("user/go")))
 (gate-check "by-name: a literal one in it escapes what it names"
             (by-name "(def -main (fn [] ((resolve 'go))))"
                      "(def go (fn [] ((resolve 'hot) 3)))") '(#f ("user/go" "user/hot")))
