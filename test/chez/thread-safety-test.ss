@@ -895,6 +895,27 @@
     (cons got (length params))))
 (ok "15. a bare fork-thread holds none of its creator's values"
     (and (eqv? 0 (car ts15-marked)) (fx>? (cdr ts15-marked) 50)))
+;; ...nor the box of a fresh cell (sa-make-fresh-cell), where a write by one
+;; thread would be seen by the other. All four write before any of them reads again.
+(define ts15-cells
+  (let ((p (sa-make-fresh-cell 'start)) (mu (make-mutex)) (cv (make-condition))
+        (written 0) (got '()))
+    (define (wait-for done?)
+      (let wait () (unless (done?) (condition-wait cv mu) (wait))))
+    (p 'creator)
+    (do ((i 0 (fx+ i 1))) ((fx=? i 4))
+      (fork-thread
+        (lambda ()
+          (let ((before (p)))
+            (p i)
+            (with-mutex mu
+              (set! written (fx+ written 1)) (condition-broadcast cv)
+              (wait-for (lambda () (fx=? written 4)))
+              (set! got (cons (cons before (eqv? i (p))) got)) (condition-broadcast cv))))))
+    (with-mutex mu (wait-for (lambda () (fx=? (length got) 4))))
+    (cons (p) got)))
+(ok "15. the box of a fresh cell is the thread's own"
+    (equal? ts15-cells '(creator (start . #t) (start . #t) (start . #t) (start . #t))))
 
 ;; --- 16. collection metadata under concurrent with-meta / carry ---------------
 ;; A collection's meta lives in a slot of its own record (natives-meta.ss):

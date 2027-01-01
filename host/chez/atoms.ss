@@ -295,17 +295,21 @@
 (define (iref-any?) (not (eqv? 0 (unbox iref-writes))))
 ;; call with iref-tbl-mu HELD — the read-modify-write is not atomic on its own.
 (define (iref-tbl-bump!) (set-box! iref-writes (fx+ 1 (unbox iref-writes))))
+;; The same for the validators alone: `binding` asks for one on every push, and a
+;; program that only watches a ref should not pay the lock there. HELD too.
+(define iref-validated (box #f))
+(define (iref-validators-bump!) (set-box! iref-validated #t) (iref-tbl-bump!))
 (define (iref-watches-of r)
   (if (iref-any?) (jolt-with-mutex iref-tbl-mu (hashtable-ref iref-watch-tbl r '())) '()))
 (define (iref-validator-of r)
-  (if (iref-any?)
+  (if (unbox iref-validated)
       (jolt-with-mutex iref-tbl-mu (hashtable-ref iref-validator-tbl r jolt-nil))
       jolt-nil))
 (define (iref-notify r old new)
   (for-each (lambda (kv) (jolt-invoke4 (cdr kv) (car kv) r old new))
             (reverse (iref-watches-of r))))
 (define (iref-validate r v)
-  (jolt-validate-with (iref-validator-of r) v))
+  (when (unbox iref-validated) (jolt-validate-with (iref-validator-of r) v)))
 
 ;; add-watch interns (key . fn) (replacing any existing key, keeping order);
 ;; remove-watch drops it; both return the reference. set-validator! installs a
@@ -371,7 +375,7 @@
       ((iref? a)
        (jolt-validate-with vf (jolt-deref a))
        (jolt-with-mutex iref-tbl-mu
-         (iref-tbl-bump!)
+         (iref-validators-bump!)
          (hashtable-set! iref-validator-tbl a vf)))
       (else (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IRef" "setValidator" 2) a f)))
     jolt-nil))

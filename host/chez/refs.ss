@@ -465,7 +465,7 @@
          (jolt-validate-with validator v)
          (unless (jolt-nil? validator)
            (jolt-with-mutex iref-tbl-mu
-             (iref-tbl-bump!)
+             (iref-validators-bump!)
              (hashtable-set! iref-validator-tbl r validator)))
          (when (and m (not (jolt-nil? m)))
            (unless (jolt-map? m)

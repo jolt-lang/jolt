@@ -927,6 +927,28 @@
 
 ;; In a fn of its own: try-deep's reading depends on how much stack -main's frame
 ;; takes above it (1.74 -> 2.95 on x86 CI with these rows written there).
+(defn- judge-bindings! []
+  ;; A `binding` of one var pushes a frame and pops it: two stores into a box of the
+  ;; thread's own. As writes of a thread parameter each took Chez's tc mutex.
+  (judge! "binding-push"
+          #(dotimes [i 200000] (try (vector i) (finally (vector i))))
+          #(dotimes [i 200000] (binding [*gate-top* i] nil))
+          ;; 1.6 after, 3.8 to 5.9 before
+          2.7)
+  ;; A program's entry binds sixteen vars or so, and bound-fn* keeps them as a map.
+  ;; Hashing each of them was nine tenths of it.
+  (let [kvs (into [] (mapcat (fn [i] [(keyword (str "k" i)) i])) (range 16))]
+    (judge! "bound-fn"
+            #(dotimes [_ 20000] (apply array-map kvs))
+            #(dotimes [_ 20000] (bound-fn* identity))
+            ;; 2.6 after, 25 before
+            6.0))
+  ;; @ of a ref asks whether a transaction runs and reads a field. It is the same call as
+  ;; @ of an atom, and went through the questions for every other reference first.
+  (let [reads (fn [x] #(dotimes [_ 400000] (deref x)))]
+    ;; 2.9 after, 6.1 to 7.1 before
+    (judge! "ref-deref" (reads (atom 1)) (reads (ref 1)) 4.3)))
+
 (defn- judge-library-steps! []
   ;; The rest of what reading a CSV, writing JSON with a value-fn and a
   ;; core.match backtrack do per character, per entry and per level.
@@ -1578,6 +1600,7 @@
   (judge-number-steps!)
   (judge-java-equality!)
   (judge-java-calls!)
+  (judge-bindings!)
 
   (judge! "aget-untyped"
           #(dotimes [_ 2000] (gate-scan-hinted gate-scan-bytes))
