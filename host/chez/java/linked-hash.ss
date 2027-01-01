@@ -89,13 +89,11 @@
 (define (lh-nodes c rev?)
   (let loop ((n (if rev? (lh-head c) (lh-tail c))) (acc '()))
     (if n (loop (if rev? (n-next n) (n-prev n)) (cons n acc)) acc)))
-;; what OF answers of each, as a walk (jutil-colls.ss walk-on). A run or less is listed
-;; at once.
+;; what OF answers of each, as a walk (jutil-colls.ss walk-on)
 (define (lh-nodes-walk c rev? of)
-  (cond ((fx<=? (hashtable-size (lh-tbl c)) walk-run)
-         (let ((ns (lh-nodes c rev?))) (if (eq? of jutil-identity) ns (map-flat of ns))))
-        (rev? (walk-nodes of n-prev (lh-tail c)))
-        (else (walk-nodes of n-next (lh-head c)))))
+  (cond (rev? (walk-nodes (n (lh-tail c)) (of n) (vector-ref n 2) (vector-ref n 3)))
+        ((eq? of jutil-identity) (walk-nodes (n (lh-head c)) n (vector-ref n 3) (vector-ref n 2)))
+        (else (walk-nodes (n (lh-head c)) (of n) (vector-ref n 3) (vector-ref n 2)))))
 
 ;; a NEW key at the tail (or the head), then the eviction question
 (define (lh-insert! c owner k v first?)
@@ -359,7 +357,6 @@
 
 ;; ---- the set ------------------------------------------------------------------------
 ;; A LinkedHashSet is a chain whose values are unused; its reversed() a view
-(define (lhs? x) (and (jhost? x) (string=? (jhost-tag x) "linkedhashset")))
 (define (make-lhs) (make-jhost "linkedhashset" (lh-new #f)))
 (define (lhs-add! c x) (if (lh-node c x) #f (begin (lh-insert! c #f x #t #f) #t)))
 (define (make-lhs-of elems)
@@ -382,8 +379,9 @@
                   (throw-jvm 'IllegalArgumentException
                              (string-append "Negative number of elements: " (jolt-str-piece n))))
                 (make-lhs)))))
-(define (lhs-chain-of s) (if (lhs? s) (jhost-state s) (jhost-state (jhost-state s))))
-(define (lhs-rev? s) (not (lhs? s)))
+;; the chain is the set's state, and the set its reversed view's
+(define (lhs-chain-of s) (let ((st (jhost-state s))) (if (jhost? st) (jhost-state st) st)))
+(define (lhs-rev? s) (jhost? (jhost-state s)))
 (define (lhs-elems s) (map n-key (lh-nodes (lhs-chain-of s) (lhs-rev? s))))
 (define (lhs-end s first?)   ; the node at the set's own first (or last) end
   (let ((c (lhs-chain-of s)))

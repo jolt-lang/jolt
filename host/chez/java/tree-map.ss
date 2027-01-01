@@ -143,10 +143,18 @@
 ;; the tree calls it directly. Reads and writes go to the tree through
 ;; host-table.ss's sc-ref / sc-put / sc-remove / sc-nav / sc-walk.
 (define (tm-make-root cmp-obj)
-  (let* ((cmpf (if (jolt-nil? cmp-obj) tm-natural-compare (tm-comparator->cmpf cmp-obj)))
-         (proto (jolt-invoke (var-deref "clojure.core" "sorted-map-by") cmpf)))
+  (let ((cmpf (if (jolt-nil? cmp-obj) tm-natural-compare (tm-comparator->cmpf cmp-obj)))
+        (proto (tm-proto)))
     (vector (make-scoll* #f #f (scoll-kind proto) (scoll-tag proto) jolt-nil 0 cmpf cmpf (scoll-ops proto))
             cmp-obj cmpf 0)))
+;; A sorted map, for the kind, tag and operations every sorted map has; made by the
+;; first TreeMap, when clojure.core is there.
+(define tm-proto-map #f)
+(define (tm-proto)
+  (or tm-proto-map
+      (let ((m (jolt-invoke (var-deref "clojure.core" "sorted-map-by") tm-natural-compare)))
+        (set! tm-proto-map m)
+        m)))
 (define (tmr-sm r) (vector-ref r 0))
 (define (tmr-sm! r sm)
   (when (tmr-concurrent? r) (tm-publish-fence))
@@ -396,8 +404,7 @@
 ;; objects to the runtime through jutil-colls.ss — key / val / nth, map-entry?,
 ;; conj onto a map, k=v toString — and neither is a vector, as on the JVM.
 ;; State: #(root key last-value) and #(key value).
-(define (tm-live-entry v e)
-  (make-jhost "treemap-entry" (vector (v-root v) (e-key e) (e-val e))))
+(define (tm-live-entry v k x) (make-jhost "treemap-entry" (vector (v-root v) k x)))
 (define (tm-live-entry-value self)
   (let* ((st (jhost-state self))
          (x (sc-call (tmr-sm (vector-ref st 0)) kw-op-get (vector-ref st 1) tm-absent)))
@@ -421,7 +428,7 @@
   (lambda (self) (cons (vector-ref (jhost-state self) 0) (vector-ref (jhost-state self) 1))))
 (register-host-methods! "immutable-entry"
   (list (cons "setValue" (lambda (self x) (throw-jvm 'UnsupportedOperationException jolt-nil)))))
-(define (v-live-entries v) (map (lambda (e) (tm-live-entry v e)) (v-entries v)))
+(define (v-live-entries v) (map (lambda (e) (tm-live-entry v (e-key e) (e-val e))) (v-entries v)))
 
 ;; what a view's iteration yields, by what it is
 (define (tm-elems v)
@@ -434,8 +441,8 @@
   (let ((t (jhost-tag v)))
     (cond ((member t tm-set-tags) (v-walk v (lambda (k x) k)))
           ((member t tm-values-tags)
-           (let ((live (tm-live-value (v-root v)))) (v-walk v (lambda (k x) (live k x)))))
-          (else (v-walk v (lambda (k x) (tm-live-entry v (make-map-entry k x))))))))
+           (v-walk v (tm-live-value (v-root v))))
+          (else (v-walk v (lambda (k x) (tm-live-entry v k x)))))))
 ;; (seq v) chunk by chunk, as RT.seq walks the fail-fast iterator (jutil-ff-seq)
 (define (tm-elems-seq v) (jutil-ff-seq v (tm-walk v)))
 (define (tm-no-such-element) (throw-jvm 'NoSuchElementException jolt-nil))
@@ -715,7 +722,7 @@
                            (unless e (throw-jvm 'IllegalStateException jolt-nil))
                            (unless (tmi-current? self) (jutil-cme!))
                            (let ((r (v-root (tmi-ref self 0))))
-                             (tmr-remove! r (e-key e))
+                             (tmr-remove! r (car e))
                              (tmi-set! self 4 (tmr-expect r)))
                            (tmi-set! self 2 #f)
                            jolt-nil)))
@@ -737,7 +744,7 @@
 ;; map's descending key set — a sub-map — even on the map itself.
 (define (tm-iterator v desc?)
   (let* ((t (jhost-tag v))
-         (es (v-walk (if desc? (v-flip v t) v) make-map-entry))
+         (es (v-walk (if desc? (v-flip v t) v) cons)) ; (key . value) of each
          (kind (cond ((member t tm-set-tags) 'key) ((member t tm-values-tags) 'value) (else 'entry)))
          (sub? (or desc? (v-sub? v)))
          (down? (if desc? (not (v-desc? v)) (v-desc? v)))
@@ -751,10 +758,10 @@
                     (else (if (eq? kind 'key) "treemap-submap-key-iterator"
                               "treemap-submap-entry-iterator")))))
     (make-tm-iterator tag v es (case kind
-                                 ((key) e-key)
+                                 ((key) car)
                                  ((value) (let ((live (tm-live-value (v-root v))))
-                                            (lambda (e) (live (e-key e) (e-val e)))))
-                                 (else (lambda (e) (tm-live-entry v e)))))))
+                                            (lambda (e) (live (car e) (cdr e)))))
+                                 (else (lambda (e) (tm-live-entry v (car e) (cdr e))))))))
 ;; a value iterator hands out the value the map holds when next() is called, as
 ;; the JDK's (which reads the node) does: the walked tree's X while the map still has
 ;; that tree, else the map's for the key K

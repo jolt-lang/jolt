@@ -19,14 +19,14 @@
 
 (define (jxa-add-all! c xs)
   (jxa-non-nil! xs "Collection.add(Object)\" because \"elements")
-  (jolt-checkcast "java.util.Collection" c)
+  (jutil-checkcast "java.util.Collection" c)
   (fold-left (lambda (changed x) (or (jolt-truthy? (jx-call c "add" (list x))) changed)) #f (jx-seq-list xs)))
 (define (jxa-fill! l x)
   (let ((n (jxa-size l)))
     (do ((i 0 (fx+ i 1))) ((fx=? i n) jolt-nil) (jxa-set! l i x))))
 (define (jxa-copy! dest src)
-  (jolt-checkcast "java.util.List" dest)
-  (jolt-checkcast "java.util.List" src)
+  (jutil-checkcast "java.util.List" dest)
+  (jutil-checkcast "java.util.List" src)
   (let ((n (jxa-size src)))
     (when (fx>? n (jxa-size dest)) (throw-jvm 'IndexOutOfBoundsException "Source does not fit in dest"))
     (do ((i 0 (fx+ i 1)) (xs (jx-seq-list src) (cdr xs))) ((fx=? i n) jolt-nil) (jxa-set! dest i (car xs)))))
@@ -60,8 +60,8 @@
 (define (jxa-disjoint a b)
   (define (set-like? c) (or (pset? c) (memq (jutil-coll-kind c) '(set entries))))
   (define (none? walk ask) (not (exists (cd-asker ask) (jx-seq-list walk))))
-  (jolt-checkcast "java.util.Collection" a)
-  (jolt-checkcast "java.util.Collection" b)
+  (jutil-checkcast "java.util.Collection" a)
+  (jutil-checkcast "java.util.Collection" b)
   (jxa-non-nil! a "Collection.size()\" because \"c1")
   (jxa-non-nil! b "Collection.size()\" because \"c2")
   (cond ((set-like? a) (none? b a))
@@ -196,6 +196,7 @@
 (jx-register! "jx-seqset-from-map" 'set jx-set-from-map-keys jx-set-from-map-count
               (vector-ref (hashtable-ref jx-ops-tbl "jx-set-from-map" #f) 3) #f)
 (register-modcount! "jx-seqset-from-map" jx-set-from-map-modcount)
+(register-jutil-walk! "jx-seqset-from-map" jx-set-from-map-walk)
 (register-host-methods! "jx-seqset-from-map"
   (append
     (host-method-entries "jx-set-from-map")
@@ -234,9 +235,9 @@
         (cons "emptyNavigableMap" jx-the-empty-navmap)
         (cons "emptyListIterator" (lambda () jx-the-empty-listiter))
         (cons "emptyEnumeration" (lambda () jx-the-empty-enum))
-        (cons "asLifoQueue" (lambda (d) (jolt-checkcast "java.util.Deque" d) (when (jolt-nil? d) (jx-npe))
+        (cons "asLifoQueue" (lambda (d) (jutil-checkcast "java.util.Deque" d) (when (jolt-nil? d) (jx-npe))
                               (make-jhost "jx-lifo-queue" (vector d))))
         (cons "newSequencedSetFromMap"
               (lambda (m)
-                (jolt-checkcast "java.util.SequencedMap" m)
+                (jutil-checkcast "java.util.SequencedMap" m)
                 (make-jhost "jx-seqset-from-map" (vector (jx-set-from-map-m (jx-new-set-from-map m))))))))

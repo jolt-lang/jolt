@@ -19,7 +19,8 @@
 (define (cd-call self m . args)
   (record-method-dispatch self m (if (null? args) jolt-nil (list->cseq args))))
 (define (cd-truthy? x) (jolt-truthy? x))
-(define (cd-size self) (jnum->exact (cd-call self "size")))
+(define cd-size-site (jolt-host-site-make))
+(define (cd-size self) (jnum->exact (jolt-host-site-call0 cd-size-site self "size")))
 (define (cd-elems c) (seq->list (jolt-seq c)))
 ;; The first true answer of F over the elements of C, or #f. A program's own collection
 ;; hands each one over before its iterator is asked for the next, so a walk that stops,

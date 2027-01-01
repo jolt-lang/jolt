@@ -19,8 +19,9 @@
 ;;     the arm that looks a Map's keys and a Set's members up
 ;;
 ;; It also checks the arms the class and print walks narrow by type (class-arms-for
-;; and print-arms-for, host-static.ss): each answers from the type alone or is
-;; marked live.
+;; and print-arms-for, host-static.ss), and those the seq and count walks keep for a
+;; host object's tag (host-arm-finder): each answers from the type alone or is marked
+;; live.
 ;;
 ;; Loads the full runtime: the real derivations live in java/concurrency.ss.
 ;;   chez --script test/chez/host-registry-test.ss
@@ -122,13 +123,14 @@
             (and c p (not (string=? c p)) (jch-isa? c p)))))
     tags parents))
 
-;; --- the class and print walks ------------------------------------------------
+;; --- the class, print, seq and count walks ------------------------------------
 ;; class-arms-for and print-arms-for keep, for each type, the arms that claimed the
-;; first value of it they were asked about. That is right only when an arm answers
-;; from what the walk is keyed on, a host object's tag or a record's type. An arm
-;; that looks at what the value holds has to be marked live; unmarked, every later
-;; value of the type gets the first one's answer, and a test that asks about one
-;; passes or fails by what ran before it.
+;; first value of it they were asked about, and host-arm-finder the one that claimed
+;; the first host object of a tag. That is right only when an arm answers from what the
+;; walk is keyed on, a host object's tag or a record's type. An arm that looks at what
+;; the value holds has to be marked live (there is no such mark for seq and count);
+;; unmarked, every later value of the type gets the first one's answer, and a test that
+;; asks about one passes or fails by what ran before it.
 ;;
 ;; So each arm is asked, for every tag and every record type, about values that
 ;; differ only in what they hold: everything they hold is X, for each X below and
@@ -190,7 +192,8 @@
 (define (records-of rtd) (map (lambda (x) (record-of rtd x)) contents))
 (define host-object-rtds (map record-rtd (list (make-jhost "x" #f) (make-jstream "x" #f #f))))
 ;; The walks are not keyed on a deftype instance, a reify or a procedure, nor the
-;; class walk on a host table, so there an arm may look inside.
+;; class walk on a host table, nor the seq and count walks on anything but a host
+;; object, so there an arm may look inside.
 (define (extends? r name)
   (and r (or (eq? (record-type-name r) name) (extends? (record-type-parent r) name))))
 (define (unkeyed? r) (or (extends? r 'jrec) (extends? r 'jreify)))
@@ -206,17 +209,17 @@
   (guard (e (#t 'reads))
     (let ((first (and (pred (car values)) #t)))
       (if (for-all (lambda (v) (eq? first (and (pred v) #t))) (cdr values)) first 'reads))))
-(define (check-arms walk arms live tables-keyed?)
+(define (check-arms walk arms live keyed?) ; keyed?: on values of this record type
   (define types
     (append
       (map (lambda (t) (cons t (objects-of t)))
            (list-sort string<? (vector->list (hashtable-keys object-tags))))
       (map (lambda (r) (cons (record-type-name r) (records-of r)))
-           (filter (lambda (r) (not (or (memq r host-object-rtds) (unkeyed? r) (and (table? r) (not tables-keyed?)))))
-                   record-types))))
+           (filter (lambda (r) (and (keyed? r) (not (memq r host-object-rtds)) (not (unkeyed? r)))) record-types))))
   (define others
     (append unkeyed-samples
-            (map (lambda (r) (record-of r #f)) (filter (lambda (r) (or (unkeyed? r) (table? r))) record-types))))
+            (map (lambda (r) (record-of r #f))
+                 (filter (lambda (r) (or (unkeyed? r) (table? r) (not (keyed? r)))) record-types))))
   (for-each
     (lambda (arm)
       (let ((pred (car arm)))
@@ -230,10 +233,29 @@
     arms))
 (ok "walks: the scan found the runtime's tags and record types"
     (and (fx> (hashtable-size object-tags) 400) (fx> (length record-types) 100)))
-(check-arms "class" jolt-class-arms class-arm-live-preds #f)
-(check-arms "pr-str" jolt-pr-str-arms print-arm-live-preds #t)
-(check-arms "pr" jolt-pr-readable-arms print-arm-live-preds #t)
-(check-arms "str" str-render-registry print-arm-live-preds #t)
+(define (any-type? r) #t)
+(define (hosts-only? r) #f)
+(check-arms "class" jolt-class-arms class-arm-live-preds (lambda (r) (not (table? r))))
+(check-arms "pr-str" jolt-pr-str-arms print-arm-live-preds any-type?)
+(check-arms "pr" jolt-pr-readable-arms print-arm-live-preds any-type?)
+(check-arms "str" str-render-registry print-arm-live-preds any-type?)
+(check-arms "seq" jolt-seq-arms '() hosts-only?)
+(check-arms "count" jolt-count-arms '() hosts-only?)
+;; and what the two walks keep for a tag is what they would find
+(define (arm-of arms x) (let ((a (find (lambda (a) ((car a) x)) arms))) (and a (cdr a))))
+(let ((seq-of (host-arm-finder (lambda () jolt-seq-arms)))
+      (count-of (host-arm-finder (lambda () jolt-count-arms))))
+  (vector-for-each
+    (lambda (t)
+      (let ((x (make-jhost t (make-vector 16 0))))
+        (ok (format "~a: its seq and count arms are found by its tag" t)
+            (and (eq? (seq-of x) (arm-of jolt-seq-arms x)) (eq? (count-of x) (arm-of jolt-count-arms x))
+                 (eq? (seq-of x) (arm-of jolt-seq-arms x))))))
+    (hashtable-keys object-tags))
+  (let ((x (make-jhost "reg.test.late" (vector))) (late (lambda (x) jolt-nil)))
+    (ok "a tag of no arm has none" (not (or (seq-of x) (count-of x))))
+    (register-seq-arm! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "reg.test.late"))) late)
+    (ok "an arm registered later is found" (eq? (seq-of x) late))))
 
 ;; List.remove is two overloads (host-static.ss host-overload-name). A shim with a
 ;; row for "remove" alone would take a call the compiler resolved to remove(int) for

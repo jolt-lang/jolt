@@ -2734,6 +2734,10 @@
 (define (register-count-arm-last! pred handler)
   (count-arm-reject-fast-type! 'register-count-arm-last! pred)
   (set! jolt-count-arms (append jolt-count-arms (list (cons pred handler)))))
+;; What answers a host object's count ahead of that walk, or #f for any other value, as
+;; jolt-seq-host-first does for seq (seq.ss). A host runtime sets it.
+(define jolt-count-host-first (lambda (x) #f))
+(define (set-jolt-count-host-first! f) (set! jolt-count-host-first f))
 (define (jolt-count-base coll)
   ;; arms exhausted: a deftype/record counts through its declared method.
   (cond ((rec-coll-method coll "count") => (lambda (m) (jolt-invoke m coll)))
@@ -2784,6 +2788,7 @@
         ;; (records-coll.ss jrec-plain?, loaded later — resolved at call time;
         ;; jrec? first so nothing reaches it before a record can exist)
         ((and (jrec? coll) (jrec-plain? coll)) (jrec-plain-count coll))
+        ((jolt-count-host-first coll) => (lambda (n) n))
         (else (let loop ((as jolt-count-arms))
                 (cond ((null? as) (jolt-count-base coll))
                       (((caar as) coll) ((cdar as) coll))

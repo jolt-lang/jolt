@@ -61,6 +61,13 @@
 (register-count-arm-last! (lambda (x) (and (jx-op x 1) #t)) (lambda (x) ((jx-op x 1) x)))
 ;; reduce folds the element list itself (seq.ss jolt-reduce-elems-hook)
 (set! jolt-reduce-elems-hook (lambda (x) (let ((el (jx-op x 2))) (and el (el x)))))
+;; and some looks through what the seq arm above walks (natives-seq.ss jolt-some-hook)
+(set! jolt-some-hook
+  (lambda (pred x)
+    (let ((of (or (jutil-walk-of x) (jx-op x 2))))
+      (and of (or (jutil-ff-some (lambda (e) (let ((r (jolt-invoke1 pred e))) (and (jolt-truthy? r) r)))
+                                 x (of x))
+                  jolt-nil)))))
 (register-contains-arm-last! (lambda (x) (and (jx-op x 3) #t)) (lambda (x k) (and ((jx-op x 3) x k) #t)))
 (register-get-arm-last! (lambda (x) (and (jx-op x 4) #t)) (lambda (x k d) ((jx-op x 4) x k d)))
 
@@ -510,7 +517,7 @@
                           #f #f)
             ;; nCopies(Integer.MAX_VALUE, x) is a list like any other: read as asked for
             (register-jutil-walk! (car p)
-              (lambda (l) (let ((x (jx-copies-x l))) (walk-index (lambda (i) x) 0 (jx-copies-n l))))))
+              (lambda (l) (let ((x (jx-copies-x l))) (walk-index (i 0 (jx-copies-n l)) x)))))
           '(("jx-empty-list" . "java.util.Collections$EmptyList")
             ("jx-singleton-list" . "java.util.Collections$SingletonList")
             ("jx-copies-list" . "java.util.Collections$CopiesList")))
@@ -577,7 +584,7 @@
     (lambda args
       (let loop ((cs classes) (as args))
         (unless (or (null? cs) (null? as))
-          (jolt-checkcast (car cs) (car as))
+          (jutil-checkcast (car cs) (car as))
           (loop (cdr cs) (cdr as))))
       (apply f args))
     (procedure-arity-mask f)
@@ -590,7 +597,7 @@
   (when (jolt-nil? coll)
     (throw-jvm 'NullPointerException
                "Cannot invoke \"java.util.Collection.iterator()\" because \"coll\" is null"))
-  (jolt-checkcast "java.util.Collection" coll)
+  (jutil-checkcast "java.util.Collection" coll)
   (let ((xs (jx-seq-list coll))
         (f (if (jolt-nil? cmp) tm-natural-compare (tm-comparator->cmpf cmp))))
     (when (null? xs) (throw-jvm 'NoSuchElementException jolt-nil))
@@ -608,8 +615,9 @@
 ;; Boolean/TRUE as the value. The map must be empty; its class is
 ;; Collections$SetFromMap, an AbstractSet. State #(map).
 (define (jx-set-from-map-m self) (vector-ref (jhost-state self) 0))
-(define (jx-set-from-map-keys self)
-  (seq->list (jolt-seq (jx-call (jx-set-from-map-m self) "keySet" '()))))
+(define (jx-set-from-map-view self) (jx-call (jx-set-from-map-m self) "keySet" '()))
+(define (jx-set-from-map-walk self) (jutil-coll-walk (jx-set-from-map-view self)))
+(define (jx-set-from-map-keys self) (walk->list (jx-set-from-map-walk self)))
 (define (jx-set-from-map-count self)
   (jnum->exact (jx-call (jx-set-from-map-m self) "size" '())))
 (jx-class! "jx-set-from-map" "java.util.Collections$SetFromMap"
@@ -627,20 +635,19 @@
         (cons "clear" (lambda (self)
                         (jx-call (jx-set-from-map-m self) "clear" '())
                         jolt-nil))
-        (cons "iterator" (lambda (self)
-                           (jx-call (jx-call (jx-set-from-map-m self) "keySet" '())
-                                    "iterator" '())))))
+        (cons "iterator" (lambda (self) (jx-call (jx-set-from-map-view self) "iterator" '())))))
 (jx-register! "jx-set-from-map" 'set jx-set-from-map-keys jx-set-from-map-count
               (lambda (self x)
                 (jolt-truthy? (jx-call (jx-set-from-map-m self) "containsKey" (list x))))
               #f)
 (define (jx-set-from-map-modcount self) (jutil-modcount (jx-set-from-map-m self)))
 (register-modcount! "jx-set-from-map" jx-set-from-map-modcount)
+(register-jutil-walk! "jx-set-from-map" jx-set-from-map-walk)
 (define (jx-new-set-from-map m)
   (when (jolt-nil? m)
     (throw-jvm 'NullPointerException
                "Cannot invoke \"java.util.Map.isEmpty()\" because \"map\" is null"))
-  (jolt-checkcast "java.util.Map" m)
+  (jutil-checkcast "java.util.Map" m)
   (unless (jolt-truthy? (jx-call m "isEmpty" '()))
     (throw-jvm 'IllegalArgumentException "Map is non-empty"))
   (make-jhost "jx-set-from-map" (vector m)))

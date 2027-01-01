@@ -330,6 +330,7 @@
                                     ("enum-map-entryset" . "java.util.EnumMap$EntryIterator")))))
   (register-jutil-iterator! (string-append tag "-iterator"))
   (let ((m-of jhost-state)
+        (iterator-tag (string-append tag "-iterator"))
         (unsupported (lambda (self x) (throw-jvm 'UnsupportedOperationException jolt-nil))))
     (register-host-methods! tag
       (list (cons "size" (lambda (self) (emap-count (m-of self))))
@@ -341,7 +342,7 @@
             (cons "iterator"
                   (lambda (self)
                     (let ((m (m-of self)))
-                      (make-jutil-iterator (string-append tag "-iterator") (emap-slots m)
+                      (make-jutil-iterator iterator-tag (emap-slots m)
                                            (lambda (p) (vector-set! (emap-vals m) (car p) emap-absent))
                                            (lambda (p) (item m p))))))
             (cons "toArray" (case-lambda

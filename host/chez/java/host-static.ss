@@ -1635,6 +1635,25 @@
                 (set! class-arms-last (cons k e))
                 n)))))))
 
+;; The seq and count walks (seq.ss, collections.ss) stop at the first arm that claims a
+;; value, and for a host object that one is kept for its tag. (host-arm-finder ARMS)
+;; answers a procedure from a host object to the handler of its arm, or to #f where it has
+;; none; ARMS is a thunk of the walk's arm list. What is kept holds for that list and for
+;; the epoch of the print walks, as theirs does.
+(define (host-arm-finder arms)
+  (let ((found (make-weak-eq-hashtable)) (mu (make-mutex)) (last (cons #f #f)))
+    (lambda (x)
+      (let* ((as (arms)) (ep print-arms-epoch) (t (jhost-tag x)) (l last)
+             (e (if (eq? (car l) t) (cdr l) (jolt-with-mutex mu (hashtable-ref found t #f)))))
+        (if (and e (eq? (vector-ref e 0) as) (fx=? (vector-ref e 1) ep))
+            (begin (unless (eq? (car l) t) (set! last (cons t e)))
+                   (vector-ref e 2))
+            (let* ((arm (find (lambda (arm) ((car arm) x)) as))
+                   (e (vector as ep (and arm (cdr arm)))))
+              (jolt-with-mutex mu (hashtable-set! found t e))
+              (set! last (cons t e))
+              (vector-ref e 2)))))))
+
 ;; Object's instance methods on a Class object that the class table does not
 ;; carry: (.equals String String), (.hashCode Long). A call on a class token
 ;; reaches here only after the class table missed, and is read as a static of

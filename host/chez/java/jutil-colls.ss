@@ -37,9 +37,13 @@
 (define (jutil-need-arg x) (when (jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil)))
 (define (jutil-need-instance x cls)
   (jutil-need-arg x)
-  (jolt-checkcast cls x))
+  (jutil-checkcast cls x))
+;; jolt-checkcast to the class a literal CLS names, for a parameter that may be null: the
+;; answer for a shim is a look at its tag's entry.
+(define (jutil-checkcast cls x)
+  (if (jutil-shim-isa? x cls) x (jolt-checkcast cls x)))
 (define (jutil-need-coll c)
-  (unless (or (pvec? c) (cseq? c)) (jutil-need-instance c "java.util.Collection")))
+  (unless (or (pvec? c) (cseq? c) (pset? c)) (jutil-need-instance c "java.util.Collection")))
 (define (jutil-arg-elems c) (jutil-need-coll c) (seq->list (jolt-seq c)))
 (define (jutil-map-arg-elems m)
   (unless (pmap? m) (jutil-need-instance m "java.util.Map"))
@@ -62,9 +66,10 @@
 ;; the argument's own contains, so a TreeSet's comparator, a HashSet's hash or a
 ;; program's class decides.
 (define (cd-has? c x)
-  (if (pset? c)
-      (jolt-contains? c x)
-      (jolt-truthy? (record-method-dispatch c "contains" (list->cseq (list x))))))
+  (cond ((pset? c) (jolt-contains? c x))
+        ;; their contains, without the dispatch on its name
+        ((or (pvec? c) (cseq? c)) (and (dot-coll-index-of c x #f) #t))
+        (else (jolt-truthy? (record-method-dispatch c "contains" (list->cseq (list x)))))))
 ;; The same question as a procedure of X, for removeAll and retainAll, which put it to C
 ;; for one element after another. A list looks through its elements each time. While those
 ;; are all plain values, on which every kind of equality here agrees, a table of them,
@@ -73,7 +78,10 @@
 ;; ENDED? says that all of C has been read, so a lazy one can be again
 (define (cd-asker/ended c ended?)
   (let ((t (cd-plain-table c ended?)))
-    (lambda (x) (if (and t (cd-plain? x)) (hashtable-contains? t x) (cd-has? c x)))))
+    (cond (t (lambda (x) (if (cd-plain? x) (hashtable-contains? t x) (cd-has? c x))))
+          ((pvec? c) (let ((es (seq->list (jolt-seq c))))
+                       (lambda (x) (exists (lambda (e) (or (eq? e x) (jolt=2 e x))) es))))
+          (else (lambda (x) (cd-has? c x))))))
 (define (cd-plain? x)
   (or (fixnum? x) (string? x) (keyword-t? x) (symbol-t? x) (char? x) (boolean? x) (jolt-nil? x)))
 ;; the java lists that look through elements of their own
@@ -127,7 +135,7 @@
   (and (pair? (jutil-arg-elems c)) (throw-jvm 'UnsupportedOperationException jolt-nil)))
 
 ;; ---- the registry -------------------------------------------------------------
-;; tag -> #(kind elems own walk). kind is one of
+;; tag -> #(kind elems own walk supers). kind is one of
 ;;   map     java.util.Map; elems answers map entries
 ;;   set     java.util.Set
 ;;   entries a Map's entrySet: a Set whose members are map entries, which
@@ -143,9 +151,10 @@
 ;; IdentityHashMap, its views and its entries compare by reference (jutil-coll-views.ss),
 ;; a CheckedQueue as its queue (jutil-checked.ss). WALK is #f, or what answers the
 ;; elements (seq x) hands out as a walk (walk-on, below), for a class that need not
-;; read them all to begin (register-jutil-walk!).
+;; read them all to begin (register-jutil-walk!). SUPERS are the names jutil-shim-isa? has
+;; said yes to.
 (define (register-jutil-coll! tag kind elems)
-  (hashtable-set! jutil-colls-tbl tag (vector kind elems #f #f))
+  (hashtable-set! jutil-colls-tbl tag (vector kind elems #f #f '()))
   ;; the tag may have been asked already and remembered as no collection
   (set! jutil-tag-cache (cons #f #f))
   ;; and the print walks narrowed by tag ask jutil-any-kind (host-static.ss)
@@ -166,6 +175,16 @@
                e)))))
 (define (jutil-any-kind x)
   (let ((e (jutil-tag-entry x))) (and e (vector-ref e 0))))
+;; Is X a shim registered here whose class, which its tag alone names, is a CLS? CLS is a
+;; literal, kept by identity, so a tag's entry keeps one for each place that asks. #f is no
+;; answer for a value that is no such shim.
+(define (jutil-shim-isa? x cls)
+  (let ((e (jutil-tag-entry x)))
+    (and e
+         (or (and (memq cls (vector-ref e 4)) #t)
+             (let ((fqn (jhost-fqn (jhost-tag x))))
+               (and fqn (jch-isa? fqn cls)
+                    (begin (vector-set! e 4 (cons cls (vector-ref e 4))) #t)))))))
 (define (register-jutil-own-equality! tag equals hash)
   (vector-set! (hashtable-ref jutil-colls-tbl tag #f) 2 (cons equals hash)))
 (define (register-jutil-walk! tag walk)
@@ -295,19 +314,23 @@
 
 ;; ---- hashCode -----------------------------------------------------------------
 (define (jutil-hash-code x)
-  (cond ((jutil-wrapper-ask x) => (lambda (ask) (ask x jolt-java-hashcode)))
-        ((jutil-own-equality x) => (lambda (own) ((cdr own) x)))
-        (else (jutil-contents-hash x))))
-(define (jutil-contents-hash x)
-  (case (jutil-any-kind x)
+  (let ((te (jutil-tag-entry x)))
+    (cond ((vector-ref te 2) => (lambda (own) ((cdr own) x)))
+          ((jutil-wrapper-ask x) => (lambda (ask) (ask x jutil-wrapped-hash)))
+          (else (jutil-contents-hash x te)))))
+;; the hashCode of what a wrapper holds, a shim's without the dispatch on its name
+(define (jutil-wrapped-hash c)
+  (if (and (jhost? c) (jutil-equiv-value? c)) (jutil-hash-code c) (jolt-java-hashcode c)))
+(define (jutil-contents-hash x te)
+  (define (elems) ((vector-ref te 1) x))
+  (case (vector-ref te 0)
     ((entry) (jutil-entry-hash x))
     ((map entries) (fold-left (lambda (h e)
                         (i32 (+ h (bitwise-xor (jolt-java-hashcode (jolt-nth e 0))
                                                (jolt-java-hashcode (jolt-nth e 1))))))
-                      0 (jutil-coll-elems x)))
-    ((set) (fold-left (lambda (h e) (i32 (+ h (jolt-java-hashcode e)))) 0 (jutil-coll-elems x)))
-    (else (fold-left (lambda (h e) (i32 (+ (* 31 h) (jolt-java-hashcode e)))) 1
-                     (jutil-coll-elems x)))))
+                      0 (elems)))
+    ((set) (fold-left (lambda (h e) (i32 (+ h (jolt-java-hashcode e)))) 0 (elems)))
+    (else (fold-left (lambda (h e) (i32 (+ (* 31 h) (jolt-java-hashcode e)))) 1 (elems)))))
 ;; jhost? is asked inline: this arm sits in the walk every unclaimed value's
 ;; hash pays (a uuid's, a record's), so a non-host value must leave in one test.
 (register-hash-arm! (lambda (x) (and (jhost? x) (jutil-equiv-value? x))) jutil-hash-code)
@@ -555,18 +578,33 @@
           (cond ((null? xs) (if (null? rear) '() (loop (reverse rear) '() room)))
                 ((fx=? room 0) (lambda () (run xs rear)))
                 (else (cons (car xs) (loop (cdr xs) rear (fx- room 1)))))))))
-;; what REF answers of each index from I up to N
-(define (walk-index ref i n)
-  (let run ((i i))
-    (let ((e (fxmin n (fx+ i walk-run))))
-      (let loop ((j (fx- e 1)) (acc (if (fx=? e n) '() (lambda () (run e)))))
-        (if (fx<? j i) acc (loop (fx- j 1) (cons (ref j) acc)))))))
-;; what OF answers of NODE, its (next node) and so on up to #f
-(define (walk-nodes of next node)
-  (let run ((n node) (room walk-run))
-    (cond ((not n) '())
-          ((fx=? room 0) (lambda () (run n walk-run)))
-          (else (let ((x (of n))) (cons x (run (next n) (fx- room 1))))))))
+;; (walk-index (j i n) check … x): X of each index J from I up to N, each CHECK made as a
+;; run begins
+(define-syntax walk-index
+  (syntax-rules ()
+    ((_ (j i n) check ... x)
+     (let ((to n))
+       (let run ((from i))
+         check ...
+         (let ((e (fxmin to (fx+ from walk-run))))
+           (let loop ((j (fx- e 1)) (acc (if (fx=? e to) '() (lambda () (run e)))))
+             (if (fx<? j from) acc (loop (fx- j 1) (cons x acc))))))))))
+;; (walk-nodes (n node) x next back): X of NODE, of the node after it and so on, N each of
+;; them, NEXT the one after N or #f and BACK the one before it. A run is found going on and
+;; listed coming back.
+(define-syntax walk-nodes
+  (syntax-rules ()
+    ((_ (n node) x next back)
+     (let run ((first node))
+       (if first
+           (let ahead ((n first) (room (fx- walk-run 1)))
+             (let ((after next))
+               (if (and after (fx>? room 0))
+                   (ahead after (fx- room 1))
+                   (let list-back ((n n) (acc (if after (lambda () (run after)) '())))
+                     (let ((acc (cons x acc)))
+                       (if (eq? n first) acc (list-back back acc)))))))
+           '())))))
 ;; the elements of the shim X, as (seq x) hands them out
 (define (jutil-coll-walk x) (let ((w (jutil-walk-of x))) (if w (w x) (seq->list (jolt-seq x)))))
 
@@ -680,11 +718,20 @@
             (let ((rest (cdr xs)))
               (if (and (fx=? i 32) (not (null? rest)))
                   (cseq-lazy (car xs)
-                             (lambda ()
-                               (when (and mc (not (eqv? e (mc coll)))) (jutil-cme!))
-                               (chunk rest)))
+                             (lambda () (jutil-ff-check coll mc e) (chunk rest)))
                   (cseq-realized (car xs) (loop (if (procedure? rest) (walk-on rest) rest) (fx+ i 1))))))))
     (chunk xs)))
+(define (jutil-ff-check coll mc e) (when (and mc (not (eqv? e (mc coll)))) (jutil-cme!)))
+;; The first true answer F gives of those elements, or #f: the same reads and the same
+;; checks, without the cells.
+(define (jutil-ff-some f coll xs)
+  (let* ((mc (jutil-modcount-reader coll)) (e (and mc (mc coll))))
+    (let loop ((xs (walk-on xs)) (i 1))
+      (and (pair? xs)
+           (or (f (car xs))
+               (let ((rest (cdr xs)) (last? (fx=? i 32)))
+                 (when (and last? (not (null? rest))) (jutil-ff-check coll mc e))
+                 (loop (if (procedure? rest) (walk-on rest) rest) (if last? 1 (fx+ i 1)))))))))
 
 ;; ---- the default Collection walks over a fail-fast iterator ----------------------
 ;; Iterable.forEach and Collection.removeIf as the JDK's defaults run them: one
@@ -715,7 +762,7 @@
 ;; a MapEntry's equiv wants a List), hash as Map.Entry.hashCode (k ^ v), and
 ;; str as k=v. pr is the #object form over that toString, as on the JVM.
 (define (register-jutil-entry! tag kv)
-  (hashtable-set! jutil-colls-tbl tag (vector 'entry kv #f #f))
+  (hashtable-set! jutil-colls-tbl tag (vector 'entry kv #f #f '()))
   (register-host-methods! tag
     (list (cons "getKey" (lambda (self) (car (kv self))))
           (cons "getValue" (lambda (self) (cdr (kv self))))

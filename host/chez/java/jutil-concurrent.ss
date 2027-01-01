@@ -66,6 +66,16 @@
     (when (and (member m vec-structural-if-changed) (jolt-truthy? r)) (vec-mod! v))
     r))
 (define (vec-remove-range! v from n) (vec-mod! v) (al-remove-range! (vec-al v) from n))
+;; The body under the monitor M, for a few reads that cannot raise, wait or run a program's
+;; code: nothing is left to undo, so it needs no closure and no unwinding.
+(define-syntax with-monitor-masked
+  (syntax-rules ()
+    ((_ m e ...)
+     (let ((mon m))
+       (monitor-enter-masked! mon)
+       (let ((r (let () e ...)))
+         (monitor-exit* mon #t)
+         r)))))
 (define-syntax with-vec
   (syntax-rules () ((_ v e ...) (jolt-call-with-monitor (vec-mu v) (lambda () e ...)))))
 ;; the ArrayList members a Vector answers as they are, under its lock
@@ -250,10 +260,10 @@
 ;; a run of the elements at a time (jutil-colls.ss walk-on), read under the lock
 (define (vec-walk v)
   (let run ((i 0))
-    (with-vec v
-      (let* ((al (vec-al v)) (n (al-cnt al)) (e (fxmin n (fx+ i walk-run))))
+    (with-monitor-masked (vec-mu v)
+      (let* ((al (vec-al v)) (es (al-vec al)) (h (al-head al)) (n (al-cnt al)) (e (fxmin n (fx+ i walk-run))))
         (let loop ((j (fx- e 1)) (acc (if (fx=? e n) '() (lambda () (run e)))))
-          (if (fx<? j i) acc (loop (fx- j 1) (cons (al-ref al j) acc))))))))
+          (if (fx<? j i) acc (loop (fx- j 1) (cons (vector-ref es (fx+ h j)) acc))))))))
 (for-each (lambda (t)
             (jx-register! t 'ralist vec-list (lambda (v) (with-vec v (vec-size v))) #f #f)
             (register-jutil-walk! t vec-walk))
@@ -1076,7 +1086,7 @@
 (register-jutil-walk! "jx-priority-queue"
   (lambda (p)
     (let ((q (pq-q p)) (m (pq-mod p)))
-      (walk-index (lambda (i) (unless (fx=? m (pq-mod p)) (jutil-cme!)) (vector-ref q i)) 0 (pq-n p)))))
+      (walk-index (i 0 (pq-n p)) (unless (fx=? m (pq-mod p)) (jutil-cme!)) (vector-ref q i)))))
 (define (pq-copy x cmp) (let ((p (make-jx-pq cmp 1))) (pq-fill! p (jxc-elems x)) p))
 (define (pq-of-collection x)
   (cond ((and (jhost? x) (string=? (jhost-tag x) "jx-priority-queue")) (pq-copy x (pq-cmp-obj x)))
@@ -1221,13 +1231,19 @@
 ;; walk goes on from the last node it read, removed since or not
 (define (cl-walk q)
   (let run ((at (cl-head q)))
-    (with-cl q
-      (let loop ((at at) (room walk-run))
-        (let ((n (cln-next at)))
-          (cond ((or (not n) (eq? n (cl-tail q))) '())
-                ((eq? (cln-item n) cl-dead) (loop n room))
-                ((fx=? room 0) (lambda () (run at)))
-                (else (let ((x (cln-item n))) (cons x (loop n (fx- room 1)))))))))))
+    (with-monitor-masked (cl-mu q)
+      (let ((end (cl-tail q)))
+        (let skip ((a (cln-next at)))
+          (cond ((or (not a) (eq? a end)) '())
+                ((eq? (cln-item a) cl-dead) (skip (cln-next a)))
+                (else
+                 (let ahead ((n a) (room (fx- walk-run 1)))
+                   (let ((after (vector-ref n 1)))
+                     (if (or (fx=? room 0) (eq? after end))
+                         (let back ((m n) (acc (if (eq? after end) '() (lambda () (run n)))))
+                           (let ((acc (cons (vector-ref m 0) acc)))
+                             (if (eq? m a) acc (back (vector-ref m 2) acc))))
+                         (ahead after (fx- room 1))))))))))))
 (define (cl-count q) (with-cl q (let loop ((n (cln-next (cl-head q))) (k 0)) (if (eq? n (cl-tail q)) k (loop (cln-next n) (fx+ k 1))))))
 (define (cl-find q x forward?)
   (let ((end (if forward? (cl-tail q) (cl-head q))))
@@ -1521,7 +1537,7 @@
 (jx-class! "jx-cow-list" "java.util.concurrent.CopyOnWriteArrayList" '("java.util.List" "java.util.RandomAccess" "java.lang.Cloneable" "java.io.Serializable"))
 (register-host-methods! "jx-cow-list" cow-list-methods)
 (jx-register! "jx-cow-list" 'ralist cow-list cow-n #f #f)
-(define (cow-walk self) (let ((v (cow-vec self))) (walk-index (lambda (i) (vector-ref v i)) 0 (vector-length v))))
+(define (cow-walk self) (let ((v (cow-vec self))) (walk-index (i 0 (vector-length v)) (vector-ref v i))))
 (register-jutil-walk! "jx-cow-list" cow-walk)
 (register-class-ctor! "java.util.concurrent.CopyOnWriteArrayList"
   (case-lambda (() (make-jx-cow "jx-cow-list" '()))

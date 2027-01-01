@@ -338,7 +338,10 @@
 ;; some: the first logical true (pred x), or nil. Everything but a vector or a
 ;; string is walked as its seq, as the reference walks it (never by a reduce of its
 ;; own), the way reduce-seq walks one: a chunk and an array in place, by index, and
-;; any other cell a step at a time.
+;; any other cell a step at a time. A host collection's hook looks through what its seq
+;; would hand out, where making that seq would be most of the cost, and answers #f for any
+;; other value. It answers #f for every one until a host sets it (java/jutil-views.ss).
+(define jolt-some-hook (lambda (pred coll) #f))
 (define (core-some pred coll)
   (cond
     ((pvec? coll) (some-in-vec pred coll 0))
@@ -350,6 +353,7 @@
              jolt-nil
              (let ((v (jolt-invoke1 pred (string-ref coll i))))
                (if (jolt-truthy? v) v (loop (fx+ i 1))))))))
+    ((and (not (cseq? coll)) (jolt-some-hook pred coll)))
     (else
      (let loop ((s (jolt-seq coll)))
        (cond

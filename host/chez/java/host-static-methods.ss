@@ -2230,14 +2230,18 @@
 (define sys-prop-mu (make-mutex))
 (define sys-prop-table (make-hashtable string-hash string=?))
 (define (sys-set-property k v)
-  (jolt-with-mutex sys-prop-mu
-    (let ((prev (hashtable-ref sys-prop-table k jolt-nil)))
-      (hashtable-set! sys-prop-table k (jolt-str-piece v))
-      prev)))
+  (let ((prev (jolt-with-mutex sys-prop-mu
+                (let ((prev (hashtable-ref sys-prop-table k jolt-nil)))
+                  (hashtable-set! sys-prop-table k (jolt-str-piece v))
+                  prev))))
+    (sys-props-show! k)
+    prev))
 (define (sys-clear-property k)
-  (jolt-with-mutex sys-prop-mu
-    (let ((prev (hashtable-ref sys-prop-table k jolt-nil)))
-      (hashtable-delete! sys-prop-table k) prev)))
+  (let ((prev (jolt-with-mutex sys-prop-mu
+                (let ((prev (hashtable-ref sys-prop-table k jolt-nil)))
+                  (hashtable-delete! sys-prop-table k) prev))))
+    (sys-props-show! k)
+    prev))
 ;; The PATH-LIST separator is not the file separator, and Windows is the reason
 ;; they must be told apart: ":" is the drive suffix there, so ";" separates list
 ;; entries. Answering ":" everywhere cut every Windows entry in half —
@@ -2333,10 +2337,10 @@
           ((pair? dflt) (car dflt))
           (else jolt-nil))))
 ;; System/getProperties: a java.util.Properties holding the same values
-;; System/getProperty answers one at a time. make-properties-jhost is defined in
-;; host-static-classes.ss, which loads after this file — resolved at call time.
-(define (sys-properties-map)
-  (make-system-properties (sys-properties-pmap) sys-prop-table))
+;; System/getProperty answers one at a time, one object for the process.
+;; system-properties! and sys-props-show! are defined in host-static-classes.ss,
+;; which loads after this file — resolved at call time.
+(define (sys-properties-map) (system-properties! (sys-properties-pmap)))
 (define (sys-properties-pmap)
   (let ((base (jolt-hash-map "os.name" sys-os-name "os.arch" sys-os-arch
                              "line.separator" "\n" "file.separator" (file-separator)

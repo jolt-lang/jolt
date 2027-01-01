@@ -321,15 +321,17 @@
 ;; before anything else. State #(list cursor lastRet expected kind) where kind
 ;; is ne (ArrayList), lt (LinkedList) or fixed (no structural changes: remove
 ;; and add refuse).
-(define (make-al-iterator self tag)
-  (let ((t (jhost-tag self)))
+(define (make-al-iterator self tag cursor)
+  (let ((kind (vector-ref (al-itr-of self) 0)))
     ;; slot 5: where a forEachRemaining began
-    (make-jhost tag (vector self 0 -1
-                            (and (member t '("arraylist" "linkedlist")) (al-mc self))
-                            (cond ((string=? t "linkedlist") 'lt)
-                                  ((string=? t "arraylist") 'ne)
-                                  (else 'fixed))
-                            0))))
+    (make-jhost tag (vector self cursor -1 (and (not (eq? kind 'fixed)) (al-mc self)) kind 0))))
+;; #(kind iterator-tag list-iterator-tag) by the tag of the list
+(define-jhost-tag-pred (al-itr-of t)
+  (cond ((string=? t "arraylist") '#(ne "arraylist-iterator" "arraylist-listitr"))
+        ((string=? t "linkedlist") '#(lt "linkedlist-iterator" "linkedlist-iterator"))
+        ((string=? t "arrays-aslist") '#(fixed "arrays-aslist-iterator" "arraylist-listitr"))
+        ((string=? t "immutable-list") '#(fixed "immutable-list-iterator" "immutable-list-iterator"))
+        (else '#(fixed "arraylist-iterator" "arraylist-listitr"))))
 (define (ali-l it) (vector-ref (jhost-state it) 0))
 (define (ali-c it) (vector-ref (jhost-state it) 1))
 (define (ali-c! it v) (vector-set! (jhost-state it) 1 v))
@@ -379,12 +381,14 @@
     ;; ArrayList's checks only when it had elements left to walk; LinkedList's always
     (when (or (eq? (ali-kind it) 'lt) (fx<? (ali-c-start it) n0)) (ali-check! it))
     jolt-nil))
+(define (ali-has-previous? it) (fx>? (vector-ref (jhost-state it) 1) 0))
 (define (ali-previous it)
-  (ali-check! it)
-  (let ((i (fx- (ali-c it) 1)))
-    (when (fx<? i 0) (throw-jvm 'NoSuchElementException jolt-nil))
-    (ali-c! it i) (ali-lr! it i)
-    (al-gap-ref (jhost-state (ali-l it)) i)))
+  (let* ((st (jhost-state it)) (lst (jhost-state (vector-ref st 0))) (e (vector-ref st 3)))
+    (when (and e (not (fx=? e (if (fx>? (vector-length lst) 3) (vector-ref lst 3) 0)))) (al-cme!))
+    (let ((i (fx- (vector-ref st 1) 1)))
+      (when (fx<? i 0) (throw-jvm 'NoSuchElementException jolt-nil))
+      (vector-set! st 1 i) (vector-set! st 2 i)
+      (al-gap-ref lst i))))
 (define (ali-set it x)
   (when (eq? (ali-kind it) 'fixed)
     (unless (string=? (jhost-tag (ali-l it)) "arrays-aslist") (throw-jvm 'UnsupportedOperationException "set")))
@@ -405,7 +409,7 @@
         (cons "forEachRemaining" ali-for-each-remaining)))
 (define al-listitr-methods
   (append al-itr-methods
-          (list (cons "hasPrevious" (lambda (self) (fx>? (ali-c self) 0)))
+          (list (cons "hasPrevious" ali-has-previous?)
                 (cons "previous" ali-previous)
                 (cons "nextIndex" (lambda (self) (->num (ali-c self))))
                 (cons "previousIndex" (lambda (self) (->num (fx- (ali-c self) 1))))
@@ -442,21 +446,13 @@
     (let ((l (ali-l it)))
       (let loop ((i (fx- (al-cnt l) 1)) (acc '()))
         (if (fx<? i (ali-c it)) (if (null? acc) jolt-nil (list->cseq acc)) (loop (fx- i 1) (cons (al-ref l i) acc)))))))
-(define (al-iterator self)
-  (make-al-iterator self (cond ((string=? (jhost-tag self) "linkedlist") "linkedlist-iterator")
-                               ((string=? (jhost-tag self) "arrays-aslist") "arrays-aslist-iterator")
-                               ((string=? (jhost-tag self) "immutable-list") "immutable-list-iterator")
-                               (else "arraylist-iterator"))))
+(define (al-iterator self) (make-al-iterator self (vector-ref (al-itr-of self) 1) 0))
 (define (al-list-iterator self i)
   (let ((n (al-cnt self)))
     (unless (and (fixnum? i) (fx>=? i 0) (fx<=? i n))
       (throw-jvm 'IndexOutOfBoundsException
                  (string-append "Index: " (if (number? i) (number->string i) "?") ", Size: " (number->string n)))))
-  (let ((it (make-al-iterator self (cond ((string=? (jhost-tag self) "linkedlist") "linkedlist-iterator")
-                                         ((string=? (jhost-tag self) "immutable-list") "immutable-list-iterator")
-                                         (else "arraylist-listitr")))))
-    (ali-c! it i)
-    it))
+  (make-al-iterator self (vector-ref (al-itr-of self) 2) i))
 
 ;; ---- the bulk operations -----------------------------------------------------
 ;; Each as the JDK's own, so an action that changes the list part way through
@@ -526,13 +522,18 @@
 (define (al-remove-held self c drop-held?) (al-remove-held-in! self c drop-held? 0 (al-cnt self)))
 (define (al-remove-held-in! self c drop-held? from to)
   (jutil-need-coll c)
-  (let ((has? (cd-asker c)) (dead '()))
-    (define (drop!) (and (pair? dead) (begin (al-remove-all-at! self (reverse dead)) #t)))
-    ;; when C's contains throws, what it doomed before is gone
-    (guard (e (#t (drop!) (raise e)))
-      (do ((i from (fx+ i 1))) ((fx>=? i to))
-        (when (eq? (and (has? (al-ref self i)) #t) drop-held?) (set! dead (cons i dead)))))
-    (drop!)))
+  (let* ((has? (cd-asker c))
+         (goes? (lambda (i) (eq? (and (has? (al-ref self i)) #t) drop-held?))))
+    (let first ((i from))
+      (cond ((fx>=? i to) #f)
+            ((not (goes? i)) (first (fx+ i 1)))
+            (else
+             (let* ((dead (list i)) (drop! (lambda () (al-remove-all-at! self (reverse dead)))))
+               ;; when C's contains throws, what it doomed before is gone
+               (guard (e (#t (drop!) (raise e)))
+                 (do ((i (fx+ i 1) (fx+ i 1))) ((fx>=? i to)) (when (goes? i) (set! dead (cons i dead)))))
+               (drop!)
+               #t))))))
 ;; the first element equal to X, or the last one, and whether there was one
 (define (al-remove-occurrence self x last?)
   (let loop ((k (if last? (fx- (al-cnt self) 1) 0)))
@@ -734,13 +735,22 @@
 (define al-family-seq
   (lambda (x)
     (cond ((fx=? (al-cnt x) 0) jolt-nil)
-          ((member (jhost-tag x) '("arraylist" "linkedlist"))
-           (al-chunked-seq (al-iterator x)))
-          (else (list->cseq (al->list x))))))
+          ((eq? (vector-ref (al-itr-of x) 0) 'fixed) (list->cseq (al->list x)))
+          (else (al-chunked-seq (al-iterator x))))))
 (register-seq-arm! al-family? al-family-seq)
 ;; ...and ahead of the arm walk (seq.ss jolt-seq-host-first): no later arm
 ;; claims an ArrayList-family value, so answering it first changes no answer.
-(set-jolt-seq-host-first! (lambda (x) (and (al-family? x) (al-family-seq x))))
+;; Any other host object goes straight to its tag's arm.
+(let ((arm-of (host-arm-finder (lambda () jolt-seq-arms))))
+  (set-jolt-seq-host-first!
+    (lambda (x)
+      (and (jhost? x)
+           (if (al-family? x)
+               (al-family-seq x)
+               (let ((seq-of (arm-of x))) (and seq-of (seq-of x))))))))
+(let ((arm-of (host-arm-finder (lambda () jolt-count-arms))))
+  (set-jolt-count-host-first!
+    (lambda (x) (and (jhost? x) (let ((count-of (arm-of x))) (and count-of (count-of x)))))))
 
 ;; ---- StringWriter -----------------------------------------------------------
 ;; Writer.write(int) writes the CHAR for that code; append(char) appends the char.
@@ -1556,6 +1566,14 @@
        (if (and (not jolt-mt?) (not (vector-ref m monitor-i-owner)))
            (begin e ...)
            (jolt-call-with-monitor m (lambda () e ...)))))))
+;; The body under the lock of a map of the family that has one; the state of any other is
+;; the four slots of hm-state.
+(define-syntax with-hm
+  (syntax-rules ()
+    ((_ self e ...)
+     (cond ((fx=? (vector-length (jhost-state self)) 4) e ...)
+           ((hm-chm? self) (with-chm self e ...))
+           (else (with-props self e ...))))))
 (define (chm-claims-mine? st)
   (let ((cs (vector-ref st 3)))
     (or (null? cs)
@@ -1625,15 +1643,10 @@
 ;; A ConcurrentHashMap's and a Properties' walks take the order and the values
 ;; under the map's lock, so a walk racing a write sees each key with the value it
 ;; had, never a key whose value a remove already took.
-(define (hm-keys-ordered self)
-  (cond ((hm-chm? self) (with-chm self (hm-keys-ordered* self)))
-        ((hm-props? self) (with-props self (hm-keys-ordered* self)))
-        (else (hm-keys-ordered* self))))
+(define (hm-keys-ordered self) (with-hm self (hm-keys-ordered* self)))
 (define (hm-pairs-ordered self)          ; ((k . v) ...) in the map's order
   (define (pairs) (let ((t (hm-tbl self))) (map-flat (lambda (k) (cons k (hashtable-ref t k jolt-nil))) (hm-keys-ordered* self))))
-  (cond ((hm-chm? self) (with-chm self (pairs)))
-        ((hm-props? self) (with-props self (pairs)))
-        (else (pairs))))
+  (with-hm self (pairs)))
 (define (hm-keys-ordered* self)
   (if (hm-weak? self)
       ;; by hash: the same keys come out in the same order whatever the
@@ -1642,16 +1655,15 @@
       (map-flat cdr (list-sort (lambda (a b) (< (car a) (car b)))
                           (map-flat (lambda (k) (cons (hm-hash k) k)) (vector->list (hashtable-keys (hm-tbl self))))))
       (let ((o (hm-ord self)))
-        (if (hm-order? o) (hm-order-map jutil-identity o) (reverse o)))))
+        (cond ((not (hm-order? o)) (reverse o))
+              ((and (null? (hm-order-new o)) (not (hm-order-index o))) (hm-order-old o))
+              (else (hm-order-map jutil-identity o))))))
 ;; The map's keys as a walk (jutil-colls.ss walk-on), taken under its lock where
 ;; hm-keys-ordered is. A small map's are read whole, and so are a WeakHashMap's.
 (define (hm-reads-whole? self) (or (fx<=? (hashtable-size (hm-tbl self)) 64) (hm-weak? self)))
 (define (hm-keys-walk self)
   (define (walk) (hm-order-walk (hm-order-to-walk self)))
-  (cond ((hm-reads-whole? self) (hm-keys-ordered self))
-        ((hm-chm? self) (with-chm self (walk)))
-        ((hm-props? self) (with-props self (walk)))
-        (else (walk))))
+  (if (hm-reads-whole? self) (hm-keys-ordered self) (with-hm self (walk))))
 ;; what F answers of each key, as a walk
 (define (hm-keys-walk-map self f)
   (if (hm-reads-whole? self) (hm-keys-ordered-map self f) (walk-project f (hm-keys-walk self))))
@@ -1667,9 +1679,7 @@
               (hm-order-map f o)
               (let loop ((ks o) (acc '()))
                 (if (null? ks) acc (loop (cdr ks) (cons (f (car ks)) acc))))))))
-  (cond ((hm-chm? self) (with-chm self (walk)))
-        ((hm-props? self) (with-props self (walk)))
-        (else (walk))))
+  (with-hm self (walk)))
 ;; A hashmap-shaped jhost: the HashMap family and java.util.Properties, which is
 ;; a Hashtable with two string-typed accessors on top and so carries the same
 ;; #(table key-order) state. One predicate for every question about that shape —
@@ -1840,11 +1850,11 @@
 ;; reference — a Properties holding only defaults answers isEmpty true and an
 ;; empty keySet, while its propertyNames lists them.
 ;;
-;; The WRITE-THROUGH target is jolt's own. System/getProperties hands back an
-;; object whose entries are a snapshot, because jolt computes most system
-;; properties on read (user.dir tracks the source roots, java.class.path the
-;; resolved paths) and they cannot be a live table; but a setProperty through it
-;; must still be what System/getProperty reports, so writes go to both.
+;; The WRITE-THROUGH target is jolt's own. jolt computes most system properties on
+;; read (user.dir tracks the source roots, java.class.path the resolved paths), so
+;; the object System/getProperties hands back cannot be where they are kept; but a
+;; setProperty through it must be what System/getProperty reports, and the other way
+;; round, so writes go to both.
 ;;
 ;; System/getProperties used to return a plain map, which answered .getProperty
 ;; as a key lookup and so read nil for every system property — how a library that
@@ -2159,13 +2169,29 @@
 (register-class-ctor! "Properties" properties-ctor)
 (register-class-ctor! "java.util.Properties" properties-ctor)
 ;; System/getProperties: real entries, so get/count/seq see them as on the JVM,
-;; recomputed per call so user.dir and java.class.path stay current, with writes
-;; going through to the override store.
-(define (make-system-properties m override-tbl)
-  (let ((self (props-own-monitor!
-                (make-jhost "properties" (props-state (make-hashtable hm-hash hm-key=?) (quote ()) #f override-tbl)))))
-    (for-each (lambda (e) (hm-put! self (jolt-nth e 0) (jolt-nth e 1))) (seq->list (jolt-seq m)))
-    self))
+;; brought up to M, what the properties are now, per call so user.dir and
+;; java.class.path stay current, with writes going through to the override store.
+(define sys-props #f)
+(define (system-properties! m)
+  (unless sys-props
+    (let ((p (props-own-monitor!
+               (make-jhost "properties" (props-state (make-hashtable hm-hash hm-key=?) (quote ()) #f sys-prop-table)))))
+      (jolt-with-mutex sys-prop-mu (unless sys-props (set! sys-props p)))))
+  (for-each (lambda (e) (sys-props-put! (jolt-nth e 0) (jolt-nth e 1))) (seq->list (jolt-seq m)))
+  sys-props)
+(define (sys-props-put! k v)
+  (with-props sys-props
+    (unless (equal? v (hashtable-ref (hm-tbl sys-props) k #f)) (hm-put! sys-props k v))))
+;; System/setProperty or clearProperty has written K: the object says what
+;; System/getProperty does.
+(define (sys-props-show! k)
+  (when sys-props
+    (with-props sys-props
+      (let ((v (sys-get-property k)))
+        (cond ((not (jolt-nil? v)) (sys-props-put! k v))
+              ((hashtable-contains? (hm-tbl sys-props) k)
+               (hashtable-delete! (hm-tbl sys-props) k)
+               (hm-drop-key! sys-props k)))))))
 
 ;; java.util.concurrent.ConcurrentHashMap — the HashMap shim's storage under a
 ;; tag of its own, so it is its own class: a ConcurrentMap, refusing null keys
@@ -2712,11 +2738,13 @@
                 e)))))
 (set! jolt-reduce-iter-hook
   (lambda (x)
-    (cond ((not (jutil-modcount-reader x)) (iterable-stepper x)) ; records-dispatch.ss
+    (define mc (jutil-modcount-reader x))
+    (cond ((not mc) (iterable-stepper x)) ; records-dispatch.ss
           ((al-family? x)
            ;; ArrayList$Itr / LinkedList$ListItr, stepped directly
            (let ((it (al-iterator x)))
              (lambda () (if (ali-has-next? it) (ali-next it) reduce-iter-done))))
+          ((not (mc x)) #f)             ; a view of one that keeps no count
           (else
            (let ((e (or (reduce-iter-entry (jhost-tag x)) (reduce-iter-learn! x))))
              (and e
@@ -6359,10 +6387,11 @@
   (syntax-rules () ((_ c) (or (pvec? c) (string? c) (cseq? c) (jolt-nil? c)))))
 (define (ralist? coll) (eq? (jutil-coll-kind coll) 'ralist))
 (define (ralist-idx i0) (let ((i (->idx i0))) (index-int-check! i) i))
+(define ralist-get-site (jolt-host-site-make))
 (define (ralist-ref coll i)
   (if (al-family? coll)
       (begin (al-check-index! coll i) (al-ref coll i))
-      (jolt-invoke (host-method-ref (jhost-tag coll) "get") coll (->num i))))
+      (jolt-host-site-call1 ralist-get-site coll "get" (->num i))))
 (set! jolt-nth
   (case-lambda
     ((coll i) (cond ((shim-nth-native? coll) (%shim-nth coll i))
