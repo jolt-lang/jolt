@@ -910,7 +910,7 @@
                 (and (= "jolt-float" (get node :cast-fn)) (jvm-long-expr? (nth ir 1) tenv)))
         node2 (if (and cast? (= :double k)) (assoc node1 :fl-arg true) node1)]
     ;; one inference put on an operand it could not prove a flonum, and this pass can
-    (if (and (get node :dbl-widened) (= :double k))
+    (if (and (get node :dbl-widened) (flonum-class? k))
       ir
       [(get node :kind) (if prim? (assoc node2 :prim-arg true) node2)])))
 
@@ -1111,7 +1111,7 @@
 (defn- an [node tenv]
   (let [[k n boxed?] (an-node node tenv)]
     (cond
-      (contains? all-akinds k) [(when-not boxed? k) n]
+      (contains? all-akinds k) [(when-not (or boxed? (get n :boxed-param)) k) n]
       (not (contains? #{:double :float :long :lit} k)) [k n]
       (or boxed? (boxed-result? n tenv)) [k (assoc n :boxed-num true)]
       (get n :boxed-num) [k (dissoc n :boxed-num)]

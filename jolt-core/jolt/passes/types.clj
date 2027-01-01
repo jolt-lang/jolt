@@ -28,7 +28,7 @@
             [jolt.passes.types.colls :refer [edited]]
             [jolt.passes.types.records :refer
              [*field-type-box* factory-shape record-type-from-entry record-t? class-ctor-key]]
-            [jolt.passes.types.fields :refer [call-writes new-writes method-writes every-record]]
+            [jolt.passes.types.fields :refer [call-writes new-writes method-writes]]
             [jolt.passes.types.program :refer [var-key dl-call-mark held-vars mark-held]]
             [jolt.passes.types.params :refer [rebound-params param-types arity-ret nhint-seeded-doubles]]
             [jolt.passes.types.impls :refer [method-impls registered-impls]]

@@ -8,7 +8,7 @@
                                     thread-bindings hoistable-let?]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.facts :as facts]
-            [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
+            [jolt.passes.fold :refer [boxed-answer scalar-const? kw-callee? get-callee?]]
             [jolt.passes.transducers :as transducers]
             [jolt.passes.types.records :refer [factory-shape]]))
 
@@ -584,17 +584,6 @@
                            (assoc env p (boxed (rec-hint {:op :local :name f} p)))
                            (conj binds [f a])))))
         [env binds]))))
-
-;; A fn that declares no primitive return answers an Object on the JVM, whatever its
-;; body computes, so (/ (f 1) 0) raises where f answers 1.0. The mark is an untyped
-;; param's (bind-args), and goes on the nodes the body can answer with: a fold may
-;; take the let or the branch around one away.
-(defn- boxed-answer [node]
-  (case (get node :op)
-    :let (update node :body boxed-answer)
-    :do (update node :ret boxed-answer)
-    :if (assoc node :then (boxed-answer (get node :then)) :else (boxed-answer (get node :else)))
-    (assoc node :boxed-param true)))
 
 (defn- splice-parts
   "Splice callee f's stashed body at the :invoke node: [body binds env], the

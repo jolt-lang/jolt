@@ -13,7 +13,7 @@
   jolt.backend-scheme.* namespaces it requires, and those of them that need to
   lower a child take `emit` as an argument."
   (:require [clojure.string :as str]
-            [jolt.host :refer [protocol-call-key form-char? form-literal?]]
+            [jolt.host :refer [protocol-call-key]]
             [jolt.passes.types :as types]
             [jolt.passes.types.impls :as impls]
             [jolt.passes.numeric :as numeric]
@@ -31,20 +31,20 @@
                      register-callsite! seed-mint? source-reg? static-callee
                      target trace-callsite-reg unsafe-prefix var-cache? with-operands with-shadowed with-site marker-head]]
             [jolt.backend-scheme.hoist
-             :refer [*const-pool* hoist-coll-literal
-                     emit-init-cells emit-top-cells emit-with-cells hoist-const hoist-const-for
+             :refer [*const-pool*
+                     emit-init-cells emit-top-cells emit-with-cells hoist-const
                      hoist-const-per-site hoist-inline-guard hoist-load-time-site hoist-seed-root hoist-var-cell
-                     site-const unique-keyword-key-literal? with-load-time-scope line-text
+                     with-load-time-scope line-text
                      def-meta-line set-line-pairs trace-source-reg linked-def-source-reg]]
             [jolt.backend-scheme.calls
              :refer [bit-fx-ops direct-field-accessor emit-bit-fx-call emit-call
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
-                     emit-rec-type-check emit-record-ctor flonum-node? emit-seed-callable-invoke
+                     emit-rec-type-check emit-record-ctor emit-seed-callable-invoke
                      call-orderer ifn-kind lookup-restore native-op node-inline-chain ordered-call paired-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
                      plain-call protocol-shim-call? record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
-            [jolt.backend-scheme.literals :as literals :refer [emit-const]]
+            [jolt.backend-scheme.literals :as literals :refer [emit-coll-literal emit-const emit-data-node]]
             [jolt.backend-scheme.dl :as dl]
             [jolt.backend-scheme.once :refer [once-clear-stmts with-once-clears]]
             [jolt.backend-scheme.fnsrc :as fnsrc
@@ -52,7 +52,7 @@
                      *fnsrc-regs* fnsrc-flush]]
             [jolt.backend-scheme.ffi :as ffi :refer [emit-ffi-node]]
             [jolt.backend-scheme.interop :refer [host-call-emit cast-call]]
-            [jolt.backend-scheme.lambda :refer [emit-closed-reify emit-fn emit-nhint-coerce]]
+            [jolt.backend-scheme.lambda :refer [emit-closed-reify emit-coerce-node emit-fn]]
             [jolt.backend-scheme.fused :refer [emit-fused-invoke]]
             [jolt.backend-scheme.specialize :as spec :refer [psite-ticked]]
             [jolt.backend-scheme.sentinel :as sentinel]
@@ -167,30 +167,6 @@
 ;; wraps. A try is NOT one here, unlike tail-transparent-ops: a guard in tail
 ;; position erases the enclosing frame, so the whole try is the leaf.
 (def ^:private dbg-structural-ops #{:if :do :let :loop :recur})
-
-
-;; The casts the :coerce arm lowers on a proven double, each with the suffix
-;; of its window constants (converters.ss: jolt-cast-lo-<s> / jolt-cast-hi-<s>).
-;; The unchecked casts share the checked ones' windows: inside the window the
-;; two agree, and outside it the helper does the saturating. The same seven
-;; strings as jolt.passes.numeric's lowered-cast-fns.
-(def ^:private cast-window-suffix
-  {"jolt-long-cast" "long" "jolt-unchecked-long" "long"
-   "jolt-int-cast" "int" "jolt-unchecked-int" "int"
-   "jolt-short-cast" "short" "jolt-byte-cast" "byte" "jolt-char" "char"})
-
-;; What a cast of a value the JVM holds primitive (:prim-arg) calls, where RT's
-;; primitive overload differs from its Object one (converters.ss): the double's and
-;; the float's for the checked integer casts and char, the long's for float. The
-;; unchecked casts have no check to differ on.
-(def ^:private cast-prim-entry
-  {"jolt-byte-cast" "jolt-byte-cast-prim" "jolt-short-cast" "jolt-short-cast-prim"
-   "jolt-int-cast" "jolt-int-cast-prim" "jolt-long-cast" "jolt-long-cast-prim"
-   "jolt-char" "jolt-char-prim" "jolt-float" "jolt-float-prim"})
-(defn- cast-entry [node]
-  (if (:prim-arg node)
-    (get cast-prim-entry (:cast-fn node) (:cast-fn node))
-    (:cast-fn node)))
 
 
 (declare emit)
@@ -331,17 +307,6 @@
       :else s)))
 
 
-
-;; Emit a call `(ctor a0 a1 ...)` with the args evaluated LEFT-TO-RIGHT. Chez's
-;; procedure-argument evaluation order is unspecified (in practice right-to-left),
-;; but Clojure evaluates collection-literal elements left to right, so a literal
-;; like [(read r) (read r)] over side-effecting reads must bind in source order.
-;; literals/ordered-literal does it through ordered-call (needs-order?): wrap in
-;; a let* of fresh temps only when two or more operands could have observable
-;; effects, so a literal over locals/consts stays un-wrapped. `nodes` are the item IR nodes (for the
-;; side-effect check); each is emitted once here.
-(defn- emit-ordered [ctor nodes]
-  (literals/ordered-literal ctor (vec nodes) (mapv emit nodes)))
 
 ;; A def's :meta is a jolt map value. Non-empty? (a plain def carries {}).
 (defn- jmeta-nonempty? [m] (and (map? m) (pos? (count m))))
@@ -1348,41 +1313,6 @@
           (site-restore call)
           call))))))
 
-;; A coercion the inference placed at a typed boundary.
-(defn- emit-coerce-node [node]
-  (let [e (emit (:expr node))]
-    (cond
-      (and (:fl-arg node) (contains? cast-window-suffix (:cast-fn node)))
-      (let [t (fresh-label "_fa$")
-            s (get cast-window-suffix (:cast-fn node))
-            lane (str "(flonum->fixnum " t ")")]
-        (str "(let ((" t " " e "))"
-             " (if (and (" (unsafe-prefix) "fl>=? " t " jolt-cast-lo-" s ")"
-             " (" (unsafe-prefix) "fl<=? " t " jolt-cast-hi-" s "))"
-             " " (if (= "jolt-char" (:cast-fn node)) (str "(integer->char " lane ")") lane)
-             " (" (cast-entry node) " " t ")))"))
-      ;; (long x) and (unchecked-long x) both hand a fixnum back
-      ;; unchanged, and a fixnum is what a loop counter or a char code
-      ;; point is: test it here so the common case is a type check,
-      ;; not a call. The helper still owns every other operand.
-      (contains? #{"jolt-long-cast" "jolt-unchecked-long"} (:cast-fn node))
-      (let [t (fresh-label "_lc$")]
-        (str "(let ((" t " " e ")) (if (fixnum? " t ") " t " (" (cast-entry node) " " t ")))"))
-      ;; (double x) hands a flonum back unchanged: the same type check first.
-      ;; It is also the cast on each arithmetic use of a ^double let/loop local
-      ;; (jolt.passes.numeric dcast-args), where the value usually is one.
-      (= "jolt-double" (:cast-fn node))
-      (let [t (fresh-label "_dc$")]
-        (str "(let ((" t " " e ")) (if (flonum? " t ") " t " (jolt-double " t ")))"))
-      ;; a float cast whose value an fl op takes (:fl-unbox, numeric
-      ;; pass) hands it the double it widens to, never building the jfloat
-      (and (:fl-unbox node) (contains? #{"jolt-float" "jolt-unchecked-float"} (:cast-fn node)))
-      (str "(" (cast-entry node) "->flonum " e ")")
-      (:cast-fn node) (str "(" (cast-entry node) " " e ")")
-          (= :double (:kind node)) (if (flonum-node? (:expr node)) e (emit-nhint-coerce :double e))
-          (= :long (:kind node)) (emit-nhint-coerce :long e (boolean (:return? node)))
-          :else e)))
-
 ;; A var in value position.
 (defn- emit-var-node [node]
   (let [core-proc (and (= "clojure.core" (:ns node)) (core-value-procs (:name node)))]
@@ -1496,84 +1426,6 @@
     (str "(begin " (binding [*tail?* false] (str/join " " (mapv emit (:statements node))))
          (if (empty? (:statements node)) "" " ") (emit (:ret node)) ")")))
 
-;; collection literals -> rt constructors (collections.ss). Elements are
-;; already-analyzed IR nodes; evaluate LEFT-TO-RIGHT (emit-ordered, which
-;; wraps only when two or more operands could have observable effects).
-;;
-;; An ALL-CONSTANT literal is hoisted to a per-def constant instead of being
-;; rebuilt at every evaluation — what the reference compiler does by emitting
-;; literal collections into the class's constant pool. Rebuilding cost real
-;; time: a 12-key literal map measured 0.81 us against the JVM's 0.012, and a
-;; 2-element literal set 0.12 against 0.012, because each evaluation re-ran
-;; jolt-hash-map / jolt-hash-set over the same elements. A literal with a
-;; non-constant element (a local, a call) still constructs per evaluation,
-;; since its value is not fixed at emit time.
-;;
-;; A map literal whose keys are all constant keywords hands its slots to the
-;; array map as one vector: the reader has already refused a repeated
-;; literal key, so there is nothing for jolt-hash-map's duplicate scan over
-;; a rest list to find (the reference compiler's RT.mapUniqueKeys for a
-;; MapExpr with constant, distinct keys). Bounded at the keyword array
-;; limit — past it the literal is hash mode, which the checked constructor
-;; still decides. The slot vector is built through ordered-call like any
-;; operand list, so values with effects still evaluate left to right.
-(defn- emit-map-literal [node]
-  (let [kvs (mapcat (fn [p] [(nth p 0) (nth p 1)]) (:pairs node))]
-    (if (unique-keyword-key-literal? node)
-      (ordered-call node kvs (mapv emit kvs)
-        (fn [strs] (str "(amap-slots->pmap (vector " (str/join " " strs) "))")))
-      (emit-ordered (if (ir/distinct-const-keys? (map first (:pairs node)))
-                      "jolt-hash-map"
-                      "jolt-hash-map-checked")
-                    kvs))))
-
-(defn- emit-coll-literal [node]
-  (let [s (case (:op node)
-            :vector (emit-ordered "jolt-vector" (:items node))
-            :set (emit-ordered (if (ir/distinct-const-keys? (:items node))
-                                 "jolt-hash-set"
-                                 "jolt-hash-set-checked")
-                               (:items node))
-            :map (emit-map-literal node))]
-    (hoist-coll-literal node s)))
-
-;; Literal data the reader built: quoted forms, and the regex, #inst, #uuid,
-;; bigdec and namespace leaves.
-(declare ^:private emit-load-time-value)
-(defn- emit-data-node [node]
-  (case (:op node)
-    :load-time-value (emit-load-time-value node)
-    ;; A quoted scalar (form-char?/form-literal?) emits as an immediate constant
-    ;; via emit-const — nothing to hoist. Every other quoted form (symbol, list,
-    ;; vector, map, set, regex/inst/uuid/tagged) is a CONSTRUCTION rebuilt per
-    ;; evaluation, so hoist it: built once per def, one object per source form,
-    ;; distinct objects for distinct forms — the reference compiler's
-    ;; ConstantExpr behavior for quoted data.
-    ;;
-    ;; Keyed by the FORM, so a macro that splices one form into several places in
-    ;; its expansion gets one constant rather than one per mention. See
-    ;; hoist-const-for.
-    :quote (let [f (:form node)
-                 s (literals/emit-quoted-positioned f)]
-             (if (or (form-char? f) (form-literal? f))
-               s
-               (hoist-const-for f (site-const node s))))
-    ;; regex literal #"…" -> a jolt-regex value (regex.ss, vendored irregex),
-    ;; hoisted per site like a constant collection: the reference reads #"…"
-    ;; as a Pattern object and compiles it as a constant, one object per site
-    ;; built once, where rebuilding here cost a cache lookup and a fresh
-    ;; regex-t every time the literal was reached — measured 320 ns of a 350
-    ;; ns `(re-find #"^\\(defn" s)` with the engine already compiled. Per
-    ;; site, not per form, for the reason the collection literals are.
-    :regex (hoist-const-per-site (site-const node (str "(jolt-regex " (chez-str-lit (:source node)) ")")))
-    ;; #inst / #uuid literals -> runtime inst / uuid values.
-    :inst (str "(jolt-inst-from-string " (chez-str-lit (:source node)) ")")
-    :uuid (str "(jolt-uuid-from-string " (chez-str-lit (:source node)) ")")
-    ;; bigdecimal literal (1.5M) -> a runtime jbigdec from its numeric text.
-    :bigdec (str "(jolt-bigdec-from-string " (chez-str-lit (:source node)) ")")
-    ;; a namespace value spliced into a form (~*ns*) -> reconstruct by name.
-    :the-ns (str "(intern-ns! " (chez-str-lit (:name node)) ")")))
-
 ;; (jolt.host/load-time-value expr): EXPR is emitted on its own — none of the
 ;; site's def pool, cache cells, quote pool, or enclosing fn's site-call helper
 ;; and frame names, all bound INSIDE the scope it is hoisted out of, and no tail
@@ -1631,8 +1483,9 @@
     (:host :host-static :host-new) (emit-host-node node)
     (:if :do) (emit-if-or-do node)
     :invoke (emit-invoke-maybe-clone node)
-    (:vector :set :map) (emit-coll-literal node)
-    (:quote :regex :inst :uuid :bigdec :the-ns :load-time-value) (emit-data-node node)
+    (:vector :set :map) (emit-coll-literal emit node)
+    (:quote :regex :inst :uuid :bigdec :the-ns) (emit-data-node node)
+    :load-time-value (emit-load-time-value node)
     ;; the thrown value is an operand (emitted non-tail); the throw itself goes
     ;; through emit-call with marks?=#f, so a TAIL throw gets the site-vreg pair
     ;; (sited-tail-call — stored after the operand is bound, so the operand's own
@@ -1658,7 +1511,7 @@
      ;; (converters.ss jolt-cast-windows), computed at load from the target's
      ;; own fixnum limits: the compiling host's fixnum width is not the
      ;; target's, so no bound is baked in here.
-     :coerce (with-site node (emit-coerce-node node))
+     :coerce (with-site node (emit-coerce-node emit node))
     ;; guard's continuation points at the try expression itself. Reset its
     ;; marker so it cannot inherit an inline chain from the preceding branch.
     :try (with-site node (emit-try node))
