@@ -453,7 +453,8 @@
 ;; of the list), and the analyzer re-analyzes the returned form.
 (define (hc-macro? ctx sym)
   (let ((c (hc-resolve-cell ctx sym)))
-    (and (macro-var? c) (var-macro-version c) #t)))
+    (and c (let ((v (var-macro-version c)))
+             (if (eq? v 'live) (macro-var? c) (and v #t))))))
 ;; What Compiler.lookupVar says of a name in call position that its namespace maps to a
 ;; class, or #f: it names no macro and no function. A var that holds a class under a
 ;; name that is not the class's own is a var like any other.
@@ -466,7 +467,7 @@
 ;; The expander a macro's uses take: the var's root, or during a build's walks the
 ;; version current at the form being walked (rt.ss jolt-macro-log).
 (define (hc-macro-root c)
-  (let ((v (if (macro-var? c) (var-macro-version c) 'live)))
+  (let ((v (var-macro-version c)))
     (if (procedure? v) v (var-cell-root c))))
 ;; Clojure parity: a macro expansion inherits the call form's source position, so
 ;; errors/traces in macro-generated code point at the macro call site. Carry it

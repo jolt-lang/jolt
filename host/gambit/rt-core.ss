@@ -801,7 +801,10 @@
     c))
 ;; A def whose form declared NO metadata — see host/chez/rt.ss def-var-plain!.
 (define (def-var-plain! ns name v)
-  (let ((c (def-var! ns name v))) (var-cell-dynamic?-set! c #f) c))
+  (let ((c (def-var! ns name v)))
+    (var-cell-dynamic?-set! c #f)
+    (var-def-macro! c #f)
+    c))
 ;; Value-position comparison references compile to the seq.ss chain singletons
 ;; (jolt-lt/gt/le/ge), not to the clojure.core var roots — the roots were later
 ;; re-bound by the checked numeric layer, so def-var! never saw these procs.
@@ -878,11 +881,15 @@
   (let ((c (def-var! ns name v)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))
+    (var-def-macro! c (var-meta-macro? m))
     c))
 (define kw-dynamic (keyword #f "dynamic"))
 (define (var-meta-dynamic? m)
   (and m (not (jolt-nil? m))
        (jolt-truthy? (jolt-get m kw-dynamic))))
+(define (var-meta-macro? m)
+  (and m (not (jolt-nil? m))
+       (jolt-truthy? (jolt-get m jolt-kw-var-macro))))
 ;; A runtime-defined DYNAMIC var (the *earmuffed* core vars): tagged :dynamic so
 ;; push-thread-bindings accepts it — with no meta entry a var is non-dynamic and
 ;; binding throws, like the JVM.
@@ -902,11 +909,12 @@
 ;; prelude emits each core/stdlib defmacro as a def-var! of its expander
 ;; followed by (mark-macro! ns name). The flag is the cell's macro? FIELD —
 ;; shared ns.ss (alter-meta! :macro sync) writes it directly, so a side table
-;; here would miss those writes. The field survives a later (def name ...) that
-;; replaces the expander but keeps the same cell; the JVM's bindRoot clears it
-;; there instead (jolt-sn8l).
+;; here would miss those writes.
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name))) (var-cell-macro-flag! c #t) c))
+  (let ((c (jolt-var ns name))) (var-def-macro! c #t) c))
+;; A def says anew whether its var is a macro (host/chez/rt.ss).
+(define (var-def-macro! c on?)
+  (when (or on? (var-cell-macro? c)) (var-cell-macro-flag! c on?)))
 ;; chez rt.ss's one writer of the flag, which moves the resolve epoch when a var
 ;; that held a value turns into a macro or back; Gambit has no recompile from
 ;; source to protect, so here it only writes the flag

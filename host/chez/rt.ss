@@ -3108,7 +3108,10 @@
 ;; metadata and leave it where it is, and .setDynamic writes it without touching
 ;; metadata — all three matching the JVM, where the flag is a field on the Var.
 (define (def-var-plain! ns name v)
-  (let ((c (def-var! ns name v))) (var-cell-dynamic?-set! c #f) c))
+  (let ((c (def-var! ns name v)))
+    (var-cell-dynamic?-set! c #f)
+    (var-def-macro! c #f)
+    c))
 
 ;; --- def-ordinal visibility (same-ns forward references across build passes) --
 ;; A same-ns var is visible to a form only from the top-level form that defined
@@ -3289,12 +3292,13 @@
 ;; built to an f answering 2, where the in-order load answers 1. So while a build
 ;; runs, each defmacro logs its expander and the (file . ordinal) of every load
 ;; frame it is visible from, and the walks expand with the version current at the
-;; form they are on (host-contract.ss hc-macro-root).
-;; #f outside a build, else: var cell -> its defmacros, newest first, each
+;; form they are on (host-contract.ss hc-macro-root). So does a def that turns the
+;; macro back into a fn, with #f for the expander.
+;; #f outside a build, else: var cell -> its definitions, newest first, each
 ;; #(expander stamps).
 (define jolt-macro-log
   (sa-make-process-parameter #f "a defmacro the app runs on a thread of its own is part of the build"))
-(define (var-macro-note! c)
+(define (var-macro-note! c expander)
   (let* ((ns (var-cell-ns c)) (nm (var-cell-name c))
          (log (jolt-macro-log)) (sink (jolt-def-ordinal-sink))
          (stamps (let loop ((fs (jolt-load-frames)) (inner #t))
@@ -3305,7 +3309,7 @@
                          (else (loop (cdr fs) #f))))))
     (when log
       (jolt-with-mutex var-table-mu
-        (hashtable-set! log c (cons (vector (var-cell-root c) stamps)
+        (hashtable-set! log c (cons (vector expander stamps)
                                     (hashtable-ref log c '())))))
     ;; for a build that loads this file from the AOT cache
     (when sink
@@ -3325,9 +3329,9 @@
               (vector-set! (car es) 1 (cons (cons file (car os)) (vector-ref (car es) 1)))
               (loop (cdr es) (cdr os)))))))))
 ;; What C expands with at the form a build walk is on: an expander, #f where the
-;; file had not made it a macro yet, or 'live for the cell as it stands (no log,
-;; a macro this file doesn't define, or its last definition, which a later
-;; alter-var-root may have replaced).
+;; file had not made it a macro yet or had made it a fn, or 'live for the cell as it
+;; stands (no log, a macro this file doesn't define, or its last definition, which a
+;; later alter-var-root may have replaced).
 (define (var-macro-version c)
   (let* ((log (jolt-macro-log)) (ord (jolt-form-ordinal))
          (es (if (and log ord)
@@ -3500,13 +3504,17 @@
   (let ((c (def-var! ns name v)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))
+    (var-def-macro! c (var-meta-macro? m))
     c))
-;; Does this DECLARED metadata map ask for a dynamic var? Only a def consults it
-;; — see def-var! on why the flag is not read back out of the metadata later.
+;; Does this DECLARED metadata map ask for a dynamic var, or for a macro? Only a def
+;; consults it — see def-var! on why the flag is not read back out of the metadata later.
 (define kw-dynamic (keyword #f "dynamic"))
 (define (var-meta-dynamic? m)
   (and m (not (jolt-nil? m))
        (jolt-truthy? (jolt-get m kw-dynamic))))
+(define (var-meta-macro? m)
+  (and m (not (jolt-nil? m))
+       (jolt-truthy? (jolt-get m jolt-kw-var-macro))))
 ;; A runtime-defined DYNAMIC var (the *earmuffed* core vars): tagged :dynamic so
 ;; push-thread-bindings accepts it — with no meta entry a var is non-dynamic and
 ;; binding throws, like the JVM.
@@ -3533,16 +3541,18 @@
 ;; expander fn is flagged here, so the ON-CHEZ analyzer's form-macro?/form-expand-1
 ;; (host-contract.ss) expand it. The prelude emits each core/stdlib defmacro as a
 ;; def-var! of its (cross-compiled) expander followed by (mark-macro! ns name).
-;; Kept in the cell, like meta — survives a later (def name ...) that
-;; replaces the expander but keeps the same cell. The JVM's bindRoot clears it
-;; there instead, so a defn over a macro is a fn on the JVM (jolt-sn8l).
+;; Kept in the cell, like meta.
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name)))
-    (var-cell-macro-flag! c #t)
-    (when (or (jolt-macro-log) (jolt-def-ordinal-sink)) (var-macro-note! c))
-    c))
+  (let ((c (jolt-var ns name))) (var-def-macro! c #t) c))
+;; A def says anew whether its var is a macro, as on the JVM, where it replaces the
+;; metadata the mark is in: a defn over a defmacro is a fn, (def ^:macro m f) a macro.
+(define (var-def-macro! c on?)
+  (when (or on? (var-cell-macro? c))
+    (var-cell-macro-flag! c on?)
+    (when (or (jolt-macro-log) (jolt-def-ordinal-sink))
+      (var-macro-note! c (and on? (var-cell-root c))))))
 ;; The macro flag's writer for everything that turns a var into a macro or back
-;; (mark-macro!, alter-meta! :macro, .setMacro, .bindRoot). A flip on a var that
+;; (a def, mark-macro!, alter-meta! :macro, .setMacro, .bindRoot). A flip on a var that
 ;; already held a value changes what a call to it compiles to, an invoke or an
 ;; expansion, in every namespace that names it, and a site compiled before it
 ;; holds the old answer: a specializer recompile from that
