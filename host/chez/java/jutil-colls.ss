@@ -742,8 +742,11 @@
 (set! jolt-host-entry? (lambda (x) (or (jutil-entry? x) (jutil-entry-instance? x))))
 (set! jolt-host-entry-ref jutil-entry-ref)
 (define (jutil-entry-string-of x)
-  (let ((kv (jutil-entry-kv x)))
-    (string-append (jutil-elem-string x (car kv)) "=" (jutil-elem-string x (cdr kv)))))
+  (if (and (jhost? x) (string=? (jhost-tag x) "jx-unmod-entry"))
+      ;; the text of the entry it wraps (jutil-views.ss): a persistent map's is a vector's
+      (jutil-elem-string x (vector-ref (jhost-state x) 0))
+      (let ((kv (jutil-entry-kv x)))
+        (string-append (jutil-elem-string x (car kv)) "=" (jutil-elem-string x (cdr kv))))))
 (define (jutil-entry-equals? a b)
   (and (jutil-entry-kv a) (jutil-entry-kv b) (jutil-java-equals? a b)))
 ;; Map.Entry.equals: any Map.Entry (a persistent map entry included) whose key
