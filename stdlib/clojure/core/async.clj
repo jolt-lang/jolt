@@ -102,7 +102,8 @@
 (def ^{:arglists '([msecs])
        :doc "Returns a channel that closes after msecs milliseconds."}
   timeout)
-(def ^{:arglists '([& body])
+(def ^{:macro true
+       :arglists '([& body])
        :doc "Runs body on a thread of its own, with the bindings of the caller. Returns a
   channel that gets the value of body, unless it is nil, and then closes."}
   thread)
