@@ -1,0 +1,58 @@
+;; jolt-emb Phase 3 rung: DMA scope — a sampled waveform capture with real
+;; hardware timestamps.
+;;
+;; Timestamps come from TIMG0 timer0 (DR_REG_TIMERGROUP0_BASE = 0x3FF5F000),
+;; exactly like the temp-logger rung: T0UPDATE (0x0C) latches the running
+;; 1MHz counter into the read-only T0LO/T0HI pair, as on real silicon.
+;;
+;; QEMU models neither DMA nor an ADC, so the sample source is a HAL mock
+;; (strategy 2): `sample-read` returns a deterministic triangle waveform
+;; (0..168..0 in ADC counts). On silicon its body becomes a DMA burst from
+;; the ADC peripheral; the capture pipeline around it — timestamp, accumulate,
+;; report — is identical.
+(ns scope)
+
+(def t0config 0x3FF5F000)
+(def t0lo     0x3FF5F004)
+(def t0hi     0x3FF5F008)
+(def t0update 0x3FF5F00C)
+(def t0cfg-en-up-div80 3221880832)  ;; EN | INCREASE | (80 << 13): 1µs ticks
+(def n-samples 16)
+
+;; HAL mock: triangle waveform, ADC counts. Rising 0..168 (k < 8), falling
+;; back to 0 (k >= 8). Replace with a DMA read of the real ADC on hardware.
+(defn sample-read [k]
+  (if (< k 8) (* k 24) (* (- 15 k) 24)))
+
+;; Free-running microsecond timestamp from TIMG0 timer0 (T0UPDATE latch).
+(defn ts-us []
+  (do
+    (mmio-write t0update 0)
+    (+ (* (mmio-read t0hi) 4294967296) (mmio-read t0lo))))
+
+;; Busy wait so consecutive samples are clearly separated in time.
+(defn burn [n]
+  (loop* [i 0]
+    (if (< i n) (recur (+ i 1)) 0)))
+
+(do
+  ;; TIMG0 timer0: free-running up-counter, 1µs per tick.
+  (mmio-write t0config t0cfg-en-up-div80)
+  (println (str "scope: TIMG0 @1MHz, mock ADC triangle, " n-samples " samples"))
+  ;; Capture: one line per sample, then the summary (sum/min/max/mean).
+  ;; NB: no user-fn call inside let* binding inits (front-end gap) — the
+  ;; pure sample-read is recomputed in each accumulator instead.
+  (println (loop* [k 0 sum 0 vmin 1000000 vmax 0]
+             (if (< k n-samples)
+               (do
+                 (println (str "sample " k " t=" (ts-us) " v=" (sample-read k)))
+                 (burn 100000)
+                 (recur (+ k 1)
+                        (+ sum (sample-read k))
+                        (if (< (sample-read k) vmin) (sample-read k) vmin)
+                        (if (< vmax (sample-read k)) (sample-read k) vmax)))
+               (do
+                 (println (str "summary: n=" k " sum=" sum " min=" vmin
+                               " max=" vmax " mean=" (quot sum k)))
+                 k))))
+  (println "scope done"))

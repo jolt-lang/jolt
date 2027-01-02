@@ -1,0 +1,18 @@
+;; jolt-emb Arduino library test suite — GPS rung demo.
+;;
+;; Calls the REAL TinyGPSPlus NMEA parser (mikalhart, LGPL-2.1+) through the
+;; jolt.ffi seam. The parser's C surface is published by gps/ffi.jolt, which
+;; this demo simply imports — there is no FFI machinery here. The shim feeds a
+;; documented sample fix (a GGA + RMC sentence) through the real parser; the
+;; values below are what that parser computes from it. verify-gps.sh
+;; triangulates against the same library+shim compiled for the host.
+(ns gps-demo
+  (:require [gps.ffi]))
+
+(gps-parse-sample)
+(prn (gps-lat))
+(prn (gps-lng))
+(prn (gps-alt))
+(prn (gps-sats))
+(prn (gps-speed))
+(println "gps rung done")

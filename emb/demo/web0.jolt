@@ -1,0 +1,121 @@
+;; jolt-emb Phase 3 rung: web server — foundation, ARP responder.
+;;
+;; For slirp to deliver ANY inbound packet to the guest it must first resolve
+;; the guest IP (10.0.2.15) via ARP. This rung runs a continuous RX loop that
+;; answers ARP requests, making the guest reachable. A host client reaching the
+;; guest through `-nic user,hostfwd=tcp::PORT-:80` makes slirp ARP for the
+;; guest; the guest replies, and slirp then delivers the TCP SYN — which this
+;; rung logs (a full TCP/HTTP stack is the follow-up increment).
+;;
+;; open_eth facts (see emb/PROJECTS.md): RX descriptor ring at +0x400, the
+;; model sets rx_desc=TX_BD_NUM (0x40 => byte 512) on the RXEN edge; a
+;; descriptor must carry RXD_E=0x8000 to be accepted, and the model clears
+;; RXD_E and advances after each receive. RXD_WRAP=0x2000 on the descriptor
+;; makes the model wrap back to the ring start, so a single wrapped descriptor
+;; stays in sync with the polling loop.
+;;
+;; ARP reply frame (42 bytes) built from the request's words: dst MAC = the
+;; request's src MAC, src MAC = 52:54:00:12:34:56 (the model's default),
+;; op=2, sha/spa = my MAC/IP, tha/tpa echoed from the request.
+;;
+;; NOTE: the emb front end only supports CONSTANT bindings in let*, so this
+;; code uses helper functions in invoke position instead of let*.
+(ns web0)
+
+(def moder    0x3FF69000)
+(def intmask  0x3FF69008)
+(def descbase 0x3FF69400)
+(def rxoff    512)          ;; RX descriptor: index 0x40 * 8 bytes
+(def rxframe  0x3FFFC000)   ;; incoming frame landing zone
+(def txframe  0x3FFFE000)   ;; outgoing ARP reply
+
+;; RXD_E | RXD_WRAP = 0x8000 | 0x2000 = 0xA000 = 40960.
+(def rxd-armed 40960)
+;; TX len_flags: 42 bytes + TXD_RD = (42 << 16) | 0x8000 = 2785280.
+(def tx-rd 2785280)
+
+;; Busy wait: n iterations.
+(defn burn [n]
+  (loop* [i 0]
+    (if (< i n) (recur (+ i 1)) 0)))
+
+;; Read a 32-bit little-endian word from the RX frame buffer.
+(defn fw [off] (mmio-read (+ rxframe off)))
+
+;; Ethertype of the landed frame (bytes 12-13).
+(defn ethertype [] (bit-and (fw 12) 65535))
+
+;; ARP opcode low byte of the landed frame (byte 21): 1 = request.
+(defn arp-op [] (bit-and (bit-shift-right (fw 20) 8) 255))
+
+;; Answer an ARP request: build the reply and post it as a TX descriptor.
+;; (buf_ptr first, len_flags last — the model checks start-xmit on every
+;; descriptor write, and the len_flags write is what kicks the send.)
+(defn send-arp-reply []
+  (do
+    ;; word 0: reply dst bytes 0-3 = request src bytes 6-9
+    (mmio-write txframe
+      (bit-or (bit-shift-right (fw 4) 16)
+              (bit-shift-left (bit-and (fw 8) 65535) 16)))
+    ;; word 1: reply dst bytes 4-5 + ethertype 08 06
+    (mmio-write (+ txframe 4)
+      (bit-or (bit-or (bit-and (bit-shift-right (fw 8) 16) 255)
+                      (bit-shift-left (bit-and (bit-shift-right (fw 8) 24) 255) 256))
+              101187584))
+    ;; word 2: reply src bytes 2-5 = my MAC 52:54:00:12:34:56
+    (mmio-write (+ txframe 8) 1446253056)
+    ;; word 3: ethertype(hi) + htype 1
+    (mmio-write (+ txframe 12) 16778760)
+    ;; word 4: ptype 0800 + hlen 6 + plen 4
+    (mmio-write (+ txframe 16) 67502088)
+    ;; word 5: op 2 + sha bytes 0-1
+    (mmio-write (+ txframe 20) 1414660608)
+    ;; word 6: sha bytes 2-5
+    (mmio-write (+ txframe 24) 1446253056)
+    ;; word 7: spa = my IP 10.0.2.15
+    (mmio-write (+ txframe 28) 251789322)
+    ;; word 8: tha bytes 0-3 = request src bytes 6-9
+    (mmio-write (+ txframe 32)
+      (bit-or (bit-shift-right (fw 4) 16)
+              (bit-shift-left (bit-and (fw 8) 65535) 16)))
+    ;; word 9: tha bytes 4-5 + tpa bytes 0-1
+    (mmio-write (+ txframe 36)
+      (bit-or (bit-or (bit-and (bit-shift-right (fw 8) 16) 255)
+                      (bit-shift-left (bit-and (bit-shift-right (fw 8) 24) 255) 256))
+              (bit-shift-left (bit-and (fw 28) 65535) 16)))
+    ;; word 10: tpa bytes 2-3
+    (mmio-write (+ txframe 40) (bit-shift-right (fw 28) 16))
+    ;; post the TX descriptor
+    (mmio-write (+ descbase 4) txframe)
+    (mmio-write descbase tx-rd)))
+
+(do
+  ;; 1. Reset, arm the single wrapped RX descriptor, enable RXEN|TXEN|PRO.
+  (mmio-write moder 0)
+  (mmio-write intmask 0)
+  (mmio-write (+ descbase rxoff) rxd-armed)
+  (mmio-write (+ descbase (+ rxoff 4)) rxframe)
+  (mmio-write moder 35)
+  (println "web0: RX ring armed (wrapped), ARP responder live")
+
+  ;; 2. Continuous loop: answer ARP requests, log other frames (up to 10
+  ;;    events so the serial log stays readable), re-arm, keep going.
+  (loop* [n 0 printed 0]
+    (if (> (quot (mmio-read (+ descbase rxoff)) 65536) 0)
+      (do
+        (if (< printed 10)
+          (do
+            (if (and (= (ethertype) 1544) (= (arp-op) 1))
+              (do
+                (send-arp-reply)
+                (println "web0: ARP reply sent"))
+              (println (str "web0: frame eth=" (ethertype) " len="
+                            (quot (mmio-read (+ descbase rxoff)) 65536))))
+            0)
+          0)
+        (mmio-write (+ descbase rxoff) rxd-armed)
+        (recur (+ n 1) (if (< printed 10) (+ printed 1) printed)))
+      (do
+        (burn 100000)
+        (recur (+ n 1) printed))))
+  (println "web0: loop exited"))

@@ -1,0 +1,54 @@
+;; jolt-emb Phase 3 rung: temperature logger — periodic sampling with real
+;; hardware timestamps.
+;;
+;; Timestamps come from TIMG0 timer0 (DR_REG_TIMERGROUP0_BASE = 0x3FF5F000):
+;; T0CONFIG=+0x00, T0LO=+0x04 (counter bits 0..31), T0HI=+0x08 (bits 32+).
+;; T0CONFIG fields: EN=bit31, INCREASE=bit30, DIVIDER=bits13..28, APB clock
+;; 80MHz — divider 80 gives a 1µs tick. The config word below is the decimal
+;; encoding of EN | INCREASE | (80 << 13) = 3221880832 (jolt has no bitwise
+;; prims yet, so the register constants are written out as decimals).
+;;
+;; The sensor is a HAL mock (strategy 2 — QEMU has no I2C sensor models):
+;; `sensor-read` returns a deterministic warming curve in 0.1°C steps. On
+;; silicon its body becomes an I2C transaction to the real sensor; the
+;; logging pipeline around it is identical.
+(ns templog)
+
+(def t0config 0x3FF5F000)
+(def t0lo     0x3FF5F004)
+(def t0hi     0x3FF5F008)
+(def t0update 0x3FF5F00C)
+(def t0cfg-en-up-div80 3221880832)  ;; EN | INCREASE | (80 << 13): 1µs ticks
+
+;; HAL mock: deterministic warming curve, 0.1°C units (22.5°C, 22.7°C, ...).
+;; Replace with an I2C read of the real sensor on hardware.
+(defn sensor-read [k] (+ 225 (* k 2)))
+
+;; Free-running microsecond timestamp from TIMG0 timer0. As on real silicon,
+;; a write to T0UPDATE latches the running counter into the read-only T0LO/T0HI
+;; pair (QEMU's esp_timg.c implements exactly this).
+(defn ts-us []
+  (do
+    (mmio-write t0update 0)
+    (+ (* (mmio-read t0hi) 4294967296) (mmio-read t0lo))))
+
+;; Busy wait so consecutive samples are clearly separated in time.
+(defn burn [n]
+  (loop* [i 0]
+    (if (< i n) (recur (+ i 1)) 0)))
+
+(do
+  ;; TIMG0 timer0: free-running up-counter, 1µs per tick.
+  (mmio-write t0config t0cfg-en-up-div80)
+  (println "templog: TIMG0 timer0 @1MHz, mock sensor, 8 samples")
+  (println (loop* [k 0]
+             (if (< k 8)
+               (do
+                 (println (str "sample " k
+                               " t=" (ts-us)
+                               " temp=" (quot (sensor-read k) 10)
+                               "." (rem (sensor-read k) 10)))
+                 (burn 100000)
+                 (recur (+ k 1)))
+               8)))
+  (println "templog done"))

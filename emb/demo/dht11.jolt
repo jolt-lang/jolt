@@ -1,0 +1,67 @@
+;; jolt-emb Phase 4 rung: DHT11 temperature+humidity sensor with the real
+;; driver's integrity check.
+;;
+;; The DHT11 sends a 40-bit packet — humidity integer, temperature integer,
+;; and an 8-bit checksum (the low byte of the data sum). A real driver
+;; recomputes the checksum and rejects the packet when it mismatches, because
+;; the single-wire bus is noise-prone. QEMU models no DHT11, so the sensor is
+;; a HAL mock (strategy 2): the mock returns the packet fields and deliberately
+;; corrupts the checksum of sample 5, so this rung proves the driver's
+;; integrity check catches a bad packet (1 CRC error among 8 samples).
+;;
+;; Timestamps come from TIMG0 timer0 (the same free-running 1µs counter the
+;; temp-logger/scope/hcsr04 rungs use — a T0UPDATE write latches the running
+;; counter into the read-only T0LO/T0HI pair).
+(ns dht11)
+
+(def t0config 0x3FF5F000)
+(def t0lo     0x3FF5F004)
+(def t0hi     0x3FF5F008)
+(def t0update 0x3FF5F00C)
+(def t0cfg-en-up-div80 3221880832)  ;; EN | INCREASE | (80 << 13): 1µs ticks
+
+;; HAL mock: DHT11 packet fields. Humidity 40..54 %RH, temperature 20..27°C.
+;; Replace with a single-wire read of the real sensor on hardware.
+(defn dht-hum [k] (+ 40 (* k 2)))
+(defn dht-temp [k] (+ 20 k))
+
+;; The checksum the sensor TRANSMITS: the low byte of (hum + temp), except
+;; sample 5, whose checksum byte is corrupted on the wire (99 instead of 75)
+;; to exercise the driver's integrity check.
+(defn dht-chk-rx [k]
+  (if (= k 5)
+    99
+    (bit-and (+ (dht-hum k) (dht-temp k)) 255)))
+
+;; Driver-side recomputation of the checksum.
+(defn dht-chk-calc [k]
+  (bit-and (+ (dht-hum k) (dht-temp k)) 255))
+
+;; Free-running microsecond timestamp from TIMG0 timer0 (T0UPDATE latch).
+(defn ts-us []
+  (do
+    (mmio-write t0update 0)
+    (+ (* (mmio-read t0hi) 4294967296) (mmio-read t0lo))))
+
+;; Busy wait so consecutive samples are clearly separated in time.
+(defn burn [n]
+  (loop* [i 0]
+    (if (< i n) (recur (+ i 1)) 0)))
+
+(do
+  ;; TIMG0 timer0: free-running up-counter, 1µs per tick.
+  (mmio-write t0config t0cfg-en-up-div80)
+  (println "dht11: TIMG0 timer0 @1MHz, mock sensor, checksum validation")
+  (loop* [k 0 valid 0 errors 0]
+    (if (< k 8)
+      (do
+        (println (str "sample " k " t=" (ts-us)
+                      " hum=" (dht-hum k) "%" " temp=" (dht-temp k) "C"
+                      " chk=" (dht-chk-rx k)
+                      (if (= (dht-chk-rx k) (dht-chk-calc k)) " VALID" " CRC-ERR")))
+        (burn 100000)
+        (recur (+ k 1)
+               (if (= (dht-chk-rx k) (dht-chk-calc k)) (+ valid 1) valid)
+               (if (= (dht-chk-rx k) (dht-chk-calc k)) errors (+ errors 1))))
+      (println (str "dht11: valid=" valid " crc-errors=" errors))))
+  (println "dht11 done"))

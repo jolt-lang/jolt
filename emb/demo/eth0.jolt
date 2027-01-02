@@ -1,0 +1,124 @@
+;; jolt-emb Phase 3 rung: Ethernet smoke — open_eth TX + RX capture.
+;;
+;; QEMU's esp32 machine creates open_eth itself via qemu_create_nic_device,
+;; which needs a NIC entry in QEMU's nd_table: launch with `-nic user` (the
+;; legacy option) — a bare `-netdev` leaves nd_table empty, the device is
+;; never created, and touching the EMAC addresses double-faults (see
+;; emb/PROJECTS.md).
+;;
+;; EMAC registers (DR_REG_EMAC_BASE = 0x3FF69000): MODER=+0x00 (RXEN=0x1,
+;; TXEN=0x2, PRO=0x20), INT_MASK=+0x08, TX_BD_NUM=+0x20. Descriptor ring at
+;; +0x400, 128 x 8-byte {len_flags, buf_ptr} pairs:
+;;   TX: ring index 0..; len in bits 16-31, TXD_RD=0x8000 requests the send.
+;;       The model checks start-xmit on EVERY descriptor write, so buf_ptr is
+;;       written first and the len_flags (RD) write last.
+;;   RX: the model sets rx_desc = TX_BD_NUM when RXEN goes 0->1. With the
+;;       default TX_BD_NUM=0x40 the first RX descriptor is at index 0x40 =>
+;;       byte offset 0x40*8 = 512. A descriptor must be pre-enabled with
+;;       RXD_E=0x8000 or the packet is dropped; the received length lands in
+;;       bits 16-31 on arrival.
+;;
+;; Order matters: arm the RX ring and write the TX descriptor BEFORE enabling
+;; RXEN/TXEN, so the RXEN edge (which resets rx_desc) and the TXEN edge (which
+;; kicks the send) land on fully-prepared state. PROMISC accepts every frame
+;; slirp sends. The rung transmits one 42-byte ARP request for the slirp
+;; gateway (10.0.2.2), then reports the length of the first frame that lands.
+(ns eth0)
+
+(def moder    0x3FF69000)
+(def intmask  0x3FF69008)
+(def descbase 0x3FF69400)
+(def rxoff    512)          ;; first RX descriptor: index 0x40 * 8 bytes
+;; Frame buffers live high in the heap region, above _end and below the stack.
+(def txframe  0x3FFFE000)   ;; ARP request frame (44 bytes)
+(def rxframe  0x3FFFC000)   ;; incoming frame landing zone (4 x 256 bytes)
+
+;; ARP request frame, 42 bytes stored as 11 little-endian 32-bit words (the
+;; last word covers bytes 40-41 plus two pad bytes; TX len stays 42):
+;;   dst ff:ff:ff:ff:ff:ff | src 52:54:00:12:34:56 | type 08 06
+;;   ARP: htype 1, ptype 0x0800, hlen 6, plen 4, op 1,
+;;        spa 10.0.2.15 (guest), tpa 10.0.2.2 (slirp gateway),
+;;        sha 52:54:00:12:34:56, tha 0
+(def w0 4294967295)
+(def w1 1414725631)
+(def w2 1446253056)
+(def w3 16778760)
+(def w4 67502088)
+(def w5 1414660352)
+(def w6 1446253056)
+(def w7 251789322)
+(def w8 0)
+(def w9 655360)
+(def w10 514)
+
+;; Busy wait: n iterations.
+(defn burn [n]
+  (loop* [i 0]
+    (if (< i n) (recur (+ i 1)) 0)))
+
+(do
+  ;; 1. Reset state: MODER off, no interrupts.
+  (mmio-write moder 0)
+  (mmio-write intmask 0)
+
+  ;; 2. Arm the RX ring FIRST: four descriptors pre-enabled at index 0x40
+  ;;    (byte offset 512), 8 bytes apart. Done before RXEN so the RXEN edge
+  ;;    (rx_desc = TX_BD_NUM = 0x40) lands on prepared descriptors.
+  (mmio-write (+ descbase rxoff) 32768)
+  (mmio-write (+ descbase (+ rxoff 4)) rxframe)
+  (mmio-write (+ descbase (+ rxoff 8)) 32768)
+  (mmio-write (+ descbase (+ rxoff 12)) (+ rxframe 256))
+  (mmio-write (+ descbase (+ rxoff 16)) 32768)
+  (mmio-write (+ descbase (+ rxoff 20)) (+ rxframe 512))
+  (mmio-write (+ descbase (+ rxoff 24)) 32768)
+  (mmio-write (+ descbase (+ rxoff 28)) (+ rxframe 768))
+  (println "eth0: RX ring armed (4 descriptors)")
+
+  ;; 3. Write the 42-byte ARP request into the frame buffer.
+  (mmio-write txframe w0)
+  (mmio-write (+ txframe 4) w1)
+  (mmio-write (+ txframe 8) w2)
+  (mmio-write (+ txframe 12) w3)
+  (mmio-write (+ txframe 16) w4)
+  (mmio-write (+ txframe 20) w5)
+  (mmio-write (+ txframe 24) w6)
+  (mmio-write (+ txframe 28) w7)
+  (mmio-write (+ txframe 32) w8)
+  (mmio-write (+ txframe 36) w9)
+  (mmio-write (+ txframe 40) w10)
+
+  ;; 4. TX descriptor at ring index 0. ORDER MATTERS: buf_ptr first, then the
+  ;;    len_flags write (TXD_RD) last. TXEN is not set yet, so this does not
+  ;;    send — the MODER write in step 5 kicks it.
+  (mmio-write (+ descbase 4) txframe)
+  (mmio-write descbase 2785280)
+
+  ;; 5. Enable: MODER = RXEN | TXEN | PRO = 0x1 | 0x2 | 0x20 = 0x23. The RXEN
+  ;;    edge sets rx_desc=0x40; the TXEN edge kicks the ARP send. PROMISC
+  ;;    accepts every frame slirp sends.
+  (mmio-write moder 35)
+  (println (str "eth0: MODER=" (mmio-read moder)
+                " TX len_flags=" (mmio-read descbase)))
+
+  ;; 6. Wait for the first frame slirp sends (length in bits 16-31, so a landed
+  ;;    frame reads >= 65536), burning between polls. Report its length in
+  ;;    bytes, or 0 if nothing landed.
+  (println (str "eth0: landed="
+                (loop* [tries 0]
+                  (if (> (mmio-read (+ descbase rxoff)) 65535)
+                      (quot (mmio-read (+ descbase rxoff)) 65536)
+                      (if (< tries 60)
+                          (do
+                            (burn 200000)
+                            (recur (+ tries 1)))
+                          0)))))
+  ;; 7. If a frame landed, read its EtherType (bytes 12-13, big-endian, as the
+  ;;    low half of the little-endian word at offset 12). 0x0608 = 1544 = ARP.
+  ;; EtherType at frame bytes 12-13 (big-endian): 0x0608 = 1544 = ARP. Read
+  ;; as the low half of the little-endian word at offset 12.
+  (println (str "eth0: ethertype=" (bit-and (mmio-read (+ rxframe 12)) 65535)))
+  ;; ARP opcode at frame bytes 20-21 (big-endian): 1 = request, 2 = reply. In
+  ;; the little-endian word at offset 20 the opcode's low byte is bits 8-15, so
+  ;; mask it out (opcode values 1-2 have a zero high byte).
+  (println (str "eth0: arp-opcode=" (bit-and (bit-shift-right (mmio-read (+ rxframe 20)) 8) 255)))
+  (println "eth0 done"))

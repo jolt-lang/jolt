@@ -1,0 +1,11 @@
+;; jolt-emb soft-float proof: double arithmetic rendered under call0 soft-float.
+;; CI (jolt-emb.yml) builds this for host and esp32 and requires byte-identical
+;; output -- the load-bearing parity check that the call0 soft-float objects
+;; (GCC soft-fp sources) compute IEEE doubles the same natively and on-target.
+(ns softfloat)
+
+(println (/ 10 4))               ;; 2.5  -> je_div (__divdf3) + je_dtoa
+(println (* 2 (/ 10 4)))         ;; 5.0  -> __muldf3
+(println (- 0 (/ 10 4)))         ;; -2.5 -> __subdf3 + __negdf2 path
+(println (/ 1 3))                ;; 0.333333333333333 -> 15 frac digits
+(println (+ (/ 10 4) (/ 10 4)))  ;; 5.0  -> __adddf3

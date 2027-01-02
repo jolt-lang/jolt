@@ -1,0 +1,30 @@
+;; jolt-emb FFI declaration namespace for the TinyGPSPlus shim
+;; (emb/demo/libraries/gps/gps_shim.cpp, wrapping the vendored TinyGPSPlus).
+;;
+;; This is how the library's C surface is published to jolt: declare the
+;; signature table with (def-ffi ...), bind each entry with (def-ffn ...). A
+;; demo then just imports it —
+;;
+;;     (ns gps-demo
+;;       (:require [gps.ffi]))
+;;     (gps-parse-sample)
+;;     (prn (gps-lat))
+;;
+;; The emb front end (tools/emb-compile.clj) resolves [gps.ffi] to this sibling
+;; file, collects the table, and rewrites each (def-ffn ...) into the plain
+;; (def name (jolt.ffi/__cfn ...)) form the analyzer understands.
+(ns gps.ffi)
+
+(def-ffi '{gps-parse-sample {:c-symbol "je_gps_parse_sample" :argtypes []               :rettype :void}
+           gps-lat         {:c-symbol "je_gps_lat"         :argtypes []               :rettype :double}
+           gps-lng         {:c-symbol "je_gps_lng"         :argtypes []               :rettype :double}
+           gps-alt         {:c-symbol "je_gps_alt"         :argtypes []               :rettype :double}
+           gps-sats        {:c-symbol "je_gps_sats"        :argtypes []               :rettype :int64}
+           gps-speed       {:c-symbol "je_gps_speed"       :argtypes []               :rettype :double}})
+
+(def-ffn gps-parse-sample)
+(def-ffn gps-lat)
+(def-ffn gps-lng)
+(def-ffn gps-alt)
+(def-ffn gps-sats)
+(def-ffn gps-speed)

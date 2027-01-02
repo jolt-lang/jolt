@@ -1,0 +1,5 @@
+# Third-party Arduino libraries are fetched on demand with `make emb-vendor`
+# (shallow git clones), not committed — CI stays hermetic and a fresh clone of
+# this repo never carries their history. See README.md / LIBRARIES.md for the
+# rung methodology and provenance.
+vendor/

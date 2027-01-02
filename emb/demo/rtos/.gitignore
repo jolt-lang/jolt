@@ -1,0 +1,4 @@
+# The FreeRTOS kernel is fetched on demand (make emb-vendor-rtos), not
+# committed — CI stays hermetic and a fresh clone never carries its history.
+# MIT-licensed; provenance in emb/demo/rtos/README.md.
+vendor/
