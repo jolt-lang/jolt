@@ -55,6 +55,25 @@
     :if (and (throw-arm? (get node :then)) (throw-arm? (get node :else)))
     false))
 
+(def ^:private float-unboxing-ops #{"+" "-" "*" "/"})
+
+(defn- unboxed-float-const? [a]
+  (and (not (get a :boxed-param)) (float? (get a :val))))
+
+(defn- fold-invoke [fnode args]
+  (when-let [ff (fold-fn fnode)]
+    (when (and (pos? (count args)) (every? const-num? args))
+      (try
+        (let [c {:op :const :val (apply ff (mapv (fn [a] (get a :val)) args))}
+              unboxed-float? (and (contains? float-unboxing-ops (get fnode :name))
+                                  (some unboxed-float-const? args))]
+          (if (and (some #(get % :boxed-param) args) (not unboxed-float?))
+            (assoc c :boxed-param true)
+            c))
+        ;; :default (not Exception) — match the rest of jolt-core and
+        ;; also catch a raw host condition from a folding primitive.
+        (catch :default _ nil)))))
+
 (defn const-fold
   "Bottom-up constant folding: a call of a foldable numeric fn whose args are
   all constant numbers becomes a constant; an if with a constant test becomes
@@ -64,25 +83,8 @@
     (cond
       (= op :invoke)
       ;; fold children first, then this call if the fn is foldable over consts
-      (let [n (map-ir-children const-fold node)
-            fnode (get n :fn)
-            ff (fold-fn fnode)
-            args (get n :args)
-            folded (when (and ff (pos? (count args)) (every? const-num? args))
-                     (try
-                       (let [c {:op :const :val (apply ff (mapv (fn [a] (get a :val)) args))}
-                             fname (get fnode :name)
-                             unboxed-float? (and (or (= fname "+") (= fname "-") (= fname "*") (= fname "/"))
-                                                 (some (fn [a] (and (not (get a :boxed-param))
-                                                                    (float? (get a :val))))
-                                                       args))]
-                         (if (and (some #(get % :boxed-param) args) (not unboxed-float?))
-                           (assoc c :boxed-param true)
-                           c))
-                       ;; :default (not Exception) — match the rest of jolt-core and
-                       ;; also catch a raw host condition from a folding primitive.
-                       (catch :default e nil)))]
-        (or folded n))
+      (let [n (map-ir-children const-fold node)]
+        (or (fold-invoke (get n :fn) (get n :args)) n))
 
       (= op :if)
       (let [t (const-fold (get node :test))]
