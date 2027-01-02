@@ -3150,8 +3150,11 @@
 (set-ns-removed-hook! aot-lazy-ns-drop!)
 (set-ns-lazy-extra-names-hook! aot-lazy-ns-names)
 (define (aot-assumed-dep? name)
-  (let ((b (aot-loading-assumed)))
-    (and b (pair? (unbox b)) (assoc name (unbox b)) #t)))
+  (let* ((b (aot-loading-assumed))
+         (p (and b (pair? (unbox b)) (assoc name (unbox b)))))
+    ;; Only block deferral when this dep's compile-time surface assumption has not
+    ;; already been satisfied by its current .ct sidecar on disk (e.g. edited source).
+    (and p (not (aot-assumption-holds? p)))))
 (define (aot-deferred-so target)
   (let* ((file (aot-cacheable-file target))
          (own (and file (aot-own-key target))))

@@ -353,5 +353,21 @@ sleep 1
 disj_out="$(run_jolt run -m laot.entry -- --disj-reload "$tmp/src/laot/pure.clj")"
 check "default *loaded-libs* disj reloads fresh from disk" "280" "$disj_out"
 
+# 10. Pure consumer (narrow assumed-inert deps, no impure deps) still defers inert pure deps
+cat > "$tmp/src/laot/consumer.clj" <<'CLJ'
+(ns laot.consumer
+  (:require [laot.pure :as pure]))
+
+(defn -main [& args]
+  (if (= (first args) "--call")
+    (println (pure/compute 3))
+    (println "pure-consumer-ok")))
+CLJ
+check "pure consumer cold run" "pure-consumer-ok" "$(run_jolt run -m laot.consumer)"
+pc_dbg="$(JOLT_DEBUG=1 run_jolt run -m laot.consumer 2>&1)"
+check "pure consumer warm run defers laot.pure" "1" "$(printf '%s\n' "$pc_dbg" | grep -c 'defer-lazy laot\.pure$' || true)"
+check "pure consumer warm run never hits laot.pure eagerly" "0" "$(printf '%s\n' "$pc_dbg" | grep -c 'hit laot\.pure$' || true)"
+check "pure consumer forces laot.pure on call" "260" "$(run_jolt run -m laot.consumer -- --call)"
+
 echo "lazy-aot-smoke: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]
