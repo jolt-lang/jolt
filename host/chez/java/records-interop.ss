@@ -1605,6 +1605,27 @@
     (case-lambda ((m data) (jolt-ex-info (exc-string m) (exc-data data)))
                  ((m data cause) (jolt-ex-info (exc-string m) (exc-data data) (exc-cause cause)))))
   "clojure.lang.ExceptionInfo")
+;; InvocationTargetException() / (Throwable target) / (Throwable target, String s)
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda
+      (() (jolt-host-throwable c jolt-nil))
+      ((target) (exc-message-cause c jolt-nil target))
+      ((target s) (exc-message-cause c s target))))
+  "java.lang.reflect.InvocationTargetException")
+;; UndeclaredThrowableException(Throwable) / (Throwable, String)
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda
+      ((target) (exc-message-cause c jolt-nil target))
+      ((target s) (exc-message-cause c s target))))
+  "java.lang.reflect.UndeclaredThrowableException")
+;; MissingResourceException(String s, String className, String key)
+(register-exc-ctor!
+  (lambda (c)
+    (lambda (s class-name key)
+      (throwable-given/detail c (exc-string s) jolt-nil (vector (exc-string class-name) (exc-string key)))))
+  "java.util.MissingResourceException")
 
 ;; What only a subclass may call, so a proxy: the constructors of an abstract
 ;; class, the protected (String) and () of two, and the protected (String,
@@ -1868,6 +1889,9 @@
     ("java.lang.TypeNotPresentException" ("typeName" . 0))
     ("java.lang.EnumConstantNotPresentException" ("enumType" . 0) ("constantName" . 1))
     ("java.lang.ExceptionInInitializerError" ("getException" . ,(lambda (t) (throwable-cause t))))
+    ("java.lang.reflect.InvocationTargetException" ("getTargetException" . ,(lambda (t) (throwable-cause t))))
+    ("java.lang.reflect.UndeclaredThrowableException" ("getUndeclaredThrowable" . ,(lambda (t) (throwable-cause t))))
+    ("java.util.MissingResourceException" ("getClassName" . 0) ("getKey" . 1))
     ("clojure.lang.ArityException" (".actual" . 0) (".name" . 1))
     ("clojure.lang.LispReader$ReaderException" (".line" . ,(exc-data-reader exc-kw-line))
      (".column" . ,(exc-data-reader exc-kw-column)) (".data" . ,(lambda (t) (jolt-ex-info-record-data t))))

@@ -37,7 +37,6 @@ clojure.core.strint
 clojure.data
 clojure.data.json
 clojure.datafy
-clojure.instant
 clojure.java.basis
 clojure.java.basis.impl
 clojure.java.browse

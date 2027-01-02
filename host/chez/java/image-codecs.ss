@@ -249,7 +249,7 @@
 (register-image-refusal!
   '("jx-vector-itr" "jx-vector-enum" "jx-enum-iterator" "jx-reverse-list-itr" "jx-reverse-list-listitr"
     "jx-cow-reversed-itr" "jx-cow-reversed-listitr" "jx-rso-itr" "jx-rso-sub-itr" "jx-hashtable-enumerator"
-    "jx-pq-itr" "jx-pbq-itr" "jx-abq-itr" "jx-lbq-itr" "jx-clq-itr" "jx-cld-itr" "jx-cld-desc-itr" "jx-cow-itr" "jx-cow-sublist-itr"
+    "jx-pq-itr" "jx-pbq-itr" "jx-abq-itr" "jx-lbq-itr" "jx-lbd-itr" "jx-lbd-desc-itr" "jx-clq-itr" "jx-cld-itr" "jx-cld-desc-itr" "jx-cow-itr" "jx-cow-sublist-itr"
     "jx-cslm-entry-itr" "jx-cslm-key-itr" "jx-cslm-value-itr" "jx-cslm-sub-entry-itr" "jx-cslm-sub-key-itr"
     "jx-cslm-dsub-entry-itr" "jx-cslm-dsub-key-itr" "jx-cslm-sub-value-itr"
     "jx-hm-key-itr" "jx-hm-value-itr" "jx-hm-entry-itr")
@@ -277,11 +277,12 @@
   '("user-thread" "thread-group" "executor-service" "vthread-executor" "scheduled-executor" "cf-delayed-executor"
     "forkjoin-pool" "fj-default-factory" "default-thread-factory" "sync-queue"
     "executor-queue-view" "executor-queue-view-sync" "executor-queue-view-abq" "executor-queue-view-delayed"
+    "executor-completion-service" "exchanger" "security-provider"
     "future-task" "j-future" "scheduled-future" "completable-future" "process" "process-handle")
   "it is execution, not state: a thread, a pool or a task belongs to this process")
 (register-image-refusal!
   '("in-stream" "out-stream" "char-reader" "char-writer" "reader-adapter" "pushback-reader"
     "piped-reader" "piped-writer"
     "line-numbering-pushback-reader" "string-reader" "char-array-reader" "print-stream" "print-writer" "port-writer"
-    "random-access-file" "file-channel" "console")
+    "random-access-file" "file-channel" "file-descriptor" "console")
   "it is an open stream over a port this process holds; write what it reads or wrote instead")

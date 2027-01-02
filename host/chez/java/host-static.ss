@@ -285,6 +285,7 @@
     ("NumberFormat" "getInstance" 0 1)
     ("NumberFormat" "getIntegerInstance" 0 1)
     ("NumberFormat" "getNumberInstance" 0 1)
+    ("NumberFormat" "getPercentInstance" 0 1)
     ("Numbers" "equiv" 2)
     ("Objects" "hash" varargs)
     ("Optional" "empty" 0)
@@ -658,6 +659,20 @@
     ("pushback-reader" "read" 0 1 3)
     ("pushback-reader" "unread" 1 3)
     ("random" "nextInt" 0 1 2)
+    ("random" "nextLong" 0 1 2)
+    ("random" "nextDouble" 0 1 2)
+    ("random" "nextFloat" 0 1 2)
+    ("random" "nextGaussian" 0 2)
+    ("random" "ints" 0 1 2 3)
+    ("random" "longs" 0 1 2 3)
+    ("random" "doubles" 0 1 2 3)
+    ("lbd" "offer" 1 3)
+    ("lbd" "offerFirst" 1 3)
+    ("lbd" "offerLast" 1 3)
+    ("lbd" "poll" 0 2)
+    ("lbd" "pollFirst" 0 2)
+    ("lbd" "pollLast" 0 2)
+    ("lbd" "toArray" 0 1)
     ("random-access-file" "read" 0 1 3)
     ("random-access-file" "readFully" 1 3)
     ("random-access-file" "write" 1 3)
@@ -2280,7 +2295,7 @@
 ;; the method's name (lib-member-install-nss), as for a library's member claim.
 (define core-provider-methods
   '(("toInstant" . "jolt.time.instant") ("toLocalDate" . "jolt.time.local")
-    ("toLocalDateTime" . "jolt.time.local")
+    ("toLocalTime" . "jolt.time.local") ("toLocalDateTime" . "jolt.time.local")
     ("toChronoUnit" . "jolt.time.enums")
     ("startInstant" . "jolt.time.instant") ("totalCpuDuration" . "jolt.time.amount")))
 
@@ -2536,7 +2551,6 @@
                 (let-values (((cls mem) (member-claim-split m)))
                   (map (lambda (c) (string-append c "#" mem)) (class-spellings (list cls)))))
               members)))
-
 ;; Core member claims: methods and statics that jolt.time.temporal and
 ;; jolt.time.instant add onto classes defined by sibling jolt.time.* namespaces.
 ;; Registering them here lets referencing Month/LocalDate/Instant stay

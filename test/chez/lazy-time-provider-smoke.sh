@@ -187,6 +187,19 @@ check "built binary: plain LocalDate does not load jolt.time.temporal" "0" "$dat
 (cd "$tmp" && JOLT_NO_USER_DEPS=1 "$root/$jolt" build -m tapp.nodate -o "$tmp/bin-nodate" >/dev/null)
 check "built binary: date-free .get works" "ok" "$("$tmp/bin-nodate")"
 
+# 7b. Built binary calling java.sql.Time.toLocalTime and Timestamp.toLocalDateTime
+#     without naming java.time.* directly pulls jolt.time.local via core-provider-methods
+cat > "$tmp/src/tapp/sqltime.clj" <<'CLJ'
+(ns tapp.sqltime)
+(defn -main [& _]
+  (let [t (.toLocalTime (java.sql.Time/valueOf "13:45:30"))
+        dt (.toLocalDateTime (java.sql.Timestamp/valueOf "2026-03-15 13:45:30"))]
+    (println (pr-str [(str t) (str dt)]))))
+CLJ
+(cd "$tmp" && JOLT_NO_USER_DEPS=1 "$root/$jolt" build -m tapp.sqltime -o "$tmp/bin-sqltime" >/dev/null)
+check "built binary: java.sql.Time.toLocalTime + Timestamp.toLocalDateTime pull jolt.time.local" \
+  '["13:45:30" "2026-03-15T13:45:30"]' "$("$tmp/bin-sqltime")"
+
 # 8. 0-arg LocalDate/now and Instant/now must NOT autoload java.time.Clock's provider
 #    (own-clock? used to call Class/forName "java.time.Clock" on nil, pulling jolt.time.zoned
 #    and 10+ namespaces into every program calling LocalDate/now or Instant/now).

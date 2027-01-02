@@ -34,3 +34,13 @@ new FileWriter
 new LineNumberingPushbackReader
 new StringReader
 new java.io.File
+#
+# clojure.instant (stdlib/clojure/instant.clj): the date/calendar/formatter
+# constructors and statics come from the excluded java/ tree (inst-time.ss,
+# simple-date-format.ss).
+java.util.Calendar/MILLISECOND
+java.util.TimeZone/getTimeZone
+new java.sql.Timestamp
+new java.text.SimpleDateFormat
+new java.util.Date
+new java.util.GregorianCalendar

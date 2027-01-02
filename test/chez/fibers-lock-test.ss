@@ -1022,6 +1022,24 @@
     (equal? '((#t . 0) #f) h11-seen))
 (ok "11. and leaves its carrier with nothing counted" (= 0 (jolt-locks-held)))
 
+;; --- 12. TA-32: locking on boxed numbers/immediates evicts monitor entries on exit ---
+(let ((before (hashtable-size imm-monitor-table)))
+  (do ((i 0 (+ i 1))) ((= i 500))
+    (jolt-with-monitor i (lambda () (jolt-holds-lock i))))
+  (jolt-with-monitor #\a (lambda () (jolt-with-monitor #\a (lambda () (jolt-holds-lock #\a)))))
+  (jolt-with-monitor #t (lambda () (jolt-holds-lock #t)))
+  (guard (e (#t 'caught))
+    (jolt-with-monitor 99999 (lambda () (raise 'boom))))
+  (ok "12. immediate monitor table retains no entries after locking/unlocking"
+      (= before (hashtable-size imm-monitor-table)))
+  (ok "12. Thread/holdsLock on unlocked immediate creates no entry"
+      (and (not (jolt-holds-lock 123456)) (= before (hashtable-size imm-monitor-table))))
+  (ok "12. bare monitor-enter/monitor-exit on immediate evicts on exit"
+      (begin (jolt-monitor-enter 777)
+             (let ((held (jolt-holds-lock 777)))
+               (jolt-monitor-exit 777)
+               (and held (not (jolt-holds-lock 777)) (= before (hashtable-size imm-monitor-table)))))))
+
 (printf "\nfibers-lock-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)
     (begin (printf "fibers-lock-test: PASS — monitors across a fiber switch\n") (exit 0))
