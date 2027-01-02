@@ -265,12 +265,21 @@
 ;; and a qualified one is a QUALIFIED symbol (a quoted #foo/bar used to come
 ;; back as the bare symbol named "foo/bar").
 (defn- emit-quoted-tagged [form]
-  (let [tag (jolt.host/form-tag-name form)
-        i (str/index-of tag "/")
-        tns (when i (subs tag 0 i))
-        tn (if i (subs tag (inc i)) tag)]
-    (q-intern (str "(jolt-tagged-literal (jolt-symbol " (if tns (chez-str-lit tns) "#f") " "
-                   (chez-str-lit tn) ") " (emit-quoted (get form :form)) ")"))))
+  (let [tsym (get form :tag-sym)
+        [tns tn] (if (form-sym? tsym)
+                   [(form-sym-ns tsym) (form-sym-name tsym)]
+                   (let [tag (jolt.host/form-tag-name form)
+                         i (str/index-of tag "/")]
+                     (if (and i (pos? i))
+                       [(subs tag 0 i) (subs tag (inc i))]
+                       [nil tag])))
+        tm (get form :tag-meta)
+        sym (if (and tm (pos? (count tm)))
+              (str "(jolt-symbol/meta " (if tns (chez-str-lit tns) "#f") " "
+                   (chez-str-lit tn) " " (emit-quoted tm) ")")
+              (str "(jolt-symbol " (if tns (chez-str-lit tns) "#f") " "
+                   (chez-str-lit tn) ")"))]
+    (q-intern (str "(jolt-tagged-literal " sym " " (emit-quoted (get form :form)) ")"))))
 
 ;; A record value (a #ns.Rec{...} literal the reader built, quoted or not) is
 ;; rebuilt through its type's map->Rec from its fields and extension keys, the

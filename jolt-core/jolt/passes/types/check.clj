@@ -237,6 +237,48 @@
                  :msg (str "cannot call " (type-name callee-t)
                            (let [d (arg-desc fnode)] (if d (str " " d) "")) (whence fnode node tenv)
                            " as a function, so this call always throws")})))
+;; The libc functions C declares with an ellipsis that programs bind most, by how many
+;; named arguments come before it.
+(def ^:private c-variadics
+  {"ioctl" 2 "fcntl" 2 "open" 2 "openat" 3 "sem_open" 2 "semctl" 3 "prctl" 1 "syscall" 1
+   "printf" 1 "fprintf" 2 "dprintf" 2 "sprintf" 2 "snprintf" 3 "asprintf" 2 "syslog" 2
+   "scanf" 1 "fscanf" 2 "sscanf" 2 "execl" 2 "execlp" 2 "execle" 2})
+(defn- variadic-marker-index [argtypes]
+  (let [n (count argtypes)]
+    (loop [i 0]
+      (when (< i n)
+        (let [t (nth argtypes i)]
+          (if (or (= t "&") (= t "varargs"))
+            i
+            (recur (inc i))))))))
+
+(defn- c-binding-msg [csym named argtypes]
+  (let [passed (count argtypes)
+        vi (variadic-marker-index argtypes)
+        noun (if (= 1 named) " argument" " arguments")
+        after (if (= 1 named) "" (str " " named))]
+    (cond
+      (and (nil? vi) (< named passed))
+      (str "C's `" csym "` is variadic after " named noun
+           ", but this binding passes " passed
+           " with no :& after the first" after
+           ", so on Apple arm64 C reads the rest from the wrong place")
+      (and (some? vi) (not= vi named))
+      (str "C's `" csym "` is variadic after " named noun
+           ", but this binding puts :& after " vi
+           ", so on Apple arm64 C reads the arguments from the wrong place")
+      :else nil)))
+
+(defn check-c-binding
+  "The C binding NODE, when it passes a variadic function more than its named arguments
+  with no :& after them, or puts :& at the wrong argument count. It works where C passes
+  both kinds alike, so it only warns."
+  [node env]
+  (let [csym (get node :csym)
+        named (get c-variadics csym)]
+    (when-let [msg (and named (c-binding-msg csym named (get node :argtypes)))]
+      (emit-diag! env :warn node {:op csym :type :variadic :msg msg}))))
+
 ;; A check's :error diagnostics are a compile error. The first one is the
 ;; message and names the position; the rest are listed under it, so one compile
 ;; reports every call in the form that can never succeed.

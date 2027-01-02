@@ -18,3 +18,4 @@
 (def ^{:jolt.api/public true} stop-main-pump)
 (def ^{:jolt.api/public true} table?)
 (def ^{:jolt.api/public true} tagged-table)
+(def ^{:jolt.api/public true} throwable-class-name)

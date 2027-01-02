@@ -127,12 +127,19 @@ else
   emit windows false
 fi
 
-# macOS with a provisioned Chez: the provisioning path and the build it feeds, and
-# the JIT, which writes code its own way there.
+# macOS with a provisioned Chez: the provisioning path and the build it feeds, the
+# JIT, which writes code its own way there, and calls of C, which takes variadic
+# arguments its own way.
 if touches 'host/chez/provision-chez.sh' 'host/chez/chez-patches/*' 'ci/apply-chez-patches.sh' \
            'host/chez/mir-*' 'vendor/mir' 'host/chez/build*.ss' 'Makefile' '*.c' '*.h' \
            'host/chez/java/natives-array.ss' 'stdlib/jolt/native/make.clj' \
-           'host/chez/native-jit-build-smoke.sh'; then
+           'host/chez/native-jit-build-smoke.sh' \
+           'host/chez/java/ffi.ss' 'host/chez/java/io*.ss' 'host/chez/java/nio-file.ss' \
+           'host/chez/java/process.ss' 'host/chez/java/references.ss' \
+           'jolt-core/jolt/backend_scheme/ffi.clj' \
+           'jolt-core/jolt/analyzer/ffi.clj' 'stdlib/jolt/ffi.clj' \
+           'stdlib/jolt/socket/native.clj' \
+           'test/chez/*ffi-*' 'test/chez/host-variadic-test.clj'; then
   emit macos true
 else
   emit macos false

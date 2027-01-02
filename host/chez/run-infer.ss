@@ -332,6 +332,29 @@
 (gate-check "nor one that gave the argument its type"
             (lv "(fn [x] (if (and x (string? x)) (+ x 1) 0))") "1/0/0")
 (gate-check "a dead hint is lint only"            (lv "(fn [^short n] n)") "0/0/1")
+;; A C function declared with an ellipsis, bound past its named arguments with no marker.
+(define (cfn-lv csym argtypes) (lv (format "(jolt.ffi/__cfn ~s ~a :int)" csym argtypes)))
+(gate-check "ioctl bound with no :& warns"        (cfn-lv "ioctl" "[:int :ulong :pointer]") "0/1/0")
+(gate-check "...in a def, a fn and a :blocking binding too"
+            (lv "(do (def o (jolt.ffi/__cfn \"open\" [:string :int :int] :int)) (fn [] (jolt.ffi/__cfn \"fcntl\" [:int :int :int] :int :blocking)))")
+            "0/2/0")
+(gate-check "...but not with a declared tail"     (cfn-lv "ioctl" "[:int :ulong :& :pointer]") "0/0/0")
+(gate-check "...nor the older spelling"           (cfn-lv "ioctl" "[:int :ulong :varargs :pointer]") "0/0/0")
+(gate-check "...nor a bare marker"                (cfn-lv "open" "[:string :int :&]") "0/0/0")
+(gate-check "...but warns when :& is misplaced"
+            (map (lambda (b) (cfn-lv (car b) (cadr b)))
+                 '(("ioctl" "[:int :& :ulong :pointer]")
+                   ("ioctl" "[:int :varargs :ulong :pointer]")
+                   ("open" "[:string :int :int :&]")
+                   ("printf" "[:string :int :&]")))
+            '("0/1/0" "0/1/0" "0/1/0" "0/1/0"))
+(gate-check "...nor when it passes only the named arguments"
+            (map (lambda (b) (cfn-lv (car b) (cadr b)))
+                 '(("open" "[:string :int]") ("fcntl" "[:int :int]") ("printf" "[:string]")))
+            '("0/0/0" "0/0/0" "0/0/0"))
+(gate-check "...nor a function that isn't variadic" (cfn-lv "read" "[:int :pointer :size_t]") "0/0/0")
+(gate-check "...nor one called through a pointer"
+            (lv "(jolt.ffi/__cfn-pointer [:int :ulong :pointer] :int)") "0/0/0")
 ;; A form can give a library fn's var another fn, which takes what it likes. A native op
 ;; is compiled in place, so a call of it never reads the var.
 (gate-check "a call of a fn the form replaces"    (lv "(with-redefs [shuffle identity] (shuffle 5))") "0/0/0")
@@ -494,6 +517,12 @@
 (gate-check "...a fn of another namespace by its full name"
   (msg-of "(clojure.string/trim 5)")
   "`clojure.string/trim` requires a string, but argument 1 (5) is a number, so this call always throws")
+(gate-check "...where an unmarked C binding needs its marker"
+  (msg-of "(jolt.ffi/__cfn \"ioctl\" [:int :ulong :pointer] :int)")
+  "C's `ioctl` is variadic after 2 arguments, but this binding passes 3 with no :& after the first 2, so on Apple arm64 C reads the rest from the wrong place")
+(gate-check "...and when a variadic C binding puts :& at the wrong position"
+  (msg-of "(jolt.ffi/__cfn \"ioctl\" [:int :& :ulong :pointer] :int)")
+  "C's `ioctl` is variadic after 2 arguments, but this binding puts :& after 1, so on Apple arm64 C reads the arguments from the wrong place")
 (gate-check "...and what a program could do about it"
   (msg-of "(reduce + 0 5)")
   "`reduce` requires a seqable, but argument 3 (5) is a number, so this call throws unless clojure.core.protocols/CollReduce is extended to it")

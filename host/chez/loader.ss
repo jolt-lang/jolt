@@ -209,7 +209,10 @@
   (let* ((y (ldr-apply-readers* x))
          (m (if (rdr-meta-carrier? x) (jolt-meta x) jolt-nil))
          (m2 (if (and (pmap? m)
-                      (pmap-fold m (lambda (k v a) (or a (pmap? v) (pvec? v) (cseq? v))) #f))
+                      (pmap-fold m (lambda (k v a)
+                                     (or a (pmap? k) (pvec? k) (cseq? k)
+                                           (pmap? v) (pvec? v) (cseq? v)))
+                                 #f))
                  (ldr-apply-readers* m)
                  m)))
     (cond ((and (pmap? m) (rdr-tagged-form? x))
@@ -228,15 +231,31 @@
 ;; unless it is a built-in one.
 (define (ldr-read-tagged x)
   (let* ((tag (jolt-get x rdr-kw-tag)) (form (jolt-get x rdr-kw-form))
-         (inner (ldr-apply-readers form)))
+         (tm0 (jolt-get x rdr-kw-tag-meta))
+         (tm-settled? (eq? (jolt-get x rdr-kw-tag-meta-settled) #t))
+         ;; Metadata on the tag symbol is read (and its nested data readers run)
+         ;; before the tagged form itself, as LispReader's CtorReader reads the tag first.
+         (tm (if (pmap? tm0) (if tm-settled? tm0 (rdr-form->data tm0)) jolt-nil))
+         (inner (ldr-apply-readers form))
+         (tsym (rdr-tagged-sym x)))
     (cond
-      ((rdr-data-reader tag) => (lambda (rdr) (rdr-tagged-value x (ldr-read-with rdr tag inner))))
+      ((and (rdr-data-tag? tag) (rdr-data-reader-sym tsym))
+       => (lambda (rdr) (rdr-tagged-value x (ldr-read-with rdr tag inner))))
       ((and (rdr-data-tag? tag) (not (memq tag rdr-built-in-tags)) (rdr-default-data-reader-fn))
        => (lambda (f)
             (rdr-tagged-value x
-              (ldr-run-reader tag inner (lambda (v) (jolt-invoke f (rdr-tag->symbol tag) v))))))
-      ((eq? inner form) x)
-      (else (rdr-make-tagged tag inner)))))
+              (ldr-run-reader tag inner (lambda (v) (jolt-invoke f (rdr-tag-symbol tsym tm) v))))))
+      ((and (eq? inner form) (eq? tm tm0) (or (not (pmap? tm)) tm-settled? (rdr-settled? tm))) x)
+      (else
+       (let* ((r (rdr-make-tagged tag inner))
+              (ts (jolt-get x rdr-kw-tag-sym))
+              (r (if (symbol-t? ts) (jolt-assoc1 r rdr-kw-tag-sym ts) r))
+              (r (if (pmap? tm)
+                     (jolt-assoc1 (jolt-assoc1 r rdr-kw-tag-meta tm) rdr-kw-tag-meta-settled #t)
+                     r))
+              (mns (jolt-get x rdr-kw-map-ns))
+              (r (if (jolt-nil? mns) r (jolt-assoc1 r rdr-kw-map-ns mns))))
+         (rdr-copied-tag x r))))))
 ;; One value with no code of its own (time-literals #time/date -> a Date) carries the
 ;; call that makes it again (host-contract.ss hc-carry-reader-value!): the emitter
 ;; writes that call, which rebuilds it at startup. A collection holding such a value
@@ -268,7 +287,7 @@
              (if changed (rdr-carry-meta x (apply jolt-hash-map kvs)) x)))))
     ((cseq? x)
      (let-values (((items changed) (ldr-conv-each (seq->list x))))
-       (if changed (rdr-carry-meta x (apply jolt-list items)) x)))
+       (if changed (rdr-carry-meta x (if (cseq-list? x) (apply jolt-list items) (rdr-rt-list items))) x)))
     (else x)))
 
 ;; A data_readers file is a map {tag-symbol reader-symbol ...}. The table gets the var of
@@ -2813,10 +2832,13 @@
                (cond
                  ((jolt-reader-conditional-record? expr) #f)
                  ((rdr-tagged-form? expr)
-                  (and (pure-meta? expr shadowed)
-                       (memq (jolt-get expr rdr-kw-tag) jolt-lazy-pure-built-in-tags)
-                       (pure-expr? (jolt-get expr rdr-kw-form) shadowed)
-                       #t))
+                  (let ((tm (jolt-get expr rdr-kw-tag-meta)))
+                    (and (pure-meta? expr shadowed)
+                         (or (not (pmap? tm))
+                             (and (rdr-settled? tm) (pure-expr? tm shadowed)))
+                         (memq (jolt-get expr rdr-kw-tag) jolt-lazy-pure-built-in-tags)
+                         (pure-expr? (jolt-get expr rdr-kw-form) shadowed)
+                         #t)))
                  ((rdr-set-form? expr)
                   (and (pure-meta? expr shadowed)
                        (pure-expr? (jolt-get expr rdr-kw-value) shadowed)))

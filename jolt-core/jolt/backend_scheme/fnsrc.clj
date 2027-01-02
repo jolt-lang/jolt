@@ -174,12 +174,23 @@
     (form-uuid-value? form) (str "#uuid " (pr-str (form-uuid-value-source form)))
     :else nil))
 
+(defn- fnsrc-src-tagged [form]
+  (let [tm (get form :tag-meta)
+        tsym (get form :tag-sym)
+        tstr (if (form-sym? tsym)
+               (if-let [tns (form-sym-ns tsym)]
+                 (str tns "/" (form-sym-name tsym))
+                 (form-sym-name tsym))
+               (jolt.host/form-tag-name form))]
+    (if (and tm (pos? (count tm)))
+      (str "# ^" (fnsrc-src tm) " " tstr " " (fnsrc-src (get form :form)))
+      (str "#" tstr " " (fnsrc-src (get form :form))))))
+
 ;; Plain jolt values, after the reader forms: a tagged literal first, since it
 ;; is a map too.
 (defn- fnsrc-src-value [form]
   (cond
-    (and (map? form) (= :jolt/tagged (get form :jolt/type)))
-    (str "#" (jolt.host/form-tag-name form) " " (fnsrc-src (get form :form)))
+    (and (map? form) (= :jolt/tagged (get form :jolt/type))) (fnsrc-src-tagged form)
     (map? form) (fnsrc-src-map-value form)
     (vector? form) (str "[" (fnsrc-src-items form) "]")
     (set? form) (str "#{" (str/join " " (sort (map fnsrc-src form))) "}")

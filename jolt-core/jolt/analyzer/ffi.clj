@@ -215,7 +215,9 @@
      :capture-native-error capture}))
 
 (defn analyze-ffi-fn [ctx items env]
-  (when-not (<= 4 (count items) 5)
+  (when-not (and (<= 4 (count items) 5)
+                 (string? (nth items 1))
+                 (form-vec? (nth items 2)))
     (analysis-error :ffi/invalid-signature (str "jolt.ffi/foreign-fn expects "
                 "(foreign-fn \"sym\" [argtypes] rettype [:blocking | {opts}])")))
   (assoc (analyze-ffi-signature (nth items 2) (nth items 3) (drop 4 items))

@@ -16,7 +16,7 @@
             [jolt.passes.outcomes :refer [bind unbind branches both chosen answered is-of class-name]]
             [jolt.passes.types.annotations :refer [annotate-numeric-read str-prim-op]]
             [jolt.passes.types.kinds :as k]
-            [jolt.passes.types.check :refer [check-invoke check-callee check-arity]]
+            [jolt.passes.types.check :refer [check-invoke check-callee check-arity check-c-binding]]
             [jolt.passes.types.lattice :refer
              [mk-vec mk-set mk-map mk-seq
               join-t join type-depth cap sfields struct-safe? field-type
@@ -1204,7 +1204,10 @@
     [(or dead rt) (assoc-ir node :args (nds args ares)) (said (when sig (answered tenv c sig)) ares)]))
 
 (defn- infer-interop [node tenv env]
-  (if (= :host-new (get node :op)) (infer-host-new node tenv env) (infer-host-call node tenv env)))
+  (case (get node :op)
+    :host-new (infer-host-new node tenv env)
+    :ffi-fn (do (when (get env :checking?) (check-c-binding node env)) [:any node])
+    (infer-host-call node tenv env)))
 
 ;; A node with no arm in infer: its children walked, its own type :any. No rule here
 ;; says which of them run, so what they say of the locals is dropped.
@@ -1240,7 +1243,7 @@
     :fn (infer-fn node tenv env)
     :def (infer-def node tenv env)
     :try (infer-try node tenv env)
-    (:host-call :host-new) (infer-interop node tenv env)
+    (:host-call :host-new :ffi-fn) (infer-interop node tenv env)
     :coerce (infer-coerce node tenv env)
     ;; Anything with no arm above. Answering :any is right — this pass has no
     ;; opinion on the node's own type — but the node must still be WALKED, or

@@ -197,6 +197,21 @@ done
 if [ "$("$tcapp/bin")" != built ]; then
   echo "  FAIL: the warning-only app's binary"; exit 1
 fi
+# A variadic C function bound with no :& warns, at the binding; one that says it does not.
+cat > "$tcapp/src/tc/core.clj" <<'TCVARIADIC'
+(ns tc.core (:require [jolt.ffi :as ffi]))
+(ffi/defcfn unmarked "ioctl" [:int :ulong :pointer] :int)
+(ffi/defcfn marked "ioctl" [:int :ulong :& :pointer] :int)
+(defn -main [& _] (println "built"))
+TCVARIADIC
+if ! tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" 2>&1)"; then
+  echo "  FAIL: an app with an unmarked variadic C binding did not build"; echo "$tcout"; exit 1
+fi
+tcn="$(printf '%s\n' "$tcout" | grep 'is variadic after' | sed 's/ is variadic after.*//')"
+case "$tcn" in
+  *"core.clj:2:1: warning: C's \`ioctl\`") ;;
+  *) echo "  FAIL: the unmarked variadic C binding was not warned of once, where it is"; echo "$tcout"; exit 1 ;;
+esac
 # The check goes by the program's own definitions too, in whichever namespace they are. A
 # call one of them rules out fails the build, unless that can change as the program runs:
 # its calls go through vars, or it runs code the build does not see. Then it warns.

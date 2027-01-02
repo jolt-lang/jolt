@@ -1548,7 +1548,7 @@
                (not (contains? handled sf-name)) (form-macro? ctx head))
             (analyze-macro-call ctx head form env)
           (ffi-form-name head)
-            (analyze-ffi-form ctx (ffi-form-name head) items (child-env ctx form env nil))
+            (stamp-pos (analyze-ffi-form ctx (ffi-form-name head) items (child-env ctx form env nil)) form)
           (native-form? head)
             (analyze-native-region analyze ctx items (child-env ctx form env nil))
           ;; special-form heads are NOT shadowable (unlike macros): a local named
