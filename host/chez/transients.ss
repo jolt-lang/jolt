@@ -176,17 +176,21 @@
     ((map) (tmap-array? t))
     ((fun) (let ((c (fun-coll! t))) (and (pmap? c) (pmap-array? c))))
     (else #f)))
-;; the used slots of an array-mode buffer -> an editable root; `n` stays the
-;; entry count, the keys are distinct already
+;; the used slots of an array-mode buffer -> an editable root; recompute `n`
+;; because (PersistentArrayMap. Object[]) can carry duplicate key slots
 (define (tmap-promote! t)
   (let ((buf (jolt-transient-buf t)) (len (fx* 2 (jolt-transient-n t)))
         (root (enode-empty)))
-    (let loop ((i 0))
-      (when (fx<? i len)
-        (let ((k (vector-ref buf i)))
-          (enode-assoc! root 0 (key-hash k) k (vector-ref buf (fx+ i 1))))
-        (loop (fx+ i 2))))
-    (jolt-transient-buf-set! t root)))
+    (let loop ((i 0) (cnt 0))
+      (if (fx<? i len)
+          (let ((k (vector-ref buf i)))
+            (loop (fx+ i 2)
+                  (if (enode-assoc! root 0 (key-hash k) k (vector-ref buf (fx+ i 1)))
+                      (fx+ cnt 1)
+                      cnt)))
+          (begin
+            (jolt-transient-buf-set! t root)
+            (jolt-transient-n-set! t cnt))))))
 
 ;; map put/delete: hash mode goes straight to the HAMT; array mode writes the
 ;; slot buffer in place — a held key takes the new value, a new key appends
