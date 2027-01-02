@@ -11,15 +11,19 @@ J="${1:-target/release/jolt}"
 T=test/stack_limit_test.clj
 CAP=120
 pass=0; fail=0
+errf=$(mktemp)
+trap 'rm -f "$errf"' EXIT
 
-# run MODE [VAR=VALUE...] -> out, rc (142 = killed at CAP seconds). J is the jolt.
+# run MODE [VAR=VALUE...] -> out, err, rc (142 = killed at CAP seconds). J is the jolt.
+# Capture stderr separately so async worker error output cannot interleave into stdout lines.
 run() {
   mode="$1"; shift
-  out=$(env JOLT_NO_USER_DEPS=1 "$@" perl -e 'alarm shift; exec @ARGV' "$CAP" "$J" run "$T" "$mode" < /dev/null 2>&1)
+  out=$(env JOLT_NO_USER_DEPS=1 "$@" perl -e 'alarm shift; exec @ARGV' "$CAP" "$J" run "$T" "$mode" < /dev/null 2>"$errf")
   rc=$?
+  err=$(cat "$errf")
 }
 ok() { pass=$((pass+1)); }
-bad() { fail=$((fail+1)); echo "FAIL stacklimit: $1 — rc=$rc out=[$out]"; }
+bad() { fail=$((fail+1)); echo "FAIL stacklimit: $1 — rc=$rc out=[$out] err=[$err]"; }
 # expect LABEL WANT-LINE-REGEX MODE [VAR=VALUE...]
 expect() {
   label="$1"; want="$2"; shift 2
@@ -79,7 +83,7 @@ expect "1048576" '^1048576$' limit JOLT_STACK_LIMIT=1048576
 # 5. A bad value is refused by name at startup, the way JOLT_MAX_HEAP's are.
 for v in abc -2 1.5g 12x offf; do
   run limit JOLT_STACK_LIMIT="$v"
-  if [ "$rc" != 0 ] && printf '%s' "$out" | grep -q "JOLT_STACK_LIMIT=$v is not valid"; then ok; else bad "invalid $v refused"; fi
+  if [ "$rc" != 0 ] && printf '%s\n%s' "$out" "$err" | grep -q "JOLT_STACK_LIMIT=$v is not valid"; then ok; else bad "invalid $v refused"; fi
 done
 
 # 6. The default is an eighth of the heap ceiling, from 64MB to 1GB, and under 80%
