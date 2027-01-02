@@ -1150,6 +1150,21 @@
           off? false
           (some? (:jit build)) (boolean (:jit build)))))
 
+(defn- build-lazy-mode [flag-args build]
+  (let [on?  (some #{"--lazy-ns"} flag-args)
+        off? (some #{"--no-lazy-ns" "--eager-ns"} flag-args)]
+    (cond
+      (and on? off?) (throw (ex-info "--lazy-ns and --no-lazy-ns/--eager-ns contradict each other" {}))
+      on?  "all"
+      off? "off"
+      (false? (:lazy-ns build)) "off"
+      (= :tier1 (:lazy-ns build)) "default"
+      :else "all")))
+
+(defn- build-eager-names [build]
+  (into [] (comp (map str) (remove str/blank?) (distinct))
+        (as-vector (:eager build))))
+
 (defn- build-options
   "Everything `jolt build` decides from its command line and deps.edn's
   :jolt/build, validated before any native library is built."
@@ -1216,6 +1231,8 @@
      ;; a --target build (already forced onto this path).
      :signable? (boolean (some #{"--signable"} flag-args))
      :jit (build-jit flag-args build)
+     :lazy-mode (build-lazy-mode flag-args build)
+     :eager-names (build-eager-names build)
      ;; tail-frame tracing is baked into a built binary by default; --no-trace
      ;; (or deps.edn :jolt/build {:trace false}, or JOLT_TRACE=0 in the build's
      ;; environment) bakes an untraced one: no entry prologue, no site markers.
@@ -1227,7 +1244,7 @@
     (apply-project! resolved)
     (let [{:keys [entry out mode target target-pack boot-mode allow-dynamic
                   include-names exclude-resources profile direct-link? tree-shake?
-                  library? signable? jit]
+                  library? signable? jit lazy-mode eager-names]
            :as opts} (build-options more resolved)]
       (when (and target (nil? target-pack))
         (throw (ex-info "--target needs a target pack: --target-pack DIR (or $JOLT_TARGET_PACK)"
@@ -1237,8 +1254,8 @@
       (when-not (:trace? opts) (jolt.host/set-trace-off!))
       (let [natives (natives/build-natives resolved opts)]
         (if library?
-          (jolt.host/build-library entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic nil include-names exclude-resources profile jit)
-          (jolt.host/build-binary entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic signable? include-names exclude-resources profile jit))))))
+          (jolt.host/build-library entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic nil include-names exclude-resources profile jit lazy-mode eager-names)
+          (jolt.host/build-binary entry out mode natives embed-dirs project-paths direct-link? tree-shake? target target-pack boot-mode allow-dynamic signable? include-names exclude-resources profile jit lazy-mode eager-names))))))
 
 (defn- nrepl [more]
   ;; resolve the project (deps on the roots, native libs loaded), then start the
@@ -1308,7 +1325,9 @@
      "                         write no .nrepl-port, or write the port to PATH"]]
    ["run"
     ["  run -m NS [args]       resolve deps.edn, load NS, call its -main"
-     "  run FILE [args]        load a Clojure file"]]
+     "  run FILE [args]        load a Clojure file"
+     "  --lazy-ns ...          (or JOLT_LAZY_NS=1) defer loading pure-def AOT-cached"
+     "                         namespaces required during replay until first use"]]
    ["script"
     ["  script FILE [args]     like run, but each fn compiles on its first"
      "  script -m NS [args]    call, not at load (JOLT_ON_DEMAND=1, AOT cache"
@@ -1329,7 +1348,7 @@
    ["build"
     ["  build -m NS [-o OUT] [--opt|--dev] [--no-direct-link] [--closed-world] [--dynamic]"
      "              [--boot fast|small|plain] [--library] [--signable] [--no-trace]"
-     "              [--jit | --no-jit]"
+     "              [--jit | --no-jit] [--no-lazy-ns | --eager-ns | --lazy-ns]"
      "              [--include NS] [--target MACHINE --target-pack DIR]"
      "                         compile a standalone binary, or with --library a"
      "                         shared object an embedder dlopens and calls through"
@@ -1349,6 +1368,13 @@
      "                         cannot see (one reached only by a runtime"
      "                         requiring-resolve); repeatable, and"
      "                         :jolt/build {:include [ns …]} does the same"
+     "                         (loaded lazily on first require/use)"
+     "                         pure-def namespaces in the static require closure,"
+     "                         :include namespaces, deferred class providers, and"
+     "                         :embed resources load lazily on first use by default;"
+     "                         :jolt/build {:eager [ns …]} keeps named ones eager,"
+     "                         and --no-lazy-ns / --eager-ns (:jolt/build {:lazy-ns false})"
+     "                         forces all units eager in the boot"
      "                         --jit links the native-region compiler (MIR) into"
      "                         the binary, so it can make jolt.native regions as"
      "                         it runs; the regions the build sees are still the C"

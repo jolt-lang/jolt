@@ -344,6 +344,8 @@
 (define (jolt-add-watch a key f)
   ;; IRef.addWatch's parameter is an IFn, and null is one until it is called
   (unless (or (jolt-nil? f) (jolt-ifn-value? f)) (jolt-cast-throw f "clojure.lang.IFn"))
+  (when (and (var-cell? a) (eq? (var-cell-dyn-bound? a) 'lazy))
+    (jolt-force-lazy-cell! a))
   (cond
     ((jolt-atom? a)
      (jolt-atom-watches-update! a (lambda (ws) (jolt-watch-add ws key f)))
@@ -356,6 +358,8 @@
      a)
     (else (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IRef" "addWatch" 3) a key f))))
 (define (jolt-remove-watch a key)
+  (when (and (var-cell? a) (eq? (var-cell-dyn-bound? a) 'lazy))
+    (jolt-force-lazy-cell! a))
   (cond
     ((jolt-atom? a)
      (jolt-atom-watches-update! a (lambda (ws) (remp (lambda (kv) (jolt=2 (car kv) key)) ws)))
@@ -380,6 +384,8 @@
       (else (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IRef" "setValidator" 2) a f)))
     jolt-nil))
 (define (jolt-get-validator a)
+  (when (and (var-cell? a) (eq? (var-cell-dyn-bound? a) 'lazy))
+    (jolt-force-lazy-cell! a))
   (cond ((jolt-atom? a) (jolt-atom-validator a))
         ((iref? a) (iref-validator-of a))
         (else (jolt-invoke (jolt-ref-iface-method a "clojure.lang.IRef" "getValidator" 1) a))))
@@ -405,6 +411,8 @@
 ;; ordered anyway, but the flat kv list going in matches add order, which is the
 ;; order notifyWatches uses.
 (define (jolt-get-watches r)
+  (when (and (var-cell? r) (eq? (var-cell-dyn-bound? r) 'lazy))
+    (jolt-force-lazy-cell! r))
   (let ((alist (cond ((jolt-atom? r) (jolt-atom-watches r))
                      ((iref? r) (iref-watches-of r))
                      (else (throw-jvm (quote ClassCastException)

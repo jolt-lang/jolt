@@ -33,6 +33,8 @@
 ;; per namespace, scratch, and what only inference or the checker reads.
 (define ec-unit-scratch
   '("gensym-counter" "fresh-counter" "dirty" "body-facts" "escapes"))
+;; flags that can vary per namespace inside one build (e.g. lazy vs eager units)
+(define ec-unit-per-ns '("direct-link?" "source-reg?" "emit-unlinked-defs?"))
 ;; keyed by var, so read into that var's row
 (define ec-unit-rows '("fn-summaries" "wp-seeds" "wp-num-seeds"))
 (define ec-unit-names '("direct-link-defined" "direct-link-fns"))
@@ -274,7 +276,7 @@
             (append (list (scheme-version) (sa-host-tag) (bld-eff-machine)
                           (aot-runtime-fingerprint))
                     (map getenv ec-read-env)))
-  (for-each (lambda (on) (ec-flag! d on)) (list hc-optimize? hc-direct-link? hc-guarded-inline-on))
+  (for-each (lambda (on) (ec-flag! d on)) (list hc-optimize? hc-guarded-inline-on))
   (ec-unit! d (ec-session-unit s))
   (ec-datum! d (chez-record-shapes-map))
   (ec-datum! d (chez-protocol-methods-map))
@@ -284,7 +286,8 @@
   (ec-each-of-map unit
     (lambda (k a)
       (let ((name (keyword-t-name k)) (v (jolt-atom-val a)))
-        (cond ((or (member name ec-unit-scratch) (member name ec-unit-rows) (member name ec-unit-names)))
+        (cond ((or (member name ec-unit-scratch) (member name ec-unit-per-ns)
+                   (member name ec-unit-rows) (member name ec-unit-names)))
               ((string=? name "config")
                (ec-each-of-map v
                  (lambda (k v)
@@ -388,6 +391,8 @@
                        #f))
     (let ((d (ec-new-digest)) (base (ec-base s)))
       (ec-mix-lanes! d (car base) (cdr base))
+      (ec-flag! d hc-direct-link?)
+      (for-each (lambda (t) (ec-datum! d (ec-unit-ref s t))) ec-unit-per-ns)
       (ec-string! d ns)
       (ec-number! d (bld-gensym-slot ns))
       (for-each

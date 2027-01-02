@@ -743,11 +743,18 @@
       ((char=? (string-ref k i) #\/) (substring k 0 i))
       (else (loop (+ i 1))))))
 
+(define chez-record-shapes-exclude-ns
+  (sa-make-process-parameter
+    #f
+    "a build takes over the process, and its emit workers read it"))
+
 (define (chez-record-shapes-map-build)
   (let ((kw-fields (keyword #f "fields"))
         (kw-tags (keyword #f "tags"))
         (kw-type (keyword #f "type"))
         (kw-record (keyword #f "record"))
+        (kw-lazy (keyword #f "lazy"))
+        (excl (chez-record-shapes-exclude-ns))
         (out (jolt-hash-map)))
     (let-values (((ks vs)
                   (jolt-with-mutex
@@ -770,10 +777,16 @@
                 (jolt-assoc
                   out
                   k
-                  (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields) kw-tags
-                             (apply jolt-vector rtags) kw-type type-tag)))
-                    (if (hashtable-ref chez-record-type-tbl type-tag #f)
-                        (jolt-assoc m kw-record #t)
+                  (let* ((m (jolt-hash-map kw-fields (apply jolt-vector fields) kw-tags
+                              (apply jolt-vector rtags) kw-type type-tag))
+                         (m (if (hashtable-ref
+                                  chez-record-type-tbl
+                                  type-tag
+                                  #f)
+                                (jolt-assoc m kw-record #t)
+                                m)))
+                    (if (and excl (hashtable-ref excl owner-ns #f))
+                        (jolt-assoc m kw-lazy #t)
                         m)))))))
         ks
         vs))
@@ -796,16 +809,18 @@
     out))
 
 (define (chez-record-shapes-map)
-  (let ((gen chez-infer-registry-gen))
-    (let ((memo chez-record-shapes-memo))
-      (if (and memo (fx=? (car memo) gen))
-          (cdr memo)
-          (let ((m (chez-record-shapes-map-build)))
-            (jolt-with-mutex
-              chez-infer-map-mu
-              (when (fx=? chez-infer-registry-gen gen)
-                (set! chez-record-shapes-memo (cons gen m))))
-            m)))))
+  (if (chez-record-shapes-exclude-ns)
+      (chez-record-shapes-map-build)
+      (let ((gen chez-infer-registry-gen))
+        (let ((memo chez-record-shapes-memo))
+          (if (and memo (fx=? (car memo) gen))
+              (cdr memo)
+              (let ((m (chez-record-shapes-map-build)))
+                (jolt-with-mutex
+                  chez-infer-map-mu
+                  (when (fx=? chez-infer-registry-gen gen)
+                    (set! chez-record-shapes-memo (cons gen m))))
+                m))))))
 
 (define (chez-protocol-methods-map)
   (let ((gen chez-infer-registry-gen))
@@ -5301,6 +5316,11 @@
        (var-cell-ns obj)
        "/"
        (var-cell-name obj)))
+    ((begin
+       (when (eq? (var-cell-dyn-bound? obj) 'lazy)
+         (jolt-force-lazy-cell! obj))
+       #f)
+     #f)
     ((and (null? rest) (string=? method-name "getRawRoot"))
      (var-cell-root obj))
     ((string=? method-name "invoke")
@@ -7612,7 +7632,10 @@
   (or (and (symbol-t? sym)
            (or (let ((v (jolt-resolve sym)))
                  (and (var-cell? v)
-                      (protocol-value-key (var-cell-root v))))
+                      (let ((r (var-cell-root v)))
+                        (or (protocol-value-key r)
+                            (let ((cn (class-value-name r)))
+                              (and cn (protocol-key-of-iface cn)))))))
                (and (not (symbol-t-ns sym))
                     (dotted-name? (symbol-t-name sym))
                     (protocol-key-of-iface (symbol-t-name sym)))))

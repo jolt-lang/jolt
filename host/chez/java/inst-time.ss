@@ -244,7 +244,7 @@
 (def-var! "jolt.host" "set-instant-ctor!"
   (lambda (f) (set! jt-instant-hook (lambda (nanos) (jolt-invoke f nanos))) jolt-nil))
 (define (mk-instant-ns nanos)
-  (unless jt-instant-hook (load-namespace "jolt.time.base"))
+  (unless jt-instant-hook (load-namespace "jolt.time.instant"))
   (jt-instant-hook nanos))
 (define (mk-instant ms) (mk-instant-ns (* (ms->exact ms) 1000000)))
 ;; java.time.InstantSource's default millis, which Clock has too: a proxy or reify

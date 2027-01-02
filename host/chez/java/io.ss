@@ -413,10 +413,136 @@
              (bv (make-bytevector length)))
         (memcpy bv (+ base offset) length)
         bv))))
+;; --- built-app lazy blob (embedded resources + lazy compiled app units) ------
+;; `jolt build` packs embedded resources (:embed + dependency resources) and
+;; lazy compiled namespace fasls into one compressed blob outside the boot image
+;; so Sbuild_heap never deserializes unused assets or code.
+;;
+;; Two delivery paths, matching how `jolt build` links the executable:
+;;   1. CC-linked (--signable, build-with-cc, --library): linked into the binary
+;;      as the exported C array `jolt_app_blob` (fetched via foreign-entry + memcpy).
+;;   2. Self-contained stub (build-self-contained): appended right ahead of the
+;;      boot image as [stub][app-blob][blob-len:u64]["JOLTLAZY"][boot][boot-len:u64]["JOLTBOOT"].
+;;      launcher.c reads only the trailing JOLTBOOT frame; on the first lazy
+;;      fetch, Scheme opens its own executable once, locates JOLTLAZY at
+;;      boot_off - 16, and reads individual compressed slices on demand.
+(define jolt-lazy-blob-magic (string->utf8 "JOLTLAZY"))
+(define app-blob-enabled? #f)
+(define app-blob-index-loaded? #f)
+(define app-blob-res-names (make-hashtable equal-hash equal?))
+(define app-blob-res-index (make-hashtable equal-hash equal?))
+(define app-blob-fasl-index (make-hashtable string-hash string=?))
+(define app-blob-mu (make-mutex))
+(define app-blob-file-base 'unset)
+(define app-blob-file-len 0)
+(define app-blob-file-path #f)
+(define (jolt-app-blob-enable! res-names)
+  (jolt-with-mutex app-blob-mu
+    (set! app-blob-enabled? #t)
+    (for-each (lambda (nm)
+                (hashtable-set! app-blob-res-names nm #t)
+                (hashtable-set! public-embedded-resources nm #t))
+              res-names)
+    (when (pair? res-names) (set! embedded-resource-index #f))))
+(define (app-blob-locate-self-file!)
+  (when (eq? app-blob-file-base 'unset)
+    (set! app-blob-file-base #f)
+    (let ((exe (let ((f (sa-baked-global 'aot-self-exe)))
+                 (and (procedure? f) (f)))))
+      (when (and (string? exe) (file-exists? exe))
+        (guard (e (#t #f))
+          (with-port (open-file-input-port exe)
+            (lambda (in)
+              (let ((fsize (port-length in)))
+                (when (>= fsize 32)
+                  (set-port-position! in (- fsize 16))
+                  (let ((btr (get-bytevector-n in 16)))
+                    (when (and (bytevector? btr) (= (bytevector-length btr) 16)
+                               (let loop ((i 0))
+                                 (or (= i 8)
+                                     (and (= (bytevector-u8-ref btr (+ 8 i))
+                                             (bytevector-u8-ref jolt-payload-magic i))
+                                          (loop (+ i 1))))))
+                      (let* ((boot-len (bytevector-u64-ref btr 0 (endianness little)))
+                             (lazy-tr-off (- fsize 16 boot-len 16)))
+                        (when (>= lazy-tr-off 0)
+                          (set-port-position! in lazy-tr-off)
+                          (let ((ltr (get-bytevector-n in 16)))
+                            (when (and (bytevector? ltr) (= (bytevector-length ltr) 16)
+                                       (let loop ((i 0))
+                                         (or (= i 8)
+                                             (and (= (bytevector-u8-ref ltr (+ 8 i))
+                                                     (bytevector-u8-ref jolt-lazy-blob-magic i))
+                                                  (loop (+ i 1))))))
+                              (let* ((lazy-len (bytevector-u64-ref ltr 0 (endianness little)))
+                                     (base (- lazy-tr-off lazy-len)))
+                                (when (>= base 0)
+                                  (set! app-blob-file-path exe)
+                                  (set! app-blob-file-base base)
+                                  (set! app-blob-file-len lazy-len))))))))))))))))))
+(define (app-blob-bounds-ok? offset length limit)
+  (and (integer? offset) (integer? length) (integer? limit)
+       (>= offset 0) (>= length 0) (<= (+ offset length) limit)))
+(define (app-blob-read-raw-unlocked offset length)
+  (guard (e (else #f))
+    (let ((c-base (guard (_ (#t #f)) (sa-foreign-entry-address "jolt_app_blob"))))
+      (if c-base
+          (let* ((c-len-addr (guard (_ (#t #f)) (sa-foreign-entry-address "jolt_app_blob_len")))
+                 (c-len (and c-len-addr (sa-foreign-ref 'unsigned-64 c-len-addr 0))))
+            (and c-len
+                 (app-blob-bounds-ok? offset length c-len)
+                 (if (= length 0)
+                     (make-bytevector 0)
+                     (let ((bv (make-bytevector length))
+                           (memcpy (sa-foreign-procedure "memcpy" (u8* uptr uptr) void*)))
+                       (memcpy bv (+ c-base offset) length)
+                       bv))))
+          (begin
+            (app-blob-locate-self-file!)
+            (and app-blob-file-base app-blob-file-path
+                 (app-blob-bounds-ok? offset length app-blob-file-len)
+                 (if (= length 0)
+                     (make-bytevector 0)
+                     (with-port (open-file-input-port app-blob-file-path)
+                       (lambda (in)
+                         (set-port-position! in (+ app-blob-file-base offset))
+                         (let ((bv (get-bytevector-n in length)))
+                           (and (bytevector? bv) (= (bytevector-length bv) length) bv)))))))))))
+(define (app-blob-ensure-index!)
+  (when app-blob-enabled?
+    (if app-blob-index-loaded?
+        (memory-order-acquire)
+        (jolt-with-mutex app-blob-mu
+          (when (not app-blob-index-loaded?)
+            (let ((hdr (app-blob-read-raw-unlocked 0 16)))
+              (when (and (bytevector? hdr) (= (bytevector-length hdr) 16))
+                (let ((idx-off (bytevector-u64-ref hdr 0 (endianness little)))
+                      (idx-len (bytevector-u64-ref hdr 8 (endianness little))))
+                  (when (> idx-len 0)
+                    (let ((comp (app-blob-read-raw-unlocked idx-off idx-len)))
+                      (when (bytevector? comp)
+                        (let* ((raw (bytevector-uncompress comp))
+                               (pair (read (open-input-string (utf8->string raw)))))
+                          (for-each (lambda (e)
+                                      (hashtable-set! app-blob-res-index (car e) (cons (cadr e) (caddr e))))
+                                    (car pair))
+                          (for-each (lambda (e)
+                                      (hashtable-set! app-blob-fasl-index (car e) (cons (cadr e) (caddr e))))
+                                    (cdr pair)))))))))
+            (memory-order-release)
+            (set! app-blob-index-loaded? #t))))))
+(define (jolt-app-blob-fetch offset length)
+  (let ((comp (jolt-with-mutex app-blob-mu (app-blob-read-raw-unlocked offset length))))
+    (and (bytevector? comp) (bytevector-uncompress comp))))
+
 (define (jolt-embedded-fasl name)
   (let ((v (hashtable-ref embedded-fasls name #f)))
     (cond
       ((bytevector? v) v)
+      ((and app-blob-enabled?
+            (begin (app-blob-ensure-index!)
+                   (hashtable-ref app-blob-fasl-index name #f)))
+       => (lambda (ol) (jolt-app-blob-fetch (car ol) (cdr ol))))
       (else
        (let ((i (hashtable-ref embedded-fasl-index name #f)))
          (and i (jolt-stdlib-fasl-fetch i)))))))
@@ -472,6 +598,10 @@
 ;; back has the same shape it always did.
 (define (embedded-resource-ref name)
   (or (hashtable-ref embedded-resources name #f)
+      (and (hashtable-ref app-blob-res-names name #f)
+           (begin (app-blob-ensure-index!)
+                  (let ((ol (hashtable-ref app-blob-res-index name #f)))
+                    (and ol (jolt-app-blob-fetch (car ol) (cdr ol))))))
       (let ((ol (hashtable-ref embedded-source-index name #f)))
         (and ol (jolt-source-blob-fetch (car ol) (cdr ol))))))
 
@@ -481,6 +611,7 @@
 ;; file to throw it away. Those callers ask this instead.
 (define (embedded-resource-has? name)
   (or (and (hashtable-ref embedded-resources name #f) #t)
+      (and (hashtable-ref app-blob-res-names name #f) #t)
       (and (hashtable-ref embedded-source-index name #f) #t)))
 
 ;; --- with-port: open a port, do work, close on success or throw ----------------
@@ -601,6 +732,27 @@
 ;; taking the boot as one bytevector, which get-bytevector-all grows by appending
 ;; blocks, was enough on top of a build's live heap to pass the default heap
 ;; ceiling on a mid-sized app.
+;; Append a lazy-blob file with its [len:u64]["JOLTLAZY"] trailer right ahead
+;; of the boot payload (build.ss build-self-contained).
+(define (jolt-append-lazy-blob-file! path blob-path)
+  (let ((buf (make-bytevector 1048576))
+        (lb (make-bytevector 8 0)))
+    (with-port (open-file-output-port path (file-options no-fail no-truncate append)
+                                      (buffer-mode block))
+      (lambda (out)
+        (let ((total
+               (with-port (open-file-input-port blob-path)
+                 (lambda (in)
+                   (let loop ((total 0))
+                     (let ((n (get-bytevector-n! in buf 0 1048576)))
+                       (if (eof-object? n)
+                           total
+                           (begin (put-bytevector out buf 0 n)
+                                  (loop (+ total n))))))))))
+          (bytevector-u64-set! lb 0 total (endianness little))
+          (put-bytevector out lb)
+          (put-bytevector out jolt-lazy-blob-magic))))))
+
 (define jolt-append-payload-file!
   (case-lambda
     ((path boot-path) (jolt-append-payload-file! path boot-path 1048576))

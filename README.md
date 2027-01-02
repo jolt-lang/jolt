@@ -139,7 +139,7 @@ on the docs site.
 
 - `jolt build` compiles a project into a single self-contained executable. The
   runtime, `clojure.core`, the standard library, the app, and its dependencies
-  are linked in, and the result is a standalone binary. `--dev` keeps every app var redefinable, while `--closed-world` prunes everything that cannot be reached from `-main`. See
+  are linked in, and the result is a standalone binary. `--dev` keeps every app var redefinable, while `--closed-world` prunes everything that cannot be reached from `-main` (for apps without runtime `eval` or dynamic extension loading; dynamic apps bail by design). By default, pure-def namespaces in the static require closure, `:include` namespaces, deferred class providers, and `:embed` resources are packed into a seekable lazy blob and loaded on first use (`:jolt/build {:eager [ns ...]}` keeps named namespaces eager, and `--no-lazy-ns` / `--eager-ns` / `:jolt/build {:lazy-ns false}` forces all units eager). See
   [Building & Running](https://jolt-lang.github.io/docs/building-and-deps.html).
 - `jolt build --library` produces a shared object with a small C ABI that a
   C, C++, or Rust host can link or `dlopen`. See
@@ -157,7 +157,10 @@ on the docs site.
   `~/.jolt/aot-cache` (`JOLT_CACHE_DIR` moves it). The cached copy is used
   until the namespace's source changes, or one of the namespaces it requires,
   the files its compile read, or the environment variables its compile read
-  through `System/getenv`. `JOLT_AOT_CACHE=0` turns the cache off.
+  through `System/getenv`. `JOLT_AOT_CACHE=0` turns the cache off. Cached
+  pure-def namespaces are deferred until first var deref, resolve, or namespace
+  inspection by default (`--no-lazy-ns` / `--eager-ns` or `JOLT_LAZY_NS=0`
+  disables lazy loading).
 
 ### Whole-program inference diagnostics
 

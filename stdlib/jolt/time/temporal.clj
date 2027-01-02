@@ -581,3 +581,13 @@
   (__register-class-statics! n (merge iso-units (select-keys other-fields iso-field-names))))
 (doseq [n ["JulianFields" "java.time.temporal.JulianFields"]]
   (__register-class-statics! n (select-keys other-fields julian-field-names)))
+
+(impl/notify-temporal-ready!
+  {:generic-methods       generic-methods
+   :register-plus-nanos!  register-plus-nanos!
+   :register-plus-unit!   register-plus-unit!
+   :register-between!     register-between!
+   :register-with-field!  register-with-field!
+   :register-get-field!   register-get-field!
+   :unsupported-unit!     f/unsupported-unit!
+   :unsupported-field!    unsupported-field!})

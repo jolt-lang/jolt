@@ -1665,6 +1665,7 @@
                   (get 'inspector-info (generate-inspector-information)))
                  (generate-procedure-source-information
                   (get 'source-info (generate-procedure-source-information)))
+                 (fasl-compressed (get 'compressed (fasl-compressed)))
                  (run-cp0 (case (get 'inline-passes #f)
                             ((1) sa-run-cp0-once)
                             ((2) sa-run-cp0-default)

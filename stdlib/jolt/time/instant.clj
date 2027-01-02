@@ -2,11 +2,7 @@
   "Instant — a nanosecond count from the epoch on the UTC timeline. atZone/atOffset
   are added by the zone namespace."
   (:require [jolt.time.impl :as impl]
-            [jolt.time.util :as u]
-            [jolt.time.fields :as f]
-            [jolt.time.local :as l]
-            [jolt.time.amount :as a]
-            [jolt.time.temporal :as t])
+            [jolt.time.util :as u])
   (:refer-clojure :exclude [inst?]))
 
 (def ^:private nps u/nanos-per-sec)
@@ -26,7 +22,7 @@
 (defn- iso-instant-str [en]
   (let [secs (u/floor-div en nps) nano (u/floor-mod en nps)
         ed (u/floor-div secs 86400) sod (u/floor-mod secs 86400)]
-    (str (l/iso-date-str ed) "T"
+    (str (impl/iso-date-str ed) "T"
          (u/pad2 (quot sod 3600)) ":" (u/pad2 (mod (quot sod 60) 60)) ":" (u/pad2 (mod sod 60))
          (cond (zero? nano) ""
                (zero? (mod nano 1000000)) (str "." (u/frac-fixed nano 3))
@@ -100,23 +96,22 @@
   (inst-ms* [i] (epoch-millis i)))
 
 (__register-class-methods! :jolt.time/instant
-  (merge t/generic-methods
-    {"getEpochSecond" (fn [x] (u/floor-div (inst-nanos x) nps))
-     "getNano"     (fn [x] (u/floor-mod (inst-nanos x) nps))
-     "toEpochMilli" epoch-millis
-     "plusMillis"  (fn [x n] (bounded (+ (inst-nanos x) (* (u/->long n) 1000000))))
-     "minusMillis" (fn [x n] (bounded (- (inst-nanos x) (* (u/->long n) 1000000))))
-     "plusSeconds" (fn [x n] (bounded (+ (inst-nanos x) (* (u/->long n) nps))))
-     "minusSeconds" (fn [x n] (bounded (- (inst-nanos x) (* (u/->long n) nps))))
-     "plusNanos"   (fn [x n] (bounded (+ (inst-nanos x) (u/->long n))))
-     "minusNanos"  (fn [x n] (bounded (- (inst-nanos x) (u/->long n))))
-     "isBefore"    (fn [x o] (< (inst-nanos x) (inst-nanos (impl/peer inst? x o))))
-     "isAfter"     (fn [x o] (> (inst-nanos x) (inst-nanos (impl/peer inst? x o))))
-     "compareTo"   impl/compare-to
-     "equals"      (fn [x o] (and (inst? o) (= (inst-nanos x) (inst-nanos o))))
-     "hashCode"    inst-hash
-     "truncatedTo" (fn [x unit] (let [d (l/truncation-nanos unit)] (instant (* (u/floor-div (inst-nanos x) d) d))))
-     "toString"    (fn [x] (iso-instant-str (inst-nanos x)))}))
+  {"getEpochSecond" (fn [x] (u/floor-div (inst-nanos x) nps))
+   "getNano"     (fn [x] (u/floor-mod (inst-nanos x) nps))
+   "toEpochMilli" epoch-millis
+   "plusMillis"  (fn [x n] (bounded (+ (inst-nanos x) (* (u/->long n) 1000000))))
+   "minusMillis" (fn [x n] (bounded (- (inst-nanos x) (* (u/->long n) 1000000))))
+   "plusSeconds" (fn [x n] (bounded (+ (inst-nanos x) (* (u/->long n) nps))))
+   "minusSeconds" (fn [x n] (bounded (- (inst-nanos x) (* (u/->long n) nps))))
+   "plusNanos"   (fn [x n] (bounded (+ (inst-nanos x) (u/->long n))))
+   "minusNanos"  (fn [x n] (bounded (- (inst-nanos x) (u/->long n))))
+   "isBefore"    (fn [x o] (< (inst-nanos x) (inst-nanos (impl/peer inst? x o))))
+   "isAfter"     (fn [x o] (> (inst-nanos x) (inst-nanos (impl/peer inst? x o))))
+   "compareTo"   impl/compare-to
+   "equals"      (fn [x o] (and (inst? o) (= (inst-nanos x) (inst-nanos o))))
+   "hashCode"    inst-hash
+   "truncatedTo" (fn [x unit] (let [d (impl/truncation-nanos unit)] (instant (* (u/floor-div (inst-nanos x) d) d))))
+   "toString"    (fn [x] (iso-instant-str (inst-nanos x)))})
 
 (defn- statics! [names members] (doseq [n names] (__register-class-statics! n members)))
 (statics! ["Instant" "java.time.Instant"]
@@ -128,54 +123,62 @@
    ;; the JDK reads INSTANT_SECONDS and NANO_OF_SECOND: a local date/time has
    ;; no instant, so it is the DateTimeException with get's miss as the cause
    "from"         (fn [t] (cond
-                            (nil? t) (l/from-dte! "Instant" t)
+                            (nil? t) (impl/from-dte! "Instant" t)
                             (= :jolt.time/instant (impl/type-of t)) t
                             :else
                             (try (instant (+ (* (.getLong t java.time.temporal.ChronoField/INSTANT_SECONDS) nps)
                                              (.get t java.time.temporal.ChronoField/NANO_OF_SECOND)))
-                                 (catch java.time.DateTimeException e (l/from-dte! "Instant" t e)))))
+                                 (catch java.time.DateTimeException e (impl/from-dte! "Instant" t e)))))
    "EPOCH"        (instant 0)
    "MIN"          (instant min-nanos)
    "MAX"          (instant max-nanos)})
 
-;; wire Instant into the generic temporal machinery
-(t/register-plus-nanos! :jolt.time/instant (fn [x nanos] (bounded (+ (inst-nanos x) nanos))))
-(defn- own-unit-nanos [un]
-  (let [nanos (u/chrono-unit-nanos un)]
-    (if (and nanos (<= nanos u/nanos-per-day)) nanos (f/unsupported-unit! un))))
-(t/register-plus-unit! :jolt.time/instant
-  (fn [x n un]
-    (let [d (own-unit-nanos un)]
-      (when (> d nps) (u/exact (* n (quot d nps))))
-      (bounded (+ (inst-nanos x) (* n d))))))
-(t/register-between! :jolt.time/instant
-  (fn [un a b]
-    (let [d (own-unit-nanos un)]
-      (u/exact (quot (- (inst-nanos (Instant/from b)) (inst-nanos a)) d)))))
-(t/register-with-field! :jolt.time/instant
-  (fn [x fl v]
-    (let [secs (u/floor-div (inst-nanos x) nps) with-nano (fn [nano] (instant (+ (* secs nps) nano)))]
-      (case fl
-        "INSTANT_SECONDS" (bounded (+ (* v nps) (u/floor-mod (inst-nanos x) nps)))
-        "NANO_OF_SECOND" (with-nano v)
-        "MICRO_OF_SECOND" (with-nano (* v 1000))
-        "MILLI_OF_SECOND" (with-nano (* v 1000000))
-        (f/unsupported-field! fl)))))
-(t/register-get-field! :jolt.time/instant
-  (fn [x f] (case f
-              "INSTANT_SECONDS" (u/floor-div (inst-nanos x) nps)
-              "NANO_OF_SECOND"  (u/floor-mod (inst-nanos x) nps)
-              "MILLI_OF_SECOND" (u/floor-div (u/floor-mod (inst-nanos x) nps) 1000000)
-              "MICRO_OF_SECOND" (u/floor-div (u/floor-mod (inst-nanos x) nps) 1000)
-              (t/unsupported-field! f))))
+;; wire Instant into the generic temporal machinery once jolt.time.temporal loads
+(impl/when-temporal!
+  (fn [{:keys [generic-methods register-plus-nanos! register-plus-unit!
+               register-between! register-with-field! register-get-field!
+               unsupported-unit! unsupported-field!]}]
+    (__register-class-methods! :jolt.time/instant generic-methods)
+    (register-plus-nanos! :jolt.time/instant (fn [x nanos] (bounded (+ (inst-nanos x) nanos))))
+    (let [own-unit-nanos (fn [un]
+                           (let [nanos (u/chrono-unit-nanos un)]
+                             (if (and nanos (<= nanos u/nanos-per-day)) nanos (unsupported-unit! un))))]
+      (register-plus-unit! :jolt.time/instant
+        (fn [x n un]
+          (let [d (own-unit-nanos un)]
+            (when (> d nps) (u/exact (* n (quot d nps))))
+            (bounded (+ (inst-nanos x) (* n d))))))
+      (register-between! :jolt.time/instant
+        (fn [un a b]
+          (let [d (own-unit-nanos un)]
+            (u/exact (quot (- (inst-nanos (Instant/from b)) (inst-nanos a)) d))))))
+    (register-with-field! :jolt.time/instant
+      (fn [x fl v]
+        (let [secs (u/floor-div (inst-nanos x) nps) with-nano (fn [nano] (instant (+ (* secs nps) nano)))]
+          (case fl
+            "INSTANT_SECONDS" (bounded (+ (* v nps) (u/floor-mod (inst-nanos x) nps)))
+            "NANO_OF_SECOND" (with-nano v)
+            "MICRO_OF_SECOND" (with-nano (* v 1000))
+            "MILLI_OF_SECOND" (with-nano (* v 1000000))
+            (unsupported-field! fl)))))
+    (register-get-field! :jolt.time/instant
+      (fn [x fl] (case fl
+                   "INSTANT_SECONDS" (u/floor-div (inst-nanos x) nps)
+                   "NANO_OF_SECOND"  (u/floor-mod (inst-nanos x) nps)
+                   "MILLI_OF_SECOND" (u/floor-div (u/floor-mod (inst-nanos x) nps) 1000000)
+                   "MICRO_OF_SECOND" (u/floor-div (u/floor-mod (inst-nanos x) nps) 1000)
+                   (unsupported-field! fl))))))
 
 ;; the deferred LocalDateTime.toInstant: now that Instant exists
 (__register-class-methods! :jolt.time/local-date-time
-  {"toInstant" (fn ([x off] (instant (l/ldt->nanos x off)))
+  {"toInstant" (fn ([x off]
+                    (when (nil? off) (throw (NullPointerException. "offset")))
+                    (instant (+ (* (- (* (impl/field x :epoch-day) 86400) (.getTotalSeconds off)) nps)
+                                (impl/field x :nod))))
                    ;; not a method of the JVM's; jolt-lang/time reads it as UTC
-                   ([x] (instant (* (l/ldt->ms x) 1000000))))})
-
-(a/register-nanos! :jolt.time/instant inst-nanos)
+                   ([x] (instant (* (+ (* (impl/field x :epoch-day) 86400000)
+                                       (quot (impl/field x :nod) 1000000))
+                                    1000000))))})
 
 (defn- from-arg [i method]
   (impl/arg inst? i "java.time.Instant"

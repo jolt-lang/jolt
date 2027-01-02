@@ -173,6 +173,7 @@
                   "jolt-invoke2" "jolt-invoke3" "jolt-invoke4"
                   "jolt-invoke-t0" "jolt-invoke-t1" "jolt-invoke-t2" "jolt-invoke-t3" "jolt-invoke-t4"
                   "jolt-var-fn" "jolt-site-kept" "jolt-guard-body" "jolt-caught?" "jolt-caught-val" "jolt-lex-bt" "jolt-sentinel-exception?" "call/1cc" "jolt-wind-inline"
+                  "dyn-check-push" "dyn-push-frame!" "thread-binding-pairs" "jolt-pop-thread-bindings/masked!"
                   "var-deref" "list->cseq" "cseq->list"
                   "jolt-rest-seq" "jolt-register-variadic!" "jolt-register-variadic-literal!"
                   "make-jrec" "jrec-field-at" "jrec-field-set!"

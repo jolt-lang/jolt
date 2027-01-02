@@ -686,6 +686,11 @@
         ((and (null? rest) (string=? method-name "toSymbol"))
          (jolt-symbol (var-cell-ns obj) (var-cell-name obj)))
         ((and (null? rest) (string=? method-name "toString")) (string-append "#'" (var-cell-ns obj) "/" (var-cell-name obj)))
+        ;; Everything below reads the var's root, bound state, or metadata, so a
+        ;; lazy var-cell must force its namespace unit first.
+        ((begin (when (eq? (var-cell-dyn-bound? obj) 'lazy)
+                  (jolt-force-lazy-cell! obj))
+                #f) #f)
         ;; getRawRoot is the ROOT value, past any thread binding — how
         ;; fully-satisfies' requiring-resolve reads the global
         ;; clojure.core/*loaded-libs* rather than whatever a load has bound
@@ -2824,7 +2829,11 @@
 (define (protocol-key-of sym)
   (or (and (symbol-t? sym)
            (or (let ((v (jolt-resolve sym)))
-                 (and (var-cell? v) (protocol-value-key (var-cell-root v))))
+                 (and (var-cell? v)
+                      (let ((r (var-cell-root v)))
+                        (or (protocol-value-key r)
+                            (let ((cn (class-value-name r)))
+                              (and cn (protocol-key-of-iface cn)))))))
                ;; mulog's ConsolePublisher implements
                ;; com.brunobonacci.mulog.publisher.PPublisher
                (and (not (symbol-t-ns sym))

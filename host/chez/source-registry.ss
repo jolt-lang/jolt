@@ -929,6 +929,31 @@
   (and (pair? info) (pmap? (car info))
        (let ((l (jolt-get (car info) (keyword #f "line"))))
          (and (fixnum? l) (fx>? l 0) l))))
+;; Bounded circular buffer of pending jolt-restore-eval-markers! entries.
+;; Cached .so replay invokes jolt-restore-eval-markers! on every top-level form
+;; (~15k+ times across a large app), while the marker tables are only consulted
+;; when rendering a backtrace or during eval/profiling. Buffering in a fixed
+;; ring of jolt-eval-source-max entries turns load-time work into an O(1) store
+;; with zero string-hash or GC, and flushes lazily into the hashtables on first
+;; lookup or live eval registration.
+(define jolt-pending-eval-ring (make-vector jolt-eval-source-max #f))
+(define jolt-pending-eval-head 0)
+(define jolt-pending-eval-count 0)
+(define (jolt-flush-eval-markers!/locked)
+  (when (fx>? jolt-pending-eval-count 0)
+    (let* ((cnt jolt-pending-eval-count)
+           (start (if (fx=? cnt jolt-eval-source-max) jolt-pending-eval-head 0)))
+      (set! jolt-pending-eval-head 0)
+      (set! jolt-pending-eval-count 0)
+      (let loop ((i 0))
+        (when (fx<? i cnt)
+          (let* ((idx (fxmod (fx+ start i) jolt-eval-source-max))
+                 (rec (vector-ref jolt-pending-eval-ring idx)))
+            (vector-set! jolt-pending-eval-ring idx #f)
+            (when rec
+              (jolt-install-eval-markers! (vector-ref rec 0) (vector-ref rec 1) (vector-ref rec 2))))
+          (loop (fx+ i 1)))))))
+
 (define (jolt-register-eval-marker-table! scm . info)
   (define base (ce-info-line-base info))
   (define prof (and (sa-profile-instrumenting?) (= (length info) 3)
@@ -938,6 +963,7 @@
   (define per-compile? (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?)))
   (define content-name (and (not per-compile?) (jolt-eval-content-name scm)))
   (jolt-with-mutex jolt-eval-source-mutex
+    (jolt-flush-eval-markers!/locked)
     (let ((name (or content-name
                     (let ((id jolt-eval-source-counter))
                       (set! jolt-eval-source-counter (+ id 1))
@@ -964,12 +990,17 @@
 
 (define (jolt-restore-eval-markers! name base table)
   (jolt-with-mutex jolt-eval-source-mutex
-    (jolt-install-eval-markers! name base table)))
+    (vector-set! jolt-pending-eval-ring jolt-pending-eval-head (vector name base table))
+    (set! jolt-pending-eval-head (fxmod (fx+ jolt-pending-eval-head 1) jolt-eval-source-max))
+    (when (fx<? jolt-pending-eval-count jolt-eval-source-max)
+      (set! jolt-pending-eval-count (fx+ jolt-pending-eval-count 1)))))
 
 ;; Resolve an eval-path frame's (name . offset) to a clj line, or #f when the
 ;; name was evicted / never registered or no marker precedes the offset.
 (define (jolt-eval-source-entry name offset)
-  (let ((tbl (hashtable-ref jolt-eval-marker-registry name #f)))
+  (let ((tbl (jolt-with-mutex jolt-eval-source-mutex
+               (jolt-flush-eval-markers!/locked)
+               (hashtable-ref jolt-eval-marker-registry name #f))))
     (and tbl (jolt-marker-line-from-table tbl offset))))
 (define (jolt-eval-source-line name offset)
   (jolt-marker-entry-line (jolt-eval-source-entry name offset)))

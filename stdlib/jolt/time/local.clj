@@ -17,7 +17,7 @@
 ;; --- shared date/time helpers ------------------------------------------------
 (defn ld-dow [ed] (inc (u/floor-mod (+ ed 3) 7)))
 (defn ld-day-of-year [ed] (let [[y _ _] (civil-from-days ed)] (inc (- ed (days-from-civil y 1 1)))))
-(defn iso-date-str [ed] (let [[y m d] (civil-from-days ed)] (str (u/pad4 y) "-" (u/pad2 m) "-" (u/pad2 d))))
+(def iso-date-str impl/iso-date-str)
 (defn iso-datetime-str [ed nod] (str (iso-date-str ed) "T" (u/iso-time-str nod)))
 
 (defn- resolve-date
@@ -173,7 +173,11 @@
    "compareTo"      impl/compare-to
    "equals"         (fn [d o] (boolean (and (impl/jt? o) (ld? o) (= (ld-epoch-day d) (ld-epoch-day o)))))
    "hashCode"       ld-hash
-   "atStartOfDay"   (fn [d & _] (local-dt (ld-epoch-day d) 0))
+   "atStartOfDay"   (fn ([d] (local-dt (ld-epoch-day d) 0))
+                        ([d zone]
+                         (when (nil? zone)
+                           (throw (NullPointerException. "zone")))
+                         (.atZone (local-dt (ld-epoch-day d) 0) zone)))
    "atTime"         (fn ([d t] (local-dt (ld-epoch-day d) (time-arg t)))
                         ([d h m] (local-dt (ld-epoch-day d) (nod-of-checked h m 0 0)))
                         ([d h m s] (local-dt (ld-epoch-day d) (nod-of-checked h m s 0)))
@@ -184,15 +188,7 @@
 ;; carries the needed fields, DateTimeException otherwise. Core knows the core
 ;; value types; the jolt-lang/time library re-registers these with the
 ;; zoned/offset types added (same layering as the formatter-aware parse).
-(defn from-dte!
-  ([what x] (from-dte! what x nil))
-  ([what x cause]
-   (if (nil? x)
-     (throw (jolt.host/throwable "java.lang.NullPointerException" "temporal"))
-     (throw (jolt.host/throwable "java.time.DateTimeException"
-                                 (str "Unable to obtain " what " from TemporalAccessor: "
-                                      x " of type " (.getName (class x)))
-                                 cause)))))
+(def from-dte! impl/from-dte!)
 (declare ldt? ldt-epoch-day ldt-nod)
 
 (statics! ["LocalDate" "java.time.LocalDate"]
@@ -226,20 +222,8 @@
       :second (local-time (u/hmsn->nano h mi v nano))
       :nano   (local-time (u/hmsn->nano h mi s v)))))
 
-(defn unit-name [u]
-  (cond (and (impl/jt? u) (= :jolt.time/chrono-unit (impl/type-of u))) (e/cu-name u)
-        (string? u) u
-        (keyword? u) (name u)
-        (impl/jt? u) (impl/field u :name)
-        (nil? u) (throw (NullPointerException. "unit"))))
-(defn truncation-nanos
-  "The length truncatedTo cuts to, for a unit no longer than a day."
-  [u]
-  (let [div (u/chrono-unit-nanos (unit-name u))]
-    (when (or (nil? div) (> div npd))
-      (throw (jolt.host/throwable "java.time.temporal.UnsupportedTemporalTypeException"
-                                  "Unit is too large to be used for truncation")))
-    div))
+(def unit-name impl/unit-name)
+(def truncation-nanos impl/truncation-nanos)
 (defn lt-truncate [nod u] (let [div (truncation-nanos u)] (* (quot nod div) div)))
 
 (defn- lt-hash [t] (u/wrap-int (u/long-bits (lt-nano-of-day t))))

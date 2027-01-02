@@ -11,6 +11,7 @@ host/chez/scheme-adapter-runtime.ss collect-request-handler
 host/chez/scheme-adapter-runtime.ss collect-trip-bytes
 host/chez/scheme-adapter-runtime.ss compile-file
 host/chez/scheme-adapter-runtime.ss current-memory-bytes
+host/chez/scheme-adapter-runtime.ss fasl-compressed
 host/chez/scheme-adapter-runtime.ss fasl-read
 host/chez/scheme-adapter-runtime.ss fasl-write
 host/chez/scheme-adapter-runtime.ss file-modification-time

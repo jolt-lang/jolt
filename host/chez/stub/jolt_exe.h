@@ -41,9 +41,22 @@
 #ifndef JOLT_EXE_H
 #define JOLT_EXE_H
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "jolt_zlib.h"
+
+/* Fast 32-bit FNV-1a over a bytevector for AOT cache keying (loader.ss
+ * aot-bytes-hash). Hashing hundreds of .clj files in Scheme costs ~110-145 ms
+ * per start; this does the same hash in <2 ms. */
+static uint32_t jolt_fnv1a_bytes(const unsigned char *buf, size_t n) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < n; i++) {
+    h ^= (uint32_t)buf[i];
+    h *= 16777619u;
+  }
+  return h;
+}
 
 #ifdef _WIN32
 #include <windows.h>
@@ -461,6 +474,7 @@ static void jolt_exe_end(int status) {
  * registered so the main-thread exit can tell whether jolt has started any. */
 static void jolt_exe_init(void) {
   jolt_register_zlib();
+  Sforeign_symbol("jolt_fnv1a_bytes", (void *)jolt_fnv1a_bytes);
 #ifndef _WIN32
   if (pthread_key_create(&jolt_exe_thread_key, jolt_exe_thread_gone) == 0) {
     jolt_exe_thread();

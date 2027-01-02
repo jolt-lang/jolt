@@ -344,11 +344,15 @@
       (let ((h (make-hashtable equal-hash equal?)))
         (hashtable-set! jolt-table-seen tbl h)
         h)))
-(define (jolt-table-add! tbl key entry)
+(define jolt-callsite-mu (make-mutex))
+(define (jolt-table-add!/locked tbl key entry)
   (let ((seen (jolt-table-seen-for tbl)) (k (cons key entry)))
     (unless (hashtable-ref seen k #f)
       (hashtable-set! seen k #t)
       (hashtable-set! tbl key (cons entry (hashtable-ref tbl key '()))))))
+(define (jolt-table-add! tbl key entry)
+  (jolt-with-mutex jolt-callsite-mu
+    (jolt-table-add!/locked tbl key entry)))
 ;; One copy of each name a load-time registry keeps. A name arrives as a
 ;; constant of the code registering it, and a fasl shares constants only within
 ;; a top-level form, so every form calling clojure.core/str brought its own
@@ -360,9 +364,12 @@
 (define jolt-shared-strings (make-hashtable string-hash string=?))
 (define jolt-shared-strings-mu (make-mutex))
 (define (jolt-shared-string s)
-  (jolt-with-mutex jolt-shared-strings-mu
-    (or (hashtable-ref jolt-shared-strings s #f)
-        (begin (hashtable-set! jolt-shared-strings s s) s))))
+  ;; Single-key read on a strong hashtable is safe unlocked (see var-table).
+  ;; Only a miss takes the mutex and double-checks before inserting.
+  (or (hashtable-ref jolt-shared-strings s #f)
+      (jolt-with-mutex jolt-shared-strings-mu
+        (or (hashtable-ref jolt-shared-strings s #f)
+            (begin (hashtable-set! jolt-shared-strings s s) s)))))
 ;; A TAIL call whose callee is dynamic (a fn value, a keyword, a collection) has
 ;; no callee to name, so the emitter registers it as "?" and it lands only here:
 ;; fqn -> (line …). Nothing walks through it. It answers one question, whether a
@@ -370,38 +377,68 @@
 ;; (source-registry jolt-site-exited?), which a dynamic tail call answers the
 ;; same way a static one does.
 (define jolt-dynamic-tail-lines (make-hashtable string-hash string=?))
+(define jolt-pending-callsites '())
+(define jolt-callsites-dirty? #f)
+(define (jolt-callsite-flush!)
+  (if jolt-callsites-dirty?
+      (jolt-with-mutex jolt-callsite-mu
+        (when jolt-callsites-dirty?
+          (let ((pending jolt-pending-callsites))
+            (set! jolt-pending-callsites '())
+            (for-each
+              (lambda (rec)
+                (let ((fqn (jolt-shared-string (vector-ref rec 0)))
+                      (line (vector-ref rec 1))
+                      (callee (jolt-shared-string (vector-ref rec 2)))
+                      (tail? (vector-ref rec 3)))
+                  (if (string=? callee "?")
+                      (jolt-table-add!/locked jolt-dynamic-tail-lines fqn line)
+                      (begin
+                        (jolt-table-add!/locked jolt-callsite-table (jolt-callsite-key fqn line) callee)
+                        (jolt-table-add!/locked jolt-fn-callees-table fqn callee)
+                        (when tail?
+                          (jolt-table-add!/locked jolt-tail-exits fqn (cons line callee))
+                          (jolt-table-add!/locked jolt-tail-entries callee (cons fqn line)))))))
+              (reverse pending))
+            (memory-order-release)
+            (set! jolt-callsites-dirty? #f))))
+      (memory-order-acquire)))
 (define (jolt-register-callsite! fqn0 line0 callee0 tail?)
-  (define line (jolt-unit-line line0))
-  (define fqn (jolt-shared-string fqn0))
-  (define callee (jolt-shared-string callee0))
-  (if (string=? callee "?")
-      (jolt-table-add! jolt-dynamic-tail-lines fqn line)
-      (begin
-        (jolt-table-add! jolt-callsite-table (jolt-callsite-key fqn line) callee)
-        (jolt-table-add! jolt-fn-callees-table fqn callee)
-        (when tail?
-          (jolt-table-add! jolt-tail-exits fqn (cons line callee))
-          (jolt-table-add! jolt-tail-entries callee (cons fqn line)))))
+  ;; Resolve relative line against the current unit base now while loading;
+  ;; defer all string-hashing and table insertion until a stack trace queries it.
+  (let ((line (jolt-unit-line line0)))
+    (jolt-with-mutex jolt-callsite-mu
+      (set! jolt-pending-callsites (cons (vector fqn0 line callee0 tail?) jolt-pending-callsites))
+      (memory-order-release)
+      (set! jolt-callsites-dirty? #t)))
   jolt-nil)
 ;; The lines of a fn's dynamic tail calls, or '().
 (define (jolt-callsite-dynamic-tail-lines fqn)
-  (and (string? fqn) (hashtable-ref jolt-dynamic-tail-lines fqn '())))
+  (and (string? fqn)
+       (begin (jolt-callsite-flush!)
+              (hashtable-ref jolt-dynamic-tail-lines fqn '()))))
 ;; The registered static callees at (fqn, line) as a non-empty list, or #f
 ;; (unknown / dynamic site — nothing was registered).
 (define (jolt-callsite-callees fqn line)
   (and (string? fqn) (fixnum? line)
-       (let ((v (hashtable-ref jolt-callsite-table (jolt-callsite-key fqn line) '())))
-         (and (pair? v) v))))
+       (begin (jolt-callsite-flush!)
+              (let ((v (hashtable-ref jolt-callsite-table (jolt-callsite-key fqn line) '())))
+                (and (pair? v) v)))))
 ;; A fn's registered tail exits ((line . callee)…) / tail entries ((fqn . line)…).
 (define (jolt-callsite-tail-exits fqn)
-  (and (string? fqn) (hashtable-ref jolt-tail-exits fqn '())))
+  (and (string? fqn)
+       (begin (jolt-callsite-flush!)
+              (hashtable-ref jolt-tail-exits fqn '()))))
 (define (jolt-callsite-tail-entries fqn)
-  (and (string? fqn) (hashtable-ref jolt-tail-entries fqn '())))
+  (and (string? fqn)
+       (begin (jolt-callsite-flush!)
+              (hashtable-ref jolt-tail-entries fqn '()))))
 ;; Every callee a fn registers, at any line, or #f when the fn is unregistered.
 (define (jolt-callsite-fn-callees fqn)
   (and (string? fqn)
-       (let ((v (hashtable-ref jolt-fn-callees-table fqn '())))
-         (and (pair? v) v))))
+       (begin (jolt-callsite-flush!)
+              (let ((v (hashtable-ref jolt-fn-callees-table fqn '())))
+                (and (pair? v) v)))))
 (define (jolt-catch-leave! prev)
   (set-virtual-register! jolt-vreg-catch-line (if (pair? prev) prev 0)))
 
@@ -604,27 +641,83 @@
 ;; ns-cells-index). Kept in lockstep with var-table at both insert sites below,
 ;; exactly as Chez does — the shared ns.ss reads it, so without it every
 ;; namespace looked empty here.
-(define ns-cells-index (make-hashtable string-hash string=?))
+(define ns-cells-index-box (box (make-hashtable string-hash string=?)))
+(define core-cells-bucket #f)
+(define (ns-cells-ref ns name)
+  (let ((b (if (string=? ns "clojure.core")
+               (or core-cells-bucket (hashtable-ref (unbox ns-cells-index-box) ns #f))
+               (hashtable-ref (unbox ns-cells-index-box) ns #f))))
+    (and b (hashtable-ref b name #f))))
 (define (ns-cells-add! c)                ; caller holds var-table-mu
   (let* ((ns (var-cell-ns c))
-         (b (or (hashtable-ref ns-cells-index ns #f)
-                (let ((b (make-hashtable string-hash string=?)))
-                  (hashtable-set! ns-cells-index ns b)
-                  b))))
-    (hashtable-set! b (var-cell-name c) c)))
+         (idx (unbox ns-cells-index-box))
+         (existing (hashtable-ref idx ns #f)))
+    (if existing
+        (hashtable-set! existing (var-cell-name c) c)
+        (let ((b (make-hashtable string-hash string=?)))
+          (hashtable-set! b (var-cell-name c) c)
+          (memory-order-release)
+          (hashtable-set! idx ns b)
+          (when (string=? ns "clojure.core") (set! core-cells-bucket b))))))
+(define (ns-cells-remove-ns!/locked nm)  ; caller holds var-table-mu
+  (hashtable-set! (unbox ns-cells-index-box) nm #f)
+  (when (string=? nm "clojure.core") (set! core-cells-bucket #f)))
 (define (ns-cells-list ns)
   ;; a namespace whose code loads on demand has no bucket until it does: load
   ;; it first (var-table-miss-hook, below; no lock held here)
   (when var-table-miss-hook (var-table-miss-hook ns #f))
   (jolt-with-mutex var-table-mu
-    (let ((b (hashtable-ref ns-cells-index ns #f)))
+    (let ((b (hashtable-ref (unbox ns-cells-index-box) ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))
+(define (jolt-clear-lazy-ns-cells! ns)
+  (let ((cells (jolt-with-mutex var-table-mu
+                 (let ((b (hashtable-ref (unbox ns-cells-index-box) ns #f)))
+                   (if b (hashtable-values b) '#())))))
+    (when (fx>? (vector-length cells) 0)
+      (memory-order-release)
+      (vector-for-each
+        (lambda (c)
+          (when (eq? (var-cell-dyn-bound? c) 'lazy)
+            (var-cell-dyn-bound?-set! c #f)))
+        cells))))
+(define (jolt-mark-lazy-ns-cells! ns)
+  (let ((cells (jolt-with-mutex var-table-mu
+                 (let ((b (hashtable-ref (unbox ns-cells-index-box) ns #f)))
+                   (if b (hashtable-values b) '#())))))
+    (when (fx>? (vector-length cells) 0)
+      (vector-for-each
+        (lambda (c)
+          (when (and (not (var-cell-defined? c))
+                     (not (var-cell-dyn-bound? c)))
+            (var-cell-dyn-bound?-set! c 'lazy)))
+        cells)
+      (memory-order-release))))
 (define (ns-index-names)
-  (jolt-with-mutex var-table-mu (hashtable-keys ns-cells-index)))
+  (jolt-with-mutex var-table-mu
+    (let-values (((ks vs) (hashtable-entries (unbox ns-cells-index-box))))
+      (let ((n (vector-length ks)))
+        (let loop ((i 0) (acc '()))
+          (if (fx=? i n)
+              (list->vector acc)
+              (loop (fx+ i 1)
+                    (if (vector-ref vs i) (cons (vector-ref ks i) acc) acc))))))))
 (define (rebuild-ns-cells-index!)
   (jolt-with-mutex var-table-mu
-    (hashtable-clear! ns-cells-index)
-    (vector-for-each ns-cells-add! (hashtable-values var-table))))
+    (let ((fresh (make-hashtable string-hash string=?))
+          (core #f))
+      (vector-for-each
+        (lambda (c)
+          (let* ((ns (var-cell-ns c))
+                 (b (or (hashtable-ref fresh ns #f)
+                        (let ((b (make-hashtable string-hash string=?)))
+                          (hashtable-set! fresh ns b)
+                          (when (string=? ns "clojure.core") (set! core b))
+                          b))))
+            (hashtable-set! b (var-cell-name c) c)))
+        (hashtable-values var-table))
+      (memory-order-release)
+      (set! core-cells-bucket core)
+      (set-box! ns-cells-index-box fresh))))
 (define (var-table-cells) (jolt-with-mutex var-table-mu (hashtable-values var-table)))
 (define (var-table-entries)
   (jolt-with-mutex var-table-mu
@@ -633,6 +726,34 @@
 ;; files set it. Gambit registers neither, so both hooks stay #f and lookup keeps
 ;; its original behavior.
 (define var-table-miss-hook #f)
+(define jolt-lazy-ns-flag #t)
+(define (jolt-lazy-ns-set-on!) (set! jolt-lazy-ns-flag #t))
+(define (jolt-lazy-ns-set-off!) (set! jolt-lazy-ns-flag #f))
+(define (jolt-lazy-ns-enabled?)
+  (and jolt-lazy-ns-flag
+       (let ((e (getenv "JOLT_LAZY_NS")))
+         (not (and (string? e) (> (string-length e) 0)
+                   (or (string=? e "0") (string-ci=? e "false")
+                       (string-ci=? e "no") (string-ci=? e "off")))))))
+(define jolt-lazy-ns-pending? #f)
+(define jolt-lazy-ns-force! #f)
+(define (add-lazy-ns-hooks! pending? force!)
+  (let ((pp jolt-lazy-ns-pending?) (pf jolt-lazy-ns-force!))
+    (set! jolt-lazy-ns-pending?
+          (if pp (lambda (ns) (or (pending? ns) (pp ns))) pending?))
+    (set! jolt-lazy-ns-force!
+          (if pf (lambda (ns) (or (force! ns) (pf ns))) force!))))
+(define (jolt-force-lazy-ns! ns)
+  (when (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? ns))
+    (when jolt-lazy-ns-force! (jolt-lazy-ns-force! ns))))
+(define (jolt-force-lazy-cell! cell)
+  (when (eq? (var-cell-dyn-bound? cell) 'lazy)
+    (let ((ns (var-cell-ns cell)))
+      (when jolt-lazy-ns-force! (jolt-lazy-ns-force! ns))
+      (unless (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? ns))
+        (memory-order-release)
+        (when (eq? (var-cell-dyn-bound? cell) 'lazy)
+          (var-cell-dyn-bound?-set! cell #f))))))
 (define var-table-unbound-miss-hook #f)
 (define (add-var-table-unbound-miss-hook! f)
   (set! var-table-unbound-miss-hook f))
@@ -649,26 +770,46 @@
           (if prev
               (lambda (ns k) (if k (or (f ns k) (prev ns k)) (begin (f ns k) (prev ns k))))
               f))))
-(define (var-table-miss! ns k)
+(define (var-table-miss! ns name)
   (and var-table-miss-hook
-       (var-table-miss-hook ns k)
-       (hashtable-ref var-table k #f)))
-(define (var-table-live-or-miss! ns k)
-  (let ((c (hashtable-ref var-table k #f)))
-    (cond ((not c) (var-table-miss! ns k))
+       (var-table-miss-hook ns (string-append ns "/" name))
+       (ns-cells-ref ns name)))
+(define (var-table-live-or-miss! ns name)
+  (let ((c (ns-cells-ref ns name)))
+    (cond ((not c) (var-table-miss! ns name))
+          ((eq? (var-cell-dyn-bound? c) 'lazy)
+           (jolt-force-lazy-cell! c)
+           c)
           ((and (jolt-var-unbound? (var-cell-root c)) var-table-unbound-miss-hook)
-           (or (and (var-table-unbound-miss-hook ns k)
-                    (hashtable-ref var-table k #f))
+           (or (and (var-table-unbound-miss-hook ns (string-append ns "/" name))
+                    (ns-cells-ref ns name))
                c))
           (else c))))
 (define (jolt-var ns name)
-  (let ((k (string-append ns "/" name)))
-    (or (var-table-live-or-miss! ns k)
+  (or (let ((c (ns-cells-ref ns name)))
+        (cond ((not c)
+               (if (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? ns))
+                   #f
+                   (var-table-miss! ns name)))
+              ((and (not (eq? (var-cell-dyn-bound? c) 'lazy))
+                    (jolt-var-unbound? (var-cell-root c))
+                    var-table-unbound-miss-hook)
+               (or (and (var-table-unbound-miss-hook ns (string-append ns "/" name))
+                        (ns-cells-ref ns name))
+                   c))
+              (else c)))
+      (let ((k (string-append ns "/" name)))
         (jolt-with-mutex var-table-mu
-          (or (hashtable-ref var-table k #f) (var-table-add! ns name k))))))
+          (or (ns-cells-ref ns name) (var-table-add! ns name k))))))
 (define (var-table-add! ns name k)       ; caller holds var-table-mu
-  (let ((c (or (hashtable-ref documented-cells k #f) (make-unbound-cell ns name))))
+  (let* ((lazy? (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? ns)))
+         (c (or (hashtable-ref documented-cells k #f)
+                (make-var-cell ns name (make-jolt-var-unbound ns name)
+                               #f #f #f (if lazy? 'lazy #f) #f))))
     (hashtable-delete! documented-cells k)
+    (when (and lazy? (not (var-cell-dyn-bound? c)))
+      (var-cell-dyn-bound?-set! c 'lazy))
+    (memory-order-release)
     (hashtable-set! var-table k c)
     (ns-cells-add! c)
     c))
@@ -681,9 +822,9 @@
 (define documented-cells (make-hashtable string-hash string=?))
 (define (documented-var ns name)
   (let ((k (string-append ns "/" name)))
-    (or (var-table-live-or-miss! ns k)
+    (or (var-table-live-or-miss! ns name)
         (jolt-with-mutex var-table-mu
-          (or (hashtable-ref var-table k #f)
+          (or (ns-cells-ref ns name)
               (hashtable-ref documented-cells k #f)
               (let ((c (make-unbound-cell ns name)))
                 (hashtable-set! documented-cells k c)
@@ -691,8 +832,7 @@
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
 (define (var-cell-lookup ns name)
-  (let ((k (string-append ns "/" name)))
-    (var-table-live-or-miss! ns k)))
+  (var-table-live-or-miss! ns name))
 (define (var-deref ns name) (var-cell-root (jolt-var ns name)))
 ;; def-var! / declare-var! return the VAR CELL, not the value — Clojure's `def`
 ;; evaluates to #'ns/name (a first-class var), so (var? (def x 1)) is true and
@@ -726,7 +866,12 @@
     ;; so a forward declaration is not a redefinition.
     (when (not (jolt-var-unbound? (var-cell-root c)))
       (hashtable-set! var-redefined-set (string-append ns "/" name) #t))
-    (var-root-set! c v) (var-cell-defined?-set! c #t) c))
+    (var-root-set! c v) (var-cell-defined?-set! c #t)
+    (when (and (eq? (var-cell-dyn-bound? c) 'lazy)
+               (not (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? ns))))
+      (memory-order-release)
+      (var-cell-dyn-bound?-set! c #f))
+    c))
 ;; Linked vars — see host/chez/rt.ss var-root-set!. The Gambit seed is minted
 ;; var-routed (gen-seed.ss sets no mint flags), so nothing links here yet; the
 ;; funnel is mirrored so a def-var-linked! form loads if one ever arrives.
@@ -912,7 +1057,13 @@
 ;; shared ns.ss (alter-meta! :macro sync) writes it directly, so a side table
 ;; here would miss those writes.
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name))) (var-def-macro! c #t) c))
+  (let ((c (jolt-var ns name)))
+    (var-def-macro! c #t)
+    (when (and (eq? (var-cell-dyn-bound? c) 'lazy)
+               (not (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? ns))))
+      (memory-order-release)
+      (var-cell-dyn-bound?-set! c #f))
+    c))
 ;; A def says anew whether its var is a macro (host/chez/rt.ss).
 (define (var-def-macro! c on?)
   (when (or on? (var-cell-macro? c)) (var-cell-macro-flag! c on?)))
@@ -920,7 +1071,12 @@
 ;; that held a value turns into a macro or back; Gambit has no recompile from
 ;; source to protect, so here it only writes the flag
 (define (var-cell-macro-flag! c on?) (var-cell-macro?-set! c (and on? #t)))
-(define (macro-var? cell) (and cell (var-cell-macro? cell) #t))
+(define (macro-var? cell)
+  (and cell
+       (begin
+         (when (eq? (var-cell-dyn-bound? cell) 'lazy)
+           (jolt-force-lazy-cell! cell))
+         (and (var-cell-macro? cell) #t))))
 ;; declare / (def name) with no init: reserve the cell ONLY if absent. An
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber
 ;; a prior binding (do (def x 7) (def x) x) => 7. Returns the cell either way.
@@ -933,10 +1089,20 @@
         ;; metadata emits set-var-meta! then declare-var!), so without this a
         ;; declaration-only var stays defined?=#f and resolve/find-var/ns-interns
         ;; miss it in an AOT build. The existing root is left intact.
-        (begin (var-cell-defined?-set! c #t) c)
+        (begin
+          (var-cell-defined?-set! c #t)
+          (when (and (eq? (var-cell-dyn-bound? c) 'lazy)
+                     (not (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? ns))))
+            (memory-order-release)
+            (var-cell-dyn-bound?-set! c #f))
+          c)
         (jolt-with-mutex var-table-mu
-          (let ((c (or (hashtable-ref var-table k #f) (var-table-add! ns name k))))
+          (let ((c (or (ns-cells-ref ns name) (var-table-add! ns name k))))
             (var-cell-defined?-set! c #t)   ; declared => interned/resolvable
+            (when (and (eq? (var-cell-dyn-bound? c) 'lazy)
+                       (not (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? ns))))
+              (memory-order-release)
+              (var-cell-dyn-bound?-set! c #f))
             c)))))
 
 ;; regex: defines regex-t + the re-* fns (def-var!'d into

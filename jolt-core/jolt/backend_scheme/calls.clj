@@ -895,5 +895,6 @@
   "The shape of the type that a call of FNODE, a :var node, with N arguments makes in
   place, or nil."
   [fnode n]
-  (factory-shape (ctor-shapes) fnode n))
+  (when-let [s (factory-shape (ctor-shapes) fnode n)]
+    (when-not (get s :lazy) s)))
 

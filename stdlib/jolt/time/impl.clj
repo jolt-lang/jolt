@@ -75,9 +75,12 @@
 ;; would then carry the library into every binary of a program that depends on it.
 (def ^:private clock-class "java.time.Clock")
 (defn- own-clock?
-  "Is c a program's own Clock, a proxy of the class?"
+  "Is c a program's own Clock, a proxy of the class? Check IProxy before
+  Class/forName so nil, ZoneOffset, ZoneId, and other non-proxies do not
+  autoload java.time.Clock's provider (jolt.time.zoned) on every 0-arg now."
   [c]
-  (.isInstance (Class/forName clock-class) c))
+  (and (instance? clojure.lang.IProxy c)
+       (.isInstance (Class/forName clock-class) c)))
 
 (defn- wall-nanos
   "The wall clock's epoch nanos."
@@ -116,12 +119,17 @@
          :else (host/cast-throw c "java.time.Clock"))))
 
 (defn- offset-nanos
-  "ZONE's offset at the epoch second SECS, or the default zone's for nil."
+  "ZONE's offset at the epoch second SECS, or the default zone's for nil.
+  A ZoneOffset carries a fixed :secs offset, so reading it directly avoids
+  loading ZoneRules / Instant for (LocalDate/now ZoneOffset/UTC)."
   [zone secs]
-  (* u/nanos-per-sec
-     (if zone
-       (.getTotalSeconds (.getOffset (.getRules zone) (java.time.Instant/ofEpochSecond secs)))
-       (host/default-zone-offset secs))))
+  (cond
+    (nil? zone)
+    (* u/nanos-per-sec (host/default-zone-offset secs))
+    (= :jolt.time/zone-offset (type-of zone))
+    (* u/nanos-per-sec (field zone :secs))
+    :else
+    (* u/nanos-per-sec (.getTotalSeconds (.getOffset (.getRules zone) (java.time.Instant/ofEpochSecond secs))))))
 
 (defn local-now
   "[epoch-day nano-of-day] of a local `now`: the instant moved by the zone's offset at
@@ -249,5 +257,68 @@
    ;; a type a library registers names its own class (:class); core's are here
    class-name-of
    (fn [x] (:classes (spec-of x)))))
+
+;; --- shared lightweight formatting/unit helpers ------------------------------
+;; Kept here so jolt.time.instant and jolt.time.amount need not eagerly require
+;; jolt.time.local or jolt.time.enums; jolt.time.local re-exports these same
+;; vars for backwards compatibility with callers referencing jolt.time.local/*.
+(defn iso-date-str [ed]
+  (let [[y m d] (civil-from-days ed)]
+    (str (u/pad4 y) "-" (u/pad2 m) "-" (u/pad2 d))))
+
+(defn from-dte!
+  ([what x] (from-dte! what x nil))
+  ([what x cause]
+   (if (nil? x)
+     (throw (jolt.host/throwable "java.lang.NullPointerException" "temporal"))
+     (throw (jolt.host/throwable "java.time.DateTimeException"
+                                 (str "Unable to obtain " what " from TemporalAccessor: "
+                                      x " of type " (.getName (class x)))
+                                 cause)))))
+
+(defn date-arg "The epoch day of D, an argument that takes a LocalDate." [d]
+  (field (arg #(= :jolt.time/local-date (type-of %)) d "java.time.LocalDate" "date") :epoch-day))
+
+(defn unit-name [u]
+  (cond (and (jt? u) (= :jolt.time/chrono-unit (type-of u))) (field u :name)
+        (string? u) u
+        (keyword? u) (name u)
+        (jt? u) (field u :name)
+        (nil? u) (throw (NullPointerException. "unit"))))
+
+(defn truncation-nanos
+  "The length truncatedTo cuts to, for a unit no longer than a day."
+  [u]
+  (let [div (u/chrono-unit-nanos (unit-name u))]
+    (when (or (nil? div) (> div u/nanos-per-day))
+      (throw (jolt.host/throwable "java.time.temporal.UnsupportedTemporalTypeException"
+                                  "Unit is too large to be used for truncation")))
+    div))
+
+;; --- lazy temporal hooks -----------------------------------------------------
+;; jolt.time.instant can load without eagerly pulling jolt.time.temporal (and
+;; through it fields/amount/year). Callbacks registered via when-temporal! run
+;; immediately if jolt.time.temporal is already loaded, or as soon as it loads.
+(defonce ^:private temporal-state (atom {:api nil :hooks []}))
+
+(defn when-temporal!
+  "Run f with the temporal registration API map now if jolt.time.temporal has
+  loaded, otherwise queue it to run when jolt.time.temporal finishes loading."
+  [f]
+  (let [st (swap! temporal-state
+                  (fn [{:keys [api] :as s}]
+                    (if api s (update s :hooks conj f))))]
+    (when-let [api (:api st)]
+      (f api))))
+
+(defn notify-temporal-ready!
+  "Called by jolt.time.temporal once its registration API is ready."
+  [api]
+  (let [pending (atom nil)]
+    (swap! temporal-state
+           (fn [s]
+             (reset! pending (:hooks s))
+             {:api api :hooks []}))
+    (doseq [f @pending] (f api))))
 
 (defonce ^:private installed (install-seams!))

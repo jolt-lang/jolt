@@ -3,9 +3,7 @@
   operations that apply an amount to a temporal (addTo/subtractFrom, get, getUnits)
   are added with the generic temporal machinery."
   (:require [jolt.time.impl :as impl :refer [civil-from-days]]
-            [jolt.time.util :as u]
-            [jolt.time.enums :as e]
-            [jolt.time.local :as l]))
+            [jolt.time.util :as u]))
 
 (defn- statics! [names members]
   (doseq [n names] (__register-class-statics! n members)))
@@ -35,12 +33,14 @@
 ;; nanos of a temporal on its own timeline (a time's is its nano of day), by type.
 ;; instant/zoned/offset register their own via register-nanos! (they load later).
 (defonce nanos-fns
-  (atom {:jolt.time/local-date-time (fn [t] (+ (* (l/ldt-epoch-day t) u/nanos-per-day) (l/ldt-nod t)))
-         :jolt.time/local-time      l/lt-nano-of-day}))
+  (atom {:jolt.time/local-date-time (fn [t] (+ (* (impl/field t :epoch-day) u/nanos-per-day)
+                                               (impl/field t :nod)))
+         :jolt.time/local-time      (fn [t] (impl/field t :nod))
+         :jolt.time/instant         (fn [t] (impl/field t :nanos))}))
 (defn register-nanos! [type-kw f] (swap! nanos-fns assoc type-kw f))
 (defn nanos-fn "What reads the nanos of a value of TYPE-KW, or nil." [type-kw] (get @nanos-fns type-kw))
 (defn temporal-nanos [t]
-  (if-let [f (nanos-fn (impl/type-of t))] (f t) (l/from-dte! "Instant" t)))
+  (if-let [f (nanos-fn (impl/type-of t))] (f t) (impl/from-dte! "Instant" t)))
 
 (defn- dur-frac-digits [nano]
   (let [s9 (u/pad-left (str nano) 9)]
@@ -62,7 +62,7 @@
                   (when-not (zero? nanos) (str "." (dur-frac-digits frac))) "S"))))))
 
 (defn- unit-nanos "The length of a unit no longer than a day: the rest are estimates." [unit]
-  (let [nm (l/unit-name unit) nanos (u/chrono-unit-nanos nm)]
+  (let [nm (impl/unit-name unit) nanos (u/chrono-unit-nanos nm)]
     (when-not (and nanos (<= nanos u/nanos-per-day))
       (throw (jolt.host/throwable "java.time.temporal.UnsupportedTemporalTypeException"
                                   "Unit must not have an estimated duration")))
@@ -152,7 +152,7 @@
 
 (def ^:private seconds-per-day 86400)
 (defn- dur-truncated [d unit]
-  (let [nanos (l/truncation-nanos unit)
+  (let [nanos (impl/truncation-nanos unit)
         nod (+ (* (rem (dur-secs d) seconds-per-day) nps) (dur-nanos d))]
     (of-total-nanos (+ (dur-total-nanos d) (- (* (quot nod nanos) nanos) nod)))))
 (defn- dur-hash [d] (u/secs-nanos-hash (dur-secs d) (dur-nanos d)))
@@ -201,7 +201,7 @@
    "negated" (fn [d] (of-scaled-nanos (- (dur-total-nanos d))))
    "abs" (fn [d] (of-scaled-nanos (abs (dur-total-nanos d))))
    "withSeconds" (fn [d s] (normalize (u/->long s) (dur-nanos d)))
-   "withNanos" (fn [d na] (duration (dur-secs d) (e/check-value "NANO_OF_SECOND" (u/->long na))))
+   "withNanos" (fn [d na] (duration (dur-secs d) (u/check-field "NanoOfSecond" 0 999999999 (u/->long na))))
    "isZero" (fn [d] (and (zero? (dur-secs d)) (zero? (dur-nanos d))))
    "isNegative" (fn [d] (neg? (dur-secs d)))
    "isPositive" (fn [d] (pos? (dur-total-nanos d)))
@@ -244,7 +244,7 @@
     (loop [[[unit n] & more :as as] (amounts amt) y 0 m 0 d 0]
       (if (empty? as)
         (period y m d)
-        (case (l/unit-name unit)
+        (case (impl/unit-name unit)
           "YEARS"  (recur more n m d)
           "MONTHS" (recur more y n d)
           "DAYS"   (recur more y m n)
@@ -252,8 +252,8 @@
                                       (str "Unit must be Years, Months or Days, but was " unit))))))))
 
 (defn per-between [a b]
-  (let [[y1 m1 d1] (civil-from-days (l/date-arg a))
-        [y2 m2 d2] (civil-from-days (l/date-arg b))
+  (let [[y1 m1 d1] (civil-from-days (impl/date-arg a))
+        [y2 m2 d2] (civil-from-days (impl/date-arg b))
         months (- (+ (* y2 12) m2) (+ (* y1 12) m1))
         days (- d2 d1)
         ;; days on the other side of zero borrow a month: counted from A's day in the

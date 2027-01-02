@@ -1151,11 +1151,11 @@
 (define (rdr-call-program thunk)
   (let ((data? (rdr-data-read)))
     (cond
-      ((or (rdr-scan-mode) (rdr-suppress-pos) (rdr-data-pos)
+      ((or (rdr-scan-mode) (rdr-suppress-pos) (rdr-data-pos) (rdr-disallow-read-eval)
            (rdr-anon-discards) (rdr-keep-tags) (rdr-read-cond-preserve) (pair? (rdr-read-features)))
        (parameterize ((rdr-data-read #f)
                       (rdr-source-file (if data? #f (rdr-source-file)))
-                      (rdr-scan-mode #f) (rdr-suppress-pos #f)
+                      (rdr-scan-mode #f) (rdr-suppress-pos #f) (rdr-disallow-read-eval #f)
                       (rdr-data-pos #f) (rdr-anon-discards #f) (rdr-keep-tags #f)
                       (rdr-read-cond-preserve #f) (rdr-read-features '()))
          (thunk)))
@@ -1830,7 +1830,8 @@
   (unless rdr-read-eval-cell
     (set! rdr-read-eval-cell (jolt-var "clojure.core" "*read-eval*")))
   (jolt-var-get rdr-read-eval-cell))
-(define (rdr-read-eval?) (jolt-truthy? (rdr-read-eval)))
+(define rdr-disallow-read-eval (sa-make-fresh-parameter #f))
+(define (rdr-read-eval?) (and (not (rdr-disallow-read-eval)) (jolt-truthy? (rdr-read-eval))))
 ;; Asked by read and read-string before they take anything: :unknown refuses every read.
 ;; A load and a REPL's reads bind the var to true over it, and clojure.edn never asks.
 (define rdr-kw-unknown (keyword #f "unknown"))
