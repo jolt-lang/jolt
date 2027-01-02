@@ -226,6 +226,10 @@ cat > "$tmp/src/laot/entry.clj" <<'CLJ'
                      (spit (second args) "(ns laot.pure (:require [laot.dep :as d])) (def ^:dynamic *bias* 2) (defn compute [x] (+ (* x (d/factor)) 100))")
                      (require 'laot.pure :reload)
                      (println (pure/compute 4)))
+    "--disj-reload" (do (spit (second args) "(ns laot.pure (:require [laot.dep :as d])) (def ^:dynamic *bias* 2) (defn compute [x] (+ (* x (d/factor)) 200))")
+                        (dosync (alter @#'clojure.core/*loaded-libs* disj 'laot.pure))
+                        (require 'laot.pure)
+                        (println (pure/compute 4)))
     (println "unknown")))
 CLJ
 
@@ -304,6 +308,8 @@ cls_out="$(JOLT_NO_USER_DEPS=1 "$root/$jolt" -e '
               (cons \"defcfn\"            (cons #f \"(ns a) (defcfn f [] 1)\"))
               (cons \"defnative\"         (cons #f \"(ns a) (defnative f [] 1)\"))
               (cons \"defextern\"         (cons #f \"(ns a) (defextern f [] 1)\"))
+              (cons \"body-ltv\"          (cons #f \"(ns a) (defn f [] (jolt.host/load-time-value 1))\"))
+              (cons \"body-native\"       (cons #f \"(ns a) (defn f [] (jolt.native/native 1))\"))
               (cons \"top-require\"       (cons #f \"(ns a) (require (quote clojure.set))\"))
               (cons \"top-import\"        (cons #f \"(ns a) (import (quote java.lang.String))\"))
               (cons \"pure-let\"          (cons #t \"(ns a) (def x (let [{:keys [k] :or {k 1}} {:k 2}] (+ k 3)))\"))
@@ -341,6 +347,27 @@ sleep 1
 reload_out="$(run_jolt run -m laot.entry -- --reload "$tmp/src/laot/pure.clj")"
 check "default :reload picks up edited source" "82
 180" "$reload_out"
+
+# 9. Disj from *loaded-libs* without remove-ns reloads fresh from disk instead of stale T0 snapshot
+sleep 1
+disj_out="$(run_jolt run -m laot.entry -- --disj-reload "$tmp/src/laot/pure.clj")"
+check "default *loaded-libs* disj reloads fresh from disk" "280" "$disj_out"
+
+# 10. Pure consumer (narrow assumed-inert deps, no impure deps) still defers inert pure deps
+cat > "$tmp/src/laot/consumer.clj" <<'CLJ'
+(ns laot.consumer
+  (:require [laot.pure :as pure]))
+
+(defn -main [& args]
+  (if (= (first args) "--call")
+    (println (pure/compute 3))
+    (println "pure-consumer-ok")))
+CLJ
+check "pure consumer cold run" "pure-consumer-ok" "$(run_jolt run -m laot.consumer)"
+pc_dbg="$(JOLT_DEBUG=1 run_jolt run -m laot.consumer 2>&1)"
+check "pure consumer warm run defers laot.pure" "1" "$(printf '%s\n' "$pc_dbg" | grep -c 'defer-lazy laot\.pure$' || true)"
+check "pure consumer warm run never hits laot.pure eagerly" "0" "$(printf '%s\n' "$pc_dbg" | grep -c 'hit laot\.pure$' || true)"
+check "pure consumer forces laot.pure on call" "260" "$(run_jolt run -m laot.consumer -- --call)"
 
 echo "lazy-aot-smoke: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]

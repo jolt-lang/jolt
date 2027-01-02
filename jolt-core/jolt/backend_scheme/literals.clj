@@ -265,11 +265,11 @@
 ;; and a qualified one is a QUALIFIED symbol (a quoted #foo/bar used to come
 ;; back as the bare symbol named "foo/bar").
 (defn- emit-quoted-tagged [form]
-  (let [tsym (get form :tag-sym)
+  (let [tag (jolt.host/form-tag-name form)
+        tsym (get form :tag-sym)
         [tns tn] (if (form-sym? tsym)
                    [(form-sym-ns tsym) (form-sym-name tsym)]
-                   (let [tag (jolt.host/form-tag-name form)
-                         i (str/index-of tag "/")]
+                   (let [i (str/index-of tag "/")]
                      (if (and i (pos? i))
                        [(subs tag 0 i) (subs tag (inc i))]
                        [nil tag])))

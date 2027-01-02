@@ -3159,7 +3159,8 @@
     (if (and (in-stream? inner)
              (not (in-stream-replay inner))
              (not (piped-pipe inner))
-             (not (in-stream-sequence inner)))
+             (not (in-stream-sequence inner))
+             (not (bais-oob inner)))
         (let ((st (jhost-state inner)))
           (make-in-stream-over inner (vector-ref st 0) (vector-ref st 1) (vector-ref st 2)))
         (let* ((self #f) (again? #f)
@@ -4565,14 +4566,14 @@
   (when (and (pair? size) (<= (jnum->exact (car size)) 0))
     (throw-jvm 'IllegalArgumentException "Buffer size <= 0"))
   (cond
-    ((in-stream? inner)
+    ((and (in-stream? inner) (not (bais-oob inner)))
      (let ((p (vector-ref (jhost-state inner) 0)))
        (stream-classed!
          (if (port-seeks? p)
              (make-in-stream-over inner p #t #f)
              (make-replay-in-stream inner p inner-available))
          "java.io.BufferedInputStream")))
-    ((user-in-stream? inner)
+    ((or (user-in-stream? inner) (and (in-stream? inner) (bais-oob inner)))
      (let-values (((src block-held) (in-stream-source-port+held inner void)))
        (stream-classed!
          (make-replay-in-stream inner src

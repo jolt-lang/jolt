@@ -169,6 +169,22 @@
                                       " in namespace: " cns ", being replaced by: "
                                       (var-cell-display new))))
      #t)))
+(define (refer-replacement-ok-by-name? cns name prior target src quiet?)
+  (cond
+    ((not prior) #t)
+    ((and (string=? (var-cell-ns prior) target) (string=? (var-cell-name prior) src)) #t)
+    ((string=? (var-cell-ns prior) cns)
+     (unless (or quiet? (string=? target "clojure.core"))
+       (ns-err-println (string-append "REJECTED: attempt to replace interned var "
+                                      (var-cell-display prior) " with #'" target "/" src
+                                      " in " cns ", you must ns-unmap first")))
+     #f)
+    (else
+     (unless quiet?
+       (ns-err-println (string-append "WARNING: " name " already refers to: " (var-cell-display prior)
+                                      " in namespace: " cns ", being replaced by: #'"
+                                      target "/" src)))
+     #t)))
 ;; (chez-register-refer! cns name target [source-name [quiet?]]). QUIET? for the
 ;; speculative pre-analysis scan (chez-register-spec!), which the form's own
 ;; require repeats. A refer that changes what NAME means in CNS moves CNS's
@@ -180,13 +196,18 @@
          ;; Do not force a pending lazy namespace just to register a build-time
          ;; or pre-analysis :refer mapping; the target loads on first actual use.
          (target-lazy? (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? target)))
-         (new-cell (if (and quiet? target-lazy?) #f (var-cell-lookup target src)))
+         (new-cell (if target-lazy? #f (var-cell-lookup target src)))
          (prior (refer-prior-cell cns name chez-core-refer-cell)))
-    (when (or (and quiet? target-lazy?)
+    (when (if target-lazy?
+              (refer-replacement-ok-by-name? cns name (refer-prior-cell cns name ns-core-mapped-cell) target src quiet?)
               (refer-replacement-ok? cns name (refer-prior-cell cns name ns-core-mapped-cell) new-cell quiet?))
       (jolt-with-mutex ns-map-mu
         (hashtable-set! (ns-sub-table/locked ns-refer-table cns) name (cons target src)))
-      (when (and prior (not (eq? prior new-cell))) (jolt-ns-resolve-bump! cns)))))
+      (when (and prior
+                 (if target-lazy?
+                     (not (and (string=? (var-cell-ns prior) target) (string=? (var-cell-name prior) src)))
+                     (not (eq? prior new-cell))))
+        (jolt-ns-resolve-bump! cns)))))
 ;; refer-all (a bare `use`): cns -> list of fully-referred target ns names. A name
 ;; not found per-name resolves to the first refer-all target that defines it.
 (define ns-refer-all-table (make-hashtable string-hash string=?))
@@ -435,7 +456,7 @@
                                     (when (and check-alias? (not lazy-pending?))
                                       (refer-name-check! target nm))
                                     (chez-register-refer! cns (local nm) target nm
-                                                          (or (not check-alias?) lazy-pending?))))
+                                                          (not check-alias?))))
                                 (libspec-names v)))))))))
           opts)))))
 
@@ -598,7 +619,8 @@
     ;; so first deref/invoke forces the unit instead of reading unbound.
     (for-each jolt-mark-lazy-ns-cells! namespaces)))
 (define (lazy-ns-units-namespaces)
-  (apply append (map lazy-ns-unit-namespaces lazy-ns-units)))
+  (jolt-with-mutex lazy-ns-unit-mu
+    (vector->list (hashtable-keys lazy-ns-unit-by-ns))))
 ;; #f only for a registered unit whose code is not in yet.
 (define (lazy-ns-unit-loaded? u)
   (or (not u)
@@ -648,7 +670,7 @@
         (vector-set! u 1 'loading)
         (let ((ok #f))
           (dynamic-wind
-            (lambda () #f)
+            jolt-finally-in
             (lambda ()
               ;; Load declared dependency lazy units first so top-level code in
               ;; this unit sees all required namespaces initialized in order.
@@ -1005,6 +1027,8 @@
 (define (jolt-resolve-1 sym)
   (check-var-symbol sym "sym")
   (let* ((cns (chez-current-ns))
+         (_ (when (and jolt-lazy-ns-pending? (jolt-lazy-ns-pending? cns))
+              (jolt-force-lazy-ns! cns)))
          (sns (symbol-t-ns sym)) (nm (symbol-t-name sym))
          (c (if (string? sns)
                 (var-cell-lookup (or (chez-resolve-alias cns sns) sns) nm)
@@ -1122,6 +1146,8 @@
                         ;; table is strong (rt.ss), and a re-def makes a new cell
                         (jolt-with-mutex var-linked-mu (hashtable-delete! var-linked-tbl c)))))
         (hashtable-keys var-table)))
+    (jolt-with-mutex lazy-ns-unit-mu
+      (hashtable-delete! lazy-ns-unit-by-ns nm))
     (ns-removed-hook nm)
     (note-var-edit! nm 'removed)
     n))
@@ -1339,6 +1365,7 @@
     ;; has materialized its jns. The JVM's throw is a plain Exception.
     (unless (ns-lookup nm)
       (throw-jvm (quote Exception) (string-append "No namespace: " nm " found")))
+    (jolt-force-lazy-ns! nm)
     (let ((s (ns-own-name sym "intern")))
       (ns-check-replacement! nm s)
       (let ((cell (if (pair? vopt) (def-var! nm s (car vopt)) (declare-var! nm s)))
@@ -1363,6 +1390,7 @@
     jolt-nil))
 (define (jolt-ns-unalias ns-desig alias-sym)
   (let ((cns (jns-name (jolt-the-ns ns-desig))))
+    (jolt-force-lazy-ns! cns)
     (jolt-with-mutex ns-map-mu
       (let ((t (hashtable-ref ns-alias-table cns #f)))
         (when t (hashtable-delete! t (symbol-t-name alias-sym))))))
@@ -1376,6 +1404,8 @@
         (only #f) (excl '()) (rename #f))
     (unless (ns-lookup target)
       (throw-jvm (quote Exception) (string-append "No namespace: " target)))
+    (jolt-force-lazy-ns! target)
+    (jolt-force-lazy-ns! cns)
     ;; parse :only / :exclude name lists and the :rename map
     (let loop ((a filters))
       (when (and (pair? a) (pair? (cdr a)))

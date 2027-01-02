@@ -261,7 +261,7 @@
     (("java.sql.Timestamp")
      ("after" 1) ("before" 1) ("compareTo" 1) ("getDate" 0) ("getDay" 0) ("getHours" 0)
      ("getMinutes" 0) ("getMonth" 0) ("getNanos" 0) ("getSeconds" 0) ("getTime" 0)
-     ("getTimezoneOffset" 0) ("getYear" 0) ("toInstant" 0))
+     ("getTimezoneOffset" 0) ("getYear" 0) ("toInstant" 0) ("toLocalDateTime" 0))
     (("java.util.Date")
      ("after" 1) ("before" 1) ("compareTo" 1) ("getDate" 0) ("getDay" 0) ("getHours" 0)
      ("getMinutes" 0) ("getMonth" 0) ("getSeconds" 0) ("getTime" 0)

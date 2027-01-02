@@ -2531,12 +2531,13 @@
 
 ;; Scan top-level forms for namespace directives (:refer-clojure, :require,
 ;; :import) and same-file definitions so shadowed or unreferred core names are
-;; never treated as clojure.core operations. Returns (values ok? excluded only-set).
+;; never treated as clojure.core operations. Returns (values ok? excluded only-set local-protos).
 (define (jolt-lazy-analyze-forms forms)
   (let ((ok? #t)
         (ns-count 0)
         (excl '())
-        (only-set #f))
+        (only-set #f)
+        (local-protos '()))
     (define (excl-add! nm)
       (when (and (string? nm) (not (member nm excl)))
         (set! excl (cons nm excl))))
@@ -2705,7 +2706,10 @@
                          (excl-add! (string-append "map->" tn))))))
                   ((string=? nm "defprotocol")
                    (when (and (pair? rest) (symbol-t? (car rest)))
-                     (excl-add! (symbol-t-name (car rest)))
+                     (let ((pn (symbol-t-name (car rest))))
+                       (excl-add! pn)
+                       (unless (member pn local-protos)
+                         (set! local-protos (cons pn local-protos))))
                      (for-each (lambda (spec)
                                  (when (cseq? spec)
                                    (let ((si (seq->list spec)))
@@ -2717,16 +2721,61 @@
                                (when (symbol-t? s) (excl-add! (symbol-t-name s))))
                              rest)))))))))
     (for-each scan-top! forms)
-    (values ok? excl only-set)))
+    (values ok? excl only-set local-protos)))
 
 (define jolt-lazy-pure-built-in-tags
   (list rdr-kw-bigdec rdr-kw-regex rdr-kw-inst rdr-kw-uuid))
 
 (define (jolt-lazy-pure-forms? forms allow-types?)
   (guard (e (#t #f))
-    (let-values (((ns-ok? excluded only-set) (jolt-lazy-analyze-forms forms)))
+    (let-values (((ns-ok? excluded only-set local-protos) (jolt-lazy-analyze-forms forms)))
       (and ns-ok?
            (let ()
+             ;; Walk a deferred body (fn/defn/delay/future/record method) for forms
+             ;; whose compilation or loading triggers side effects at load time
+             ;; (jolt.host/load-time-value, jolt.native/native, etc.). Skips quote.
+             (define (body-has-load-time-effect? x)
+               (cond
+                 ((jolt-reader-conditional-record? x)
+                  (let ((fl (jolt-get x (keyword #f "form"))))
+                    (and (cseq? fl) (exists body-has-load-time-effect? (seq->list fl)))))
+                 ((rdr-tagged-form? x)
+                  (body-has-load-time-effect? (jolt-get x rdr-kw-form)))
+                 ((rdr-set-form? x)
+                  (body-has-load-time-effect? (jolt-get x rdr-kw-value)))
+                 ((cseq? x)
+                  (let ((items (seq->list x)))
+                    (and (pair? items)
+                         (let ((hd (car items)))
+                           (cond
+                             ((and (symbol-t? hd)
+                                   (let ((ns (symbol-t-ns hd)) (nm (symbol-t-name hd)))
+                                     (and (or (not ns) (jolt-nil? ns) (string=? ns "clojure.core"))
+                                          (string=? nm "quote"))))
+                              #f)
+                             ((and (symbol-t? hd)
+                                   (let ((ns (symbol-t-ns hd)) (nm (symbol-t-name hd)))
+                                     (or (and (string=? nm "load-time-value")
+                                              (or (not ns) (jolt-nil? ns) (string=? ns "jolt.host")))
+                                         (and (member nm '("native" "defnative" "defextern"))
+                                              (or (not ns) (jolt-nil? ns) (string=? ns "jolt.native")))
+                                         (and (string=? nm "defcfn")
+                                              (or (not ns) (jolt-nil? ns) (string=? ns "jolt.ffi"))))))
+                              #t)
+                             (else (exists body-has-load-time-effect? items)))))))
+                 ((or (pvec? x) (pset? x))
+                  (exists body-has-load-time-effect? (seq->list x)))
+                 ((pmap? x)
+                  (let ((found #f))
+                    (pmap-fold x
+                      (lambda (k v a)
+                        (when (or (body-has-load-time-effect? k)
+                                  (body-has-load-time-effect? v))
+                          (set! found #t))
+                        a)
+                      #f)
+                    found))
+                 (else #f)))
              (define (pure-meta? x shadowed)
                (let ((m (jolt-meta x)))
                  (or (not m) (jolt-nil? m) (pure-expr? m shadowed))))
@@ -2874,7 +2923,9 @@
                                   (let ((h (jolt-lazy-core-head-name head excluded only-set shadowed)))
                                     (cond
                                       ((not h) #f)
-                                      ((member h jolt-lazy-pure-deferred-heads) #t)
+                                      ((member h jolt-lazy-pure-deferred-heads)
+                                       (or (string=? h "quote")
+                                           (not (body-has-load-time-effect? expr))))
                                       ((or (string=? h "let") (string=? h "let*"))
                                        (pure-let? args shadowed))
                                       ((or (string=? h "when-let") (string=? h "when-some"))
@@ -2909,6 +2960,7 @@
                                     (and (pure-expr? (car xs) '()) (cdr xs))
                                     xs)))
                         (and xs (pair? xs)
+                             (not (exists body-has-load-time-effect? xs))
                              (cond
                                ((pvec? (car xs)) #t)
                                ((cseq? (car xs))
@@ -2939,7 +2991,28 @@
                     (symbol-t? (car rest)) (pure-meta? (car rest) '())
                     (pvec? (cadr rest)) (pure-meta? (cadr rest) '())
                     (for-all (lambda (f) (and (symbol-t? f) (pure-meta? f '())))
-                             (seq->list (cadr rest)))))
+                             (seq->list (cadr rest)))
+                    ;; Inline implementations of external protocols mutate global
+                    ;; protocol registries (extenders/extends?/extend-protocol),
+                    ;; so only protocols defined in this same file or Object are
+                    ;; pure to defer. Also reject load-time effects in method bodies.
+                    (let loop ((xs (cddr rest)))
+                      (cond
+                        ((null? xs) #t)
+                        ((symbol-t? (car xs))
+                         (let ((sn (symbol-t-ns (car xs)))
+                               (nm (symbol-t-name (car xs))))
+                           (and (or (not sn) (jolt-nil? sn))
+                                (or (member nm local-protos)
+                                    (string=? nm "Object")
+                                    (string=? nm "java.lang.Object"))
+                                (loop (cdr xs)))))
+                        ((and (keyword-t? (car xs)) (pair? (cdr xs)))
+                         (and (pure-expr? (cadr xs) '()) (loop (cddr xs))))
+                        ((cseq? (car xs))
+                         (and (not (body-has-load-time-effect? (car xs)))
+                              (loop (cdr xs))))
+                        (else #f)))))
              (define (pure-protocol-form? rest)
                (and (pair? rest) (symbol-t? (car rest)) (pure-meta? (car rest) '())
                     (let* ((xs (cdr rest))
@@ -3039,11 +3112,15 @@
 (define (aot-lazy-ns-drop! nm)
   (when (and (fx>? aot-lazy-ns-count 0)
              (hashtable-ref aot-lazy-ns-tbl nm #f))
-    (jolt-with-mutex ldr-load-mu
-      (let ((cur (hashtable-ref aot-lazy-ns-tbl nm #f)))
-        (when (pair? cur)
-          (hashtable-set! aot-lazy-ns-tbl nm #f)
-          (set! aot-lazy-ns-count (fx- aot-lazy-ns-count 1)))))))
+    (let ((dropped?
+           (jolt-with-mutex ldr-load-mu
+             (let ((cur (hashtable-ref aot-lazy-ns-tbl nm #f)))
+               (and (pair? cur)
+                    (begin
+                      (hashtable-set! aot-lazy-ns-tbl nm #f)
+                      (set! aot-lazy-ns-count (fx- aot-lazy-ns-count 1))
+                      #t))))))
+      (when dropped? (jolt-clear-lazy-ns-cells! nm)))))
 (define aot-forced-snapshot (sa-make-fresh-parameter #f))
 (define (aot-lazy-ns-force! nm)
   (and (fx>? aot-lazy-ns-count 0)
@@ -3073,23 +3150,38 @@
 (set-ns-removed-hook! aot-lazy-ns-drop!)
 (set-ns-lazy-extra-names-hook! aot-lazy-ns-names)
 (define (aot-assumed-dep? name)
-  (let ((b (aot-loading-assumed)))
-    (and b (pair? (unbox b)) (assoc name (unbox b)) #t)))
+  (let* ((b (aot-loading-assumed))
+         (p (and b (pair? (unbox b)) (assoc name (unbox b)))))
+    ;; Only block deferral when this dep's compile-time surface assumption has not
+    ;; already been satisfied by its current .ct sidecar on disk (e.g. edited source).
+    (and p (not (aot-assumption-holds? p)))))
 (define (aot-deferred-so target)
   (let* ((file (aot-cacheable-file target))
          (own (and file (aot-own-key target))))
     (and file own
          (let* ((obase (aot-base-for-own target own))
                 (deps (aot-dep-list target own))
+                (assumed (aot-assumed-inert target own))
                 (res (aot-read-dep-list (aot-res-sidecar obase (aot-res-ctx target))))
-                (so (string-append (aot-base-full target own deps res) ".so")))
-           (and (file-exists? so) (cons file so))))))
+                (so (string-append (aot-base-full target own deps res) ".so"))
+                (assumed-now (fold-right
+                               (lambda (d acc)
+                                 (let ((sf (aot-dep-surface d assumed)))
+                                   (if sf (cons (cons d sf) acc) acc)))
+                               '() deps)))
+           (and (aot-compatible-deps? deps)
+                (file-exists? so)
+                (aot-live-matches? target deps (aot-sees-all? assumed))
+                (cons file (cons so assumed-now)))))))
 (define (aot-can-defer-target? target)
   (and (jolt-lazy-ns-enabled?)
        (aot-loading-file)
        (aot-cache-enabled?)
        (not (ldr-source-only?))
        (not (ldr-reload-all?))
+       (not (ldr-program-readers?))
+       (not (sa-profile-instrumenting?))
+       (not (jolt-frames-instrumenting?))
        (not (ns-dedup-loaded? target))
        (not (aot-lazy-ns-pending? target))
        (not (aot-assumed-dep? target))
@@ -3121,6 +3213,9 @@
                   (set! aot-lazy-ns-count (fx+ aot-lazy-ns-count 1))
                   #t)))))
     (when deferred?
+      ;; Mark any already-interned unbound cells for target as 'lazy so direct
+      ;; deref/invoke forces target instead of observing unbound.
+      (jolt-mark-lazy-ns-cells! target)
       ;; Mark in *loaded-libs* so tools like jolt.reload / tools.namespace see the
       ;; required namespace as loaded; loaded-ns stays unmarked until forced so
       ;; direct non-replay requires still load it.
@@ -3164,16 +3259,23 @@
                            (lambda ()
                              (parameterize ((jolt-def-ordinal-sink stamps))
                                (aot-compile-namespace file src)))))
-               (deps (filter aot-cacheable-file (load-record-deps rec)))
+               (all-deps (load-record-deps rec))
+               (deps (filter aot-cacheable-file all-deps))
                (res (load-record-files rec))
-               (user-code? (load-record-user-code? rec)))
+               (user-code? (load-record-user-code? rec))
+               (non-cacheable-extra?
+                (exists (lambda (d)
+                          (and (not (aot-cacheable-file d))
+                               (not (hashtable-ref ldr-runtime-image-ns d #f))))
+                        all-deps)))
           (if (and (aot-compatible-deps? deps)
                    (not (exists (lambda (d) (member d deps)) (load-record-mixed rec)))
                    (not (load-record-live-edit? rec))
                    (aot-live-matches? name deps (or user-code? (not (aot-narrow?)))))
               (begin
                 (aot-write-sidecars! name own (aot-base-for-own name own) deps res user-code?
-                                     (aot-source-lazy-safe? src))
+                                     (and (not non-cacheable-extra?)
+                                          (aot-source-lazy-safe? src)))
                 (aot-publish-when-readers-settle!
                   name (lambda ()
                          ;; A data reader can settle outside the binding.
@@ -3481,39 +3583,45 @@
 ;; bypass the cache and the embedded branch alike — live editing must win over
 ;; either a stale cache or a stale embedded fasl. ldr-source-only? is honored so
 ;; the build driver (jb-emit-cli-ns) keeps loading source to emit it.
-(define (aot-safe-load-forced! name sfile so file)
+(define (aot-safe-load-forced! name sfile so assumed-now file)
   (let ((defs (vector name (make-eq-hashtable))))
     (define (recover! why)
       (aot-info (string-append why " forced cache for " name ", falling back"))
       (delete-file so #f)
       (aot-undo-captured-defs! defs)
       (aot-load-or-compile name file #f))
-    (let ((state (guard (e ((jolt-throw-condition? e) (raise e))
+    (define (moved? a) (not (aot-assumption-holds? a)))
+    (let ((state (guard (e ((aot-stale-signal? e) 'stale)
+                           ((jolt-throw-condition? e) (if (exists moved? assumed-now) 'stale (raise e)))
                            (else 'corrupt))
                    (aot-complete-reset! name)
-                   (parameterize ((jolt-def-capture defs))
+                   (parameterize ((jolt-def-capture defs) (aot-loading-assumed (box assumed-now)))
                      (ldr-with-compiled-ns-vars sfile
                        (lambda () (aot-load-compiled sfile so))))
                    (if (aot-complete? name) 'ok 'incomplete))))
       (case state
-        ((ok) (aot-complete-reset! name))
+        ((ok) (if (for-all aot-assumption-holds? assumed-now)
+                  (aot-complete-reset! name)
+                  (recover! "stale-assumption")))
+        ((stale) (recover! "stale-assumption"))
         ((incomplete) (recover! "incomplete"))
         (else (recover! "corrupt"))))))
 
 (define (aot-load-or-compile name file force?)
   (cond
-    ;; Forced lazy AOT namespace: replay the exact T0 (file . so) snapshot that
-    ;; was deferred, with corrupt/incomplete .so recovery back to source.
+    ;; Forced lazy AOT namespace: replay the exact T0 (file so . assumed-now) snapshot
+    ;; that was deferred, with stale-assumption and corrupt/incomplete .so recovery.
     ((let ((snap (aot-forced-snapshot)))
        (and (not force?) (pair? snap) (string=? (car snap) name)
-            (file-exists? (cddr snap))
+            (pair? (cdr snap)) (pair? (cddr snap))
+            (file-exists? (caddr snap))
             (cdr snap)))
      => (lambda (entry)
-          (let ((sfile (car entry)) (so (cdr entry)))
+          (let ((sfile (car entry)) (so (cadr entry)) (assumed-now (cddr entry)))
             (parameterize ((aot-forced-snapshot #f)
                            (current-load-record #f))
               (aot-info (string-append "hit " name))
-              (aot-safe-load-forced! name sfile so file)))))
+              (aot-safe-load-forced! name sfile so assumed-now file)))))
     ;; install-owned + an embedded fasl baked in: load the compiled code.
     ;; No record, like a cache hit: the fasl re-runs its own requires and
     ;; reads, which the bytes already describe, so there is nothing to capture.
@@ -4307,7 +4415,8 @@
                       (hashtable-set! ldr-loading name me)
                       (jolt-locks-enter!)
                       (cond
-                        ((and (pair? lazy-entry) (not force?) (not seen))
+                        ((and (pair? lazy-entry) (not force?) (not seen)
+                              (aot-lazy-ns-in-loaded-libs? name))
                          ;; Keep aot-lazy-ns-tbl[name] truthy ('loading) until
                          ;; ldr-end-load! so concurrent readers block here
                          ;; instead of observing jolt-var-unbound.
@@ -4349,7 +4458,9 @@
       (unless (null? fs)
         (hashtable-delete! ldr-fiber-waiters name)
         (for-each sa-fiber-resume fs)))
-    (condition-broadcast ldr-load-cv)))
+    (condition-broadcast ldr-load-cv))
+  (when (and lazy-entry finished?)
+    (jolt-clear-lazy-ns-cells! name)))
 
 ;; The dynamic-wind before thunk below: the claim must be ours. On first entry it is,
 ;; because ldr-begin-load! has just set it, so this is a check and nothing more.

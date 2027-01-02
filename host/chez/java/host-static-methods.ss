@@ -1844,7 +1844,7 @@
         (apply string-append (if neg "-" "") (reverse out)))))
 ;; Parse a DecimalFormat pattern into (grouping? minf maxf mini maxi gsize mult pp ps np ns)
 (define (df-parse-subpattern pat start end)
-  (let ((pp '()) (ps '()) (in-num? #f) (in-frac? #f) (saw-num? #f)
+  (let ((pp '()) (ps '()) (in-num? #f) (in-frac? #f) (saw-num? #f) (saw-int-digit? #f)
         (min-int 0) (min-frac 0) (max-frac 0) (grouping? #f) (gsize 0)
         (mult 1) (i start))
     (define (add-affix! c)
@@ -1875,6 +1875,7 @@
                 (set! max-frac (+ max-frac 1))
                 (when (char=? c #\0) (set! min-frac (+ min-frac 1))))
                (else
+                (set! saw-int-digit? #t)
                 (when grouping? (set! gsize (+ gsize 1)))
                 (when (char=? c #\0) (set! min-int (+ min-int 1)))))
              (loop))
@@ -1885,6 +1886,8 @@
              (add-affix! c)
              (set! i (+ i 1))
              (loop))))))
+    (when (and (= min-int 0) (= min-frac 0) saw-int-digit?)
+      (set! min-int 1))
     (vector grouping? min-frac max-frac min-int 309 (if grouping? gsize 3) mult
             (list->string (reverse pp)) (list->string (reverse ps)))))
 (define (df-find-unquoted-semi pat)
@@ -1981,8 +1984,12 @@
                                (char=? (string-ref s (- (string-length s) 1)) #\0))
                           (loop (substring s 0 (- (string-length s) 1)))
                           s)))
-              (num (string-append (if grouping? (group-int-str-n istr grp-sep gsize) istr)
-                                  (if (> (string-length fstr) 0) (string-append dec-sep fstr) ""))))
+              (num (cond
+                     ((and (= (string-length istr) 0) (= (string-length fstr) 0))
+                      (if (> maxf 0) (string-append dec-sep "0") "0"))
+                     (else
+                      (string-append (if grouping? (group-int-str-n istr grp-sep gsize) istr)
+                                     (if (> (string-length fstr) 0) (string-append dec-sep fstr) ""))))))
          (if cur
              (string-append (if neg "-" "")
                             (let ((sym (cfield "symbol" "")) (sep (cfield "symbol-sep" "")))
@@ -2005,9 +2012,12 @@
          (fail (lambda (err-idx)
                  (if pos
                      (begin (record-method-dispatch pos "setErrorIndex" (list->cseq (list (->num err-idx)))) jolt-nil)
-                     (throw-jvm 'java.text.ParseException (string-append "Unparseable number: \"" s "\"")))))
+                     (let ((e (jolt-host-throwable "java.text.ParseException"
+                                                   (string-append "Unparseable number: \"" s "\""))))
+                       (jolt-ex-info-record-error-offset-set! e err-idx)
+                       (jolt-throw e)))))
          (try-branch (lambda (pfx sfx neg?)
-                       (if (not (match-at? pfx start))
+                       (if (or (< start 0) (> start n) (not (match-at? pfx start)))
                            (cons 'no-pfx start)
                            (let ((i (+ start (string-length pfx)))
                                  (saw-dot? #f) (saw-digit? #f) (chars '()))
@@ -2037,12 +2047,29 @@
           (fail err-idx))
         (let* ((end (cadr chosen))
                (neg? (caddr chosen))
-               (raw (string->number (cadddr chosen)))
+               (num-str (cadddr chosen))
+               ;; Parse as exact rational so 123.0 -> Long 123 and overflow -> Double, matching JDK.
+               (raw (let ((dot (let loop ((k 0))
+                                 (cond ((>= k (string-length num-str)) #f)
+                                       ((char=? (string-ref num-str k) #\.) k)
+                                       (else (loop (+ k 1)))))))
+                      (if dot
+                          (let ((ip (if (> dot 0) (string->number (substring num-str 0 dot)) 0))
+                                (fp (substring num-str (+ dot 1) (string-length num-str))))
+                            (if (= (string-length fp) 0)
+                                ip
+                                (+ ip (/ (string->number fp) (expt 10 (string-length fp))))))
+                          (string->number num-str))))
                (v (if neg? (- raw) raw))
                (val (cond ((= mult 1) v)
                           ((= mult 0) (cond ((> v 0) +inf.0) ((< v 0) -inf.0) (else +nan.0)))
                           (else (/ v mult))))
-               (res (if (and (exact? val) (integer? val)) (->num val) (exact->inexact val))))
+               (res (cond
+                      ((and neg? (zero? val) (exact? val)) -0.0)
+                      ((and (exact? val) (integer? val)
+                            (<= -9223372036854775808 val 9223372036854775807))
+                       (->num val))
+                      (else (exact->inexact val)))))
           (when pos (record-method-dispatch pos "setIndex" (list->cseq (list (->num end)))))
           res))))
 (define (df-ctor . args)

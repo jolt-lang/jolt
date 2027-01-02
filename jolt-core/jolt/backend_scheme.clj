@@ -150,7 +150,7 @@
             (doseq [[type-name proto method fc] (impls/registered-impls n)]
               (let [ars (:arities fc)]
                 (when (= 1 (count ars))
-                  (let [res (types/contagion-specialize-arity unit (first ars) type-name)]
+                  (let [res (types/contagion-specialize-arity unit (first ars) type-name ns)]
                     (when (nth res 1)
                       (let [tag (impls/impl-tag ns type-name)]
                         (swap! (:clone-impl-keys unit) conj (clone-site-key tag proto method))
@@ -1170,7 +1170,7 @@
         (for [[type-name proto method fc] (impls/registered-impls node)
               :let [ars (:arities fc)
                     res (when (= 1 (count ars))
-                          (types/contagion-specialize-arity u (first ars) type-name))]
+                          (types/contagion-specialize-arity u (first ars) type-name *fnsrc-ns*))]
               :when (and res (nth res 1))]
           (str " (register-clone* " (chez-str-lit type-name) " " (chez-str-lit proto) " "
                (chez-str-lit method) " "

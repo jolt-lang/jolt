@@ -46,16 +46,17 @@
 (defn- writable! [what nm x] (operand/writable! "jolt.gpu.backprop" what nm x))
 
 (defn- check-eps!
-  "Raise IllegalArgumentException unless eps is a finite non-negative number."
+  "Raise IllegalArgumentException unless eps is a finite non-negative float-range number."
   [what eps]
-  (when-not (and (number? eps) (<= 0.0 (double eps) Double/MAX_VALUE))
+  (when-not (and (number? eps) (<= 0.0 (double eps) (double Float/MAX_VALUE)))
     (throw (IllegalArgumentException.
              (str "jolt.gpu.backprop: " what " expects a finite non-negative eps, got " (pr-str eps))))))
 
 (defn- check-lr! [what lr]
-  (when-not (number? lr)
+  (when-not (and (number? lr) (Double/isFinite (double lr))
+                 (<= (Math/abs (double lr)) (double Float/MAX_VALUE)))
     (throw (IllegalArgumentException.
-             (str "jolt.gpu.backprop: " what " expects a numeric lr, got " (pr-str lr))))))
+             (str "jolt.gpu.backprop: " what " expects a finite numeric lr, got " (pr-str lr))))))
 
 ;; --- CPU row math (doubles) ------------------------------------------------------------
 

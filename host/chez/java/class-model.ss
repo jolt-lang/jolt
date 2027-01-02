@@ -165,6 +165,15 @@
 ;; arm hashes the name, so a duplicate still answers = and still keys a defmethod
 ;; table (new-mm-table is keyed by jolt=). It is the eq?-identity this comment
 ;; promises that a race would take away.
+;; Canonical unmunged tag names for lazy compiled defrecord/deftype classes in
+;; hyphenated namespaces (build.ss bld-emit-lazy-providers!), so an :import of
+;; my_ns.types.Box at boot interns the exact same jclass token that (class b)
+;; returns once my-ns.types loads, without marking the class loaded early.
+(define lazy-class-canon-tbl (make-hashtable string-hash string=?))
+(define (register-lazy-type-alias! munged canon)
+  (jolt-with-mutex hsc-mu
+    (hashtable-set! lazy-class-canon-tbl munged canon)))
+
 (define (jolt-class-for name)
   (or (hashtable-ref jolt-class-for-tbl name #f)
       (jolt-with-mutex hsc-mu
@@ -176,7 +185,8 @@
             ;; ONE token the type's values report; = on tokens compares names.
             ;; A name the graph does not know is its own token: the syntactic
             ;; class model, unchanged.
-            (let* ((reg (jch-registered-name name))
+            (let* ((reg (or (jch-registered-name name)
+                            (hashtable-ref lazy-class-canon-tbl name #f)))
                    (canon (if (and reg (not (string=? reg name))) reg name))
                    (obj (or (hashtable-ref jolt-class-for-tbl canon #f)
                             (let ((o (make-class-obj canon)))

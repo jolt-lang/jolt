@@ -1121,7 +1121,7 @@ acrun() {
 acrun >/dev/null
 ac_warm="$(acrun)"
 if echo "$ac_warm" | grep -q '^7$' && echo "$ac_warm" | grep -q 'hit rd.plain' \
-   && echo "$ac_warm" | grep -q 'hit rd.readers' && echo "$ac_warm" | grep -q 'hit rd.util' \
+   && echo "$ac_warm" | grep -q 'hit rd.readers' && echo "$ac_warm" | grep -qE '(hit|defer-lazy) rd\.util' \
    && ! echo "$ac_warm" | grep -q 'miss '; then
   echo "PASS: (ac) a project with data readers hits on its second run"; pass=$((pass+1)); : > "$errlog"
 else
@@ -1149,7 +1149,8 @@ for ac2_order in a z; do
   }
   ac2run >/dev/null
   ac2_warm="$(ac2run)"
-  if echo "$ac2_warm" | grep -q '^7$' && [ "$(echo "$ac2_warm" | grep -c 'hit rn\.' || true)" -eq 4 ] \
+  if echo "$ac2_warm" | grep -q '^7$' \
+     && [ "$(echo "$ac2_warm" | grep -oE '(hit|defer-lazy) rn\.[^ ]+' | awk '{print $2}' | sort -u | wc -l | tr -d ' ')" -eq 4 ] \
      && ! echo "$ac2_warm" | grep -q 'miss '; then
     echo "PASS: (ac2) nested reader namespaces ($ac2_order) hit on the second run"; pass=$((pass+1)); : > "$errlog"
   else
@@ -1789,7 +1790,7 @@ ls_run "(require 'le)" >/dev/null
 ls_6="$(ls_run "(require 'la) (alter-var-root #'la/gen (constantly (fn [] 8))) (require 'le) (println (le/v))")"
 ls_check "(ls-h2) reloads, removals and open-world root changes keep hitting" \
   "$(ls_out "$ls_4") $(ls_hits "$ls_4") / $(ls_out "$ls_5") $(ls_hits "$ls_5") / $(ls_out "$ls_6") $(ls_hits "$ls_6")" \
-  "1 la lb lc ld / 1 la lb lc ld / 8 la le"
+  "1 la lb lc ld / 1 lb lc ld / 8 la le"
 
 # (ls-i) temp files: a day-old one was abandoned and goes with the next publish;
 # a recent one may still be being written, whichever pid it names

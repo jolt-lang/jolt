@@ -15,7 +15,7 @@
             is nil for a call of the local itself, and DOMAIN is what it takes
             (jolt.passes.types.signatures). [] when that took more than one
     :thrown the kinds of value that went to a throw the program writes instead (let-by)"
-  (:require [jolt.host :refer [var-redefined? form-sym? form-sym-name form-sym-ns]]
+  (:require [jolt.host :refer [var-redefined? form-sym? form-sym-name form-sym-ns deftype-var-class]]
             [jolt.ir :refer [letrec? written-at]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.types.kinds :as k]
@@ -322,7 +322,9 @@
   (let [nm (get c :name)]
     (case (get c :op)
       :var (when (and (not (get c :held)) (not (var-redefined? nil (get c :ns) nm)))
-             (if (= "clojure.core" (get c :ns)) (k/class-named nm) (str (get c :ns) "." nm)))
+             (if (= "clojure.core" (get c :ns))
+               (k/class-named nm)
+               (deftype-var-class (get c :ns) nm)))
       :quote (let [f (get c :form)]
                (when (and (form-sym? f) (nil? (form-sym-ns f)))
                  (let [s (form-sym-name f)]

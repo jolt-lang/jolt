@@ -2786,11 +2786,13 @@
 ;; unit identically to `jolt run` while keeping app-post.ss byte-reproducible.
 (define (bld-emit-lazy-providers! out lazy-set)
   (let ((by-ns (make-hashtable string-hash string=?))
+        (type-by-ns (make-hashtable string-hash string=?))
+        (type-aliases '())
         (coords (make-hashtable string-hash string=?)))
-    (define (add-claim! ns entry)
-      (let ((cur (hashtable-ref by-ns ns '())))
+    (define (add-claim! tbl ns entry)
+      (let ((cur (hashtable-ref tbl ns '())))
         (unless (member entry cur)
-          (hashtable-set! by-ns ns (cons entry cur)))))
+          (hashtable-set! tbl ns (cons entry cur)))))
     (define (munge-ns ns)
       (list->string (map (lambda (c) (if (char=? c #\-) #\_ c)) (string->list ns))))
     (for-each
@@ -2802,7 +2804,7 @@
                      (hashtable-ref lazy-set ins #f))
             (when (and coord (not (hashtable-ref coords ins #f)))
               (hashtable-set! coords ins coord))
-            (for-each (lambda (c) (add-claim! ins c)) classes))))
+            (for-each (lambda (c) (add-claim! by-ns ins c)) classes))))
       lib-class-providers)
     ;; Member claims on runtime classes (e.g. java.util.TimeZone#getDisplayName)
     (let-values (((ks vs) (jolt-with-mutex lib-claims-mu (hashtable-entries lib-member-claims-tbl))))
@@ -2811,11 +2813,11 @@
           (let ((ins (vector-ref p 0)))
             (when (and (not (lib-core-provider? p))
                        (hashtable-ref lazy-set ins #f))
-              (add-claim! ins k))))
+              (add-claim! by-ns ins k))))
         ks vs))
-    ;; defrecord/deftype classes defined in lazy namespaces: register both the
-    ;; unmunged tag (used by (Box. ...) and (Box/getBasis)) and the munged JVM
-    ;; FQN (used by Class/forName).
+    ;; defrecord/deftype classes defined in lazy namespaces: register exact
+    ;; qualified spellings (unmunged tag + munged JVM FQN) without simple-name
+    ;; expansion, and record munged->unmunged canonical aliases for hyphenated nses.
     (let-values (((ks vs) (jolt-with-mutex rec-tbl-mu (hashtable-entries chez-record-shapes-tbl))))
       (vector-for-each
         (lambda (k _v)
@@ -2824,11 +2826,16 @@
               (let ((ns (substring k 0 idx))
                     (nm (substring k (+ idx 3) (string-length k))))
                 (when (hashtable-ref lazy-set ns #f)
-                  (add-claim! ns (string-append ns "." nm))
-                  (add-claim! ns (string-append (munge-ns ns) "." nm)))))))
+                  (let* ((canon (string-append ns "." nm))
+                         (munged (string-append (munge-ns ns) "." nm)))
+                    (add-claim! type-by-ns ns canon)
+                    (add-claim! type-by-ns ns munged)
+                    (unless (string=? munged canon)
+                      (unless (assoc munged type-aliases)
+                        (set! type-aliases (cons (cons munged canon) type-aliases))))))))))
         ks vs))
-    ;; defprotocol interfaces defined in lazy namespaces: register each so
-    ;; Class/forName or interface lookup loads its lazy unit.
+    ;; defprotocol interfaces defined in lazy namespaces: register exact qualified
+    ;; spellings so Class/forName or interface lookup loads its lazy unit.
     (let-values (((ifaces keys) (jolt-with-mutex rec-tbl-mu (hashtable-entries proto-iface-keys))))
       (vector-for-each
         (lambda (iface key)
@@ -2837,9 +2844,15 @@
               (let ((ns (substring key 0 idx))
                     (nm (substring key (+ idx 1) (string-length key))))
                 (when (hashtable-ref lazy-set ns #f)
-                  (add-claim! ns iface)
-                  (add-claim! ns (string-append ns "." nm)))))))
+                  (add-claim! type-by-ns ns iface)
+                  (add-claim! type-by-ns ns (string-append ns "." nm)))))))
         ifaces keys))
+    (for-each
+      (lambda (al)
+        (put-string out (string-append
+                          "(register-lazy-type-alias! " (ei-str-lit (car al)) " "
+                          (ei-str-lit (cdr al)) ")\n")))
+      (list-sort (lambda (a b) (string<? (car a) (car b))) type-aliases))
     (let ((sorted-nses (list-sort string<? (vector->list (hashtable-keys by-ns)))))
       (for-each
         (lambda (ins)
@@ -2851,7 +2864,17 @@
             (for-each (lambda (e) (put-string out (ei-str-lit e)) (put-string out " "))
                       entries)
             (put-string out "))\n")))
-        sorted-nses))))
+        sorted-nses))
+    (let ((sorted-type-nses (list-sort string<? (vector->list (hashtable-keys type-by-ns)))))
+      (for-each
+        (lambda (ins)
+          (let ((entries (list-sort string<? (hashtable-ref type-by-ns ins '()))))
+            (put-string out (string-append
+                              "(register-lazy-type-provider! " (ei-str-lit ins) " '("))
+            (for-each (lambda (e) (put-string out (ei-str-lit e)) (put-string out " "))
+                      entries)
+            (put-string out "))\n")))
+        sorted-type-nses))))
 
 ;; Pack EMBEDS ((name . bytes) ...) and LAZY-UNITS ((ns src so deps) ...) into
 ;; BLOB-PATH, each entry compressed with bytevector-compress. The blob is

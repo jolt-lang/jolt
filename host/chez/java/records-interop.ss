@@ -1613,11 +1613,11 @@
     (case-lambda ((m data) (jolt-ex-info (exc-string m) (exc-data data)))
                  ((m data cause) (jolt-ex-info (exc-string m) (exc-data data) (exc-cause cause)))))
   "clojure.lang.ExceptionInfo")
-;; InvocationTargetException() / (Throwable target) / (Throwable target, String s)
+;; InvocationTargetException(Throwable target) / (Throwable target, String s)
+;; The 0-arg ctor is protected on JDK 21.
 (register-exc-ctor!
   (lambda (c)
     (case-lambda
-      (() (jolt-host-throwable c jolt-nil))
       ((target) (exc-message-cause c jolt-nil target))
       ((target s) (exc-message-cause c s target))))
   "java.lang.reflect.InvocationTargetException")
