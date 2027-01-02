@@ -32,6 +32,7 @@
 (define rdr-kw-regex (keyword #f "regex"))
 (define rdr-kw-map-ns (keyword #f "map-ns"))
 (define rdr-kw-tag-meta (keyword #f "tag-meta"))
+(define rdr-kw-tag-meta-settled (keyword #f "tag-meta-settled"))
 (define rdr-kw-tag-sym (keyword #f "tag-sym"))
 
 ;; A unique sentinel meaning "no form here" (EOF, or a close delimiter that the
@@ -671,7 +672,8 @@
       (let loop ((k j))
         (if (and (< k end)
                  (let ((c (string-ref s k)))
-                   (or (rdr-nonconstituent? c) (not (rdr-terminator? c)))))
+                   (or (rdr-nonconstituent? c)
+                       (not (or (rdr-terminator? c) (rdr-number-stop? c))))))
             (loop (+ k 1))
             (values (substring s i k) k)))
       (rdr-error-class s j "java.lang.RuntimeException"
@@ -1400,11 +1402,25 @@
 ;; Discarded #_ forms are scanned by rdr-read-anon-fn.
 (define (rdr-anon-scan-meta-map m max-box rest-box)
   (when (pmap? m)
-    (pmap-fold-fwd m (lambda (k v acc) (rdr-anon-scan v max-box rest-box) acc) #f)))
+    (pmap-fold-fwd m (lambda (k v acc)
+                       (rdr-anon-scan k max-box rest-box)
+                       (rdr-anon-scan v max-box rest-box)
+                       acc)
+                   #f)))
 (define (rdr-anon-scan-meta f max-box rest-box)
   (rdr-anon-scan-meta-map (jolt-meta f) max-box rest-box))
+(define (rdr-tagged-pct-sym f)
+  (let ((tag (jolt-get f rdr-kw-tag)))
+    (and (rdr-data-tag? tag)
+         (let ((nm (keyword-t-name tag)))
+           (and (fx>? (string-length nm) 1)
+                (char=? (string-ref nm 1) #\%)
+                (let ((sym (rdr-tagged-sym f)))
+                  (and (not (symbol-t-ns sym))
+                       (rdr-pct-index (symbol-t-name sym))
+                       sym)))))))
 (define (rdr-anon-scan f max-box rest-box)
-  (when (or (symbol-t? f) (pvec? f) (cseq? f) (pmap? f))
+  (when (or (symbol-t? f) (pvec? f) (cseq? f) (empty-list-t? f) (pmap? f))
     (rdr-anon-scan-meta f max-box rest-box))
   (cond
     ((symbol-t? f)
@@ -1416,7 +1432,10 @@
     ((rdr-anon-set? f)
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (seq->list (jolt-get f rdr-kw-value))))
     ((rdr-tagged-form? f)
-     (rdr-anon-scan-meta-map (jolt-get f rdr-kw-tag-meta) max-box rest-box)
+     (let ((psym (rdr-tagged-pct-sym f)))
+       (when psym (rdr-anon-scan psym max-box rest-box)))
+     (unless (eq? (jolt-get f rdr-kw-tag-meta-settled) #t)
+       (rdr-anon-scan-meta-map (jolt-get f rdr-kw-tag-meta) max-box rest-box))
      (rdr-anon-scan (jolt-get f rdr-kw-form) max-box rest-box))
     ((jtagged? f)
      (rdr-anon-scan (jtagged-tag f) max-box rest-box)
@@ -1446,13 +1465,22 @@
             (when order (rdr-map-order-set! c order)))
           (if (rdr-tagged-form? dst) (rdr-copied-tag dst c) c)))))
 
-;; The metadata with its values replaced; the same map when none held a %.
+;; The metadata with its keys and values replaced; the same map when none held a %.
 (define (rdr-anon-replace-meta m slots rest-sym)
   (if (pmap? m)
-      (pmap-fold-fwd m (lambda (k v acc)
-                         (let ((v2 (rdr-anon-replace v slots rest-sym)))
-                           (if (eq? v2 v) acc (jolt-assoc1 acc k v2))))
-                     m)
+      (let ((order (rdr-map-order-ref m)))
+        (if order
+            (let ((kvs (map (lambda (x) (rdr-anon-replace x slots rest-sym)) order)))
+              (if (for-all eq? kvs order) m (rdr-make-map kvs)))
+            (let ((changed #f))
+              (let ((kvs (pmap-fold-fwd m
+                           (lambda (k v acc)
+                             (let ((k2 (rdr-anon-replace k slots rest-sym))
+                                   (v2 (rdr-anon-replace v slots rest-sym)))
+                               (when (or (not (eq? k2 k)) (not (eq? v2 v))) (set! changed #t))
+                               (cons v2 (cons k2 acc))))
+                           '())))
+                (if changed (apply jolt-hash-map (reverse kvs)) m)))))
       m))
 (define (rdr-anon-replace f slots rest-sym)
   (cond
@@ -1475,13 +1503,21 @@
     ((rdr-anon-set? f)
      (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value)))) slots rest-sym))
     ((rdr-tagged-form? f)
-     (let* ((tm (jolt-get f rdr-kw-tag-meta))
-            (tm2 (if (pmap? tm) (rdr-anon-replace-meta tm slots rest-sym) tm))
+     (let* ((psym (rdr-tagged-pct-sym f))
+            (psym2 (and psym (rdr-anon-replace psym slots rest-sym)))
+            (tm (jolt-get f rdr-kw-tag-meta))
+            (tm2 (if (and (pmap? tm) (not (eq? (jolt-get f rdr-kw-tag-meta-settled) #t)))
+                     (rdr-anon-replace-meta tm slots rest-sym)
+                     tm))
             (v (jolt-get f rdr-kw-form))
             (v2 (rdr-anon-replace v slots rest-sym))
-            (dst (if (and (eq? tm2 tm) (eq? v2 v))
+            (dst (if (and (not psym2) (eq? tm2 tm) (eq? v2 v))
                      f
-                     (let* ((d (if (eq? v2 v) f (jolt-assoc1 f rdr-kw-form v2)))
+                     (let* ((d (if psym2
+                                   (jolt-assoc1 f rdr-kw-tag
+                                                (keyword #f (string-append "#" (symbol-t-name psym2))))
+                                   f))
+                            (d (if (eq? v2 v) d (jolt-assoc1 d rdr-kw-form v2)))
                             (d (if (eq? tm2 tm) d (jolt-assoc1 d rdr-kw-tag-meta tm2))))
                        (rdr-copied-tag f d)))))
        (rdr-anon-keep-meta f dst slots rest-sym)))
@@ -2269,20 +2305,25 @@
        (let*-values (((pos) (and (rdr-stamps-pos?)
                                  (let-values (((line col) (rdr-form-line-col s (- i 1))))
                                    (cons line col))))
-                     ((tag j pending) (rdr-take-form s i i end '()))
-                     ((tag) (if (symbol-t? tag) tag (rdr-settle-head tag rdr-later-sym))))
+                     ((raw-tag j pending) (rdr-take-form s i i end '()))
+                     ((tag-from-reader?) (not (symbol-t? raw-tag)))
+                     ((tag) (if tag-from-reader?
+                                (begin
+                                  (rdr-note-discard! raw-tag)
+                                  (rdr-settle-head raw-tag rdr-later-sym))
+                                raw-tag)))
          (unless (symbol-t? tag) (rdr-error-at s i j 'token "Reader tag must be a symbol"))
          (let-values (((form k pending) (rdr-take-form s j j end pending)))
-           (rdr-made (rdr-tagged s i k pos tag form) k pending)))))))
+           (rdr-made (rdr-tagged s i k pos tag form tag-from-reader?) k pending)))))))
 ;; The FORM ending at K under TAG, whose # stood at POS and before I.
-(define (rdr-tagged s i k pos tag form)
+(define (rdr-tagged s i k pos tag form tag-settled?)
   (cond
-    ((rdr-keep-tags) (jolt-tagged-literal (rdr-form->data tag) (rdr-form->data form)))
+    ((rdr-keep-tags) (jolt-tagged-literal (if tag-settled? tag (rdr-form->data tag)) (rdr-form->data form)))
     ;; #ns.Type{..}/[..], a record literal. EDN passes dotted tags to its data readers
     ;; just like any other tag.
     ((and (rdr-record-tag? tag) (not (rdr-edn-mode)) (not (rdr-suppress-read?)))
-     (rdr-note-discard! tag)
-     (let ((settled (rdr-settle-head tag rdr-later-sym)))
+     (unless tag-settled? (rdr-note-discard! tag))
+     (let ((settled (if tag-settled? tag (rdr-settle-head tag rdr-later-sym))))
        (if (eq? settled rdr-later-sym)
            rdr-later-sym
            (begin
@@ -2301,7 +2342,10 @@
             (x (if (rdr-tag-needs-sym? tag)
                    (jolt-assoc1 x rdr-kw-tag-sym (if (pmap? tm) (symbol-t-with-meta tag jolt-nil) tag))
                    x))
-            (x (if (pmap? tm) (jolt-assoc1 x rdr-kw-tag-meta tm) x)))
+            (x (if (pmap? tm)
+                   (let ((x (jolt-assoc1 x rdr-kw-tag-meta tm)))
+                     (if tag-settled? (jolt-assoc1 x rdr-kw-tag-meta-settled #t) x))
+                   x)))
        (when (and pos (member name '("inst" "uuid"))) (rdr-literal-pos-set! x pos))
        (rdr-note-tag! s x k)))))
 
@@ -2509,8 +2553,10 @@
   (let ((sns (symbol-t-ns tag)) (snm (symbol-t-name tag)))
     (if (string? sns)
         (or (fx=? (string-length sns) 0) (and (rdr-string-index-char sns #\/) #t))
-        (let ((slash (rdr-string-index-char snm #\/)))
-          (and slash (fx>? slash 0))))))
+        (let ((len (string-length snm)))
+          (let loop ((k 1))
+            (and (fx<? k len)
+                 (or (char=? (string-ref snm k) #\/) (loop (fx+ k 1)))))))))
 ;; The bare tag symbol for tagged form X: its explicit :tag-sym when stored,
 ;; else split from its :tag keyword.
 (define (rdr-tagged-sym x)
@@ -2938,7 +2984,9 @@
      (let* ((tm0 (jolt-get x rdr-kw-tag-meta))
             ;; Metadata written on the tag symbol is read (and its nested tags run)
             ;; before the tagged form itself, as LispReader's CtorReader reads the tag first.
-            (tm (if (pmap? tm0) (rdr-form->data tm0) jolt-nil))
+            (tm (if (pmap? tm0)
+                    (if (eq? (jolt-get x rdr-kw-tag-meta-settled) #t) tm0 (rdr-form->data tm0))
+                    jolt-nil))
             (inner (rdr-form->data (jolt-get x rdr-kw-form)))
             (tsym (rdr-tagged-sym x)))
        (rdr-tagged-value x

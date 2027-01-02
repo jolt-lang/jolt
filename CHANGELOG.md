@@ -96,11 +96,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   channel out of a datafied flow now finds it under `:clojure.datafy/obj` in the map's
   metadata. A buffer's `class` is the reference's too, such as
   `clojure.core.async.impl.buffers.FixedBuffer`.
-- **A variadic C function bound without `:&` gets a warning.** `(ffi/defcfn c-ioctl
-  "ioctl" [:int :ulong :pointer] :int)` works on most platforms, but on Apple arm64
-  C reads the third argument from the wrong place, and the call can still return 0.
-  The compiler knows 21 libc functions, `ioctl`, `fcntl`, `open` and `snprintf` among
-  them, and warns when a binding passes one of them more than its named arguments.
+- **A variadic C function bound without `:&` (or with `:&` at the wrong argument count)
+  gets a warning.** `(ffi/defcfn c-ioctl "ioctl" [:int :ulong :pointer] :int)` works on
+  most platforms, but on Apple arm64 C reads the third argument from the wrong place,
+  and the call can still return 0. The compiler knows 21 libc functions, `ioctl`,
+  `fcntl`, `open` and `snprintf` among them, and warns when a binding passes one of
+  them more than its named arguments without `:&` or places `:&` at the wrong position.
   `jolt build` prints the warning, and `JOLT_CHECK=1` shows it elsewhere.
 - **`jolt.host/throwable-class-name`** answers a throwable's class name, and nil for
   anything else. It is for Scheme code that runs on jolt and has a caught value to

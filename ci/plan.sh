@@ -135,8 +135,10 @@ if touches 'host/chez/provision-chez.sh' 'host/chez/chez-patches/*' 'ci/apply-ch
            'host/chez/java/natives-array.ss' 'stdlib/jolt/native/make.clj' \
            'host/chez/native-jit-build-smoke.sh' \
            'host/chez/java/ffi.ss' 'host/chez/java/io*.ss' 'host/chez/java/nio-file.ss' \
-           'host/chez/java/process.ss' 'jolt-core/jolt/backend_scheme/ffi.clj' \
+           'host/chez/java/process.ss' 'host/chez/java/references.ss' \
+           'jolt-core/jolt/backend_scheme/ffi.clj' \
            'jolt-core/jolt/analyzer/ffi.clj' 'stdlib/jolt/ffi.clj' \
+           'stdlib/jolt/socket/native.clj' \
            'test/chez/*ffi-*' 'test/chez/host-variadic-test.clj'; then
   emit macos true
 else

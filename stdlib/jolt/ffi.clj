@@ -341,10 +341,11 @@
   tail. Declare the tail where it is always the same; leave it bare where it is
   not.
 
-  Leaving the marker out gives no error, and on Apple arm64 C reads the variadic
-  arguments from the wrong place. For the libc functions most often bound (ioctl,
-  fcntl, open, snprintf and others) the compiler warns of it: jolt build prints
-  the warning, and JOLT_CHECK=1 shows it elsewhere.
+  Leaving the marker out — or placing it at the wrong argument count — gives no
+  error, and on Apple arm64 C reads the arguments from the wrong place. For the
+  libc functions most often bound (ioctl, fcntl, open, snprintf and others) the
+  compiler warns of it: jolt build prints the warning, and JOLT_CHECK=1 shows it
+  elsewhere.
 
   C's default argument promotions apply to a declared tail too: pass values
   narrower than int as :int and float as :double, which includes :bool, since

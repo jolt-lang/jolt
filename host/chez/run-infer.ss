@@ -341,6 +341,13 @@
 (gate-check "...but not with a declared tail"     (cfn-lv "ioctl" "[:int :ulong :& :pointer]") "0/0/0")
 (gate-check "...nor the older spelling"           (cfn-lv "ioctl" "[:int :ulong :varargs :pointer]") "0/0/0")
 (gate-check "...nor a bare marker"                (cfn-lv "open" "[:string :int :&]") "0/0/0")
+(gate-check "...but warns when :& is misplaced"
+            (map (lambda (b) (cfn-lv (car b) (cadr b)))
+                 '(("ioctl" "[:int :& :ulong :pointer]")
+                   ("ioctl" "[:int :varargs :ulong :pointer]")
+                   ("open" "[:string :int :int :&]")
+                   ("printf" "[:string :int :&]")))
+            '("0/1/0" "0/1/0" "0/1/0" "0/1/0"))
 (gate-check "...nor when it passes only the named arguments"
             (map (lambda (b) (cfn-lv (car b) (cadr b)))
                  '(("open" "[:string :int]") ("fcntl" "[:int :int]") ("printf" "[:string]")))
@@ -513,6 +520,9 @@
 (gate-check "...where an unmarked C binding needs its marker"
   (msg-of "(jolt.ffi/__cfn \"ioctl\" [:int :ulong :pointer] :int)")
   "C's `ioctl` is variadic after 2 arguments, but this binding passes 3 with no :& after the first 2, so on Apple arm64 C reads the rest from the wrong place")
+(gate-check "...and when a variadic C binding puts :& at the wrong position"
+  (msg-of "(jolt.ffi/__cfn \"ioctl\" [:int :& :ulong :pointer] :int)")
+  "C's `ioctl` is variadic after 2 arguments, but this binding puts :& after 1, so on Apple arm64 C reads the arguments from the wrong place")
 (gate-check "...and what a program could do about it"
   (msg-of "(reduce + 0 5)")
   "`reduce` requires a seqable, but argument 3 (5) is a number, so this call throws unless clojure.core.protocols/CollReduce is extended to it")

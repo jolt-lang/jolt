@@ -93,6 +93,7 @@
 ;; the tag as written. The reader keys a source tag :#name / :#ns/name and its own
 ;; internal ones (:bigdec, :regex) bare, so strip a leading # if there is one.
 (define (hc-tag-name x)
+  (hc-settle-tag-meta! x)
   (let* ((k (jolt-get x hc-kw-tag))
          (nm (if (keyword-t? k) (keyword-t-name k) (jolt-pr-str k))))
     (if (and (> (string-length nm) 0) (char=? (string-ref nm 0) #\#))
@@ -221,9 +222,10 @@
                       0))
         (rdr-error-here* class kind msg))))
 (define (hc-settle-tag-meta! x)
-  (let ((tm (jolt-get x rdr-kw-tag-meta)))
-    (when (and (pmap? tm) (not (rdr-settled? tm)))
-      (hc-read-literal x (lambda () (rdr-form->data tm))))))
+  (unless (eq? (jolt-get x rdr-kw-tag-meta-settled) #t)
+    (let ((tm (jolt-get x rdr-kw-tag-meta)))
+      (when (and (pmap? tm) (not (rdr-settled? tm)))
+        (hc-read-literal x (lambda () (rdr-form->data tm)))))))
 (define (hc-inst-source x)
   (hc-settle-tag-meta! x)
   (let ((s (jolt-get x hc-kw-form)))
@@ -534,11 +536,19 @@
        (let* ((v (jolt-get form hc-kw-value))
               (nv (hc-walk-form visit clean v)))
          (if (eq? nv v) form (hc-keep-identity form (jolt-assoc form hc-kw-value nv)))))
-      ;; a tagged literal: {:jolt/type :jolt/tagged :tag t :form f}
+      ;; a tagged literal: {:jolt/type :jolt/tagged :tag t :form f :tag-meta? m}
       ((eq? ty hc-kw-jolt-tagged)
-       (let* ((f (jolt-get form hc-kw-form))
+       (let* ((tm (jolt-get form rdr-kw-tag-meta))
+              (ntm (if (and (pmap? tm) (not (eq? (jolt-get form rdr-kw-tag-meta-settled) #t)))
+                       (hc-walk-map visit clean tm)
+                       tm))
+              (f (jolt-get form hc-kw-form))
               (nf (hc-walk-form visit clean f)))
-         (if (eq? nf f) form (hc-keep-identity form (jolt-assoc form hc-kw-form nf)))))
+         (if (and (eq? nf f) (eq? ntm tm))
+             form
+             (let* ((d (if (eq? nf f) form (jolt-assoc form hc-kw-form nf)))
+                    (d (if (eq? ntm tm) d (jolt-assoc d rdr-kw-tag-meta ntm))))
+               (rdr-copied-tag form (hc-keep-identity form d))))))
       ((jolt-nil? ty)
        (let ((order (rdr-map-order-ref form)))
          (if order

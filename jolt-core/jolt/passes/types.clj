@@ -1206,7 +1206,7 @@
 (defn- infer-interop [node tenv env]
   (case (get node :op)
     :host-new (infer-host-new node tenv env)
-    :ffi-fn (do (check-c-binding node env) [:any node])
+    :ffi-fn (do (when (get env :checking?) (check-c-binding node env)) [:any node])
     (infer-host-call node tenv env)))
 
 ;; A node with no arm in infer: its children walked, its own type :any. No rule here
