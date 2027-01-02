@@ -1149,7 +1149,8 @@ for ac2_order in a z; do
   }
   ac2run >/dev/null
   ac2_warm="$(ac2run)"
-  if echo "$ac2_warm" | grep -q '^7$' && [ "$(echo "$ac2_warm" | grep -cE '(hit|defer-lazy) rn\.' || true)" -eq 4 ] \
+  if echo "$ac2_warm" | grep -q '^7$' \
+     && [ "$(echo "$ac2_warm" | grep -oE '(hit|defer-lazy) rn\.[^ ]+' | awk '{print $2}' | sort -u | wc -l | tr -d ' ')" -eq 4 ] \
      && ! echo "$ac2_warm" | grep -q 'miss '; then
     echo "PASS: (ac2) nested reader namespaces ($ac2_order) hit on the second run"; pass=$((pass+1)); : > "$errlog"
   else
