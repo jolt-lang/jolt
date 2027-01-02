@@ -3924,7 +3924,8 @@
                     (case k
                       ((#\n) (and (integer? x) (exact? x)))
                       ((#\s) (or (jolt-nil? x) (string? x)))
-                      ((#\a) (or (jolt-nil? x) (jolt-array? x)))
+                      ((#\a) (or (jolt-nil? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'int))))
+                      ((#\l) (or (jolt-nil? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'long))))
                       (else (or (jolt-nil? x) (exc-throwable? x)))))
                   (string->list shape) args)))
   (lambda (c)
@@ -3934,13 +3935,16 @@
                (given (map cons (string->list shape) args))
                (value (lambda (k default) (let ((p (assv k given))) (if p (cdr p) default))))
                (strings (map cdr (filter (lambda (p) (char=? (car p) #\s)) given)))
-               (counts (value #\a jolt-nil))
+               (counts (let ((a (assv #\a given)))
+                         (if a (cdr a) (value #\l jolt-nil))))
                (cause (value #\c jolt-nil))
                (msg (cond ((pair? strings) (car strings))
                           ((jolt-nil? cause) jolt-nil)
                           (else (jolt-str-piece cause))))
+               (code (let ((n (value #\n #f)))
+                       (if n (jolt-box-int n) 0)))
                (detail (vector (if (and (pair? strings) (pair? (cdr strings))) (cadr strings) jolt-nil)
-                               (value #\n 0)
+                               code
                                (if (jolt-nil? counts)
                                    jolt-nil
                                    (make-jolt-array (ja-copy counts) (jolt-array-kind counts)))
@@ -3954,7 +3958,7 @@
       (when (jch-isa? c "java.sql.SQLException")
         (register-exc-ctor! (sql-exc-ctor "" "s" "c" "sc" "ss" "ssn" "ssc" "ssnc") c)))
     keys vals))
-(register-exc-ctor! (sql-exc-ctor "" "c" "a" "sa" "ac" "ssa" "sac" "ssna" "ssac" "ssnac")
+(register-exc-ctor! (sql-exc-ctor "" "c" "a" "sa" "ac" "ssa" "sac" "ssna" "ssac" "ssnac" "ssnlc")
   "java.sql.BatchUpdateException")
 ;; JVM exception ctors, derived from the ONE exception hierarchy in
 ;; class-hierarchy.ss: every class under Throwable gets what make-exc-ctor
@@ -3968,12 +3972,21 @@
             (register-class-ctor! (jch-last-segment canonical) ctor)
             (register-class-ctor! canonical ctor)))))
     keys vals))
-;; getUpdateCounts hands out a copy of the stored counts each call, and
-;; getLargeUpdateCounts the same counts widened to a long[].
+;; getUpdateCounts hands out a copy of the stored counts as int[], and
+;; getLargeUpdateCounts the same counts as long[].
+(define (sql-copy-counts v want-kind)
+  (if (eq? (jolt-array-kind v) want-kind)
+      (make-jolt-array (ja-copy v) want-kind)
+      (let* ((n (ja-len v))
+             (dst (make-jolt-array (na-make-backing n want-kind 0) want-kind)))
+        (do ((i 0 (fx+ i 1))) ((fx=? i n) dst)
+          (let ((x (ja-ref v i)))
+            (ja-set! dst i (if (eq? want-kind 'int) (jolt-box-int x) x)))))))
 (set! throwable-detail-value
   (lambda (name v)
     (cond ((not (jolt-array? v)) v)
-          ((string=? name "getLargeUpdateCounts") (make-jolt-array (ja-copy v) 'long))
+          ((string=? name "getLargeUpdateCounts") (sql-copy-counts v 'long))
+          ((string=? name "getUpdateCounts") (sql-copy-counts v 'int))
           (else (make-jolt-array (ja-copy v) (jolt-array-kind v))))))
 ;; The getters bean reads off a throwable. throwable-method is a dispatch over
 ;; the receiver, so they are declared by class (host-static.ss
@@ -6186,8 +6199,14 @@
     (when (and size (< size 0))
       (throw-jvm 'IllegalArgumentException "size must be non-negative"))
     (unless (null? range)
-      ;; the range is checked when the stream is made, not on its first draw
-      (draw range))
+      ;; validate range when the stream is made without consuming an RNG draw
+      (case kind
+        ((int) (sr-check-range (sr-int-arg (car range)) (sr-int-arg (cadr range))))
+        ((long) (sr-check-range (sr-long-arg (car range)) (sr-long-arg (cadr range))))
+        (else
+         (let ((o (jolt-unbox-double (car range))) (b (jolt-unbox-double (cadr range))))
+           (unless (and (finite? o) (finite? b) (< o b))
+             (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))))))
     (let ((s (host-static-call cls "generate" (lambda () (draw range)))))
       (if size (record-method-dispatch s "limit" (list->cseq (list size))) s))))
 (define (tlr-next-int . a)
@@ -6862,12 +6881,15 @@
    ((deftype-tag-of-name nm) => jolt-class-for)
    (else
   (and (hc-fq-class-name? nm)
-       (let ((c (if (or (jch-known-exact? nm) (host-class-registered? nm))
-                    nm
-                    ;; the JVM spelling of a deftype in a dashed namespace
-                    ;; (rf.def_two.R3), what a library builds from
-                    ;; (namespace-munge *ns*) — the same class, one token
-                    (jch-registered-name nm))))
+       (let* ((find (lambda ()
+                      (or (deftype-tag-of-name nm)
+                          (and (or (jch-known-exact? nm) (host-class-registered? nm)) nm)
+                          ;; the JVM spelling of a deftype in a dashed namespace
+                          ;; (rf.def_two.R3), what a library builds from
+                          ;; (namespace-munge *ns*) — the same class, one token
+                          (jch-registered-name nm))))
+              (c (or (find)
+                     (and (lib-try-autoload! nm) (find)))))
          (and c (jolt-class-for c)))))))
 (define (rsv-through v sym ns)
   (cond ((jolt-nil? v)

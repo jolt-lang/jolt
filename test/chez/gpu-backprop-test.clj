@@ -6,6 +6,7 @@
 (ns gpu-backprop-test
   (:require [jolt.gpu :as gpu]
             [jolt.gpu.matrix :as m]
+            [jolt.gpu.operand :as operand]
             [jolt.gpu.backprop :as bp]))
 
 (def seed (parse-long (or (first *command-line-args*) "1")))
@@ -538,6 +539,15 @@
                     #(bp/sgd-step! a a 0.1)))
 
     (println "gpu-backprop-test: GPU half ran against the CPU model")))
+
+(check-throws "eps above Float/MAX_VALUE rejected" 'IllegalArgumentException
+              #(bp/rmsnorm-forward [1.0 2.0] [1.0 1.0] Double/MAX_VALUE))
+(check-throws "infinite lr rejected" 'IllegalArgumentException
+              #(bp/sgd [1.0 2.0] [0.1 0.2] ##Inf))
+(check-throws "NaN lr rejected" 'IllegalArgumentException
+              #(bp/sgd [1.0 2.0] [0.1 0.2] ##NaN))
+(check-throws "4D cube rejected" 'IllegalArgumentException
+              #(operand/cube [[[[1.0]]]]))
 
 (shutdown-agents)
 (if (zero? @failures)

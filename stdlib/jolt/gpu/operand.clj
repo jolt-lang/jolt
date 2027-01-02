@@ -82,7 +82,13 @@
 (defn cube
   "x, of three dimensions at most, with three."
   [x]
-  (if (gpu/buffer? x) (gpu/__pad x 3) (nth (iterate vector x) (- 3 (count (dims "jolt.gpu" x))))))
+  (if (gpu/buffer? x)
+    (gpu/__pad x 3)
+    (let [rank (count (dims "jolt.gpu" x))]
+      (when (> rank 3)
+        (throw (IllegalArgumentException.
+                 (str "jolt.gpu: expects at most 3 dimensions, got " rank))))
+      (nth (iterate vector x) (- 3 rank)))))
 
 (defmacro cells!
   "For every cell of bufs, buffers of one shape, set out's to the value of expr,

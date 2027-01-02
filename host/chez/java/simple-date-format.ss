@@ -578,7 +578,7 @@
 
 ;; --- java.text.DateFormat ----------------------------------------------------
 (define (df-style-check style)
-  (let ((s (jnum->exact style)))
+  (let ((s (jolt-box-int style)))
     (unless (<= 0 s 3)
       (throw-jvm 'IllegalArgumentException (string-append "Illegal style " (number->string s))))
     s))

@@ -326,24 +326,36 @@
 
 (defn- run-commands
   "Submit what (record! arena command-buffer) records, and wait for it."
-  [{:keys [dev queue lock idle family] :as state} record!]
+  [{:keys [dev queue lock idle family portability?] :as state} record!]
   (let [{:keys [pool cb fence] :as r} (or (locking lock (let [r (peek @idle)] (when r (swap! idle pop)) r))
-                                          (recorder dev family))]
-    (ffi/with-arena [a]
-      (check! "vkResetCommandPool" (vk-reset-command-pool dev pool 0))
-      ;; ONE_TIME_SUBMIT
-      (check! "vkBeginCommandBuffer" (vk-begin cb (struct! a :u32 42 :ptr 0 :u32 1 :ptr 0)))
-      (record! a cb)
-      (check! "vkEndCommandBuffer" (vk-end cb))
-      (let [fences (struct! a :u64 fence)
-            info (struct! a :u32 4 :ptr 0 :u32 0 :ptr 0 :ptr 0 :u32 1 :ptr (struct! a :ptr cb) :u32 0 :ptr 0)]
-        (check! "vkResetFences" (vk-reset-fences dev 1 fences))
-        ;; a queue takes one caller at a time
-        (started! state #(check! "vkQueueSubmit" (vk-submit queue 1 info fence)))
-        (try
-          (check! "vkWaitForFences" (vk-wait dev 1 fences 1 0xffffffffffffffff))
-          (finally (finished! state)))))
-    (locking lock (swap! idle conj r))
+                                          (recorder dev family))
+        submitted? (volatile! false)
+        waited? (volatile! false)]
+    (try
+      (ffi/with-arena [a]
+        (check! "vkResetCommandPool" (vk-reset-command-pool dev pool 0))
+        ;; ONE_TIME_SUBMIT
+        (check! "vkBeginCommandBuffer" (vk-begin cb (struct! a :u32 42 :ptr 0 :u32 1 :ptr 0)))
+        (record! a cb)
+        (check! "vkEndCommandBuffer" (vk-end cb))
+        (let [fences (struct! a :u64 fence)
+              info (struct! a :u32 4 :ptr 0 :u32 0 :ptr 0 :ptr 0 :u32 1 :ptr (struct! a :ptr cb) :u32 0 :ptr 0)]
+          (check! "vkResetFences" (vk-reset-fences dev 1 fences))
+          ;; a queue takes one caller at a time
+          (started! state #(check! "vkQueueSubmit" (vk-submit queue 1 info fence)))
+          (vreset! submitted? true)
+          (try
+            (check! "vkWaitForFences" (vk-wait dev 1 fences 1 0xffffffffffffffff))
+            (vreset! waited? true)
+            (finally
+              ;; On MoltenVK, freeing queued buffers while an unawaited submit may
+              ;; still be in flight risks VK_ERROR_DEVICE_LOST.
+              (when (or @waited? (not portability?))
+                (finished! state))))))
+      (finally
+        ;; Reuse the recorder unless it was submitted and wait failed (may still be in flight).
+        (when (or (not @submitted?) @waited?)
+          (locking lock (swap! idle conj r)))))
     nil))
 
 (defn- submit [{:keys [layout max-groups] :as state} block items]
