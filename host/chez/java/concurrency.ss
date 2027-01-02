@@ -2160,7 +2160,11 @@
 (define (jolt-with-imm-monitor obj thunk)
   (jolt-locks-enter!)
   (let ((m (imm-monitor-acquire-ref! obj)))
-    (sa-winders-set! (cons (sa-make-winder jolt-finally-in (lambda () (imm-monitor-release-ref! obj)))
+    (sa-winders-set! (cons (sa-make-winder jolt-finally-in
+                             (lambda ()
+                               (jolt-locks-enter!)
+                               (imm-monitor-release-ref! obj)
+                               (jolt-locks-exit!)))
                            (sa-winders)))
     (jolt-locks-exit!)
     (monitor-enter-masked! m)
@@ -2202,7 +2206,11 @@
         ((imm-monitor-key? obj)
          (jolt-locks-enter!)
          (let ((m (imm-monitor-acquire-ref! obj)))
-           (sa-winders-set! (cons (sa-make-winder jolt-finally-in (lambda () (imm-monitor-release-ref! obj)))
+           (sa-winders-set! (cons (sa-make-winder jolt-finally-in
+                                    (lambda ()
+                                      (jolt-locks-enter!)
+                                      (imm-monitor-release-ref! obj)
+                                      (jolt-locks-exit!)))
                                   (sa-winders)))
            (jolt-locks-exit!)
            (monitor-enter-masked! m)
@@ -4102,8 +4110,12 @@
   (let poll ((idle idle) (spun? #f))
     (define (wait until idle)
       (cond (park! (park! until idle))
-            ;; the spin gives the mutex up, so everything is asked again after it
-            ((and (not spun?) (executor-idle-spin! st)) (poll idle #t))
+            ;; the spin gives the mutex up, so everything is asked again after it;
+            ;; keep spinning enabled if work appeared during the spin (even if
+            ;; another worker took it before we re-locked) so contended bursts
+            ;; don't thrash into pthread_cond_wait.
+            ((and (not spun?) (executor-idle-spin! st))
+             => (lambda (res) (poll idle (not (eq? res 'found)))))
             (else (executor-idle-wait! st until) (poll idle #f))))
     (cond ((or (executor-stopping? st) (executor-surplus? st))    ; shutdownNow: take nothing
            (executor-worker-exit! st))
@@ -4203,10 +4215,10 @@
                                     (pair? (vector-ref st 13))))))
          (vector-set! st 9 (fx+ (vector-ref st 9) 1))
          (jolt-unlock! mu)
-         (task-spin-until ready?)
-         (jolt-lock! mu)
-         (vector-set! st 9 (fx- (vector-ref st 9) 1))
-         #t)))
+         (let ((found? (task-spin-until ready?)))
+           (jolt-lock! mu)
+           (vector-set! st 9 (fx- (vector-ref st 9) 1))
+           (if (or found? (ready?)) 'found #t)))))
 ;; A worker that dies must not take the pool's accounting with it. Everything a
 ;; TASK can throw is already caught at the task (submit's future keeps it, execute
 ;; reports it), so reaching this handler means the queue mechanics threw — which
@@ -8143,7 +8155,9 @@
 ;; The exit stops the threads that have said they are jolt's (rt.ss jolt-c-exit).
 (let ((enter (jolt-foreign-proc-safe "jolt_exe_thread" '() 'void)))
   (when enter (set! jolt-thread-start-hook enter)))
-(define c-sigwait (jolt-foreign-proc-blocking "sigwait" '(void* void*) 'int))
+(define c-sigwait
+  (or (jolt-foreign-proc-blocking "jolt_exe_sigwait" '(void* void*) 'int)
+      (jolt-foreign-proc-blocking "sigwait" '(void* void*) 'int)))
 ;; What a sigwait answered: its signal when it is one of ours, else #f and the
 ;; watcher asks again. The answer is checked, not taken on a zero return: on
 ;; macOS, libsystem_pthread's sigwait turns the kernel's EINTR into a return of

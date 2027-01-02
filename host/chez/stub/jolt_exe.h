@@ -220,6 +220,34 @@ static void jolt_exe_hold(int sig) {
   errno = saved;
 }
 
+/* Wrap sigwait so the shutdown watcher wakes immediately when jolt_exe_stop_threads
+   sends JOLT_EXE_HOLD_SIGNAL: on macOS, XNU's sigwait() masks every signal outside
+   its wait set, so an async hold signal never delivers while the thread is parked
+   there and every process exit waited the full JOLT_EXE_ACK_MS. Including the hold
+   signal in the wait set wakes sigwait immediately and parks the thread in C while
+   still deactivated (returning to Scheme would block in Sactivate_thread on
+   S_fire_collector). */
+static int jolt_exe_sigwait(const sigset_t *set, int *sig) {
+  sigset_t w = *set, hold, old;
+  sigemptyset(&hold);
+  sigaddset(&hold, JOLT_EXE_HOLD_SIGNAL);
+  sigaddset(&w, JOLT_EXE_HOLD_SIGNAL);
+  pthread_sigmask(SIG_BLOCK, &hold, &old);
+  for (;;) {
+    int r;
+    *sig = 0;
+    r = sigwait(&w, sig);
+    if (__atomic_load_n(&jolt_exe_holding, __ATOMIC_ACQUIRE)) {
+      jolt_exe_hold(JOLT_EXE_HOLD_SIGNAL);
+      continue;
+    }
+    if (r == 0 && (*sig == 0 || *sig == JOLT_EXE_HOLD_SIGNAL))
+      continue;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return r;
+  }
+}
+
 /* -1 for a thread that is running, or else a number that has changed once it has
    run again: how often it has gone to sleep on Linux, the CPU time it has used on
    macOS. 0 for one that can't be asked about. */
@@ -481,6 +509,7 @@ static void jolt_exe_init(void) {
     Sforeign_symbol("jolt_exe_thread", (void *)jolt_exe_thread);
   }
   Sforeign_symbol("jolt_exe_end", (void *)jolt_exe_end);
+  Sforeign_symbol("jolt_exe_sigwait", (void *)jolt_exe_sigwait);
   Sforeign_symbol("jolt_exe_set_kernel_entries",
                   (void *)jolt_exe_set_kernel_entries);
   jolt_exe_fire_collector = S_fire_collector;

@@ -361,14 +361,16 @@
 ;; raised above LV (normal exit of a masked binding try/finally), dropping the
 ;; mask only after the pop completes (or before throwing on an empty stack).
 (define (jolt-pop-thread-bindings/masked! lv)
-  (let ((s (dyn-binding-stack)))
-    (cond ((or (null? s) (eq? (dyn-frame-owner (car s)) 'conveyed))
-           (when (fx>? (jolt-locks-held) lv) (jolt-locks-exit!))
-           (throw-jvm (quote IllegalStateException) "Pop without matching push"))
-          (else
-           (dyn-binding-stack (cdr s))
-           (when (fx>? (jolt-locks-held) lv) (jolt-locks-exit!))
-           jolt-nil))))
+  (let ((raised? (fx>? (jolt-locks-held) lv)))
+    (unless raised? (jolt-locks-enter!))
+    (let ((s (dyn-binding-stack)))
+      (cond ((or (null? s) (eq? (dyn-frame-owner (car s)) 'conveyed))
+             (jolt-locks-exit!)
+             (throw-jvm (quote IllegalStateException) "Pop without matching push"))
+            (else
+             (dyn-binding-stack (cdr s))
+             (jolt-locks-exit!)
+             jolt-nil)))))
 
 ;; RT.load parity for BUILT binaries. An AOT'd namespace's top-level forms
 ;; replay at boot outside the loader, so a vendored library's top-level
