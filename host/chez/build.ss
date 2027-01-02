@@ -2709,12 +2709,13 @@
 
 ;; Does NS (whose source file is FILE) consist solely of pure definitions so it
 ;; can safely defer loading until one of its vars or the namespace itself is
-;; touched? Delegates to loader.ss's shared allowlist classifier (allowing
-;; defrecord/deftype because bld-emit-lazy-providers! emits class providers for
-;; lazy types).
+;; touched? Delegates to loader.ss's shared allowlist classifier over raw source
+;; (read with #= read-eval disabled and tagged forms unexpanded, allowing
+;; defrecord/deftype/defprotocol because bld-emit-lazy-providers! emits class
+;; providers for lazy types and protocol interfaces).
 (define (bld-ns-lazy-eligible? ns file)
   (guard (e (#t #f))
-    (jolt-lazy-pure-forms? (bld-scan-forms ns file) #t)))
+    (jolt-source-lazy-pure? (ldr-read-source file) #t)))
 
 ;; Static :require/:use closure ONLY (no :include, no class providers), starting
 ;; from NAMES. Uses bld-ns-required already populated by bld-require-closure.
@@ -2778,70 +2779,79 @@
                       (cons d acc)
                       acc)))))))
 
-;; Emit (register-class-provider! ...) for every non-core class provider whose
-;; install namespace is in LAZY-SET (plus any defrecord/deftype classes defined
-;; by a lazy namespace), so first class/ctor/member reference autoloads its lazy
-;; unit identically to `jolt run`.
+;; Emit one deterministic (register-class-provider! ...) per lazy namespace
+;; covering every non-core class provider, member claim, defrecord/deftype class
+;; (both unmunged tag and munged JVM FQN), and defprotocol interface defined in
+;; LAZY-SET, so first class/ctor/member/interface reference autoloads its lazy
+;; unit identically to `jolt run` while keeping app-post.ss byte-reproducible.
 (define (bld-emit-lazy-providers! out lazy-set)
-  (let ((emitted (make-hashtable string-hash string=?)))
+  (let ((by-ns (make-hashtable string-hash string=?))
+        (coords (make-hashtable string-hash string=?)))
+    (define (add-claim! ns entry)
+      (let ((cur (hashtable-ref by-ns ns '())))
+        (unless (member entry cur)
+          (hashtable-set! by-ns ns (cons entry cur)))))
+    (define (munge-ns ns)
+      (list->string (map (lambda (c) (if (char=? c #\-) #\_ c)) (string->list ns))))
     (for-each
       (lambda (p)
         (let ((ins (vector-ref p 0))
               (coord (vector-ref p 1))
               (classes (vector-ref p 2)))
           (when (and (not (lib-core-provider? p))
-                     (hashtable-ref lazy-set ins #f)
-                     (not (hashtable-ref emitted ins #f)))
-            (hashtable-set! emitted ins #t)
+                     (hashtable-ref lazy-set ins #f))
+            (when (and coord (not (hashtable-ref coords ins #f)))
+              (hashtable-set! coords ins coord))
+            (for-each (lambda (c) (add-claim! ins c)) classes))))
+      lib-class-providers)
+    ;; Member claims on runtime classes (e.g. java.util.TimeZone#getDisplayName)
+    (let-values (((ks vs) (jolt-with-mutex lib-claims-mu (hashtable-entries lib-member-claims-tbl))))
+      (vector-for-each
+        (lambda (k p)
+          (let ((ins (vector-ref p 0)))
+            (when (and (not (lib-core-provider? p))
+                       (hashtable-ref lazy-set ins #f))
+              (add-claim! ins k))))
+        ks vs))
+    ;; defrecord/deftype classes defined in lazy namespaces: register both the
+    ;; unmunged tag (used by (Box. ...) and (Box/getBasis)) and the munged JVM
+    ;; FQN (used by Class/forName).
+    (let-values (((ks vs) (jolt-with-mutex rec-tbl-mu (hashtable-entries chez-record-shapes-tbl))))
+      (vector-for-each
+        (lambda (k _v)
+          (let ((idx (bld-find-substring k "/->" 0)))
+            (when idx
+              (let ((ns (substring k 0 idx))
+                    (nm (substring k (+ idx 3) (string-length k))))
+                (when (hashtable-ref lazy-set ns #f)
+                  (add-claim! ns (string-append ns "." nm))
+                  (add-claim! ns (string-append (munge-ns ns) "." nm)))))))
+        ks vs))
+    ;; defprotocol interfaces defined in lazy namespaces: register each so
+    ;; Class/forName or interface lookup loads its lazy unit.
+    (let-values (((ifaces keys) (jolt-with-mutex rec-tbl-mu (hashtable-entries proto-iface-keys))))
+      (vector-for-each
+        (lambda (iface key)
+          (let ((idx (bld-find-substring key "/" 0)))
+            (when idx
+              (let ((ns (substring key 0 idx))
+                    (nm (substring key (+ idx 1) (string-length key))))
+                (when (hashtable-ref lazy-set ns #f)
+                  (add-claim! ns iface)
+                  (add-claim! ns (string-append ns "." nm)))))))
+        ifaces keys))
+    (let ((sorted-nses (list-sort string<? (vector->list (hashtable-keys by-ns)))))
+      (for-each
+        (lambda (ins)
+          (let ((coord (hashtable-ref coords ins #f))
+                (entries (list-sort string<? (hashtable-ref by-ns ins '()))))
             (put-string out (string-append
                               "(register-class-provider! " (ei-str-lit ins) " "
                               (if coord (ei-str-lit coord) "#f") " '("))
-            (for-each (lambda (c) (put-string out (ei-str-lit c)) (put-string out " "))
-                      classes)
-            (put-string out "))\n"))))
-      lib-class-providers)
-    ;; Member claims on runtime classes (e.g. java.util.TimeZone#getDisplayName)
-    (let ((by-ns (make-hashtable string-hash string=?)))
-      (let-values (((ks vs) (jolt-with-mutex lib-claims-mu (hashtable-entries lib-member-claims-tbl))))
-        (vector-for-each
-          (lambda (k p)
-            (let ((ins (vector-ref p 0)))
-              (when (and (not (lib-core-provider? p))
-                         (hashtable-ref lazy-set ins #f))
-                (hashtable-set! by-ns ins (cons k (hashtable-ref by-ns ins '()))))))
-          ks vs))
-      (let-values (((nses ms) (hashtable-entries by-ns)))
-        (vector-for-each
-          (lambda (ins members)
-            (put-string out (string-append
-                              "(register-class-provider! " (ei-str-lit ins) " #f '("))
-            (for-each (lambda (m) (put-string out (ei-str-lit m)) (put-string out " "))
-                      members)
-            (put-string out "))\n"))
-          nses ms)))
-    ;; defrecord/deftype classes defined in lazy namespaces: register each so
-    ;; Java-style construction (my_ns.Rec.) or Class/forName loads its lazy unit.
-    (let ((by-ns (make-hashtable string-hash string=?)))
-      (let-values (((ks vs) (jolt-with-mutex rec-tbl-mu (hashtable-entries chez-record-shapes-tbl))))
-        (vector-for-each
-          (lambda (k _v)
-            (let ((idx (bld-find-substring k "/->" 0)))
-              (when idx
-                (let ((ns (substring k 0 idx))
-                      (nm (substring k (+ idx 3) (string-length k))))
-                  (when (hashtable-ref lazy-set ns #f)
-                    (let* ((mns (list->string (map (lambda (c) (if (char=? c #\-) #\_ c)) (string->list ns))))
-                           (fqn (string-append mns "." nm)))
-                      (hashtable-set! by-ns ns (cons fqn (hashtable-ref by-ns ns '())))))))))
-          ks vs))
-      (let-values (((nses cs) (hashtable-entries by-ns)))
-        (vector-for-each
-          (lambda (ns classes)
-            (put-string out (string-append
-                              "(register-class-provider! " (ei-str-lit ns) " #f '("))
-            (for-each (lambda (c) (put-string out (ei-str-lit c)) (put-string out " ")) classes)
-            (put-string out "))\n"))
-          nses cs)))))
+            (for-each (lambda (e) (put-string out (ei-str-lit e)) (put-string out " "))
+                      entries)
+            (put-string out "))\n")))
+        sorted-nses))))
 
 ;; Pack EMBEDS ((name . bytes) ...) and LAZY-UNITS ((ns src so deps) ...) into
 ;; BLOB-PATH, each entry compressed with bytevector-compress. The blob is

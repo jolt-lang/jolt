@@ -2280,6 +2280,7 @@
 ;; the method's name (lib-member-install-nss), as for a library's member claim.
 (define core-provider-methods
   '(("toInstant" . "jolt.time.instant") ("toLocalDate" . "jolt.time.local")
+    ("toLocalDateTime" . "jolt.time.local")
     ("toChronoUnit" . "jolt.time.enums")
     ("startInstant" . "jolt.time.instant") ("totalCpuDuration" . "jolt.time.amount")))
 

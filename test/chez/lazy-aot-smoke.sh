@@ -98,6 +98,86 @@ cat > "$tmp/src/laot/impure_iface.clj" <<'CLJ'
   (hello [this]))
 CLJ
 
+cat > "$tmp/src/laot/impure_log.clj" <<'CLJ'
+(ns laot.impure-log)
+
+(def events (atom []))
+CLJ
+
+cat > "$tmp/src/laot/impure_sort.clj" <<'CLJ'
+(ns laot.impure-sort
+  (:require [laot.impure-log :as log]))
+
+(def sorted (sort (fn [a b] (swap! log/events conj :sort) (compare a b)) [2 1]))
+CLJ
+
+cat > "$tmp/src/laot/impure_validator.clj" <<'CLJ'
+(ns laot.impure-validator
+  (:require [laot.impure-log :as log]))
+
+(def guarded (atom 0 :validator (fn [_] (swap! log/events conj :validator) true)))
+CLJ
+
+cat > "$tmp/src/laot/impure_let_shadow.clj" <<'CLJ'
+(ns laot.impure-let-shadow
+  (:require [laot.impure-log :as log]))
+
+(def v (let [str (fn [x] (swap! log/events conj :let-shadow) x)] (str 1)))
+CLJ
+
+cat > "$tmp/src/laot/impure_let_or.clj" <<'CLJ'
+(ns laot.impure-let-or
+  (:require [laot.impure-log :as log]))
+
+(def v (let [{:keys [a] :or {a (swap! log/events conj :let-or)}} {}] a))
+CLJ
+
+cat > "$tmp/src/laot/impure_same_shadow.clj" <<'CLJ'
+(ns laot.impure-same-shadow
+  (:refer-clojure :exclude [+])
+  (:require [laot.impure-log :as log]))
+
+(defn + [a b] (swap! log/events conj :same-shadow) (clojure.core/+ a b))
+(def v (+ 1 2))
+CLJ
+
+cat > "$tmp/src/laot/impure_refer_src.clj" <<'CLJ'
+(ns laot.impure-refer-src
+  (:refer-clojure :exclude [str])
+  (:require [laot.impure-log :as log]))
+
+(defn str [x] (swap! log/events conj :refer-shadow) x)
+CLJ
+
+cat > "$tmp/src/laot/impure_refer.clj" <<'CLJ'
+(ns laot.impure-refer
+  (:refer-clojure :exclude [str])
+  (:require [laot.impure-refer-src :refer [str]]))
+
+(def v (str 1))
+CLJ
+
+cat > "$tmp/src/laot/impure_trailing_attr.clj" <<'CLJ'
+(ns laot.impure-trailing-attr
+  (:require [laot.impure-log :as log]))
+
+(defn f ([x] x) {:side (swap! log/events conj :trailing-attr)})
+CLJ
+
+cat > "$tmp/src/laot/impure_ns_attr.clj" <<'CLJ'
+(ns laot.impure-ns-attr
+  {:side (System/setProperty "jolt.laot.ns.attr" "yes")})
+
+(def x 1)
+CLJ
+
+cat > "$tmp/src/laot/impure_proto.clj" <<'CLJ'
+(ns laot.impure-proto)
+
+(defprotocol ILaotProto
+  (ping [this]))
+CLJ
+
 cat > "$tmp/src/laot/entry.clj" <<'CLJ'
 (ns laot.entry
   (:require [laot.pure :as pure]
@@ -107,7 +187,17 @@ cat > "$tmp/src/laot/entry.clj" <<'CLJ'
             [laot.impure-prop]
             [laot.impure-iife :as iife]
             [laot.impure-rc]
-            [laot.impure-iface]))
+            [laot.impure-iface]
+            [laot.impure-log :as log]
+            [laot.impure-sort]
+            [laot.impure-validator]
+            [laot.impure-let-shadow]
+            [laot.impure-let-or]
+            [laot.impure-same-shadow]
+            [laot.impure-refer]
+            [laot.impure-trailing-attr]
+            [laot.impure-ns-attr]
+            [laot.impure-proto]))
 
 (defn -main [& args]
   (case (first args)
@@ -115,7 +205,10 @@ cat > "$tmp/src/laot/entry.clj" <<'CLJ'
     "--effect"   (println (pr-str [(d/action :ping)
                                    (d/action :rc)
                                    (System/getProperty "jolt.laot.impure.prop")
-                                   @iife/iife-flag]))
+                                   @iife/iife-flag
+                                   (vec (sort (set @log/events)))
+                                   (System/getProperty "jolt.laot.ns.attr")
+                                   (.getName (Class/forName "laot.impure_proto.ILaotProto"))]))
     "--macro"    (println (m/double-it 21))
     "--call"     (println (pure/compute 4))
     "--identity" (println (pr-str [(identical? #'laot.pure/compute (resolve 'laot.pure/compute))
@@ -151,6 +244,15 @@ prop_ct="$(find "$cache" -name 'laot.impure-prop*.ct' | head -1)"
 iife_ct="$(find "$cache" -name 'laot.impure-iife*.ct' | head -1)"
 rc_ct="$(find "$cache" -name 'laot.impure-rc*.ct' | head -1)"
 iface_ct="$(find "$cache" -name 'laot.impure-iface*.ct' | head -1)"
+sort_ct="$(find "$cache" -name 'laot.impure-sort*.ct' | head -1)"
+val_ct="$(find "$cache" -name 'laot.impure-validator*.ct' | head -1)"
+lsh_ct="$(find "$cache" -name 'laot.impure-let-shadow*.ct' | head -1)"
+lor_ct="$(find "$cache" -name 'laot.impure-let-or*.ct' | head -1)"
+ssh_ct="$(find "$cache" -name 'laot.impure-same-shadow*.ct' | head -1)"
+ref_ct="$(find "$cache" -name 'laot.impure-refer-*.ct' -o -name 'laot.impure-refer.*.ct' | grep -v 'refer-src' | head -1)"
+tat_ct="$(find "$cache" -name 'laot.impure-trailing-attr*.ct' | head -1)"
+nat_ct="$(find "$cache" -name 'laot.impure-ns-attr*.ct' | head -1)"
+pro_ct="$(find "$cache" -name 'laot.impure-proto*.ct' | head -1)"
 check ".ct marks pure ns lazy" "1" "$(grep -c '^lazy$' "$pure_ct" || true)"
 check ".ct does NOT mark effect ns lazy" "0" "$(grep -c '^lazy$' "$effect_ct" || true)"
 check ".ct marks macro-only ns lazy (skipped by cached consumers)" "1" "$(grep -c '^lazy$' "$macros_ct" || true)"
@@ -158,6 +260,15 @@ check ".ct does NOT mark System/setProperty def ns lazy" "0" "$(grep -c '^lazy$'
 check ".ct does NOT mark IIFE ns lazy" "0" "$(grep -c '^lazy$' "$iife_ct" || true)"
 check ".ct does NOT mark #?(:jolt defmethod) ns lazy" "0" "$(grep -c '^lazy$' "$rc_ct" || true)"
 check ".ct does NOT mark definterface ns lazy" "0" "$(grep -c '^lazy$' "$iface_ct" || true)"
+check ".ct does NOT mark 2-arg sort comparator ns lazy" "0" "$(grep -c '^lazy$' "$sort_ct" || true)"
+check ".ct does NOT mark atom :validator ns lazy" "0" "$(grep -c '^lazy$' "$val_ct" || true)"
+check ".ct does NOT mark let-shadowed core op ns lazy" "0" "$(grep -c '^lazy$' "$lsh_ct" || true)"
+check ".ct does NOT mark let :or default ns lazy" "0" "$(grep -c '^lazy$' "$lor_ct" || true)"
+check ".ct does NOT mark same-file shadowed core op ns lazy" "0" "$(grep -c '^lazy$' "$ssh_ct" || true)"
+check ".ct does NOT mark :refer shadowed core op ns lazy" "0" "$(grep -c '^lazy$' "$ref_ct" || true)"
+check ".ct does NOT mark multi-arity trailing attr-map ns lazy" "0" "$(grep -c '^lazy$' "$tat_ct" || true)"
+check ".ct does NOT mark ns attr-map ns lazy" "0" "$(grep -c '^lazy$' "$nat_ct" || true)"
+check ".ct does NOT mark defprotocol ns lazy in jolt run" "0" "$(grep -c '^lazy$' "$pro_ct" || true)"
 
 # 3. Warm run (lazy by default): --version defers laot.pure and never loads it
 ver_out="$(run_jolt run -m laot.entry -- --version)"
@@ -173,8 +284,36 @@ check "JOLT_LAZY_NS=0 hits laot.pure eagerly" "1" "$(printf '%s\n' "$eager_dbg" 
 flag_eager_dbg="$(cd "$tmp" && JOLT_NO_USER_DEPS=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache" JOLT_DEBUG=1 "$root/$jolt" --no-lazy-ns run -m laot.entry -- --version 2>&1 >/dev/null)"
 check "--no-lazy-ns does not defer laot.pure" "0" "$(printf '%s\n' "$flag_eager_dbg" | grep -c 'defer-lazy laot.pure' || true)"
 
-# 4. Side-effecting defmethod / System/setProperty / IIFE / #? nses execute eagerly
-check "default keeps impure namespaces eager" '[:pong :rc-pong "yes" true]' "$(run_jolt run -m laot.entry -- --effect)"
+# 4. Side-effecting defmethod / System/setProperty / IIFE / #? / shadowed / defprotocol nses execute eagerly
+check "default keeps impure namespaces eager" '[:pong :rc-pong "yes" true [:let-or :let-shadow :refer-shadow :same-shadow :sort :trailing-attr :validator] "yes" "laot.impure_proto.ILaotProto"]' "$(run_jolt run -m laot.entry -- --effect)"
+
+# 4b. Direct purity-classifier unit checks (read-eval, custom tags, ns clauses, FFI heads, positive cases)
+cls_out="$(JOLT_NO_USER_DEPS=1 "$root/$jolt" -e '
+  (require (quote jolt.scheme))
+  (println (jolt.scheme/eval-string "
+    (let ((cases
+            (list
+              (cons \"read-eval\"         (cons #f \"(ns a) (def x #=(+ 1 2))\"))
+              (cons \"custom-tag\"        (cons #f \"(ns a) (def x #my/effect [1 2])\"))
+              (cons \"top-in-ns\"         (cons #f \"(ns a) (in-ns (quote b)) (def x 1)\"))
+              (cons \"two-ns\"            (cons #f \"(ns a) (ns b) (def x 1)\"))
+              (cons \"ns-use\"            (cons #f \"(ns a (:use [clojure.set])) (def x 1)\"))
+              (cons \"ns-refer-all\"      (cons #f \"(ns a (:require [clojure.set :refer :all])) (def x 1)\"))
+              (cons \"ns-gen-class\"      (cons #f \"(ns a (:gen-class)) (def x 1)\"))
+              (cons \"ns-only-exclude\"   (cons #f \"(ns a (:refer-clojure :only [def])) (def x (+ 1 2))\"))
+              (cons \"defcfn\"            (cons #f \"(ns a) (defcfn f [] 1)\"))
+              (cons \"defnative\"         (cons #f \"(ns a) (defnative f [] 1)\"))
+              (cons \"defextern\"         (cons #f \"(ns a) (defextern f [] 1)\"))
+              (cons \"top-require\"       (cons #f \"(ns a) (require (quote clojure.set))\"))
+              (cons \"top-import\"        (cons #f \"(ns a) (import (quote java.lang.String))\"))
+              (cons \"pure-let\"          (cons #t \"(ns a) (def x (let [{:keys [k] :or {k 1}} {:k 2}] (+ k 3)))\"))
+              (cons \"pure-sort-1\"       (cons #t \"(ns a) (def x (sort [3 1 2]))\"))
+              (cons \"pure-atom-1\"       (cons #t \"(ns a) (def x (atom 0))\"))
+              (cons \"pure-tags\"         (cons #t \"(ns a) (def x [1.5M #\\\"re\\\" #inst \\\"2020-01-01T00:00:00Z\\\" #uuid \\\"f81d4fae-7dec-11d0-a765-00a0c91e6bf6\\\"])\"))
+              (cons \"pure-multi-attr\"   (cons #t \"(ns a) (defn f ([x] x) {:doc \\\"ok\\\"})\")))))
+      (let ((bad (filter (lambda (c) (not (eq? (aot-source-lazy-safe? (cddr c)) (cadr c)))) cases)))
+        (if (null? bad) \"ok\" (apply string-append (map (lambda (c) (string-append (car c) \" \")) bad)))))"))')"
+check "purity classifier rejects all impure forms and accepts pure forms" "ok" "$cls_out"
 
 # 5. Calling deferred pure ns forces it and preserves var identity, binding, meta/watch, concurrency
 check "default forces laot.pure on call" "42" "$(run_jolt run -m laot.entry -- --call)"

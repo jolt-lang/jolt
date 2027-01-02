@@ -3027,6 +3027,8 @@
 ;; anything else here is a runtime that does not match the build — say so
 ;; rather than let the site fail on its first call with a bare Chez error.
 (define (jolt-seed-root cell)
+  (when (eq? (var-cell-dyn-bound? cell) 'lazy)
+    (jolt-force-lazy-cell! cell))
   (let ((r (var-cell-root cell)))
     (if (procedure? r)
         r
@@ -3769,7 +3771,12 @@
                 (var-redefined? (var-cell-ns c) (var-cell-name c))
                 (not (jolt-var-unbound? (var-cell-root c))))
         (jolt-resolve-epoch-bump!)))))
-(define (macro-var? cell) (and cell (var-cell-macro? cell) #t))
+(define (macro-var? cell)
+  (and cell
+       (begin
+         (when (eq? (var-cell-dyn-bound? cell) 'lazy)
+           (jolt-force-lazy-cell! cell))
+         (and (var-cell-macro? cell) #t))))
 ;; declare / (def name) with no init: reserve the cell ONLY if absent. An
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber
 ;; a prior binding (do (def x 7) (def x) x) => 7. Returns the cell either way.

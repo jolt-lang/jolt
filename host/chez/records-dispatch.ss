@@ -2829,7 +2829,11 @@
 (define (protocol-key-of sym)
   (or (and (symbol-t? sym)
            (or (let ((v (jolt-resolve sym)))
-                 (and (var-cell? v) (protocol-value-key (var-cell-root v))))
+                 (and (var-cell? v)
+                      (let ((r (var-cell-root v)))
+                        (or (protocol-value-key r)
+                            (let ((cn (class-value-name r)))
+                              (and cn (protocol-key-of-iface cn)))))))
                ;; mulog's ConsolePublisher implements
                ;; com.brunobonacci.mulog.publisher.PPublisher
                (and (not (symbol-t-ns sym))

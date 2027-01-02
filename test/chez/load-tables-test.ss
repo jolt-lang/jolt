@@ -377,5 +377,37 @@
   (ok "jolt-clear-lazy-ns-cells! clears 'lazy back to #f"
       (not (var-cell-dyn-bound? pre-undef))))
 
+;; macro-var? and jolt-seed-root force pending lazy cells
+(let ((forced-m 0)
+      (pending-m #t))
+  (add-lazy-ns-hooks!
+    (lambda (ns) (and pending-m (string=? ns "lt.lazymacro")))
+    (lambda (ns)
+      (when (and pending-m (string=? ns "lt.lazymacro"))
+        (set! pending-m #f)
+        (set! forced-m (+ forced-m 1))
+        (def-var! "lt.lazymacro" "m" (lambda (x) x))
+        (mark-macro! "lt.lazymacro" "m")
+        (jolt-clear-lazy-ns-cells! "lt.lazymacro")
+        #t)))
+  (let ((cm (jolt-var "lt.lazymacro" "m")))
+    (ok "macro-var?: forces lazy cell and sees macro flag"
+        (and (macro-var? cm) (= forced-m 1)))))
+
+(let ((forced-s 0)
+      (pending-s #t))
+  (add-lazy-ns-hooks!
+    (lambda (ns) (and pending-s (string=? ns "lt.lazyseed")))
+    (lambda (ns)
+      (when (and pending-s (string=? ns "lt.lazyseed"))
+        (set! pending-s #f)
+        (set! forced-s (+ forced-s 1))
+        (def-var! "lt.lazyseed" "f" (lambda (x) (+ x 1)))
+        (jolt-clear-lazy-ns-cells! "lt.lazyseed")
+        #t)))
+  (let ((cs (jolt-var "lt.lazyseed" "f")))
+    (ok "jolt-seed-root: forces lazy cell and returns bound procedure"
+        (and (= ((jolt-seed-root cs) 41) 42) (= forced-s 1)))))
+
 (printf "load-tables: ~a checks, ~a failures\n" total fails)
 (when (> fails 0) (exit 1))

@@ -133,6 +133,29 @@ out_npe="$(JOLT_NO_USER_DEPS=1 "$jolt" -e '
     (catch NullPointerException _ (println "npe")))')"
 check "LocalDate.atStartOfDay(nil) throws NullPointerException" "npe" "$out_npe"
 
+# 6c. LocalDate.atStartOfDay(zone) delegates through LocalDateTime.atZone,
+#     autoloading a provider that claims java.time.LocalDateTime#atZone
+mkdir -p "$tmp/fake-zoned/src/fake"
+cat > "$tmp/fake-zoned/deps.edn" <<'EDN'
+{:paths ["src"]
+ :jolt/provides {fake.zoned ["java.time.LocalDateTime#atZone"]}}
+EDN
+cat > "$tmp/fake-zoned/src/fake/zoned.clj" <<'CLJ'
+(ns fake.zoned)
+(__register-class-methods! :jolt.time/local-date-time
+  {"atZone" (fn [ldt z] (str ldt "[" z "]"))})
+CLJ
+cat > "$tmp/zoned-app.edn" <<EDN
+{:deps {local/fake-zoned {:local/root "$tmp/fake-zoned"}}}
+EDN
+out_asd="$(JOLT_NO_USER_DEPS=1 "$jolt" -Sdeps "$(cat "$tmp/zoned-app.edn")" -e '
+  (let [d (java.time.LocalDate/of 2026 3 15)
+        r (.atStartOfDay d "UTC")
+        loaded (set (map name (loaded-libs)))]
+    (println (pr-str [r (contains? loaded "fake.zoned")])))')"
+check "LocalDate.atStartOfDay(zone) autoloads LocalDateTime#atZone provider" \
+  '["2026-03-15T00:00[UTC]" true]' "$out_asd"
+
 # 7. Built binary: LocalDate + .plus works (autoloading lazy jolt.time.temporal),
 #    and a date-free binary calling .get does NOT pull jolt.time.*
 mkdir -p "$tmp/src/tapp"

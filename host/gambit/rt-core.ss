@@ -1071,7 +1071,12 @@
 ;; that held a value turns into a macro or back; Gambit has no recompile from
 ;; source to protect, so here it only writes the flag
 (define (var-cell-macro-flag! c on?) (var-cell-macro?-set! c (and on? #t)))
-(define (macro-var? cell) (and cell (var-cell-macro? cell) #t))
+(define (macro-var? cell)
+  (and cell
+       (begin
+         (when (eq? (var-cell-dyn-bound? cell) 'lazy)
+           (jolt-force-lazy-cell! cell))
+         (and (var-cell-macro? cell) #t))))
 ;; declare / (def name) with no init: reserve the cell ONLY if absent. An
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber
 ;; a prior binding (do (def x 7) (def x) x) => 7. Returns the cell either way.

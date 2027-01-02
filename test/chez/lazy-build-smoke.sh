@@ -94,13 +94,26 @@ cat > "$tmp/src/lazyapp/prov.clj" <<'CLJ'
   {"ping" (fn [] "pong-from-provider")})
 CLJ
 
+cat > "$tmp/src/lazyapp/my_rec.clj" <<'CLJ'
+(ns lazyapp.my-rec)
+
+(defprotocol HyphenProto
+  (hval [this]))
+
+(defrecord HyphenBox [v]
+  HyphenProto
+  (hval [_] (* v 3)))
+CLJ
+
 cat > "$tmp/src/lazyapp/core.clj" <<'CLJ'
 (ns lazyapp.core
   (:require [clojure.java.io :as io]
             [lazyapp.pure :as pure]
             [lazyapp.rec :as rec]
+            [lazyapp.my-rec :as hrec]
             [lazyapp.dispatch :as d]
-            [lazyapp.effect]))
+            [lazyapp.effect])
+  (:import [lazyapp.my_rec HyphenBox HyphenProto]))
 
 (defn -main [& args]
   (case (first args)
@@ -129,6 +142,17 @@ cat > "$tmp/src/lazyapp/core.clj" <<'CLJ'
     (let [b1 (lazyapp.rec.Box. 7)
           b2 (rec/->Box 3)]
       (println (pr-str [(rec/measure b1) (rec/measure b2) (:v b1)])))
+
+    "--hyphen-record"
+    (let [b1 (HyphenBox. 7)
+          b2 (lazyapp.my_rec.HyphenBox. 4)]
+      (println (pr-str [(hrec/hval b1) (hrec/hval b2) (vec (HyphenBox/getBasis))
+                        (.getName (Class/forName "lazyapp.my_rec.HyphenBox"))])))
+
+    "--lazy-proto"
+    (let [cn (.getName (Class/forName "lazyapp.my_rec.HyphenProto"))
+          r1 (reify HyphenProto (hval [_] 55))]
+      (println (pr-str [cn (instance? HyphenProto r1) (satisfies? hrec/HyphenProto r1) (hrec/hval r1)])))
 
     "--include"
     (let [f (requiring-resolve 'lazyapp.inc/included-fn)]
@@ -170,6 +194,10 @@ check "Default: var identity, meta, bound?, binding, alter-var-root" \
   "$("$tmp/bin-lazy" --var-identity)"
 check "Default: ns-publics forces lazy ns" "true" "$("$tmp/bin-lazy" --ns-publics)"
 check "Default: defrecord ctor + protocol dispatch" "[42 18 7]" "$("$tmp/bin-lazy" --record)"
+check "Default: hyphenated ns defrecord ctor/getBasis/Class/forName autoloads lazy unit" \
+  '[21 12 [v] "lazyapp.my_rec.HyphenBox"]' "$("$tmp/bin-lazy" --hyphen-record)"
+check "Default: lazy defprotocol Class/forName + imported-iface reify works" \
+  '["lazyapp.my_rec.HyphenProto" true true 55]' "$("$tmp/bin-lazy" --lazy-proto)"
 check "Default: --include loads lazy :include unit" "inc:42" "$("$tmp/bin-lazy" --include)"
 t1_inc_loads="$(JOLT_DEBUG_LAZY_UNITS=1 "$tmp/bin-lazy" --include 2>&1 >/dev/null | grep -c 'loading lazy unit ns:lazyapp.inc' || true)"
 check "Default: --include triggers lazy unit load" "1" "$t1_inc_loads"
