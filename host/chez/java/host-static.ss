@@ -285,6 +285,7 @@
     ("NumberFormat" "getInstance" 0 1)
     ("NumberFormat" "getIntegerInstance" 0 1)
     ("NumberFormat" "getNumberInstance" 0 1)
+    ("NumberFormat" "getPercentInstance" 0 1)
     ("Numbers" "equiv" 2)
     ("Objects" "hash" varargs)
     ("Optional" "empty" 0)
@@ -658,6 +659,20 @@
     ("pushback-reader" "read" 0 1 3)
     ("pushback-reader" "unread" 1 3)
     ("random" "nextInt" 0 1 2)
+    ("random" "nextLong" 0 1 2)
+    ("random" "nextDouble" 0 1 2)
+    ("random" "nextFloat" 0 1 2)
+    ("random" "nextGaussian" 0 2)
+    ("random" "ints" 0 1 2 3)
+    ("random" "longs" 0 1 2 3)
+    ("random" "doubles" 0 1 2 3)
+    ("lbd" "offer" 1 3)
+    ("lbd" "offerFirst" 1 3)
+    ("lbd" "offerLast" 1 3)
+    ("lbd" "poll" 0 2)
+    ("lbd" "pollFirst" 0 2)
+    ("lbd" "pollLast" 0 2)
+    ("lbd" "toArray" 0 1)
     ("random-access-file" "read" 0 1 3)
     ("random-access-file" "readFully" 1 3)
     ("random-access-file" "write" 1 3)
@@ -2262,6 +2277,7 @@
 ;; the method's name (lib-member-install-nss), as for a library's member claim.
 (define core-provider-methods
   '(("toInstant" . "jolt.time.base") ("toLocalDate" . "jolt.time.base")
+    ("toLocalTime" . "jolt.time.base")
     ("toChronoUnit" . "jolt.time.base")
     ("startInstant" . "jolt.time.base") ("totalCpuDuration" . "jolt.time.base")))
 
@@ -2517,6 +2533,12 @@
                 (let-values (((cls mem) (member-claim-split m)))
                   (map (lambda (c) (string-append c "#" mem)) (class-spellings (list cls)))))
               members)))
+;; Static methods that core providers add to runtime classes (Date/from and
+;; Timestamp/from live in jolt.time.base): seed them into lib-member-claims-tbl
+;; so cold calls autoload jolt.time.base and jolt build includes it.
+(let ((time-provider (car core-class-providers)))
+  (for-each (lambda (k) (hashtable-set! lib-member-claims-tbl k time-provider))
+            (member-claim-spellings '("java.util.Date#from" "java.sql.Timestamp#from"))))
 (define (lib-member-provider tags member)
   (and (fx>? (hashtable-size lib-member-claims-tbl) 0)
        (jolt-with-mutex lib-claims-mu

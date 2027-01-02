@@ -594,3 +594,14 @@
                   (cons "protocol-dispatch3" protocol-dispatch3)
                   (cons "protocol-dispatch4" protocol-dispatch4)
                   (cons "protocol-dispatch5" protocol-dispatch5)))
+
+;; Match JVM Clojure: default-data-readers holds the Vars from clojure.instant
+;; and clojure.uuid once the prelude has loaded them.
+(let ((inst-v (var-cell-lookup "clojure.instant" "read-instant-date"))
+      (uuid-v (var-cell-lookup "clojure.uuid" "default-uuid-reader")))
+  (when (and inst-v uuid-v
+             (not (jolt-var-unbound? (var-cell-root inst-v)))
+             (not (jolt-var-unbound? (var-cell-root uuid-v))))
+    (def-var! "clojure.core" "default-data-readers"
+      (jolt-hash-map (jolt-symbol #f "inst") inst-v
+                     (jolt-symbol #f "uuid") uuid-v))))

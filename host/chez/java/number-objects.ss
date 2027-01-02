@@ -20,6 +20,14 @@
 
 ;; ---- an atomic --------------------------------------------------------------------
 (define (atomic-number-value x) (unbox (atomic-box x)))
+(define (double-atomic-number? x)
+  (and (jhost? x)
+       (or (string=? (jhost-tag x) "double-adder")
+           (string=? (jhost-tag x) "double-accumulator"))))
+(define (double-atomic-number-value x)
+  (if (string=? (jhost-tag x) "double-adder")
+      (double-adder-sum x)
+      (double-accumulator-get x)))
 
 ;; ---- a proxy ----------------------------------------------------------------------
 ;; It is called for its value, so a method the proxy's body has is the one that
@@ -41,7 +49,7 @@
 (define (number-proxy-double x) (number-proxy-call x "doubleValue" jolt-double))
 
 ;; ---- both ---------------------------------------------------------------------------
-(define (number-object? x) (and (record? x) (or (atomic-number? x) (number-proxy? x))))
+(define (number-object? x) (and (record? x) (or (atomic-number? x) (double-atomic-number? x) (number-proxy? x))))
 ;; A proxy of BigInteger or BigDecimal has the value it was built with, which the
 ;; operations that ask instanceof use in place of longValue: any beside a ratio or a
 ;; BigDecimal, and a BigInteger's beside an integer past a long.
@@ -63,14 +71,20 @@
 ;; ...and either of them; X itself when it is no such object
 (define (number-object-operand x other)
   (cond ((atomic-number? x) (atomic-number-value x))
+        ((double-atomic-number? x) (double-atomic-number-value x))
         ((number-proxy? x) (number-proxy-operand x other))
         (else x)))
 
-(register-num-kind! (record-type-descriptor jhost) atomic-number? (lambda (x other) (atomic-number-value x)))
+(define (jhost-number? x) (or (atomic-number? x) (double-atomic-number? x)))
+(define (jhost-number-value x)
+  (if (atomic-number? x) (atomic-number-value x) (double-atomic-number-value x)))
+(register-num-kind! (record-type-descriptor jhost) jhost-number? (lambda (x other) (jhost-number-value x)))
 (register-num-kind! (record-type-descriptor jreify) number-proxy? number-proxy-operand)
 
 (register-num-arm! 'num-unbox
-  (lambda (prev) (lambda (x) (if (atomic-number? x) (atomic-number-value x) (prev x)))))
+  (lambda (prev) (lambda (x) (cond ((atomic-number? x) (atomic-number-value x))
+                                   ((double-atomic-number? x) (double-atomic-number-value x))
+                                   (else (prev x))))))
 ;; RT.longCast takes a BigInteger's own value and any other Number's double, so past 2^53
 ;; the JVM's (long an-atomic) rounds; the exact value is answered here, as
 ;; (unchecked-long an-atomic) answers there.
@@ -79,12 +93,14 @@
     (lambda (x)
       (cond ((jbigdec? x) (prev x))     ; the usual one here: spare it the two questions
             ((atomic-number? x) (atomic-number-value x))
+            ((double-atomic-number? x) (double-value->integer (double-atomic-number-value x)))
             ((number-proxy-big-integer? x) (jolt-long-cast (reify-delegate x)))
             (else (prev x))))))
 (register-num-arm! 'cast-truncate-slow
   (lambda (prev)
     (lambda (x)
       (cond ((atomic-number? x) (atomic-number-value x))
+            ((double-atomic-number? x) (double-value->integer (double-atomic-number-value x)))
             ;; (bigint x) and the casts ask instanceof BigInteger, BigDecimal first
             ((number-proxy-big-integer? x) (reify-delegate x))
             ((number-proxy-big-decimal? x) (prev (reify-delegate x)))
@@ -94,12 +110,14 @@
   (lambda (prev)
     (lambda (x)
       (cond ((atomic-number? x) (exact->inexact (atomic-number-value x)))
+            ((double-atomic-number? x) (double-atomic-number-value x))
             ((number-proxy? x) (number-proxy-double x))
             (else (prev x))))))
 (register-num-arm! 'float-slow
   (lambda (prev)
     (lambda (x)
       (cond ((atomic-number? x) (jolt-unchecked-float->flonum (atomic-number-value x)))
+            ((double-atomic-number? x) (jolt-unchecked-float->flonum (double-atomic-number-value x)))
             ((number-proxy? x) (number-proxy-call x "floatValue" jolt-unchecked-float->flonum))
             (else (prev x))))))
 (register-num-arm! 'integral-value-slow

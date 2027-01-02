@@ -1200,7 +1200,8 @@
               '("exists" "isDirectory" "isFile" "isHidden" "canRead" "canWrite"
                 "canExecute" "mkdir" "mkdirs" "delete" "renameTo" "setReadable"
                 "setWritable" "setExecutable" "setReadOnly" "setLastModified"))
-    (for-each (lambda (m) (hashtable-set! t m 0)) '("length" "lastModified"))
+    (for-each (lambda (m) (hashtable-set! t m 0))
+              '("length" "lastModified" "getTotalSpace" "getFreeSpace" "getUsableSpace"))
     (for-each (lambda (m) (hashtable-set! t m jolt-nil)) '("list" "listFiles"))
     t))
 
@@ -2646,6 +2647,9 @@
       ((string=? name "hashCode")       (list (jfile-hashcode f)))
       (else (jfile-resolved-method f p name args)))))
 
+(define jfile-space-hook #f)
+(define (set-jfile-space-hook! f) (set! jfile-space-hook f))
+
 (define (jfile-resolved-method f p name args)
   (let ((fp (project-relative p)))
     (cond
@@ -2664,6 +2668,9 @@
        (jfile-filtered-listing f p fp name args))
       ((string=? name "length")         (list (->num (file-byte-size fp))))
       ((string=? name "lastModified")   (list (->num (file-mtime-millis fp))))
+      ((string=? name "getTotalSpace")  (list (->num (if jfile-space-hook (jfile-space-hook fp 'total) 0))))
+      ((string=? name "getFreeSpace")   (list (->num (if jfile-space-hook (jfile-space-hook fp 'free) 0))))
+      ((string=? name "getUsableSpace") (list (->num (if jfile-space-hook (jfile-space-hook fp 'usable) 0))))
       ((string=? name "canRead")        (list (file-accessible? fp access-r-ok)))
       ((string=? name "canWrite")       (list (file-accessible? fp access-w-ok)))
       ((string=? name "canExecute")     (list (file-accessible? fp access-x-ok)))

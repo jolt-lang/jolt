@@ -1224,7 +1224,7 @@
 ;; line, as LineNumberingPushbackReader counts them.
 (define (ce-skip-ws s i end)
   (if (and (fx<? i end)
-           (let ((c (string-ref s i))) (or (char-whitespace? c) (char=? c #\,))))
+           (let ((c (string-ref s i))) (or (java-whitespace? c) (char=? c #\,))))
       (ce-skip-ws s (fx+ i 1) end)
       i))
 (define (ce-advance s from to line col)

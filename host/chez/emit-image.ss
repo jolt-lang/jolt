@@ -821,6 +821,8 @@
           (cons "clojure.template" "stdlib/clojure/template.clj")
           (cons "clojure.edn" "stdlib/clojure/edn.clj")
           (cons "clojure.set" "stdlib/clojure/set.clj")
+          (cons "clojure.instant" "stdlib/clojure/instant.clj")
+          (cons "clojure.uuid" "stdlib/clojure/uuid.clj")
           (cons "clojure.pprint" "stdlib/clojure/pprint.clj")
           (cons "clojure.repl" "stdlib/clojure/repl.clj")
           (cons "clojure.main" "stdlib/clojure/main.clj")

@@ -239,15 +239,7 @@
 ;; JDK 21's instance methods these classes do not answer. One that jolt gains moves
 ;; from here to api-dispatch-method-rows, unless a registry table lists it already.
 (def unanswered
-  {"java.io.File"
-   [["getFreeSpace" 0] ["getTotalSpace" 0] ["getUsableSpace" 0]]
-   "java.io.FileInputStream"
-   [["getFD" 0]]
-   "java.io.FileOutputStream"
-   [["getFD" 0]]
-   "java.io.PrintStream"
-   [["charset" 0]]
-   "java.lang.Boolean"
+  {"java.lang.Boolean"
    [["describeConstable" 0]]
    "java.lang.Byte"
    [["describeConstable" 0]]
@@ -264,7 +256,7 @@
    "java.lang.Short"
    [["describeConstable" 0]]
    "java.lang.String"
-   [["describeConstable" 0] ["resolveConstantDesc" 1] ["splitWithDelimiters" 2]]
+   [["describeConstable" 0] ["resolveConstantDesc" 1]]
    "java.net.URI"
    [["parseServerAuthority" 0]]
    "java.net.URL"
@@ -286,24 +278,15 @@
    "java.util.Date"
    [["clone" 0] ["setDate" 1] ["setHours" 1] ["setMinutes" 1] ["setMonth" 1]
     ["setSeconds" 1] ["setTime" 1] ["setYear" 1] ["toGMTString" 0] ["toLocaleString" 0]]
-   ;; the names are locale data, and the settings a calendar would have to keep
-   "java.util.GregorianCalendar"
-   [["getDisplayName" 3] ["getDisplayNames" 3] ["getGreatestMinimum" 1]
-    ["getGregorianChange" 0] ["getLeastMaximum" 1] ["isSet" 1] ["setFirstDayOfWeek" 1]
-    ["setGregorianChange" 1] ["setLenient" 1] ["setMinimalDaysInFirstWeek" 1]
-    ["toZonedDateTime" 0]]
    "java.util.Random"
-   [["doubles" 0 1 2 3] ["ints" 0 1 2 3] ["isDeprecated" 0] ["longs" 0 1 2 3]
-    ["nextDouble" 1 2] ["nextExponential" 0] ["nextFloat" 1 2] ["nextGaussian" 2]
-    ["nextLong" 1 2]]
+   [["isDeprecated" 0] ["nextExponential" 0]]
    "java.util.regex.Matcher"
    [["appendReplacement" 2] ["appendTail" 1] ["hasAnchoringBounds" 0] ["hasMatch" 0]
     ["hasTransparentBounds" 0] ["hitEnd" 0] ["namedGroups" 0] ["pattern" 0]
     ["requireEnd" 0] ["reset" 1] ["results" 0] ["toMatchResult" 0]
     ["useAnchoringBounds" 1] ["usePattern" 1] ["useTransparentBounds" 1]]
    "java.util.regex.Pattern"
-   [["asMatchPredicate" 0] ["asPredicate" 0] ["namedGroups" 0] ["splitAsStream" 1]
-    ["splitWithDelimiters" 2]]})
+   [["asMatchPredicate" 0] ["asPredicate" 0] ["namedGroups" 0] ["splitAsStream" 1]]})
 
 (def object-methods #{"getClass" "hashCode" "toString" "equals" "wait" "notify" "notifyAll"})
 

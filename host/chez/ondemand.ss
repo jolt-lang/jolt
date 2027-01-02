@@ -41,8 +41,6 @@
 ;; name to another var, or make a second copy of a collection constant.
 ;;
 ;; Deliberate semantic differences of lazy resolution (inherent to on-demand):
-;;   - quot and rem by zero say "Divide by zero" where compiled code that proves
-;;     both operands primitive longs says "/ by zero".
 ;;   - A later `(defn ...)` / var redefinition (e.g. `(defn inc ...)`) or macro
 ;;     redefinition that happens after a fn is defined, but before that fn's
 ;;     first call, is seen when the fn body is first compiled.
@@ -4343,6 +4341,8 @@
   (cond
     ((or (string=? hname "/") (member hname od-cast-names))
      (exists (lambda (a) (od-kinded? cctx env 'double a)) args))
+    ((and (or (string=? hname "quot") (string=? hname "rem")) (fx=? (length args) 2))
+     #t)
     ((member hname od-long-arith-names)
      (exists (lambda (a) (od-kinded? cctx env 'long a)) args))
     (else #f)))

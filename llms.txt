@@ -100,7 +100,7 @@ and on a stale entry.
   covers `host/chez/reader.ss`, `jolt-core/**`, and the `stdlib/` namespaces
   listed in `ei-prelude-ns-files` (`host/chez/emit-image.ss`):
   `clojure.core.protocols`, `clojure.string`, `clojure.walk`,
-  `clojure.template`, `clojure.edn`, `clojure.set`, `clojure.pprint`,
+  `clojure.template`, `clojure.edn`, `clojure.set`, `clojure.instant`, `clojure.uuid`, `clojure.pprint`,
   `clojure.repl`, `clojure.main`.
 - **`make test | tail` reports `tail`'s exit code**, so a failed gate reads as
   green. Capture the make status inside the log instead.
