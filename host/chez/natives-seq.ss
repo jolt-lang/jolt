@@ -364,9 +364,7 @@
                   ((cseq-crest s) => (lambda (more) (loop (jolt-seq more))))
                   (else jolt-nil))))
          ((and (cseq? s) (array-cells-kind? (cseq-kind s)))
-          (array-cells-reduce
-            (lambda (_ x) (let ((v (jolt-invoke1 pred x))) (if (jolt-truthy? v) (make-jolt-reduced v) jolt-nil)))
-            jolt-nil (cseq-head s) (cseqn-cnt s)))
+          (array-cells-some pred (cseq-head s) (cseqn-cnt s)))
          (else
           (let ((v (jolt-invoke1 pred (if (cseq? s) (cseq-head s) (seq-first s)))))
             (if (jolt-truthy? v) v (loop (seq-step s))))))))))

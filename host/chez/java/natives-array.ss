@@ -1223,12 +1223,34 @@
           acc
           (let ((r (reduce-step direct? f acc (ja-ref a i))))
             (if (jolt-reduced? r) (jolt-reduced-val r) (rec r (fx+ i 1))))))))
+;; some over an array seq from the cell with CNT left: hoist vector backing and
+;; length out of the loop and invoke pred directly (no wrapper closure or
+;; jolt-reduced? check per element). Non-vector backings (fxvector, char string)
+;; can promote in place if pred mutates the array during traversal, so re-read
+;; jolt-array-vec on each step for those.
+(define (array-seq-some pred a cnt)
+  (let* ((v (jolt-array-vec a))
+         (n (ja-backing-len v))
+         (start (fx- n cnt)))
+    (if (vector? v)
+        (let loop ((i start))
+          (if (fx>=? i n)
+              jolt-nil
+              (let ((r (jolt-invoke1 pred (vector-ref v i))))
+                (if (jolt-truthy? r) r (loop (fx+ i 1))))))
+        (let loop ((i start))
+          (if (fx>=? i n)
+              jolt-nil
+              (let* ((cur (jolt-array-vec a))
+                     (x (ja-backing-ref cur i))
+                     (r (jolt-invoke1 pred (if (flonum? x) (na-fl-elem a x) x))))
+                (if (jolt-truthy? r) r (loop (fx+ i 1)))))))))
 ;; first's read: in range by construction (a cell's count is 1..length), so the
 ;; backing is read once and indexed without ja-ref's bounds check
 (define (array-cells-first a cnt)
   (let* ((v (jolt-array-vec a)) (x (ja-backing-ref v (fx- (ja-backing-len v) cnt))))
     (if (flonum? x) (na-fl-elem a x) x)))
-(set-array-cells-ops! array-cells-first array-seq-reduce)
+(set-array-cells-ops! array-cells-first array-seq-reduce array-seq-some)
 (register-seq-arm! jolt-array? (lambda (c) (arr->seq c 0)))
 (define %na-nth jolt-nth)
 ;; RT.nth tests Indexed first and returns; this is the OUTERMOST jolt-nth

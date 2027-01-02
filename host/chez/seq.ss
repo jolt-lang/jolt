@@ -383,7 +383,11 @@
 ;; is. Gambit makes no array seqs.
 (define array-cells-read (lambda (arr cnt) (error 'seq-first "no array seqs on this host")))
 (define array-cells-reduce (lambda (f acc arr cnt) (error 'reduce "no array seqs on this host")))
-(define (set-array-cells-ops! read reduce) (set! array-cells-read read) (set! array-cells-reduce reduce))
+(define array-cells-some (lambda (pred arr cnt) (error 'some "no array seqs on this host")))
+(define (set-array-cells-ops! read reduce some)
+  (set! array-cells-read read)
+  (set! array-cells-reduce reduce)
+  (set! array-cells-some some))
 (unless (and (= sk-array-cells-seq 25) (= sk-array-cells-char 33))
   (error 'seq.ss "array-cells-kind?'s kind range is stale"))
 (define-syntax array-cells-kind?
