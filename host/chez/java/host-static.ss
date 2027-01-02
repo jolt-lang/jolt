@@ -97,7 +97,10 @@
   (and (or (hashtable-ref host-class-statics-tbl c #f)
            (hashtable-ref host-class-ctors-tbl c #f)
            ;; one a host shim registers when it loads, which may not have happened
-           (lazy-shims-provides? c))
+           (lazy-shims-provides? c)
+           ;; one a core stdlib provider claims (java.time.*, java.net.*), so a
+           ;; library or lazy defrecord cannot hijack its simple-name autoload
+           (exists (lambda (p) (and (member c (vector-ref p 2)) #t)) core-class-providers))
        #t))
 
 ;; ---- arity, before the member runs ------------------------------------------
@@ -2524,6 +2527,24 @@
                       (unless (hashtable-ref lib-member-claims-tbl k #f)
                         (hashtable-set! lib-member-claims-tbl k p)))
                     (member-claim-spellings members)))))))
+
+;; Register exact fully-qualified class names for a lazy compiled unit's own
+;; defrecord/deftype/defprotocol types (build.ss bld-emit-lazy-providers!).
+;; Unlike register-class-provider!, does NOT expand bare simple names (so two
+;; lazy namespaces with a same-named record never collide or shadow core types)
+;; and never overwrites an existing claim.
+(define (register-lazy-type-provider! install-ns fqns)
+  (let* ((taken? (lambda (c) (or (hashtable-ref class-statics-tbl c #f)
+                                 (hashtable-ref class-ctors-tbl c #f)
+                                 (runtime-provides-spelling? c))))
+         (kept (filter (lambda (c) (not (taken? c))) fqns)))
+    (when (pair? kept)
+      (jolt-with-mutex lib-claims-mu
+        (let ((open (filter (lambda (c) (not (hashtable-ref lib-pending-claims-tbl c #f))) kept)))
+          (when (pair? open)
+            (let ((p (vector install-ns #f open (box #f))))
+              (set! lib-class-providers (append lib-class-providers (list p)))
+              (lib-claim-pending! p))))))))
 
 ;; ---- members a library adds to a runtime class -----------------------------
 ;; A :jolt/provides entry written Class#member, "java.util.TimeZone#getDisplayName",

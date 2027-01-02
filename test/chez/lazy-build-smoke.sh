@@ -103,6 +103,31 @@ cat > "$tmp/src/lazyapp/my_rec.clj" <<'CLJ'
 (defrecord HyphenBox [v]
   HyphenProto
   (hval [_] (* v 3)))
+
+(defrecord Duration [x])
+(defrecord Node [tag])
+CLJ
+
+cat > "$tmp/src/lazyapp/other_node.clj" <<'CLJ'
+(ns lazyapp.other-node)
+
+(defrecord Node [other])
+CLJ
+
+cat > "$tmp/src/lazyapp/ext_proto.clj" <<'CLJ'
+(ns lazyapp.ext-proto)
+
+(defprotocol ExtProto
+  (ep-val [this]))
+CLJ
+
+cat > "$tmp/src/lazyapp/ext_impl.clj" <<'CLJ'
+(ns lazyapp.ext-impl
+  (:require [lazyapp.ext-proto :as ep]))
+
+(defrecord ExtRec [v]
+  ep/ExtProto
+  (ep-val [_] v))
 CLJ
 
 cat > "$tmp/src/lazyapp/core.clj" <<'CLJ'
@@ -111,9 +136,13 @@ cat > "$tmp/src/lazyapp/core.clj" <<'CLJ'
             [lazyapp.pure :as pure]
             [lazyapp.rec :as rec]
             [lazyapp.my-rec :as hrec]
+            [lazyapp.other-node :as onode]
+            [lazyapp.ext-proto :as ep]
+            [lazyapp.ext-impl]
             [lazyapp.dispatch :as d]
             [lazyapp.effect])
-  (:import [lazyapp.my_rec HyphenBox HyphenProto]))
+  (:import [lazyapp.my_rec HyphenBox HyphenProto]
+           [java.time Duration]))
 
 (defn -main [& args]
   (case (first args)
@@ -147,7 +176,32 @@ cat > "$tmp/src/lazyapp/core.clj" <<'CLJ'
     (let [b1 (HyphenBox. 7)
           b2 (lazyapp.my_rec.HyphenBox. 4)]
       (println (pr-str [(hrec/hval b1) (hrec/hval b2) (vec (HyphenBox/getBasis))
-                        (.getName (Class/forName "lazyapp.my_rec.HyphenBox"))])))
+                        (.getName (Class/forName "lazyapp.my_rec.HyphenBox"))
+                        (= HyphenBox (class b1)) (instance? HyphenBox b1)])))
+
+    "--resolve-lazy-class"
+    (println (pr-str [(some? (resolve 'lazyapp.rec.Box))
+                      (= HyphenBox (resolve 'lazyapp.my_rec.HyphenBox))]))
+
+    "--duration-and-nodes"
+    (let [d (Duration/ofSeconds 5)
+          n1 (lazyapp.my_rec.Node. :a)
+          n2 (lazyapp.other_node.Node. :b)]
+      (println (pr-str [(.getSeconds d) (:tag n1) (:other n2)])))
+
+    "--remove-ns"
+    (do (remove-ns 'lazyapp.pure)
+        (println (pr-str [(some #(= 'lazyapp.pure (ns-name %)) (all-ns))
+                          (nil? (find-ns 'lazyapp.pure))])))
+
+    "--ns-ops"
+    (let [r1 (binding [*ns* (find-ns 'lazyapp.pure)] (resolve 'compute))
+          v1 (intern 'lazyapp.pure 'added-var 77)]
+      (println (pr-str [(some? r1) @v1])))
+
+    "--ext-proto"
+    (println (pr-str [(extends? ep/ExtProto lazyapp.ext-impl.ExtRec)
+                      (ep/ep-val (lazyapp.ext-impl.ExtRec. 9))]))
 
     "--lazy-proto"
     (let [cn (.getName (Class/forName "lazyapp.my_rec.HyphenProto"))
@@ -195,7 +249,14 @@ check "Default: var identity, meta, bound?, binding, alter-var-root" \
 check "Default: ns-publics forces lazy ns" "true" "$("$tmp/bin-lazy" --ns-publics)"
 check "Default: defrecord ctor + protocol dispatch" "[42 18 7]" "$("$tmp/bin-lazy" --record)"
 check "Default: hyphenated ns defrecord ctor/getBasis/Class/forName autoloads lazy unit" \
-  '[21 12 [v] "lazyapp.my_rec.HyphenBox"]' "$("$tmp/bin-lazy" --hyphen-record)"
+  '[21 12 [v] "lazyapp.my_rec.HyphenBox" true true]' "$("$tmp/bin-lazy" --hyphen-record)"
+check "Default: resolve finds unforced lazy defrecord classes" "[true true]" "$("$tmp/bin-lazy" --resolve-lazy-class)"
+check "Default: lazy defrecord Duration does not hijack java.time.Duration and duplicate Node records autoload" "[5 :a :b]" "$("$tmp/bin-lazy" --duration-and-nodes)"
+check "Default: remove-ns drops lazy unit from all-ns and find-ns" "[nil true]" "$("$tmp/bin-lazy" --remove-ns)"
+check "Default: binding *ns* resolve and intern force lazy unit cleanly" "[true 77]" "$("$tmp/bin-lazy" --ns-ops)"
+check "Default: inline impl of external protocol stays eager for extends?" "[true 9]" "$("$tmp/bin-lazy" --ext-proto)"
+t2_ext_loads="$(JOLT_DEBUG_LAZY_UNITS=1 "$tmp/bin-lazy" --ext-proto 2>&1 >/dev/null | grep -c 'loading lazy unit ns:lazyapp.ext-impl' || true)"
+check "Default: lazyapp.ext-impl stayed eager (0 lazy loads)" "0" "$t2_ext_loads"
 check "Default: lazy defprotocol Class/forName + imported-iface reify works" \
   '["lazyapp.my_rec.HyphenProto" true true 55]' "$("$tmp/bin-lazy" --lazy-proto)"
 check "Default: --include loads lazy :include unit" "inc:42" "$("$tmp/bin-lazy" --include)"

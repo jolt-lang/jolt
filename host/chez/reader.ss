@@ -938,16 +938,22 @@
              ((and (not (rdr-data-read)) (memq tag rdr-built-in-tags) (not (rdr-data-reader tag)))
               (guard (e (#t rdr-eof)) (rdr-form->data x)))
              (else rdr-eof))))
+    ((rdr-set-form? x)
+     (if (rdr-settled? (jolt-get x rdr-kw-value)) (rdr-form->data x) rdr-eof))
     ((or (pmap? x) (pvec? x) (cseq? x)) (if (rdr-settled? x) (rdr-form->data x) rdr-eof))
     (else x)))
 (define rdr-built-in-tags (list rdr-kw-inst rdr-kw-uuid))
 ;; Has the form X, metadata and all, no tag in it that a data reader is still to make the
-;; value of? A BigDecimal's is the reader's own.
+;; value of? A BigDecimal's is the reader's own. Set literals, record ctor calls, and
+;; syntax-quote forms still require rdr-form->data lowering so are never already settled.
 (define (rdr-settled? x)
   (define (all? xs) (or (null? xs) (and (rdr-settled? (car xs)) (all? (cdr xs)))))
   (define (entries m) (pmap-fold m (lambda (k v a) (cons k (cons v a))) '()))
   (and (cond
          ((rdr-tagged-form? x) (eq? (jolt-get x rdr-kw-tag) rdr-kw-bigdec))
+         ((rdr-set-form? x) #f)
+         ((rdr-ctor-call? x) #f)
+         ((and (cseq? x) (rdr-marker? x "syntax-quote") (not (rdr-edn-mode))) #f)
          ((pvec? x) (all? (vector->list (pvec-v x))))
          ((pmap? x) (all? (entries x)))
          ((cseq? x) (all? (seq->list x)))
@@ -1868,10 +1874,10 @@
 (define rdr-later-sym (jolt-symbol #f " jolt.later "))
 (define (rdr-settle-head x fallback)
   (cond
-    ((or (rdr-scan-mode) (rdr-keep-tags)) x)
+    ((rdr-keep-tags) x)
     ((and (symbol-t? x) (not (pmap? (symbol-t-meta x)))) x)
     ((rdr-settled? x) x)
-    ((rdr-put-off) fallback)
+    ((or (rdr-scan-mode) (rdr-put-off)) fallback)
     (else (rdr-form->data x))))
 ;; #:ns{…}, #::alias{…} and #::{…}, I just past the first colon. LispReader's reads the
 ;; namespace as a form like any other, and judges it once it has seen the { of the map.
