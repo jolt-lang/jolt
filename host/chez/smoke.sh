@@ -639,6 +639,16 @@ printf '%s\n' '(println :init *command-line-args*) (ns dash.i)' > "$use_prog"
 cla_check "$jolt -M -i - -e '(println :main (str *ns*))' a < \"$use_prog\"" ':main user'
 rm -rf "$use_dir"
 
+# REPL with trailing discard at EOF exits cleanly without crashing on nil source.
+repl_discard_out="$(printf '(+ 1 2)\n#_ 1\n' | $jolt repl 2>&1)"
+repl_discard_rc=$?
+if [ "$repl_discard_rc" -eq 0 ] && printf '%s' "$repl_discard_out" | grep -q '3' && ! printf '%s' "$repl_discard_out" | grep -qi 'error\|exception'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: repl trailing #_ at EOF should exit 0 cleanly (rc=$repl_discard_rc, out=$repl_discard_out)"
+  fails=$((fails + 1))
+fi
+
 # help prints usage (bare `help` and --help/-h are synonyms) and lists the
 # nREPL server as a bare command.
 help_out="$($jolt help 2>/dev/null)"

@@ -49,11 +49,11 @@
 (defn emit-nhint-coerce
   ([kind e] (emit-nhint-coerce kind e false))
   ([kind e return?]
-   (let [[pred helper] (cond (= kind :double) ["flonum?" "jolt->fl"]
-                             return?          ["fixnum?" "jolt->fx-ret"]
-                             :else            ["fixnum?" "jolt->fx"])
-         t (fresh-label "_nc$")]
-     (str "(let ((" t " " e ")) (if (" pred " " t ") " t " (" helper " " t ")))"))))
+   (let [t (fresh-label "_nc$")]
+     (if (= kind :double)
+       (str "(let ((" t " " e ")) (if (flonum? " t ") " t " (if (fixnum? " t ") (fixnum->flonum " t ") (jolt->fl " t "))))")
+       (let [helper (if return? "jolt->fx-ret" "jolt->fx")]
+         (str "(let ((" t " " e ")) (if (fixnum? " t ") " t " (" helper " " t ")))"))))))
 
 (defn- nhint-init [nh orig munged]
   (let [k (get nh orig)]

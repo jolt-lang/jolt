@@ -65,12 +65,18 @@
       (= op :invoke)
       ;; fold children first, then this call if the fn is foldable over consts
       (let [n (map-ir-children const-fold node)
-            ff (fold-fn (get n :fn))
+            fnode (get n :fn)
+            ff (fold-fn fnode)
             args (get n :args)
             folded (when (and ff (pos? (count args)) (every? const-num? args))
                      (try
-                       (let [c {:op :const :val (apply ff (mapv (fn [a] (get a :val)) args))}]
-                         (if (every? #(get % :boxed-param) args)
+                       (let [c {:op :const :val (apply ff (mapv (fn [a] (get a :val)) args))}
+                             fname (get fnode :name)
+                             unboxed-float? (and (or (= fname "+") (= fname "-") (= fname "*") (= fname "/"))
+                                                 (some (fn [a] (and (not (get a :boxed-param))
+                                                                    (float? (get a :val))))
+                                                       args))]
+                         (if (and (some #(get % :boxed-param) args) (not unboxed-float?))
                            (assoc c :boxed-param true)
                            c))
                        ;; :default (not Exception) — match the rest of jolt-core and

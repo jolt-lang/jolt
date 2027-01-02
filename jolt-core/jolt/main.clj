@@ -658,13 +658,14 @@
       (case (skip-whitespace reader)
         :stream-end nil
         :line-start (do (prompt) (recur))
-        (let [[text _ _ error] (-read-source reader false waiting)]
+        (if-let [[text _ _ error] (-read-source reader false waiting)]
           (if (#{":repl/quit" ":exit"} text)
             :quit
             (do (skip-if-eol reader)
                 (repl-eval-print! text error)
                 (when (.atLineStart reader) (prompt))
-                (recur))))))))
+                (recur)))
+          nil)))))
 
 (defn- repl-loop []
   (if-let [read-entry (repl-editor)]
@@ -1326,8 +1327,8 @@
    ["run"
     ["  run -m NS [args]       resolve deps.edn, load NS, call its -main"
      "  run FILE [args]        load a Clojure file"
-     "  --lazy-ns ...          (or JOLT_LAZY_NS=1) defer loading pure-def AOT-cached"
-     "                         namespaces required during replay until first use"]]
+     "  --no-lazy-ns ...       (or --eager-ns, JOLT_LAZY_NS=0) load all AOT-cached"
+     "                         namespaces eagerly instead of deferring pure-def ones"]]
    ["script"
     ["  script FILE [args]     like run, but each fn compiles on its first"
      "  script -m NS [args]    call, not at load (JOLT_ON_DEMAND=1, AOT cache"

@@ -1464,29 +1464,31 @@
   shared fixpoint: it reads the rich field types, never the lean, so pm-rets
   and the ordinary impl body stay Option-A lean. Returns [arity false] when the
   receiver isn't a known record (a host type, or no record shape)."
-  [unit arity type-name]
-  ;; the lean field-types are the default the body infers read; the receiver TYPE is
-  ;; built under the rich box so its :num fields surface for dbl-arith? contagion.
-  (binding [*field-type-box* (:field-types unit)]
-    (let [params (get arity :params)
-          fnn {:op :fn :arities [arity]}
-          tenv-of (fn [rtype] (impl-param-types fnn 0 rtype (rebound-params fnn)))
-          body (get arity :body)
-          rich-rtype (binding [*field-type-box* (:rich-field-types unit)]
-                       (inline-impl-receiver-type unit nil type-name params))]
-      (if (not rich-rtype)
-        [arity false false]
-        (let [env (mk-env unit false)
-              rich-res (infer body (tenv-of rich-rtype) env)
-              rich-body (nth rich-res 1)
-              rich-ret (nth rich-res 0)
-              lean-rtype (inline-impl-receiver-type unit nil type-name params)
-              lean-body (if lean-rtype
-                          (nth (infer body (tenv-of lean-rtype) env) 1)
-                          body)]
-          (if (> (count-coerce-double rich-body) (count-coerce-double lean-body))
-            [(assoc arity :body rich-body) true (= :double rich-ret)]
-            [arity false false]))))))
+  ([unit arity type-name]
+   (contagion-specialize-arity unit arity type-name nil))
+  ([unit arity type-name ns]
+   ;; the lean field-types are the default the body infers read; the receiver TYPE is
+   ;; built under the rich box so its :num fields surface for dbl-arith? contagion.
+   (binding [*field-type-box* (:field-types unit)]
+     (let [params (get arity :params)
+           fnn {:op :fn :arities [arity]}
+           tenv-of (fn [rtype] (impl-param-types fnn 0 rtype (rebound-params fnn)))
+           body (get arity :body)
+           rich-rtype (binding [*field-type-box* (:rich-field-types unit)]
+                        (inline-impl-receiver-type unit ns type-name params))]
+       (if (not rich-rtype)
+         [arity false false]
+         (let [env (mk-env unit false)
+               rich-res (infer body (tenv-of rich-rtype) env)
+               rich-body (nth rich-res 1)
+               rich-ret (nth rich-res 0)
+               lean-rtype (inline-impl-receiver-type unit ns type-name params)
+               lean-body (if lean-rtype
+                           (nth (infer body (tenv-of lean-rtype) env) 1)
+                           body)]
+           (if (> (count-coerce-double rich-body) (count-coerce-double lean-body))
+             [(assoc arity :body rich-body) true (= :double rich-ret)]
+             [arity false false])))))))
 
 (defn reinfer-def
   "Re-run inference on a stashed :def's fn arity bodies with param types seeded

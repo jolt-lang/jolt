@@ -230,17 +230,32 @@
         (and (flonum-or-nil? a) (flonum-or-nil? b)) :double?
         :else nil))
 
-;; What a local holds: [kind boxed? jvm-long?], the last two being what the JVM makes
-;; of it (boxed-result?, jvm-long-expr?). fact-of reads them off an analyzed init.
+;; What a local holds: [kind boxed? jvm-long? proven-arr?], the middle two being what
+;; the JVM makes of it (boxed-result?, jvm-long-expr?), and the last whether an array
+;; kind is runtime-proven non-nil (from an array ctor, not a source hint).
 (defn- boxed-local? [tenv nm] (contains? (or (get tenv :boxed-locals) #{}) nm))
 (defn- jvm-long-local? [tenv nm] (contains? (or (get tenv :jvm-long-locals) #{}) nm))
-(defn- fact-of [[k n] tenv] [k (boolean (boxed-operand? n)) (jvm-long-expr? n tenv)])
-(defn- join-fact [[ka boxeda longa] [kb boxedb longb]]
-  [(join-kind ka kb) (or boxeda boxedb) (and longa longb)])
-(defn- bind-fact [tenv nm [k boxed? long?]]
+(defn- proven-arr-local? [tenv nm] (contains? (or (get tenv :proven-arrs) #{}) nm))
+(defn- proven-arr-expr? [n tenv]
+  (or (true? (get n :proven-arr))
+      (case (get n :op)
+        :local (proven-arr-local? tenv (get n :name))
+        :do (proven-arr-expr? (get n :ret) tenv)
+        (:let :let-values) (proven-arr-expr? (get n :body) tenv)
+        false)))
+(defn- fact-of [[k n] tenv]
+  [k (boolean (boxed-operand? n)) (jvm-long-expr? n tenv) (boolean (proven-arr-expr? n tenv))])
+(defn- join-fact [[ka boxeda longa pa] [kb boxedb longb pb]]
+  [(join-kind ka kb) (or boxeda boxedb) (and longa longb)
+   (cond (no-value? ka) pb (no-value? kb) pa :else (and pa pb))])
+(defn- rebind-proven-arr [tenv nm proven?]
+  (let [s (or (get tenv :proven-arrs) #{})]
+    (assoc tenv :proven-arrs (if proven? (conj s nm) (disj s nm)))))
+(defn- bind-fact [tenv nm [k boxed? long? proven?]]
   (-> (assoc tenv nm (when-not (or (= k :lit) (no-value? k)) k))
       (rebind-boxed nm boxed?)
-      (rebind-jvm-long nm long?)))
+      (rebind-jvm-long nm long?)
+      (rebind-proven-arr nm proven?)))
 
 ;; [then-tenv else-tenv] for an `if` on TEST: TENV with what each outcome proves of a
 ;; local (case-based narrowing; jolt.passes.outcomes). (double? x) makes an untyped
@@ -319,9 +334,11 @@
 ;; was known of an outer one: that it was a JVM primitive long, and what a test of it
 ;; says. let-scope then records what it learns of this one.
 (defn- rebind-boxed [tenv nm boxed?]
-  (let [j (get tenv :jvm-long-locals)]
+  (let [j (get tenv :jvm-long-locals)
+        p (get tenv :proven-arrs)]
     (cond-> (mark-boxed (unbind tenv [nm]) nm boxed?)
-      (and j (contains? j nm)) (assoc :jvm-long-locals (disj j nm)))))
+      (and j (contains? j nm)) (assoc :jvm-long-locals (disj j nm))
+      (and p (contains? p nm)) (assoc :proven-arrs (disj p nm)))))
 
 ;; --- what the JVM compiler types as a primitive long ---------------------------
 ;; quot and rem raise "/ by zero" when the JVM compiled them to its (long, long)
@@ -488,11 +505,13 @@
 ;; A ^floats read is the same flvector read typed :float (:fl-float): an fl
 ;; op takes the double, anything else gets the Float (the back end).
 (defn- fl-aget [node1 ars]
-  (let [fl? (= :floats (nth (nth ars 0) 0))]
+  (let [fl? (= :floats (nth (nth ars 0) 0))
+        arr-boxed? (boolean (boxed-operand? (nth (nth ars 0) 1)))]
     [(if fl? :float :double)
      (cond-> (assoc node1 :fl-aget true)
        fl? (assoc :fl-float true)
-       (fixnum-operand? (nth ars 1)) (assoc :fl-idx-long true))]))
+       (fixnum-operand? (nth ars 1)) (assoc :fl-idx-long true))
+     arr-boxed?]))
 
 ;; (aset ^doubles-array i v) -> unboxed flvector-set!; returns the stored value
 ;; (:double), so an accumulator over the aset result types too. A proven-:long
@@ -525,7 +544,9 @@
    ;; (jolt-vaget), skipping jolt-nth's index nil-check, coercion and
    ;; pvec/string/cseq/record dispatch walk. NO result kind: an int/long array
    ;; widens past the fixnum range, so an element is not provably a fixnum.
-   ["aget" 2 boxed-akinds (fn [node1 _] [nil (assoc node1 :v-aget true)])]
+   ["aget" 2 boxed-akinds (fn [node1 ars]
+                            [nil (cond-> (assoc node1 :v-aget true)
+                                   (boxed-operand? (nth (nth ars 0) 1)) (assoc :boxed-num true))])]
    ;; (alength a) -> jolt-valength, skipping jolt-count's dispatch walk. An
    ;; array's length is a fixnum, so the result is :long and a loop test stays
    ;; unboxed.
@@ -547,15 +568,19 @@
    ["aset" 3 boxed-akinds (fn [node1 _] [nil (assoc node1 :v-aset true)])]])
 
 (defn- array-invoke
-  "An aget/aset/alength/aclone on a hinted array, lowered to its direct read or
-  write (array-rules), or nil."
+  "An aget/aset/alength/aclone on a hinted or proven array, lowered to its direct
+  read or write (array-rules), or nil. When the array is statically boxed on the
+  JVM (e.g. passed through an untyped param or return), only aget and alength
+  lower (proven arrays keep direct reads with boxed element semantics)."
   [nm n node1 ars unheld?]
   (when (or unheld? (not= nm "aclone"))
-    (let [akind (when (pos? n) (nth (nth ars 0) 0))]
-      (some (fn [[op arity kinds lower]]
-              (when (and (= nm op) (= n arity) (contains? kinds akind))
-                (lower (assoc node1 :akind akind) ars)))
-            array-rules))))
+    (let [akind (when (pos? n) (nth (nth ars 0) 0))
+          arr-boxed? (and (pos? n) (boxed-operand? (nth (nth ars 0) 1)))]
+      (when (or (not arr-boxed?) (= nm "aget") (= nm "alength"))
+        (some (fn [[op arity kinds lower]]
+                (when (and (= nm op) (= n arity) (contains? kinds akind))
+                  (lower (assoc node1 :akind akind) ars)))
+              array-rules)))))
 
 ;; (nth coll i) / (get coll i) with a proven-:long index (a loop counter, a
 ;; literal): the back end tests for a vector and reads it inline, falling back to
@@ -579,7 +604,7 @@
     (and unheld?
          (contains? array-ctor-kinds nm)
          (contains? (nth (get array-ctor-kinds nm) 1) n))
-    [(nth (get array-ctor-kinds nm) 0) node1]
+    [(nth (get array-ctor-kinds nm) 0) (assoc node1 :proven-arr true)]
     ;; a long is the number a case of ints looks it up by
     (and (= nm "__case-int") (= :long (nth (nth ars 0) 0)))
     (nth ars 0)
@@ -912,7 +937,11 @@
     ;; one inference put on an operand it could not prove a flonum, and this pass can
     (if (and (get node :dbl-widened) (flonum-class? k))
       ir
-      [(get node :kind) (if prim? (assoc node2 :prim-arg true) node2)])))
+      (let [rk (get node :kind)
+            proven? (and (contains? all-akinds rk) (= k rk) (proven-arr-expr? (nth ir 1) tenv))]
+        [rk (cond-> node2
+              prim? (assoc :prim-arg true)
+              proven? (assoc :proven-arr true))]))))
 
 (defn- an-let [node tenv]
   (let [res (let-scope node tenv)
@@ -942,7 +971,7 @@
 ;; (loop-vars/settle finds which). One that is handed another kind is generic, with
 ;; arbitrary-precision integers. A typed var's inits and recur args are all
 ;; flonums/fixnums, so no entry coercion is needed, unlike a fn param.
-(def ^:private facts-lattice {:join join-fact :top [nil true false]})
+(def ^:private facts-lattice {:join join-fact :top [nil true false false]})
 
 ;; Inits evaluate in sequence, each seeing the loop vars bound before it (as a
 ;; let's do). Reading an earlier var's name in the OUTER env seeded a slot with
@@ -956,7 +985,8 @@
                                :loop-vars {:held held :handed handed})
                      [k body] (an (get node :body) te)]
                  [k body @handed]))
-        known-of (fn [nm] [(get tenv nm) (boxed-local? tenv nm) (jvm-long-local? tenv nm)])
+        known-of (fn [nm] [(get tenv nm) (boxed-local? tenv nm) (jvm-long-local? tenv nm)
+                           (proven-arr-local? tenv nm)])
         [_ k body] (settle facts-lattice node facts [known-of] tenv walk)]
     [(if (= k :recur) :throw k) (assoc node :bindings binds :body body) true]))
 
@@ -974,8 +1004,14 @@
   (let [tr (an (get node :test) tenv)
         [then-tenv else-tenv] (branch-envs (get node :test) tenv)
         [tk thn] (an (get node :then) then-tenv)
-        [ek els] (an (get node :else) else-tenv)]
-    [(join-kind tk ek) (assoc node :test (nth tr 1) :then thn :else els)
+        [ek els] (an (get node :else) else-tenv)
+        proven? (cond (no-value? tk) (proven-arr-expr? els else-tenv)
+                      (no-value? ek) (proven-arr-expr? thn then-tenv)
+                      :else (and (proven-arr-expr? thn then-tenv)
+                                 (proven-arr-expr? els else-tenv)))]
+    [(join-kind tk ek)
+     (cond-> (assoc node :test (nth tr 1) :then thn :else els)
+       proven? (assoc :proven-arr true))
      (or (= tk :throw) (= ek :throw))]))
 
 ;; A try answers what its body or its catch clause does.
@@ -1106,12 +1142,19 @@
       :else [nil (map-ir-children (fn [c] (nth (an c tenv) 1)) node)])))
 
 ;; Returns [kind node'] — kind is :double, :long, or nil. A number the JVM holds boxed
-;; is marked (boxed-result?, or an-node says so); an array it holds that way has no
-;; static type there, so it is read as any object is and has no kind here.
+;; is marked (boxed-result?, or an-node says so); a hinted array held boxed loses its
+;; static kind (a hint can lie), while a proven non-nil array keeps its kind for fast
+;; reads and carries :boxed-num so element reads preserve JVM boxed semantics.
 (defn- an [node tenv]
   (let [[k n boxed?] (an-node node tenv)]
     (cond
-      (contains? all-akinds k) [(when-not (or boxed? (get n :boxed-param)) k) n]
+      (contains? all-akinds k)
+      (let [b? (or boxed? (boxed-result? n tenv))
+            p? (proven-arr-expr? n tenv)]
+        (cond
+          (not b?) [k (cond-> (dissoc n :boxed-num) p? (assoc :proven-arr true))]
+          p?       [k (assoc n :boxed-num true :proven-arr true)]
+          :else    [nil (dissoc n :boxed-num :proven-arr)]))
       (not (contains? #{:double :float :long :lit} k)) [k n]
       (or boxed? (boxed-result? n tenv)) [k (assoc n :boxed-num true)]
       (get n :boxed-num) [k (dissoc n :boxed-num)]
