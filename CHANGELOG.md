@@ -5,7 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.38] - 2027-01-02
+
+`jolt.gpu` adds shaped buffers, `jolt.gpu.matrix`, `jolt.gpu.linalg`,
+`jolt.gpu.backprop`, scans, `gpu/keep-indices!`, and byte buffers. `jolt build --jit`
+links MIR so built binaries can compile native regions at runtime, and lazy namespace
+loading is now on by default in both `jolt run` and `jolt build`. Compile-time checks
+cover ~200 core functions and whole-program calls in `jolt build`, `jolt repl` /
+`jolt watch` / nREPL evaluate multi-form input form by form, and releases now ship
+`jolt-api.edn`.
 
 ### Added
 
@@ -108,9 +116,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tell apart. Such code had no name to ask and compared the record's uid, which
   0.8.31 changed from `jolt-ex-info-record-v2` to `jolt-ex-info-record-v3`. The
   uid can change again; this function stays.
+- **`clojure.lang.PersistentArrayMap` public constructors**: `(PersistentArrayMap. Object[])`
+  and `(PersistentArrayMap. IPersistentMap Object[])`, matching the JVM's type and arity
+  checks.
+- **`Process.descendants`, `Process.children`, and `ProcessHandle.children`**.
 
 ### Changed
 
+- **Lazy namespace loading is on by default in `jolt run` and `jolt build`.**
+  Pure-definition namespaces are deferred until first deref, call, resolve, or class
+  lookup, while side-effecting namespaces, data readers, and entry namespaces remain
+  eager. On an M1 Max, a 20-namespace / 3000-defn app drops from 410 ms to 171 ms on
+  warm `jolt run` and from 114 ms to 85 ms as a built binary. Opt out with `--no-lazy-ns`,
+  `--eager-ns`, `JOLT_LAZY_NS=0`, or `:jolt/build {:lazy-ns false}` / `{:eager [...]}`.
+  `java.time` core providers are split per class so only referenced types load.
+- **Measured benchmark improvements against `v0.8.37` (M1 Max)**: `printing` is `0.46x`
+  (460 ms -> 214 ms), `executors` `0.69x` (348 ms -> 241 ms), `mono-dispatch` `0.75x`
+  (31.2 ms -> 23.4 ms), `pool-tasks` `0.77x` (530 ms -> 406 ms), `dispatch` `0.79x`
+  (35.5 ms -> 28.1 ms), `loop-recur` `0.80x` (24.8 ms -> 19.8 ms), `hash-eq` `0.82x`
+  (248 ms -> 204 ms), and `host-io` `0.82x` (1264 ms -> 1039 ms).
+- **Library compatibility**: strict JDK 21 `java.sql.BatchUpdateException` constructor
+  validation and JVM-parity `AbstractMethodError` on incomplete inline protocol
+  implementations require **`jolt-lang/db` `v0.7.3`** or newer; multi-form REPL/nREPL
+  evaluation and updated EOF messages require **`jolt-lang/nrepl` `v0.4.7`** or newer.
 - **More calls that can only throw are compile errors.** The compiler rejected
   `(inc "a")` and `(count 5)`; it now knows what about 200 fns of `clojure.core`,
   `clojure.string` and `clojure.set` take, so it rejects `(assoc "s" :k 1)`,
@@ -373,7 +401,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(defn bag [] (let [bag {:a 1}] (bag :a)))` the call threw "attempt to apply
   non-procedure", and so did one on a parameter, a destructured local or a `loop` or
   `for` binding.
-- `uri?` answered false for a `java.net.URI`.
 - **`with-redefs`, `alter-var-root` and `intern` reach every call in a built binary.** The
   code around a call kept what it knew of the first definition: `(nil? (f x))` stayed false
   of a fn replaced by one that answers nil, and a value read as a float was memory that held
@@ -1105,6 +1132,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `read` of a record literal whose class is not there is a ClassNotFoundException with the line
   and column of the literal. It was "attempt to apply non-procedure" at line 1. An argument
   such as `%x` in a `#()` is reported where it stands.
+- Printing to a non-port `java.io.Writer` keeps per-token `write` calls instead of buffering
+  across tokens.
+- Relative `:jolt/native` paths are baked into a built binary as absolute paths.
+- An empty `data_readers.clj` or `data_readers.cljc` loads without failing.
+- `gpu/scan!` refuses an init value outside the signed 64-bit `long` range, `jolt.gpu.operand/cube`
+  rejects inputs with rank > 3, and `jolt.gpu.backprop` validates finite `Float/MAX_VALUE`-bounded
+  `eps` and `lr` parameters.
+- `DecimalFormat` formats zero instead of `""`, parses `Long` / `-0.0` / overflow `Double`,
+  and validates `ParsePosition` bounds and `ParseException` offsets; `DateFormat/getDateInstance`
+  narrows style as a Java `int`; `java.sql.Time/valueOf` accepts single-digit minutes and seconds;
+  `TimeZone.setID` preserves offset and DST rules across clones; non-lenient `Calendar` validates
+  `DAY_OF_MONTH` when `MONTH` or `YEAR` changes; `Random` ranged streams no longer consume a draw
+  at construction; `BufferedInputStream` and `DataInputStream` preserve out-of-bounds
+  `ByteArrayInputStream` behavior; and a trailing `#_` at REPL EOF exits cleanly.
 
 ## [0.8.37] - 2026-12-25
 
